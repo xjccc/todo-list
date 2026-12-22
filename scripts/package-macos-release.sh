@@ -27,7 +27,9 @@ security find-identity -v -p codesigning "$keychain" | grep -Fq "$APPLE_SIGNING_
 # Tauri uses the already imported Developer ID and notarizes the .app.
 # Remove the certificate material from the later child process environment.
 unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
-pnpm tauri build --ci --target universal-apple-darwin --bundles dmg -- --locked
+node scripts/update-release-config.mjs "$work/updater.json"
+pnpm tauri build --ci --target universal-apple-darwin --bundles dmg --config "$work/updater.json" -- --locked
+unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 bundle=src-tauri/target/universal-apple-darwin/release/bundle
 shopt -s nullglob
 apps=("$bundle/macos/"*.app)
@@ -53,5 +55,19 @@ codesign --verify --deep --strict "${mounted[0]}"
 xcrun stapler validate "${mounted[0]}"
 exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${mounted[0]}/Contents/Info.plist")
 arches=$(lipo -archs "${mounted[0]}/Contents/MacOS/$exec_name")
+grep -qw arm64 <<< "$arches"
+grep -qw x86_64 <<< "$arches"
+
+# Verify the actual signed updater payload also contains the notarized universal app.
+archives=("$bundle/macos/"*.app.tar.gz)
+test "${#archives[@]}" = 1 && test -s "${archives[0]}.sig"
+mkdir "$work/updater-extracted"
+tar -xzf "${archives[0]}" -C "$work/updater-extracted"
+updates=("$work/updater-extracted/"*.app)
+test "${#updates[@]}" = 1
+codesign --verify --deep --strict "${updates[0]}"
+xcrun stapler validate "${updates[0]}"
+exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${updates[0]}/Contents/Info.plist")
+arches=$(lipo -archs "${updates[0]}/Contents/MacOS/$exec_name")
 grep -qw arm64 <<< "$arches"
 grep -qw x86_64 <<< "$arches"

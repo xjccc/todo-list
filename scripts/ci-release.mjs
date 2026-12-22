@@ -39,7 +39,21 @@ function fileNames(version, mode, target) {
   assert(mode === "ci" ? target !== "universal-apple-darwin" : target !== "aarch64-apple-darwin","Unexpected package mode/target pair");
   const { slug,bundles } = targets[target];
   const label = mode === "release" ? (slug.startsWith("macos") ? "-notarized" : "-signed") : (slug.startsWith("macos") ? "-ADHOC-UNNOTARIZED" : "-UNSIGNED");
-  return bundles.map(([kind,ext]) => ({ kind,ext,name:`todo-list-${version}-${slug}${label}${kind === "nsis" ? "-setup" : ""}${ext}` }));
+  const selected=mode==="release"&&target==="universal-apple-darwin"?[...bundles,["macos",".app.tar.gz"]]:bundles;
+  return selected.map(([kind,ext]) => ({kind,ext,updater:mode==="release"&&ext!==".dmg",name:`todo-list-${version}-${slug}${label}${kind === "nsis" ? "-setup" : ""}${ext}` }));
+}
+function releaseNames(version){
+  return [...fileNames(version,"release","universal-apple-darwin"),...fileNames(version,"release","x86_64-pc-windows-msvc")].flatMap(f=>f.updater?[f.name,f.name+".sig"]:[f.name]).sort();
+}
+export async function releaseNotes(root,tag){
+  const version=await projectVersion(root,tag);
+  const content=await readFile(join(root,"docs","release-notes.md"),"utf8");
+  const sections=content.split(/^## (.+)\s*$/m);
+  const index=sections.findIndex((value,i)=>i%2===1&&value.trim()===version);
+  assert(index>=1,"Missing release notes for current stable version");
+  const notes=sections[index+1].trim();
+  assert(notes.length>0&&Array.from(notes).length<=4000,"Invalid release notes length");
+  return notes;
 }
 const digest = async file => createHash("sha256").update(await readFile(file)).digest("hex");
 
@@ -56,6 +70,12 @@ export async function stagePackages(root, mode, target, output) {
     const path = join(folder,matches[0].name);
     assert((await stat(path)).size>0,`Empty package ${f.ext}`);
     source.push({ path,name:f.name });
+    if(f.updater){
+      const signature=path+".sig";
+      const text=(await readFile(signature,"utf8")).trim();
+      assert(text.length>0&&text.length<=16*1024,"Missing or invalid updater signature");
+      source.push({path:signature,name:f.name+".sig"});
+    }
   }
   // Never append to potentially stale artifacts from another build.
   await mkdir(output);
@@ -67,10 +87,10 @@ export async function stagePackages(root, mode, target, output) {
 }
 export async function verifyPackages(root, tag, output) {
   const version = await projectVersion(root,tag);
-  const expected = [...fileNames(version,"release","universal-apple-darwin"),...fileNames(version,"release","x86_64-pc-windows-msvc")].map(f=>f.name).sort();
+  const expected=releaseNames(version);
   const entries = await readdir(output,{withFileTypes:true});
   assert(entries.every(f=>f.isFile()),"Package staging must contain regular files only");
-  assert.deepEqual(entries.map(f=>f.name).sort(),expected.flatMap(name=>[name,name+".sha256"]).sort(),"Release package list must match the three signed installers and their digests");
+  assert.deepEqual(entries.map(f=>f.name).sort(),expected.flatMap(name=>[name,name+".sha256"]).sort(),"Release package list must match signed installers, update archive, signatures, and digests");
   let sums="";
   for (const name of expected) {
     const path = join(output,name);
@@ -79,11 +99,27 @@ export async function verifyPackages(root, tag, output) {
     assert.equal(await readFile(path+".sha256","utf8"),line,`Digest mismatch for ${name}`);
     sums += line;
   }
+  const platformFiles={
+    "darwin-aarch64":`todo-list-${version}-macos-universal-notarized.app.tar.gz`,
+    "darwin-x86_64":`todo-list-${version}-macos-universal-notarized.app.tar.gz`,
+    "windows-x86_64-nsis":`todo-list-${version}-windows-x64-signed-setup.exe`,
+    "windows-x86_64-msi":`todo-list-${version}-windows-x64-signed.msi`,
+  };
+  const platforms={};
+  for(const [platform,name] of Object.entries(platformFiles)){
+    const signature=(await readFile(join(output,name+".sig"),"utf8")).trim();
+    assert(signature.length>0&&signature.length<=16*1024,"Missing updater signature");
+    platforms[platform]={url:`https://github.com/xjccc/todo-list/releases/download/${tag}/${name}`,signature};
+  }
+  const manifest={version,notes:await releaseNotes(root,tag),pub_date:new Date().toISOString(),platforms};
+  const manifestPath=join(output,"latest.json");
+  await writeFile(manifestPath,JSON.stringify(manifest,null,2)+"\n",{flag:"wx"});
+  sums+=`${await digest(manifestPath)}  latest.json\n`;
   await writeFile(join(output,"SHA256SUMS.txt"),sums,{flag:"wx"});
 }
 export async function verifyReleaseReceipt(root, tag, output, receiptPath) {
   const version = await projectVersion(root,tag);
-  const expected = [...fileNames(version,"release","universal-apple-darwin"),...fileNames(version,"release","x86_64-pc-windows-msvc")].map(f=>f.name).concat("SHA256SUMS.txt").sort();
+  const expected=releaseNames(version).concat("latest.json","SHA256SUMS.txt").sort();
   const receipt=JSON.parse(await readFile(receiptPath,"utf8"));
   assert.equal(receipt.tagName,tag,"Unexpected remote tag");
   assert.equal(receipt.isDraft,true,"Release must remain a draft");
@@ -99,6 +135,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [, , action, modeOrTag, targetOrOutput, output] = process.argv;
   const root = process.cwd();
   if (action === "version") console.log(await projectVersion(root,modeOrTag));
+  else if(action==="notes") console.log(await releaseNotes(root,modeOrTag));
   else if (action === "stage") await stagePackages(root,modeOrTag,targetOrOutput,resolve(output));
   else if (action === "verify") await verifyPackages(root,modeOrTag,resolve(targetOrOutput));
   else if (action === "receipt") await verifyReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));

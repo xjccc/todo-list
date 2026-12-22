@@ -15,8 +15,12 @@ try {
     $thumbprint = $cert[0].Thumbprint
     $config = Join-Path $work 'signing.json'
     @{ bundle = @{ windows = @{ certificateThumbprint = $thumbprint; digestAlgorithm = 'sha256'; timestampUrl = $env:WINDOWS_TIMESTAMP_URL; tsp = $true } } } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $config -Encoding utf8
-    pnpm tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis,msi --config $config -- --locked
+    $updaterConfig=Join-Path $work 'updater.json'
+    node scripts/update-release-config.mjs $updaterConfig
+    if ($LASTEXITCODE -ne 0) { throw 'Updater trust configuration invalid' }
+    pnpm tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis,msi --config $config --config $updaterConfig -- --locked
     if ($LASTEXITCODE -ne 0) { throw 'Windows build/signing failed' }
+    Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY,Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
     $bundle = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
     $nsis = @(Get-ChildItem (Join-Path $bundle 'nsis') -File -Filter '*.exe')
     $msi = @(Get-ChildItem (Join-Path $bundle 'msi') -File -Filter '*.msi')

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { nextTick, ref } from "vue";
+import { nextTick, onBeforeUnmount, ref } from "vue";
 import type { Priority, Task } from "./tasks";
 import { isCompositionKey, priorityLabels } from "./tasks";
 import DateControl from "./DateControl.vue";
 
 const props = defineProps<{ task: Task; today: string; locked: boolean }>();
 const emit = defineEmits<{
+  editing: [active: boolean];
   rename: [title: string, done: () => void];
   reschedule: [date: string | null];
   complete: [completed: boolean];
@@ -24,6 +25,7 @@ const menu = ref(false);
 async function startEditing() {
   draft.value = props.task.title;
   editing.value = true;
+  emit("editing", true);
   menu.value = false;
   await nextTick();
   editor.value?.focus();
@@ -32,9 +34,12 @@ async function startEditing() {
 
 function finishEditing(focusTitle = false) {
   editing.value = false;
+  emit("editing", false);
   saving.value = false;
   if (focusTitle) nextTick(() => titleButton.value?.focus());
 }
+
+onBeforeUnmount(() => { if (editing.value) emit("editing", false); });
 
 function save(focusTitle = false) {
   if (!editing.value || saving.value || composing.value || props.locked) return;

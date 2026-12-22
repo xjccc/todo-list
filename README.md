@@ -144,3 +144,5 @@ pnpm tauri dev
 ### 自动验证和安装包
 
 普通草稿 PR 不运行正式 CI；转 Ready 或 main 更新后，GitHub Actions 的 **Desktop CI** 生成 macOS arm64 / Windows x64 内部测试安装包（Mac ad-hoc 未公证、Windows 未签名），及 SHA-256 校验。完成正式签名配置并显式推送版本 tag 后，另一专门流程生成签名和公证通过的 Mac universal / Windows x64 **Release 草稿**，管理员实机验收后再公开。完整入口、签名要求、版本/tag 管理与失败处理见 [桌面 CI 与发版流程](docs/desktop-release.md)。
+
+应用内更新：设置 → 关于。支持手动检查、可选启动检查、明确确认下载验签、再次确认本机备份后安装重启。默认无更新签名公钥的内部包不启用更新。详情见 [桌面 CI 与发版](docs/desktop-release.md)。

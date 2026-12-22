@@ -4,6 +4,7 @@ import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
 import { defaultDisplay, focusLabels } from "./preferences";
 import type { PreferencesState } from "./preferences";
+import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
@@ -37,19 +38,40 @@ const notice = ref("");
 const undo = shallowRef<Mutation | null>(null);
 const pinned = ref(false);
 const prefs = ref<PreferencesState>({display:{...defaultDisplay},launchAtLogin:null});
-const settingsPanel = ref(false);
+const settingsPanel=ref(false);
+const settingsTab=ref<"display"|"about">("display");
+const updateStatus=ref<UpdateStatus|null>(null);
+const rowEdits=ref(new Set<string>());
+function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
+const hasRowEdits=computed(()=>rowEdits.value.size>0);
+let updatePolling=false;
+let initialUpdateCheck=false;
+async function pollUpdate(startup=false){
+  if(!available||updatePolling)return;
+  updatePolling=true;
+  try{
+    updateStatus.value=await desktop.updateStatus();
+    if(startup&&!initialUpdateCheck){
+      initialUpdateCheck=true;
+      if(updateStatus.value.enabled&&updateStatus.value.autoCheck)void desktop.checkUpdate().then(s=>{updateStatus.value=s;}).catch(()=>{});
+    }
+  }catch{/* Native update service is optional, offline checklist remains usable. */}
+  finally{updatePolling=false;}
+}
+function openUpdateSettings(){openSettings("about");}
+
 const aiPanel = ref(false);
 const compact = computed(()=>prefs.value.display.mode === "compact" && !settingsPanel.value && !aiPanel.value);
 const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display));
 let menuPoll = false;
 async function checkMenu(){
-  if(!available || menuPoll || locked.value)return;
+  if(!available || menuPoll || locked.value || hasRowEdits.value)return;
   menuPoll=true;
   try{if(await desktop.menuIntent()){openSettings();}}catch{/* Current app remains available. */}
   finally{menuPoll=false;}
 }
-function openSettings(){menu.value=false;aiPanel.value=false;settingsPanel.value=true;if(prefs.value.display.mode==="compact")void desktop.settingsWindow(true).catch(()=>{});}
-function closeSettings(){settingsPanel.value=false;if(prefs.value.display.mode==="compact")void desktop.settingsWindow(false).catch(()=>{});}
+function openSettings(tab:"display"|"about"="display"){if(updateStatus.value?.phase==="installing")return;if(hasRowEdits.value){notice.value="请先完成或取消正在编辑的事项";return;}settingsTab.value=tab;menu.value=false;aiPanel.value=false;settingsPanel.value=true;if(prefs.value.display.mode==="compact")void desktop.settingsWindow(true).catch(()=>{});}
+function closeSettings(){if(updateStatus.value?.phase==="installing")return;settingsPanel.value=false;if(prefs.value.display.mode==="compact")void desktop.settingsWindow(false).catch(()=>{});}
 function applyAi(expected: Task[], operations: AiAction[]) {
   mutate({type:"applyAi",expected,operations},()=>{notice.value="已确认写入 AI 建议";});
 }
@@ -80,7 +102,8 @@ const snapshots = ref<Snapshot[]>([]);
 const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
 
-const locked = computed(() => !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
+const installationBlocked=computed(()=>hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
+const locked = computed(() => updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const visible = computed(() => unfinished(tasks.value, today.value, view.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
 const todayCount = computed(() => unfinished(tasks.value, today.value, "today").length);
@@ -109,6 +132,7 @@ async function load() {
     await readMaterial();
     try{ prefs.value=await desktop.preferences(); if(prefs.value.warning)issue.value=prefs.value.warning; }catch{/* Older local client or inaccessible preferences: default safely. */}
     void checkMenu();
+    void pollUpdate(true);
   } catch (error) {
     loaded.value = false;
     issue.value = String(error);
@@ -138,7 +162,7 @@ function onFocus() {
 }
 
 onMounted(() => {
-  clock = window.setInterval(()=>{refreshDay();void checkMenu();}, 1000);
+  clock = window.setInterval(()=>{refreshDay();void checkMenu();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -265,10 +289,10 @@ function confirmRestore() {
 
 <template>
   <main class="todo" :data-material="effectiveMaterial" :data-theme="prefs.display.theme" :data-surface="prefs.display.surface" :class="{compact}">
-    <SettingsPanel v-if="settingsPanel" :preferences="prefs" @saved="savedPreferences" @close="closeSettings" />
+    <SettingsPanel v-if="settingsPanel" :preferences="prefs" :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked" @update="updateStatus=$event" @saved="savedPreferences" @close="closeSettings" />
     <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :locked="locked" @close="aiPanel=false" @settings="openSettings" @apply="applyAi" @date="pickAiDate" />
     <template v-else-if="compact">
-      <header class="header compact-header"><div><p class="muted compact-label">{{focusLabels[prefs.display.focus]}}</p><h1>专注待办</h1></div><button class="more" aria-label="悬浮窗设置" @click="openSettings">···</button></header>
+      <header class="header compact-header"><div><p class="muted compact-label">{{focusLabels[prefs.display.focus]}}</p><h1>专注待办</h1></div><button class="more" aria-label="悬浮窗设置" @click="openSettings()">···</button></header>
       <ul class="compact-list">
         <li v-for="task in focusItems" :key="task.id">
           <input type="checkbox" :aria-label="'完成：'+task.title" :disabled="locked" :checked="task.completed" @change="($event.target as HTMLInputElement).checked=false;mutate({type:'complete',id:task.id,completed:true})" />
@@ -277,7 +301,7 @@ function confirmRestore() {
       </ul>
       <p v-if="loaded&&!focusItems.length" class="muted">暂无符合条件的待办。</p>
       <p v-if="issue" role="alert" class="panel-error">{{issue}} <button v-if="pending" :disabled="busy" @click="retry">重试保存</button></p>
-      <footer class="footer">本机保存 · 悬浮置顶</footer>
+      <footer class="footer">本机保存 · 悬浮置顶 <button v-if="updateStatus?.offer && updateStatus.phase==='available'" @click="openUpdateSettings">新版可用</button></footer>
     </template>
     <template v-else>
     <header class="header">
@@ -291,8 +315,8 @@ function confirmRestore() {
       </div>
     </header>
     <div v-if="menu" class="settings-menu">
-      <button type="button" :disabled="locked" @click="openSettings">应用设置</button>
-      <button type="button" :disabled="locked" @click="menu=false;aiPanel=true">AI 助手</button>
+      <button type="button" :disabled="locked" @click="openSettings()">应用设置</button>
+      <button type="button" :disabled="locked" @click="hasRowEdits ? notice='请先完成或取消正在编辑的事项' : (menu=false,aiPanel=true)">AI 助手</button>
       <button type="button" :disabled="locked" @click="backupAction('export')">导出备份</button>
       <button type="button" :disabled="locked" @click="backupAction('pick')">从文件恢复</button>
       <button type="button" :disabled="locked" @click="backupAction('snapshots')">本机快照</button>
@@ -309,6 +333,9 @@ function confirmRestore() {
       <button v-if="pending" type="button" :disabled="busy" @click="retry">重试保存</button>
       <button v-else-if="!loaded" type="button" :disabled="loading" @click="load">重新读取</button>
       <button v-else type="button" @click="issue = ''">关闭</button>
+    </div>
+    <div v-if="updateStatus?.offer && ['available','downloading','ready'].includes(updateStatus.phase)" class="banner notice" role="status">
+      <span>{{updateStatus.phase==='ready'?'更新已验证':updateStatus.phase==='downloading'?'下载更新中':'发现新版本'}} {{updateStatus.offer.version}}</span><button :disabled="locked" @click="openUpdateSettings">查看更新</button>
     </div>
     <div v-if="notice" class="banner notice" role="status">
       <span>{{ notice }}</span>
@@ -342,7 +369,7 @@ function confirmRestore() {
     <section class="list-area" aria-label="待办任务" :aria-busy="busy">
       <ul class="task-list">
         <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :locked="locked"
-          @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
+          @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
           @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
           @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
       </ul>
@@ -352,7 +379,7 @@ function confirmRestore() {
       </button>
       <ul v-if="showCompleted" class="task-list" aria-label="已完成任务">
         <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :locked="locked"
-          @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
+          @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
           @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
           @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
       </ul>

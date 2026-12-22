@@ -3,18 +3,19 @@
 mod appearance;
 mod assistant;
 mod assistant_contract;
+mod database;
 mod geometry;
 mod preferences;
 mod storage;
+mod update_contract;
+mod updater;
 mod window;
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
-    sync::Mutex,
 };
-use storage::{Backup, Mutation, Result, SnapshotInfo, Store, Task};
+use storage::{Backup, Mutation, Result, SnapshotInfo, Task};
 use tauri::{
     AppHandle, Manager, State, WebviewWindow,
     menu::{Menu, MenuItem},
@@ -22,24 +23,7 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 
-struct Database {
-    path: PathBuf,
-    store: Mutex<Option<Store>>,
-}
-
-impl Database {
-    fn with<T>(&self, operation: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-        let mut guard = self.store.lock().map_err(|_| "数据库暂时不可用")?;
-        if guard.is_none() {
-            if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| format!("无法打开本机数据目录：{error}"))?;
-            }
-            *guard = Some(Store::open(&self.path)?);
-        }
-        operation(guard.as_mut().expect("store opened"))
-    }
-}
+use database::Database;
 
 #[tauri::command]
 fn window_material(app: AppHandle) -> appearance::WindowMaterial {
@@ -160,16 +144,15 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
         .setup(|app| {
             let data_directory = app.path().app_data_dir()?;
-            app.manage(Database {
-                path: data_directory.join("tasks.sqlite3"),
-                store: Mutex::new(None),
-            });
+            app.manage(Database::new(data_directory.join("tasks.sqlite3")));
+            app.manage(updater::Updates::new(app.handle()));
             app.manage(preferences::MenuIntent::default());
             app.manage(preferences::StartupWarning::default());
             app.manage(assistant::Requests::default());
@@ -193,6 +176,9 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        if app.state::<Database>().installing() {
+                            return;
+                        }
                         if let Some(window) = app.get_webview_window("main") {
                             window::persist_geometry(&window);
                         }
@@ -266,11 +252,26 @@ fn main() {
             assistant::save_ai_settings,
             assistant::save_ai_key,
             assistant::clear_ai_key,
-            assistant::generate_ai
+            assistant::generate_ai,
+            updater::update_status,
+            updater::set_auto_check,
+            updater::check_update,
+            updater::download_update,
+            updater::cancel_update,
+            updater::install_update
         ])
         .build(tauri::generate_context!())
         .expect("无法启动待办清单")
         .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+            {
+                if app.state::<Database>().installing() {
+                    api.prevent_exit();
+                    return;
+                }
+            }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 if let Err(error) = window::show(app) {

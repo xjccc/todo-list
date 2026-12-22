@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
+import UpdatePanel from "./UpdatePanel.vue";
+import type { UpdateStatus } from "./update";
 import { desktop } from "./desktop";
 import type { PreferencesState } from "./preferences";
 import type { AiConfig, AiSettings, Scenario } from "./assistant";
 import { defaultAiConfig, scenarioLabels, scenarioDescriptions } from "./assistant";
 
-const props = defineProps<{ preferences: PreferencesState }>();
-const emit = defineEmits<{ close: []; saved: [preferences: PreferencesState] }>();
+const props = defineProps<{ preferences: PreferencesState; updateStatus: UpdateStatus|null; installationBlocked:boolean; initialTab?:"display"|"about" }>();
+const emit = defineEmits<{ close: []; saved: [preferences: PreferencesState]; update: [status:UpdateStatus] }>();
 const display = ref({...props.preferences.display});
 const launch = ref(props.preferences.launchAtLogin);
-const tab = ref<"display"|"ai">("display");
+const tab = ref<"display"|"ai"|"about">(props.initialTab??"display");
 const busy=ref(false);
 const issue=ref("");
 const notice=ref("");
@@ -17,6 +19,10 @@ const ai=ref<AiSettings|null>(null);
 const config=ref<AiConfig>(structuredClone(defaultAiConfig));
 const key=ref("");
 const promptScenario=ref<Scenario>("plan");
+const dirtySettings=computed(()=>JSON.stringify(display.value)!==JSON.stringify(props.preferences.display)
+  ||launch.value!==props.preferences.launchAtLogin
+  ||!!key.value
+  ||(ai.value!==null&&JSON.stringify(config.value)!==JSON.stringify(ai.value.config)));
 onMounted(async()=> {
   try { ai.value=await desktop.aiSettings(); config.value=JSON.parse(JSON.stringify(ai.value.config)); }
   catch { issue.value="无法读取 AI 设置；本地待办不受影响。"; }
@@ -46,8 +52,8 @@ function clearKey(){return run(async()=>{
 
 <template>
 <section class="overlay-panel" aria-label="应用设置">
-  <div class="panel-heading"><h2>设置</h2><button type="button" :disabled="busy" @click="emit('close')">关闭</button></div>
-  <nav class="panel-tabs" aria-label="设置类别"><button :aria-pressed="tab==='display'" @click="tab='display'">外观与窗口</button><button :aria-pressed="tab==='ai'" @click="tab='ai'">AI 助手</button></nav>
+  <div class="panel-heading"><h2>设置</h2><button type="button" :disabled="busy||updateStatus?.phase==='installing'" @click="emit('close')">关闭</button></div>
+  <nav class="panel-tabs" aria-label="设置类别"><button :aria-pressed="tab==='display'" :disabled="busy||updateStatus?.phase==='installing'" @click="tab='display'">外观与窗口</button><button :aria-pressed="tab==='ai'" :disabled="busy||updateStatus?.phase==='installing'" @click="tab='ai'">AI 助手</button><button :aria-pressed="tab==='about'" :disabled="busy||updateStatus?.phase==='installing'" @click="tab='about'">关于</button></nav>
   <div class="panel-scroll">
     <template v-if="tab==='display'">
       <label>显示方式<select v-model="display.mode"><option value="full">完整清单</option><option value="compact">精简悬浮窗（置顶）</option><option value="menu">仅菜单栏（按需打开）</option></select></label>
@@ -59,7 +65,7 @@ function clearKey(){return run(async()=>{
       <p class="muted">关闭窗口后可从菜单栏/系统托盘重新显示；退出才停止运行。{{ launch===null ? '当前系统无法读取开机启动状态。' : '' }}</p>
       <button class="primary wide" :disabled="busy" @click="saveDisplay">保存窗口设置</button>
     </template>
-    <template v-else>
+    <template v-else-if="tab==='ai'">
       <p class="muted">AI 可选；不配置也可完整离线使用。每次发送前先确认任务、提示词和服务商。调用可能产生费用。</p>
       <label class="checklabel"><input type="checkbox" v-model="config.enabled"> 启用 AI 助手</label>
       <label>供应商<select v-model="config.provider" @change="providerChanged"><option value="deepseek">DeepSeek</option><option value="compatible">自定义兼容接口</option></select></label>
@@ -76,6 +82,7 @@ function clearKey(){return run(async()=>{
       <div class="actions"><button :disabled="busy || !ai?.credentialSupported || !key" @click="saveKey">安全保存</button><button :disabled="busy || !ai?.credentialSaved" @click="clearKey">删除此密钥</button></div>
       <p v-if="!ai?.credentialSupported" class="muted">当前环境未提供受支持的系统凭据库，无法调用付费模型。</p>
     </template>
+    <UpdatePanel v-else :status="updateStatus"  :installation-blocked="installationBlocked||dirtySettings||busy" @changed="emit('update',$event)" />
     <p v-if="issue" role="alert" class="panel-error">{{issue}}</p>
     <p v-if="notice" role="status" class="muted">{{notice}}</p>
   </div>

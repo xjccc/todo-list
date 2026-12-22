@@ -4,10 +4,18 @@ import type { Backup, Mutation, Snapshot, Task } from "./tasks";
 import type { PreferencesState, DisplayPreferences } from "./preferences";
 import type { AiSettings, AiConfig, AiRequest, AiProposal } from "./assistant";
 
+import type { UpdateStatus } from "./update";
+
 export type WindowMaterial = "opaque" | "liquidGlass" | "vibrancy" | "mica";
 
 export const desktop = {
   available: isTauri,
+  updateStatus:()=>invoke<UpdateStatus>("update_status"),
+  setAutoCheck:(enabled:boolean)=>invoke<UpdateStatus>("set_auto_check",{enabled}),
+  checkUpdate:()=>invoke<UpdateStatus>("check_update"),
+  downloadUpdate:(version:string)=>invoke<UpdateStatus>("download_update",{version,confirmed:true}),
+  cancelUpdate:()=>invoke<UpdateStatus>("cancel_update"),
+  installUpdate:(version:string)=>invoke<UpdateStatus>("install_update",{version,confirmed:true}),
   preferences: () => invoke<PreferencesState>("read_preferences"),
   savePreferences: (display: DisplayPreferences, launchAtLogin: boolean | null) => invoke<PreferencesState>("save_preferences", { display, launchAtLogin }),
   settingsWindow: (expanded: boolean) => invoke<void>("settings_window", { expanded }),

@@ -304,6 +304,68 @@ impl Store {
         read_tasks(&self.connection)
     }
 
+    /// Full SQLite copy (not the existing task-only JSON export), including
+    /// settings, receipts, snapshots and schema. A distinct, verified, durable
+    /// file is mandatory for every attempt before an installer is invoked.
+    pub fn verified_upgrade_backup(&self, path: &Path) -> Result<()> {
+        use std::fs::{self, File, OpenOptions};
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        drop(options.open(path).map_err(|_| "无法创建唯一升级备份文件")?);
+        let result = (|| {
+            if !self.connection.is_autocommit() {
+                return Err("仍有待完成事务，无法升级".into());
+            }
+            db(self.connection.backup(
+                rusqlite::MAIN_DB,
+                path,
+                None::<fn(rusqlite::backup::Progress)>,
+            ))?;
+            let copy = db(Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ))?;
+            let check: String = db(copy.pragma_query_value(None, "quick_check", |r| r.get(0)))?;
+            if check != "ok" || read_tasks(&copy)? != read_tasks(&self.connection)? {
+                return Err("升级备份完整性校验失败".into());
+            }
+            let version = |c: &Connection| {
+                db(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))
+            };
+            if version(&copy)? != version(&self.connection)? {
+                return Err("升级备份数据库版本不匹配".into());
+            }
+            for table in ["receipts", "daily_backup_days", "snapshots", "settings"] {
+                let query = format!("SELECT COUNT(*) FROM {table}");
+                let count = |c: &Connection| db(c.query_row(&query, [], |r| r.get::<_, i64>(0)));
+                if count(&copy)? != count(&self.connection)? {
+                    return Err("升级备份内容数量不匹配".into());
+                }
+            }
+            drop(copy);
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| "升级备份未能持久化")?;
+            #[cfg(unix)]
+            File::open(path.parent().ok_or("升级备份目录不存在")?)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "升级备份目录未能持久化")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
+
     pub fn backup(&self) -> Result<Backup> {
         Ok(Backup {
             version: 2,

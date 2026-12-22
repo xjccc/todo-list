@@ -19,12 +19,46 @@ function installDesktopFixture(data = []) {
     prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system"},launchAtLogin:false},
     aiConfig:{enabled:false,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
     credential:false, aiCalls:[], menuRequested:false, delayAi:false,
+    updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,...(Array.isArray(data)?{}:data.update)},
+    updateCalls:[], updateResult:"available", updateCancel:false, signatureFail:false, backupFail:false, installs:0,
+
     failAfterCommit: false, rejectAi: false, rejectBackup: false, nextBackup: null, nextOrder: seed.length + 1,
   };
   window.__TAURI_INTERNALS__ = {
     invoke: async (command, args) => {
       switch (command) {
         case "window_material": return state.material;
+        case "update_status": return structuredClone(state.updateStatus);
+        case "set_auto_check": state.updateStatus.autoCheck=args.enabled;return structuredClone(state.updateStatus);
+        case "check_update": {
+          state.updateCalls.push("check");
+          state.updateStatus.phase="checking"; state.updateStatus.offer=null;
+          if(state.updateResult==="offline"){state.updateStatus.phase="failed";state.updateStatus.message="更新服务暂不可用";}
+          else if(state.updateResult==="unsupported"){state.updateStatus.phase="failed";state.updateStatus.message="不支持当前安装包";}
+          else if(state.updateResult==="badManifest"){state.updateStatus.phase="failed";state.updateStatus.message="更新清单格式无效";}
+          else if(state.updateResult==="older"){state.updateStatus.phase="failed";state.updateStatus.message="不允许降级";}
+          else if(state.updateResult==="none"){state.updateStatus.phase="noRelease";state.updateStatus.message="暂无稳定公开版本";}
+          else if(state.updateResult==="current"){state.updateStatus.phase="current";state.updateStatus.message="已是最新正式版本";}
+          else{state.updateStatus.phase="available";state.updateStatus.offer={version:"0.2.0",notes:"新增合成更新说明",publishedAt:"2026-12-22T00:00:00Z"};state.updateStatus.message=null;}
+          return structuredClone(state.updateStatus);
+        }
+        case "download_update": {
+          if(!args.confirmed||args.version!==state.updateStatus.offer?.version)throw Error("confirmation required");
+          state.updateCalls.push("download");state.updateCancel=false;state.updateStatus.phase="downloading";state.updateStatus.received=100;state.updateStatus.total=200;
+          await new Promise(resolve=>setTimeout(resolve,1600));
+          if(state.updateCancel){state.updateStatus.phase="cancelled";state.updateStatus.offer=null;}
+          else if(state.signatureFail){state.updateStatus.phase="failed";state.updateStatus.offer=null;state.updateStatus.message="更新包数字签名或绑定版本不匹配，已拒绝安装";}
+          else{state.updateStatus.phase="ready";state.updateStatus.received=200;state.updateStatus.message="更新包签名及版本已验证";}
+          return structuredClone(state.updateStatus);
+        }
+        case "cancel_update":state.updateCalls.push("cancel");state.updateCancel=true;state.updateStatus.phase="cancelled";state.updateStatus.message="已取消更新";state.updateStatus.offer=null;return structuredClone(state.updateStatus);
+        case "install_update":{
+          if(!args.confirmed||state.updateStatus.phase!=="ready"||args.version!==state.updateStatus.offer?.version)throw Error("confirmation required");
+          state.updateCalls.push("backup");
+          if(state.backupFail){state.updateStatus.phase="failed";state.updateStatus.message="升级备份失败，未安装";state.updateStatus.offer=null;}
+          else{state.updateStatus.backupName="synthetic-before-upgrade.sqlite3";state.updateStatus.phase="installing";state.updateCalls.push("install");state.installs++;}
+          return structuredClone(state.updateStatus);
+        }
         case "read_preferences": return structuredClone(state.prefs);
         case "save_preferences": state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
         case "menu_intent": {const answer=state.menuRequested;state.menuRequested=false;return answer;}
@@ -226,10 +260,87 @@ async function testSettingsAndAi() {
   console.log("PASS: compact priority/deadline modes, optional AI settings/key mock, selected outbound preview, cancellation, lost-receipt replay, editable confirmation and stale-plan recovery.");
 
 }
+async function testUpdater() {
+  const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
+  await page.addInitScript(installDesktopFixture,{tasks:[{id:"edit-protect",title:"编辑保护项",dueDate:null,completed:false,createdOrder:1,priority:"normal"}],material:"liquidGlass",update:{enabled:true,reason:null,autoCheck:false}});
+  await page.goto(base);await settled(page);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls),[]);
+  const open=async()=>{await page.getByRole("button",{name:"更多设置"}).click();await page.getByRole("button",{name:"应用设置"}).click();await page.getByRole("button",{name:"关于",exact:true}).click();await page.getByText("当前版本 0.1.0").waitFor();};
+  await open();
+  await page.getByLabel("每次启动时后台检查更新").check();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls),[]);
+  for(const [result,message] of [["offline","更新服务暂不可用"],["unsupported","不支持当前安装包"],["badManifest","更新清单格式无效"],["older","不允许降级"],["none","暂无稳定公开版本"],["current","已是最新正式版本"]]){
+    await page.evaluate(value=>window.todoFixture.updateResult=value,result);
+    await page.getByRole("button",{name:"检查更新",exact:true}).click();
+    await page.getByText(message,{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"确认下载"}).count(),0);
+  }
+  await page.evaluate(()=>window.todoFixture.updateResult="available");
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByText("发现新版本 0.2.0",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.updateCalls.includes("download")),false);
+  assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).count(),0);
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("button",{name:"修改：编辑保护项"}).click();
+  const editor=page.getByRole("textbox",{name:"修改任务标题"});
+  await editor.fill("未提交行草稿");
+  await editor.dispatchEvent("compositionstart");
+  await page.getByRole("button",{name:"查看更新"}).evaluate(button=>button.click());
+  assert.equal(await editor.inputValue(),"未提交行草稿");
+  await page.getByText("请先完成或取消正在编辑的事项",{exact:true}).waitFor();
+  await editor.dispatchEvent("compositionend");
+  await editor.press("Escape");
+  await open();
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByText(/正在下载/).waitFor();
+  await page.getByRole("button",{name:"取消更新"}).click();
+  await page.getByText("已取消更新",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"检查更新",exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByText("发现新版本 0.2.0",{exact:true}).waitFor();
+  await page.evaluate(()=>window.todoFixture.signatureFail=true);
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByText(/数字签名或绑定版本不匹配/).waitFor();
+  assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).count(),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.evaluate(()=>window.todoFixture.signatureFail=false);
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("未保存草稿");
+  await open();
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).isEnabled(),false);
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("");
+  await open();
+  await page.evaluate(()=>window.todoFixture.backupFail=true);
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).click();
+  await page.getByText("升级备份失败，未安装",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.evaluate(()=>window.todoFixture.backupFail=false);
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-update.png")});
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).click();
+  await page.waitForFunction(()=>window.todoFixture.installs===1);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls.slice(-2)),["backup","install"]);
+  await page.close();
+  const auto=await browser.newPage({viewport:{width:360,height:460}});
+  await auto.addInitScript(installDesktopFixture,{tasks:[],material:"opaque",update:{enabled:true,reason:null,autoCheck:true}});
+  await auto.goto(base);await settled(auto);
+  await auto.waitForFunction(()=>window.todoFixture.updateCalls.length===1);
+  assert.deepEqual(await auto.evaluate(()=>window.todoFixture.updateCalls),["check"]);
+  await auto.close();
+  console.log("PASS: updater opt-in, offline/no-release/current/unsupported/bad-manifest/downgrade, download confirmation, cancel, signature failure, unsaved draft protection, backup failure, explicit installation ordering (synthetic IPC only).");
+}
 async function run() {
   await ready();
   browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
   await testSettingsAndAi();
+  await testUpdater();
   const page = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai" });
   await page.addInitScript(installDesktopFixture, []);
   page.setDefaultTimeout(7000);

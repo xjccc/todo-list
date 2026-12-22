@@ -16,6 +16,8 @@ async function fixture(t) {
   const root=await mkdtemp(join(tmpdir(),"todo-release-test-"));
   t.after(()=>rm(root,{recursive:true,force:true}));
   await mkdir(join(root,"src-tauri"));
+  await mkdir(join(root,"docs"));
+  await writeFile(join(root,"docs/release-notes.md"),"# fixture\n\n## 0.1.0\nSynthetic release notes.\n");
   await writeFile(join(root,"package.json"),JSON.stringify(metadata.pkg));
   await writeFile(join(root,"src-tauri/tauri.conf.json"),JSON.stringify(metadata.tauri));
   await writeFile(join(root,"src-tauri/Cargo.toml"),metadata.cargo);
@@ -31,8 +33,12 @@ async function bundle(root,target,kind,name,bytes="synthetic-not-a-real-installe
 }
 async function stageSigned(root){
   await bundle(root,"universal-apple-darwin","dmg","测试_0.1.0_universal.dmg");
+  await bundle(root,"universal-apple-darwin","macos","测试.app.tar.gz");
+  await bundle(root,"universal-apple-darwin","macos","测试.app.tar.gz.sig","synthetic-fixture-signature-not-a-real-key");
   await bundle(root,"x86_64-pc-windows-msvc","nsis","测试_0.1.0_x64-setup.exe");
+  await bundle(root,"x86_64-pc-windows-msvc","nsis","测试_0.1.0_x64-setup.exe.sig","synthetic-fixture-signature-not-a-real-key");
   await bundle(root,"x86_64-pc-windows-msvc","msi","测试_0.1.0_x64.msi");
+  await bundle(root,"x86_64-pc-windows-msvc","msi","测试_0.1.0_x64.msi.sig","synthetic-fixture-signature-not-a-real-key");
   await stagePackages(root,"release","universal-apple-darwin",join(root,"mac"));
   await stagePackages(root,"release","x86_64-pc-windows-msvc",join(root,"win"));
   const merged=join(root,"combined");await mkdir(merged);
@@ -80,12 +86,19 @@ test("missing, duplicate and empty installers fail closed",async t=>{
   await bundle(root,"aarch64-apple-darwin","dmg","empty.dmg","");
   await assert.rejects(stagePackages(root,"ci","aarch64-apple-darwin",join(root,"empty")),/Empty/);
 });
-test("all three signed-type fixtures and exact checksums required",async t=>{
+test("signed-type installer/archive/signature fixtures and manifest have exact checksums",async t=>{
   const root=await fixture(t);
   const merged=await stageSigned(root);
   await verifyPackages(root,"v0.1.0",merged);
   const sums=await readFile(join(merged,"SHA256SUMS.txt"),"utf8");
-  assert.equal(sums.trim().split("\n").length,3);
+  assert.equal(sums.trim().split("\n").length,8);
+  const manifest=JSON.parse(await readFile(join(merged,"latest.json"),"utf8"));
+  assert.equal(manifest.version,"0.1.0");
+  assert.deepEqual(manifest.platforms["darwin-aarch64"],manifest.platforms["darwin-x86_64"]);
+  assert.match(manifest.platforms["windows-x86_64-msi"].url,/v0.1.0\/todo-list-0.1.0-windows-x64-signed.msi$/);
+  assert.match(manifest.platforms["windows-x86_64-nsis"].url,/signed-setup.exe$/);
+  assert.equal(manifest.platforms["windows-x86_64-msi"].signature,"synthetic-fixture-signature-not-a-real-key");
+  assert.match(sums,/latest.json/);
   assert.match(sums,/macos-universal-notarized\.dmg/);
   assert.match(sums,/windows-x64-signed-setup\.exe/);
   assert.match(sums,/windows-x64-signed\.msi/);
@@ -120,4 +133,11 @@ test("remote draft receipt requires correct version, draft state, exact assets a
   await assert.rejects(verifyReleaseReceipt(root,"v0.1.0",merged,receipt),/incomplete/);
   await write({tagName:"v0.1.0",isDraft:true,assets:assets.map((a,i)=>i===0?{...a,size:a.size+1}:a)});
   await assert.rejects(verifyReleaseReceipt(root,"v0.1.0",merged,receipt),/size mismatch/);
+});
+
+test("release stage rejects missing updater signature",async t=>{
+  const root=await fixture(t);
+  await bundle(root,"universal-apple-darwin","dmg","test.dmg");
+  await bundle(root,"universal-apple-darwin","macos","test.app.tar.gz");
+  await assert.rejects(stagePackages(root,"release","universal-apple-darwin",join(root,"missing-sig")));
 });

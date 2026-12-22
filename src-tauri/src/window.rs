@@ -1,7 +1,137 @@
 use crate::{Database, storage::WindowSettings};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
+use serde::{Deserialize, Serialize};
+use tauri::{
+    AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
+};
 
-use crate::geometry::{Bounds, clamp_window, intersect};
+use crate::geometry::{Bounds, clamp_window, intersect, nearest_corner};
+use crate::preferences::{DisplayPreferences, ViewMode};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[derive(Default)]
+pub struct WindowRuntime(pub AtomicBool);
+pub fn set_settings_expanded(window: &WebviewWindow, expanded: bool) {
+    window
+        .state::<WindowRuntime>()
+        .0
+        .store(expanded, Ordering::Release);
+}
+pub fn settings_expanded(window: &WebviewWindow) -> bool {
+    window.state::<WindowRuntime>().0.load(Ordering::Acquire)
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct FloatingGeometry {
+    x: Option<i32>,
+    y: Option<i32>,
+    logical_width: Option<f64>,
+    logical_height: Option<f64>,
+}
+fn geometry_key(mode: ViewMode) -> Option<&'static str> {
+    match mode {
+        ViewMode::Compact => Some("compact_geometry"),
+        ViewMode::Edge => Some("edge_geometry"),
+        _ => None,
+    }
+}
+fn work_area(monitor: &tauri::Monitor) -> Bounds {
+    let area = monitor.work_area();
+    Bounds {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+    }
+}
+fn chosen_monitor(window: &WebviewWindow) -> tauri::Result<Option<tauri::Monitor>> {
+    // Current-monitor API uses the platform's assignment, including DPI.
+    if let Some(monitor) = window.current_monitor()? {
+        return Ok(Some(monitor));
+    }
+    let position = window.outer_position()?;
+    let outer = window.outer_size()?;
+    Ok(window
+        .available_monitors()?
+        .into_iter()
+        .find(|monitor| {
+            intersect(
+                outer.width,
+                outer.height,
+                position.x,
+                position.y,
+                work_area(monitor),
+            )
+        })
+        .or(window.primary_monitor()?))
+}
+#[tauri::command]
+pub fn snap_window(window: WebviewWindow) -> crate::storage::Result<()> {
+    let display: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
+    if !matches!(display.mode, ViewMode::Edge | ViewMode::Compact) || settings_expanded(&window) {
+        return Err("仅可在悬浮窗中贴边".into());
+    }
+    snap(&window).map_err(|_| "无法贴边")?;
+    persist_geometry(&window);
+    Ok(())
+}
+fn snap(window: &WebviewWindow) -> tauri::Result<()> {
+    if let Some(monitor) = chosen_monitor(window)? {
+        let pos = window.outer_position()?;
+        let size = window.outer_size()?;
+        let target = nearest_corner(
+            Bounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            },
+            work_area(&monitor),
+            (8.0 * monitor.scale_factor()).round() as u32,
+        );
+        window.set_position(PhysicalPosition::new(target.x, target.y))?;
+        recover_geometry(window)?;
+    }
+    Ok(())
+}
+#[tauri::command]
+pub fn drag_window(window: WebviewWindow) -> crate::storage::Result<()> {
+    if window.state::<Database>().installing() {
+        return Err("正在安装更新".into());
+    }
+    window.start_dragging().map_err(|_| "无法移动窗口".into())
+}
+pub fn restore_floating(window: &WebviewWindow, mode: ViewMode) -> tauri::Result<()> {
+    if let Some(key) = geometry_key(mode) {
+        let result = window
+            .state::<Database>()
+            .with(|s| s.setting::<FloatingGeometry>(key));
+        if let Ok(settings) = result {
+            if let (Some(x), Some(y)) = (settings.x, settings.y) {
+                window.set_position(PhysicalPosition::new(x, y))?;
+            }
+            if mode == ViewMode::Compact {
+                if let (Some(width), Some(height)) =
+                    (settings.logical_width, settings.logical_height)
+                {
+                    if width.is_finite() && height.is_finite() {
+                        window.set_size(LogicalSize::new(
+                            width.clamp(320.0, 1920.0),
+                            height.clamp(180.0, 1080.0),
+                        ))?;
+                    }
+                }
+            }
+        }
+    }
+    recover_geometry(window)?;
+    let display = window
+        .state::<Database>()
+        .with(|s| s.setting::<DisplayPreferences>("display"))
+        .unwrap_or_default();
+    if mode == ViewMode::Edge && display.snap_edge {
+        snap(window)?;
+    }
+    Ok(())
+}
 
 fn recover_geometry(window: &WebviewWindow) -> tauri::Result<()> {
     let position = window.outer_position()?;
@@ -66,6 +196,9 @@ fn saved_geometry(window: &WebviewWindow) -> Option<(i32, i32, u32, u32)> {
 }
 
 pub fn persist_geometry(window: &WebviewWindow) {
+    if settings_expanded(window) {
+        return;
+    }
     let Some((x, y, width, height)) = saved_geometry(window) else {
         return;
     };
@@ -73,8 +206,24 @@ pub fn persist_geometry(window: &WebviewWindow) {
         return;
     };
     if let Err(error) = database.with(|store| {
-        let display: crate::preferences::DisplayPreferences = store.setting("display")?;
-        if display.mode != crate::preferences::ViewMode::Full {
+        let display: DisplayPreferences = store.setting("display")?;
+        if let Some(key) = geometry_key(display.mode) {
+            let scale = window
+                .scale_factor()
+                .ok()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(1.0);
+            let geometry = FloatingGeometry {
+                x: Some(x),
+                y: Some(y),
+                logical_width: (display.mode == ViewMode::Compact)
+                    .then_some(f64::from(width) / scale),
+                logical_height: (display.mode == ViewMode::Compact)
+                    .then_some(f64::from(height) / scale),
+            };
+            return store.save_setting(key, &geometry);
+        }
+        if display.mode != ViewMode::Full {
             return Ok(());
         }
         let mut settings = store.window_settings()?;
@@ -129,7 +278,9 @@ pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
                 eprintln!("隐藏小窗失败：{error}");
             }
         }
-        WindowEvent::Moved(_) | WindowEvent::Resized(_) => persist_geometry(&webview),
+        // A mode transition emits asynchronous move/resize events. Persist only
+        // on explicit mode changes, snap, close or quit to avoid saving the
+        // transient settings rectangle under a different mode.
         _ => {}
     }
 }

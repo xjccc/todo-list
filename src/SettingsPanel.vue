@@ -56,9 +56,10 @@ function clearKey(){return run(async()=>{
   <nav class="panel-tabs" aria-label="设置类别"><button :aria-pressed="tab==='display'" :disabled="busy||updateStatus?.phase==='installing'" @click="tab='display'">外观与窗口</button><button :aria-pressed="tab==='ai'" :disabled="busy||updateStatus?.phase==='installing'" @click="tab='ai'">AI 助手</button><button :aria-pressed="tab==='about'" :disabled="busy||updateStatus?.phase==='installing'" @click="tab='about'">关于</button></nav>
   <div class="panel-scroll">
     <template v-if="tab==='display'">
-      <label>显示方式<select v-model="display.mode"><option value="full">完整清单</option><option value="compact">精简悬浮窗（置顶）</option><option value="menu">仅菜单栏（按需打开）</option></select></label>
+      <label>显示方式<select v-model="display.mode"><option value="full">完整清单</option><option value="compact">精简悬浮窗（置顶）</option><option value="edge">单项边角贴条（置顶）</option><option value="menu">仅菜单栏（按需打开）</option></select></label>
       <label>悬浮窗显示<select v-model="display.focus"><option value="priority">最重要事项优先</option><option value="deadline">最近截止事项</option><option value="today">今日未完成（含逾期）</option></select></label>
       <label>悬浮窗事项数量<select v-model.number="display.count"><option :value="1">1 项</option><option :value="2">2 项</option><option :value="3">3 项</option></select></label>
+      <label class="checklabel"><input type="checkbox" v-model="display.snapEdge"> 进入单项贴条时自动吸附最近边角</label><p class="muted">拖动标题区可调整位置，也可手动贴到最近边角；不会自动收起。</p>
       <label>主题<select v-model="display.theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
       <label>窗口材质<select v-model="display.surface"><option value="system">系统玻璃材质</option><option value="dense">低透明度（更清晰）</option><option value="opaque">不透明</option></select></label>
       <label class="checklabel"><input type="checkbox" :checked="launch===true" :disabled="launch===null" @change="launch=($event.target as HTMLInputElement).checked"> 开机自动启动</label>

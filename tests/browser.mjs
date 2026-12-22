@@ -16,7 +16,7 @@ function installDesktopFixture(data = []) {
   window.isTauri = true;
   const state = window.todoFixture = {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
-    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system"},launchAtLogin:false},
+    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false},launchAtLogin:false},
     aiConfig:{enabled:false,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
     credential:false, aiCalls:[], menuRequested:false, delayAi:false,
     updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,...(Array.isArray(data)?{}:data.update)},
@@ -60,7 +60,11 @@ function installDesktopFixture(data = []) {
           return structuredClone(state.updateStatus);
         }
         case "read_preferences": return structuredClone(state.prefs);
+        case "switch_display": state.prefs=structuredClone({...state.prefs,display:args.display});return structuredClone(state.prefs);
         case "save_preferences": state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
+        case "mode_intent": {const answer=state.modeRequested??null;state.modeRequested=null;return answer;}
+        case "snap_window": state.snapCount=(state.snapCount??0)+1;return null;
+        case "drag_window": state.dragCount=(state.dragCount??0)+1;return null;
         case "menu_intent": {const answer=state.menuRequested;state.menuRequested=false;return answer;}
         case "settings_window": return null;
         case "read_ai_settings": return {config:structuredClone(state.aiConfig),credentialSaved:state.credential,credentialSupported:true};
@@ -260,6 +264,51 @@ async function testSettingsAndAi() {
   console.log("PASS: compact priority/deadline modes, optional AI settings/key mock, selected outbound preview, cancellation, lost-receipt replay, editable confirmation and stale-plan recovery.");
 
 }
+async function testWindowModes() {
+ const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
+ const long="这是一条非常长的中文重要待办事项需要保留逾期状态并能够返回完整清单进行编辑";
+ await page.addInitScript(installDesktopFixture,{tasks:[
+ {id:"important",title:long,dueDate:"2026-12-21",completed:false,createdOrder:1,priority:"high"},
+ {id:"deadline",title:"更早截止的普通事项",dueDate:"2026-12-20",completed:false,createdOrder:2,priority:"normal"},
+ ],material:"mica"});
+ await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+ await page.goto(base);await settled(page);
+ await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("行内输入未提交");
+ await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+ await page.getByText("请先保存或取消待办草稿，再切换窗口").waitFor();
+ assert.equal(await page.getByRole("textbox",{name:"添加待办",exact:true}).inputValue(),"行内输入未提交");
+ await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("");
+ await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+ await page.getByText("专注待办", {exact:true}).waitFor();
+ await page.setViewportSize({width:320,height:180});
+ assert.equal(await page.locator(".compact-title").count(),2);
+ await page.getByRole("button",{name:"缩为单项贴条"}).click();
+ await page.getByText("单项贴条",{exact:true}).waitFor();
+ assert.equal(await page.locator(".compact-title").count(),1);
+ assert.equal(await page.locator(".focus-task-name").getAttribute("title"),long);
+ assert.match(await page.locator(".compact-title small").innerText(),/逾期/);
+ const fits=await page.locator(".focus-task-name").evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).textOverflow==="ellipsis");
+ assert.equal(fits,true);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
+ if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-edge.png")});
+ await page.getByRole("button",{name:"贴到最近边角"}).click();
+ assert.equal(await page.evaluate(()=>window.todoFixture.snapCount),1);
+ await page.getByRole("button",{name:/切换悬浮排序/}).click();
+ await page.getByText("更早截止的普通事项",{exact:true}).waitFor();
+ await page.getByRole("checkbox",{name:"完成：更早截止的普通事项"}).click();
+ await page.getByText(long,{exact:true}).waitFor();
+ await page.getByRole("checkbox",{name:"完成："+long}).click();
+ await page.getByText(/暂无符合条件的待办/).waitFor();
+ await page.getByRole("button",{name:"展开悬浮窗"}).click();await page.getByText("专注待办",{exact:true}).waitFor();
+ await page.getByRole("button",{name:"恢复完整清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
+ await page.setViewportSize({width:360,height:460});
+ await page.evaluate(()=>window.todoFixture.modeRequested="edge");
+ await page.getByText("单项贴条",{exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.mode),"edge");
+ await page.getByRole("button",{name:"展开清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
+ await page.close();
+ console.log("PASS: three window modes, preserved draft, single-task priority/deadline, long title/overdue at 320x180, explicit snap, completion/empty/full recovery, tray mode intent (native IPC mocked).");
+}
 async function testUpdater() {
   const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,{tasks:[{id:"edit-protect",title:"编辑保护项",dueDate:null,completed:false,createdOrder:1,priority:"normal"}],material:"liquidGlass",update:{enabled:true,reason:null,autoCheck:false}});
@@ -340,6 +389,7 @@ async function run() {
   await ready();
   browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
   await testSettingsAndAi();
+  await testWindowModes();
   await testUpdater();
   const page = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai" });
   await page.addInitScript(installDesktopFixture, []);

@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { Backup, Mutation, Snapshot, Task } from "./tasks";
 
-import type { PreferencesState, DisplayPreferences } from "./preferences";
+import type { PreferencesState, DisplayPreferences, ViewMode } from "./preferences";
 import type { AiSettings, AiConfig, AiRequest, AiProposal } from "./assistant";
 
 import type { UpdateStatus } from "./update";
@@ -17,8 +17,12 @@ export const desktop = {
   cancelUpdate:()=>invoke<UpdateStatus>("cancel_update"),
   installUpdate:(version:string)=>invoke<UpdateStatus>("install_update",{version,confirmed:true}),
   preferences: () => invoke<PreferencesState>("read_preferences"),
+  switchDisplay:(display:DisplayPreferences)=>invoke<PreferencesState>("switch_display",{display}),
   savePreferences: (display: DisplayPreferences, launchAtLogin: boolean | null) => invoke<PreferencesState>("save_preferences", { display, launchAtLogin }),
   settingsWindow: (expanded: boolean) => invoke<void>("settings_window", { expanded }),
+  modeIntent:()=>invoke<ViewMode|null>("mode_intent"),
+  snapWindow:()=>invoke<void>("snap_window"),
+  dragWindow:()=>invoke<void>("drag_window"),
   menuIntent: () => invoke<boolean>("menu_intent"),
   aiSettings: () => invoke<AiSettings>("read_ai_settings"),
   saveAiSettings: (config: AiConfig) => invoke<AiSettings>("save_ai_settings", { config }),

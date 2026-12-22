@@ -13,6 +13,7 @@ pub enum ViewMode {
     #[default]
     Full,
     Compact,
+    Edge,
     Menu,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,7 @@ pub struct DisplayPreferences {
     pub count: u8,
     pub surface: Surface,
     pub theme: Theme,
+    pub snap_edge: bool,
 }
 impl Default for DisplayPreferences {
     fn default() -> Self {
@@ -56,6 +58,7 @@ impl Default for DisplayPreferences {
             count: 3,
             surface: Surface::System,
             theme: Theme::System,
+            snap_edge: false,
         }
     }
 }
@@ -68,6 +71,21 @@ pub struct PreferencesState {
 }
 #[derive(Default)]
 pub struct MenuIntent(pub AtomicBool);
+#[derive(Default)]
+pub struct ModeIntent(pub Mutex<Option<ViewMode>>);
+#[tauri::command]
+pub fn mode_intent(app: AppHandle) -> Option<ViewMode> {
+    app.state::<ModeIntent>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut value| value.take())
+}
+pub fn request_mode(app: &AppHandle, mode: ViewMode) {
+    if let Ok(mut value) = app.state::<ModeIntent>().0.lock() {
+        *value = Some(mode);
+    }
+}
 #[derive(Default)]
 pub struct StartupWarning(pub Mutex<Option<String>>);
 
@@ -99,6 +117,9 @@ pub fn save_preferences(
         return Err("悬浮窗可显示 1–3 项任务".into());
     }
     let prior: DisplayPreferences = database.with(|s| s.setting("display"))?;
+    if display.mode != prior.mode {
+        crate::window::persist_geometry(&window);
+    }
     let previous_launch = current(&app);
     let launch_changed = launch_at_login != previous_launch && launch_at_login.is_some();
     if launch_changed {
@@ -107,15 +128,17 @@ pub fn save_preferences(
         }
         change_launch(&app, launch_at_login.unwrap())?;
     }
-    // Persist mode first so resize event handlers never store a compact
-    // rectangle as the previous full geometry.
+    // Persist mode before applying native geometry. Explicit snapshots
+    // preserve the previous mode and do not record in-between dimensions.
     if let Err(error) = database.with(|s| s.save_setting("display", &display)) {
         if launch_changed {
             let _ = change_launch(&app, previous_launch.unwrap());
         }
         return Err(error);
     }
-    let applied = if display.mode != prior.mode {
+    let expanded = crate::window::settings_expanded(&window);
+    crate::window::set_settings_expanded(&window, false);
+    let applied = if display.mode != prior.mode || expanded {
         apply_mode(&window, display.mode)
     } else {
         Ok(())
@@ -130,6 +153,9 @@ pub fn save_preferences(
     if let Err(error) = result {
         let _ = database.with(|s| s.save_setting("display", &prior));
         let _ = apply_mode(&window, prior.mode);
+        if expanded {
+            let _ = settings_window(window.clone(), true);
+        }
         if launch_changed {
             let _ = change_launch(&app, previous_launch.unwrap());
         }
@@ -143,6 +169,16 @@ pub fn save_preferences(
         launch_at_login: current(&app),
         warning: None,
     })
+}
+#[tauri::command]
+pub fn switch_display(
+    app: AppHandle,
+    database: State<Database>,
+    window: WebviewWindow,
+    display: DisplayPreferences,
+) -> Result<PreferencesState> {
+    // A quick window/sort action cannot change the separate system login item.
+    save_preferences(app, database, window, display, None)
 }
 fn change_launch(app: &AppHandle, enabled: bool) -> Result<()> {
     let manager = app.autolaunch();
@@ -165,35 +201,31 @@ pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
     window
         .set_skip_taskbar(mode == ViewMode::Menu)
         .map_err(|_| "无法设置托盘模式")?;
-    let size = if mode == ViewMode::Compact {
-        window
-            .set_always_on_top(true)
-            .map_err(|_| "无法开启悬浮置顶")?;
-        (320.0, 240.0)
-    } else {
-        let db = window.state::<Database>();
-        let saved = db.with(|s| s.window_settings())?;
-        window
-            .set_always_on_top(saved.always_on_top)
-            .map_err(|_| "无法恢复置顶设置")?;
-        (360.0, 460.0)
-    };
+    let floating = matches!(mode, ViewMode::Compact | ViewMode::Edge);
+    let db = window.state::<Database>();
+    let saved = db.with(|s| s.window_settings())?;
+    window
+        .set_always_on_top(floating || saved.always_on_top)
+        .map_err(|_| "无法恢复置顶设置")?;
+    window.set_resizable(true).map_err(|_| "无法恢复窗口调整")?;
     window
         .set_min_size(Some(LogicalSize::new(
             320.0,
-            if mode == ViewMode::Compact {
-                180.0
-            } else {
-                340.0
-            },
+            if floating { 180.0 } else { 340.0 },
         )))
         .map_err(|_| "无法设置窗口尺寸")?;
-    if mode == ViewMode::Compact {
+    if floating {
+        let height = if mode == ViewMode::Edge { 180.0 } else { 240.0 };
         window
-            .set_size(LogicalSize::new(size.0, size.1))
+            .set_size(LogicalSize::new(320.0, height))
             .map_err(|_| "无法调整悬浮窗尺寸")?;
+        crate::window::restore_floating(window, mode).map_err(|_| "无法恢复悬浮位置")?;
+        if mode == ViewMode::Edge {
+            window
+                .set_resizable(false)
+                .map_err(|_| "无法固定贴条尺寸")?;
+        }
     } else {
-        let saved = window.state::<Database>().with(|s| s.window_settings())?;
         if saved.width.is_none() || saved.height.is_none() {
             window
                 .set_size(LogicalSize::new(360.0, 460.0))
@@ -213,10 +245,13 @@ pub fn request_settings(app: &AppHandle) {
 #[tauri::command]
 pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
     let pref: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
-    if pref.mode != ViewMode::Compact {
+    if !matches!(pref.mode, ViewMode::Compact | ViewMode::Edge) {
         return Ok(());
     }
     if expanded {
+        crate::window::persist_geometry(&window);
+        crate::window::set_settings_expanded(&window, true);
+        window.set_resizable(true).map_err(|_| "无法显示完整设置")?;
         window
             .set_min_size(Some(LogicalSize::new(320.0, 340.0)))
             .map_err(|_| "无法显示完整设置")?;
@@ -224,6 +259,7 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
             .set_size(LogicalSize::new(360.0, 460.0))
             .map_err(|_| "无法显示完整设置")
     } else {
-        apply_mode(&window, ViewMode::Compact)
+        crate::window::set_settings_expanded(&window, false);
+        apply_mode(&window, pref.mode)
     }
 }

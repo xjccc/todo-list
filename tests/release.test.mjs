@@ -151,3 +151,10 @@ test("Windows direct argv keeps bundle types and cargo delimiter, release never 
  assert.throws(()=>windowsBuildArguments("release",[]));
  assert.throws(()=>windowsBuildArguments("ci",["config.json"]));
 });
+
+test("Chinese product retains its identity with a single matching WiX locale",async()=>{
+ const config=JSON.parse(await readFile("src-tauri/tauri.conf.json","utf8"));
+ assert.equal(config.productName,"待办清单");
+ assert.equal(config.identifier,"wang.xjccc.todolist");
+ assert.equal(config.bundle.windows.wix.language,"zh-CN");
+});

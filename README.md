@@ -4,6 +4,29 @@
 
 **已确认的需求**　macOS 和 Windows 均可独立安装。两端各自保存本机数据，互不自动同步。单击任务文字即可原地编辑，日期也能在当前行修改。
 
+## 本地开发
+
+当前工程提供 Tauri 2 桌面窗口、Vue 3 + TypeScript + Vite 前端和 SQLite 版本检查。下文列出的待办操作、托盘和备份功能尚未实现。
+
+准备 Node.js 22.12 或更高版本、pnpm 12.18.0 和 Rust stable（通过 rustup 安装）。macOS 需安装 Xcode 命令行工具，Windows 需安装 Visual Studio 的「使用 C++ 的桌面开发」工作负载、WebView2 和 MSVC 版 Rust。详见 [Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)。
+
+在项目根目录运行以下命令。首次构建需要联网下载依赖。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm tauri dev
+```
+
+启动后会打开 360 × 460 的小窗，显示「桌面环境已就绪」和 SQLite 版本。SQLite 随 Rust 依赖编译，无需单独安装。当前仅检查前端和桌面端的通信，不创建数据库或写入待办数据。
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm dev` | 仅预览前端，不连接 SQLite。与桌面开发共用本机 1420 端口，二选一启动。 |
+| `pnpm build` | 检查 TypeScript 类型并构建前端到 `dist/`。 |
+| `pnpm tauri build --no-bundle` | 编译当前平台的桌面可执行文件，跳过安装包。 |
+
+## 产品需求
+
 下文是首版设计与验收建议。界面图为静态示意，验收项目尚未实测。[查看完整调研方案（PDF）](docs/research.pdf)
 
 ![桌面小窗示意，左侧展示任务标题的行内编辑状态，右侧说明日期选择和置顶操作](docs/window-concept.png)

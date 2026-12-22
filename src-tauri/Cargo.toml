@@ -1,0 +1,13 @@
+[package]
+name = "todo-list"
+version = "0.1.0"
+description = "桌面待办清单"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+tauri = { version = "2", features = [] }

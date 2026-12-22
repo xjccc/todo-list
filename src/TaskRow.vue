@@ -1,0 +1,106 @@
+<script setup lang="ts">
+import { nextTick, ref } from "vue";
+import type { Task } from "./tasks";
+import { isCompositionKey } from "./tasks";
+import DateControl from "./DateControl.vue";
+
+const props = defineProps<{ task: Task; today: string; locked: boolean }>();
+const emit = defineEmits<{
+  rename: [title: string, done: () => void];
+  reschedule: [date: string | null];
+  complete: [completed: boolean];
+  remove: [];
+}>();
+
+const editing = ref(false);
+const saving = ref(false);
+const draft = ref("");
+const editor = ref<HTMLTextAreaElement>();
+const titleButton = ref<HTMLButtonElement>();
+const composing = ref(false);
+const menu = ref(false);
+
+async function startEditing() {
+  draft.value = props.task.title;
+  editing.value = true;
+  menu.value = false;
+  await nextTick();
+  editor.value?.focus();
+  editor.value?.select();
+}
+
+function finishEditing(focusTitle = false) {
+  editing.value = false;
+  saving.value = false;
+  if (focusTitle) nextTick(() => titleButton.value?.focus());
+}
+
+function save(focusTitle = false) {
+  if (!editing.value || saving.value || composing.value || props.locked) return;
+  const title = draft.value.trim();
+  if (!title || title === props.task.title) {
+    finishEditing(focusTitle);
+    return;
+  }
+  saving.value = true;
+  emit("rename", title, () => finishEditing(focusTitle));
+}
+
+function complete(event: Event) {
+  const target = event.target as HTMLInputElement;
+  // Keep the native checkbox in its last committed state until SQLite confirms.
+  target.checked = props.task.completed;
+  emit("complete", !props.task.completed);
+}
+
+function keydown(event: KeyboardEvent) {
+  if (isCompositionKey(event, composing.value)) return;
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    save(true);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    if (!saving.value) finishEditing(true);
+  }
+}
+</script>
+
+<template>
+  <li class="task-row" :class="{ completed: task.completed }" :data-task-id="task.id">
+    <div class="task-main">
+      <input type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
+        :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
+        @change="complete" />
+      <div class="title-cell">
+        <textarea v-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
+          :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
+          @compositionend="composing = false" @blur="save()" />
+        <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
+          :aria-label="'修改：' + task.title" @click="startEditing">{{ task.title }}</button>
+      </div>
+      <DateControl :value="task.dueDate" :today="today" :completed="task.completed" :disabled="locked"
+        :label="'调整日期 ' + task.title" @change="emit('reschedule', $event)" />
+      <button class="more-row" type="button" :aria-label="'任务操作：' + task.title" :aria-expanded="menu"
+        :disabled="locked" @click="menu = !menu">···</button>
+    </div>
+    <div v-if="menu" class="row-actions">
+      <button type="button" :disabled="locked" @click="menu = false; emit('remove')">删除任务</button>
+      <button type="button" @click="menu = false">取消</button>
+    </div>
+  </li>
+</template>
+
+<style scoped>
+.task-row { border-bottom: 1px solid var(--line); padding: 9px 0; }
+.task-main { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto 22px; align-items: start; gap: 7px; }
+.task-check { margin: 4px 0 0; width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+.title-cell { min-width: 0; }
+.task-title { width: 100%; padding: 3px 0; text-align: left; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; }
+.task-title:hover:not(:disabled) { color: var(--accent); background: var(--soft); }
+.completed .task-title { color: var(--muted); text-decoration: line-through; }
+textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-size: 14px; line-height: 1.45; }
+.more-row { font-weight: 700; padding: 3px 0; color: var(--muted); }
+.row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 6px; }
+.row-actions button { background: var(--soft); padding: 5px 9px; font-size: 12px; }
+.row-actions button:first-child { color: #a53625; }
+</style>

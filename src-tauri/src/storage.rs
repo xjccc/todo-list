@@ -1,0 +1,710 @@
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, path::Path, time::Duration};
+
+pub type Result<T> = std::result::Result<T, String>;
+const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub due_date: Option<String>,
+    pub completed: bool,
+    pub created_order: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Backup {
+    version: u32,
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Mutation {
+    Create {
+        id: String,
+        title: String,
+        due_date: Option<String>,
+    },
+    Rename {
+        id: String,
+        title: String,
+    },
+    Reschedule {
+        id: String,
+        due_date: Option<String>,
+    },
+    Complete {
+        id: String,
+        completed: bool,
+    },
+    Delete {
+        id: String,
+    },
+    UndoDelete {
+        task: Task,
+    },
+    Restore {
+        backup: Backup,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSettings {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub always_on_top: bool,
+}
+
+fn db<T>(result: rusqlite::Result<T>) -> Result<T> {
+    result.map_err(|error| format!("本机数据库操作失败：{error}"))
+}
+
+fn json<T>(result: serde_json::Result<T>) -> Result<T> {
+    result.map_err(|error| format!("备份格式无效：{error}"))
+}
+
+fn valid_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let (year, month, day) = (
+        date[0..4].parse::<u32>().unwrap_or(0),
+        date[5..7].parse::<u32>().unwrap_or(0),
+        date[8..10].parse::<u32>().unwrap_or(0),
+    );
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    };
+    year > 0 && day > 0 && day <= days
+}
+
+fn validate_date(date: &Option<String>) -> Result<()> {
+    if date.as_deref().is_some_and(|value| !valid_date(value)) {
+        return Err("日期无效，请重新选择".into());
+    }
+    Ok(())
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 100
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("记录标识无效".into());
+    }
+    Ok(())
+}
+
+fn validate_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() || title.chars().count() > 2000 {
+        return Err("任务不能为空或超过 2000 字".into());
+    }
+    Ok(())
+}
+
+fn validate_task(task: &Task) -> Result<()> {
+    validate_id(&task.id)?;
+    validate_title(&task.title)?;
+    validate_date(&task.due_date)?;
+    if task.created_order <= 0 || task.created_order > 1_000_000_000_000 {
+        return Err("任务创建顺序无效".into());
+    }
+    Ok(())
+}
+
+impl Backup {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1 || self.tasks.len() > 100_000 {
+            return Err("不支持该备份版本或任务数量过多".into());
+        }
+        let mut ids = HashSet::new();
+        let mut orders = HashSet::new();
+        for task in &self.tasks {
+            validate_task(task)?;
+            if !ids.insert(&task.id) || !orders.insert(task.created_order) {
+                return Err("备份包含重复任务或创建顺序".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_BACKUP_BYTES {
+            return Err("备份超过 10 MB，无法恢复".into());
+        }
+        let backup: Self = json(serde_json::from_slice(bytes))?;
+        backup.validate()?;
+        Ok(backup)
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        self.validate()?;
+        let result = json(serde_json::to_string(self))?;
+        if result.len() > MAX_BACKUP_BYTES {
+            return Err("清单超过备份大小上限".into());
+        }
+        Ok(result)
+    }
+}
+
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let connection = db(Connection::open(path))?;
+        db(connection.busy_timeout(Duration::from_secs(3)))?;
+        let mut store = Self { connection };
+        store.initialize()?;
+        Ok(store)
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        let version: i64 = db(self
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0)))?;
+        if version > 1 {
+            return Err("此数据库由更新版本创建，请先升级应用".into());
+        }
+        let tx = db(self.connection.transaction())?;
+        db(tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS tasks (
+                created_order INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                due_date TEXT,
+                completed INTEGER NOT NULL CHECK(completed IN (0,1))
+            );
+            CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, operation_hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS daily_backup_days (day TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+            PRAGMA user_version = 1;
+        ",
+        ))?;
+        db(tx.commit())
+    }
+
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        read_tasks(&self.connection)
+    }
+
+    pub fn backup(&self) -> Result<Backup> {
+        Ok(Backup {
+            version: 1,
+            tasks: self.tasks()?,
+        })
+    }
+
+    pub fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        let mut statement = db(self
+            .connection
+            .prepare("SELECT id, day, kind FROM snapshots ORDER BY id DESC"))?;
+        let rows = db(statement.query_map([], |row| {
+            Ok(SnapshotInfo {
+                id: row.get(0)?,
+                day: row.get(1)?,
+                kind: row.get(2)?,
+            })
+        }))?;
+        db(rows.collect())
+    }
+
+    pub fn snapshot(&self, id: i64) -> Result<Backup> {
+        let value: Option<String> = db(self
+            .connection
+            .query_row("SELECT content FROM snapshots WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional())?;
+        let value = value.ok_or("该快照已不存在")?;
+        Backup::decode(value.as_bytes())
+    }
+
+    pub fn apply(
+        &mut self,
+        operation_id: &str,
+        day: &str,
+        operation: &Mutation,
+    ) -> Result<Vec<Task>> {
+        validate_id(operation_id)?;
+        if !valid_date(day) {
+            return Err("当前日期无效".into());
+        }
+        let serialized: String = Sha256::digest(json(serde_json::to_vec(operation))?)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let tx = db(self.connection.transaction())?;
+        let previous: Option<String> = db(tx
+            .query_row(
+                "SELECT operation_hash FROM receipts WHERE id=?1",
+                [operation_id],
+                |row| row.get(0),
+            )
+            .optional())?;
+        if let Some(previous) = previous {
+            if previous != serialized {
+                return Err("重复请求与原操作不一致".into());
+            }
+            return read_tasks(&tx);
+        }
+        let changed = apply_mutation(&tx, day, operation)?;
+        db(tx.execute(
+            "INSERT INTO receipts(id,operation_hash) VALUES(?1,?2)",
+            params![operation_id, serialized],
+        ))?;
+        if changed {
+            let today_recorded: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM daily_backup_days WHERE day=?1)",
+                [day],
+                |row| row.get(0),
+            ))?;
+            if !today_recorded {
+                save_snapshot(&tx, day, "daily")?;
+                db(tx.execute("INSERT INTO daily_backup_days(day) VALUES(?1)", [day]))?;
+            }
+            db(tx.execute("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 7)", []))?;
+        }
+        let tasks = read_tasks(&tx)?;
+        db(tx.commit())?;
+        Ok(tasks)
+    }
+
+    pub fn window_settings(&self) -> Result<WindowSettings> {
+        let value: Option<String> = db(self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE name='window'",
+                [],
+                |row| row.get(0),
+            )
+            .optional())?;
+        match value {
+            Some(value) => json(serde_json::from_str(&value)),
+            None => Ok(WindowSettings::default()),
+        }
+    }
+
+    pub fn save_window_settings(&self, settings: WindowSettings) -> Result<()> {
+        let value = json(serde_json::to_string(&settings))?;
+        db(self.connection.execute(
+            "INSERT INTO settings(name,value) VALUES('window',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            [value],
+        ))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotInfo {
+    pub id: i64,
+    pub day: String,
+    pub kind: String,
+}
+
+fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
+    let mut statement = db(connection.prepare(
+        "SELECT id,title,due_date,completed,created_order FROM tasks ORDER BY created_order",
+    ))?;
+    let rows = db(statement.query_map([], |row| {
+        Ok(Task {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            due_date: row.get(2)?,
+            completed: row.get(3)?,
+            created_order: row.get(4)?,
+        })
+    }))?;
+    db(rows.collect())
+}
+
+fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
+    let content = Backup {
+        version: 1,
+        tasks: read_tasks(tx)?,
+    }
+    .encode()?;
+    db(tx.execute(
+        "INSERT INTO snapshots(day,kind,content) VALUES(?1,?2,?3)",
+        params![day, kind, content],
+    ))?;
+    Ok(())
+}
+
+fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
+    validate_task(task)?;
+    db(tx.execute(
+        "INSERT INTO tasks(id,title,due_date,completed,created_order) VALUES(?1,?2,?3,?4,?5)",
+        params![
+            task.id,
+            task.title,
+            task.due_date,
+            task.completed,
+            task.created_order
+        ],
+    ))?;
+    Ok(())
+}
+
+fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool> {
+    let changes = match op {
+        Mutation::Create {
+            id,
+            title,
+            due_date,
+        } => {
+            validate_id(id)?;
+            validate_title(title)?;
+            validate_date(due_date)?;
+            db(tx.execute(
+                "INSERT INTO tasks(id,title,due_date,completed) VALUES(?1,?2,?3,0)",
+                params![id, title.trim(), due_date],
+            ))?
+        }
+        Mutation::Rename { id, title } => {
+            validate_id(id)?;
+            validate_title(title)?;
+            db(tx.execute(
+                "UPDATE tasks SET title=?1 WHERE id=?2 AND title<>?1",
+                params![title.trim(), id],
+            ))?
+        }
+        Mutation::Reschedule { id, due_date } => {
+            validate_id(id)?;
+            validate_date(due_date)?;
+            db(tx.execute(
+                "UPDATE tasks SET due_date=?1 WHERE id=?2 AND due_date IS NOT ?1",
+                params![due_date, id],
+            ))?
+        }
+        Mutation::Complete { id, completed } => {
+            validate_id(id)?;
+            db(tx.execute(
+                "UPDATE tasks SET completed=?1 WHERE id=?2 AND completed<>?1",
+                params![completed, id],
+            ))?
+        }
+        Mutation::Delete { id } => {
+            validate_id(id)?;
+            db(tx.execute("DELETE FROM tasks WHERE id=?1", [id]))?
+        }
+        Mutation::UndoDelete { task } => {
+            insert_task(tx, task)?;
+            1
+        }
+        Mutation::Restore { backup } => {
+            backup.validate()?;
+            save_snapshot(tx, day, "beforeRestore")?;
+            db(tx.execute("DELETE FROM tasks", []))?;
+            for task in &backup.tasks {
+                insert_task(tx, task)?;
+            }
+            1
+        }
+    };
+    Ok(changes != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn fresh_path() -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("todo-store-{}-{now}.sqlite", std::process::id()))
+    }
+
+    fn create(id: &str, title: &str, due_date: Option<&str>) -> Mutation {
+        Mutation::Create {
+            id: id.into(),
+            title: title.into(),
+            due_date: due_date.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn durable_receipts_and_original_position_after_undo() {
+        let path = fresh_path();
+        {
+            let mut store = Store::open(&path).unwrap();
+            let op = create("a", "工作事项", Some("2026-12-22"));
+            assert_eq!(store.apply("op-a", "2026-12-22", &op).unwrap().len(), 1);
+            assert_eq!(store.apply("op-a", "2026-12-22", &op).unwrap().len(), 1);
+            assert!(
+                store
+                    .apply("op-a", "2026-12-22", &create("b", "重复", None))
+                    .is_err()
+            );
+            store
+                .apply("op-b", "2026-12-22", &create("b", "备用", None))
+                .unwrap();
+            let completed = store
+                .apply(
+                    "complete",
+                    "2026-12-22",
+                    &Mutation::Complete {
+                        id: "a".into(),
+                        completed: true,
+                    },
+                )
+                .unwrap()[0]
+                .clone();
+            store
+                .apply("delete", "2026-12-22", &Mutation::Delete { id: "a".into() })
+                .unwrap();
+            store
+                .apply(
+                    "undo",
+                    "2026-12-22",
+                    &Mutation::UndoDelete {
+                        task: completed.clone(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(store.tasks().unwrap()[0], completed);
+            assert_eq!(store.snapshots().unwrap().len(), 1);
+        }
+        assert_eq!(Store::open(&path).unwrap().tasks().unwrap().len(), 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn restore_validation_rollback_and_snapshot_retention() {
+        let path = fresh_path();
+        {
+            let mut store = Store::open(&path).unwrap();
+            let first = store
+                .apply("first", "2026-12-01", &create("a", "原清单", None))
+                .unwrap();
+            for day in 2..=9 {
+                store
+                    .apply(
+                        &format!("rename-{day}"),
+                        &format!("2026-12-{day:02}"),
+                        &Mutation::Rename {
+                            id: "a".into(),
+                            title: format!("修改 {day}"),
+                        },
+                    )
+                    .unwrap();
+            }
+            let latest = store.tasks().unwrap();
+            assert_eq!(store.snapshots().unwrap().len(), 7);
+            assert!(Backup::decode(b"{\"version\":1,\"tasks\":[{}]}").is_err());
+            let invalid = Backup {
+                version: 1,
+                tasks: vec![first[0].clone(), first[0].clone()],
+            };
+            assert!(
+                store
+                    .apply(
+                        "restore",
+                        "2026-12-10",
+                        &Mutation::Restore { backup: invalid }
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.tasks().unwrap(), latest);
+            let backup = Backup {
+                version: 1,
+                tasks: first.clone(),
+            };
+            let result = store
+                .apply(
+                    "restore",
+                    "2026-12-10",
+                    &Mutation::Restore {
+                        backup: backup.clone(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(result, first);
+            let before = store
+                .snapshots()
+                .unwrap()
+                .into_iter()
+                .find(|item| item.kind == "beforeRestore")
+                .unwrap();
+            assert_eq!(store.snapshot(before.id).unwrap().tasks, latest);
+            assert_eq!(store.snapshots().unwrap().len(), 7);
+            assert_eq!(
+                store
+                    .apply("restore", "2026-12-10", &Mutation::Restore { backup })
+                    .unwrap(),
+                first
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_transaction_does_not_write_receipt_or_tasks() {
+        let path = fresh_path();
+        {
+            let mut store = Store::open(&path).unwrap();
+            db(store.connection.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON snapshots BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;")).unwrap();
+            let op = create("a", "保留输入", None);
+            assert!(store.apply("same", "2026-12-22", &op).is_err());
+            assert!(store.tasks().unwrap().is_empty());
+            db(store.connection.execute_batch("DROP TRIGGER fail_insert")).unwrap();
+            assert_eq!(store.apply("same", "2026-12-22", &op).unwrap().len(), 1);
+            assert_eq!(store.apply("same", "2026-12-22", &op).unwrap().len(), 1);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn calendar_and_backup_constraints() {
+        assert!(valid_date("2024-02-29"));
+        assert!(!valid_date("2026-02-29"));
+        assert!(!valid_date("2026-02-31"));
+        assert!(!valid_date("💥26-12-22"));
+        assert!(Backup::decode(b"{\"version\":2,\"tasks\":[]}").is_err());
+        assert!(Backup::decode(b"{\"version\":1,\"tasks\":[],\"extra\":0}").is_err());
+    }
+    #[test]
+    fn restore_write_failure_leaves_original_intact_and_databases_are_isolated() {
+        let path = fresh_path();
+        let other_path = fresh_path();
+        {
+            let mut store = Store::open(&path).unwrap();
+            let mut other = Store::open(&other_path).unwrap();
+            let old = store
+                .apply(
+                    "original",
+                    "2026-12-22",
+                    &create("original", "原任务", None),
+                )
+                .unwrap();
+            other
+                .apply("other", "2026-12-22", &create("other", "另一台电脑", None))
+                .unwrap();
+            assert_ne!(store.tasks().unwrap(), other.tasks().unwrap());
+            let backup = Backup {
+                version: 1,
+                tasks: vec![
+                    Task {
+                        id: "good".into(),
+                        title: "新任务".into(),
+                        due_date: None,
+                        completed: false,
+                        created_order: 1,
+                    },
+                    Task {
+                        id: "fail".into(),
+                        title: "失败".into(),
+                        due_date: None,
+                        completed: false,
+                        created_order: 2,
+                    },
+                ],
+            };
+            let snapshots_before = store.snapshots().unwrap().len();
+            db(store.connection.execute_batch("CREATE TRIGGER fail_restore BEFORE INSERT ON tasks WHEN NEW.id='fail' BEGIN SELECT RAISE(ABORT,'simulated failed restore'); END;")).unwrap();
+            let operation = Mutation::Restore {
+                backup: backup.clone(),
+            };
+            assert!(store.apply("restore", "2026-12-22", &operation).is_err());
+            assert_eq!(store.tasks().unwrap(), old);
+            assert_eq!(store.snapshots().unwrap().len(), snapshots_before);
+            db(store.connection.execute_batch("DROP TRIGGER fail_restore")).unwrap();
+            assert_eq!(
+                store.apply("restore", "2026-12-22", &operation).unwrap(),
+                backup.tasks
+            );
+            assert_eq!(other.tasks().unwrap()[0].title, "另一台电脑");
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_file(other_path).unwrap();
+    }
+    #[test]
+    fn exported_backup_round_trip_and_window_settings_survive_restart() {
+        let path = fresh_path();
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .apply(
+                    "create",
+                    "2026-12-22",
+                    &create("task", "测试备份", Some("2026-12-22")),
+                )
+                .unwrap();
+            let backup = store.backup().unwrap();
+            assert_eq!(
+                Backup::decode(backup.encode().unwrap().as_bytes()).unwrap(),
+                backup
+            );
+            store
+                .save_window_settings(WindowSettings {
+                    x: Some(-600),
+                    y: Some(100),
+                    width: Some(360),
+                    height: Some(460),
+                    always_on_top: true,
+                })
+                .unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let settings = store.window_settings().unwrap();
+            assert!(settings.always_on_top);
+            assert_eq!(
+                (settings.x, settings.y, settings.width, settings.height),
+                (Some(-600), Some(100), Some(360), Some(460))
+            );
+            assert_eq!(store.tasks().unwrap()[0].title, "测试备份");
+        }
+        fs::remove_file(path).unwrap();
+    }
+}

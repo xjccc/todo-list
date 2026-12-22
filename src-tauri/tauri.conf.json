@@ -16,6 +16,8 @@
         "title": "待办清单",
         "width": 360,
         "height": 460,
+        "minWidth": 320,
+        "minHeight": 340,
         "resizable": true,
         "alwaysOnTop": false
       }

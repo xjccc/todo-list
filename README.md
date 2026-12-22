@@ -6,7 +6,7 @@
 
 ## 本地开发
 
-当前工程提供 Tauri 2 桌面窗口、Vue 3 + TypeScript + Vite 前端和 SQLite 版本检查。下文列出的待办操作、托盘和备份功能尚未实现。
+当前工程通过 Tauri 2 桌面窗口、Vue 3 + TypeScript + Vite 和本机 SQLite 实现首版待办操作、托盘、置顶与备份恢复。浏览器仅提供只读界面预览，不模拟本机保存。
 
 准备 Node.js 22.12 或更高版本、pnpm 12.18.0 和 Rust stable（通过 rustup 安装）。macOS 需安装 Xcode 命令行工具，Windows 需安装 Visual Studio 的「使用 C++ 的桌面开发」工作负载、WebView2 和 MSVC 版 Rust。详见 [Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)。
 
@@ -17,17 +17,21 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-启动后会打开 360 × 460 的小窗，显示「桌面环境已就绪」和 SQLite 版本。SQLite 随 Rust 依赖编译，无需单独安装。当前仅检查前端和桌面端的通信，不创建数据库或写入待办数据。
+首次启动打开约 360 × 460 的小窗。SQLite 随 Rust 依赖编译，无需单独安装；应用在当前系统用户的 Tauri 数据目录下创建 tasks.sqlite3。不要把运行中的文件直接复制作为备份，请使用应用中的「导出备份」。
 
 | 命令 | 用途 |
 | --- | --- |
-| `pnpm dev` | 仅预览前端，不连接 SQLite。与桌面开发共用本机 1420 端口，二选一启动。 |
+| `pnpm dev` | 只读预览前端，不连接 SQLite。与桌面开发共用本机 1420 端口，二选一启动。 |
 | `pnpm build` | 检查 TypeScript 类型并构建前端到 `dist/`。 |
 | `pnpm tauri build --no-bundle` | 编译当前平台的桌面可执行文件，跳过安装包。 |
+| `pnpm test:ui` | Chromium 实际 Vue 入口的合成 IPC 交互回归；先执行 `pnpm exec playwright install chromium`，或设置 `BROWSER_EXECUTABLE` 使用已安装 Chromium。 |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked` | Rust 本机存储、事务、备份恢复、窗口几何单元测试（需本机 Tauri 开发依赖）。 |
+
+导出 JSON 为版本化备份，请选新文件名，避免覆盖现有备份。恢复前会显示任务数并确认替换，原清单保存为恢复前快照；「更多设置 → 本机快照」可选择最近 7 份。详见 [验证记录](docs/verification.md)。
 
 ## 产品需求
 
-下文是首版设计与验收建议。界面图为静态示意，验收项目尚未实测。[查看完整调研方案（PDF）](docs/research.pdf)
+下文是首版设计与验收合同。界面图为静态示意；自动验证、macOS/Windows 原生验收和正式发布应分别记录。[查看完整调研方案（PDF）](docs/research.pdf)
 
 ![桌面小窗示意，左侧展示任务标题的行内编辑状态，右侧说明日期选择和置顶操作](docs/window-concept.png)
 

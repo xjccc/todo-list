@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod assistant;
+mod assistant_contract;
 mod geometry;
+mod preferences;
 mod storage;
 mod window;
 
@@ -157,15 +160,23 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let data_directory = app.path().app_data_dir()?;
             app.manage(Database {
                 path: data_directory.join("tasks.sqlite3"),
                 store: Mutex::new(None),
             });
+            app.manage(preferences::MenuIntent::default());
+            app.manage(preferences::StartupWarning::default());
+            app.manage(assistant::Requests::default());
+            let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "显示待办清单", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &settings, &quit])?;
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("待办清单")
@@ -173,6 +184,12 @@ fn main() {
                     "show" => {
                         if let Err(error) = window::show(app) {
                             eprintln!("显示窗口失败：{error}");
+                        }
+                    }
+                    "settings" => {
+                        preferences::request_settings(app);
+                        if let Err(error) = window::show(app) {
+                            eprintln!("打开设置失败：{error}");
                         }
                     }
                     "quit" => {
@@ -204,8 +221,29 @@ fn main() {
                         eprintln!("恢复窗口失败：{error}");
                     }
                 }
-                main.show()?;
-                main.set_focus()?;
+                let mut display: preferences::DisplayPreferences = app
+                    .state::<Database>()
+                    .with(|s| s.setting("display"))
+                    .unwrap_or_default();
+                if display.mode != preferences::ViewMode::Full {
+                    if let Err(error) = preferences::apply_mode(&main, display.mode) {
+                        let text = format!("系统窗口模式暂不可用，已恢复完整清单：{error}");
+                        eprintln!("{text}");
+                        if let Ok(mut warning) = app.state::<preferences::StartupWarning>().0.lock()
+                        {
+                            *warning = Some(text);
+                        }
+                        display.mode = preferences::ViewMode::Full;
+                        let _ = app
+                            .state::<Database>()
+                            .with(|s| s.save_setting("display", &display));
+                        let _ = preferences::apply_mode(&main, display.mode);
+                    }
+                }
+                if display.mode != preferences::ViewMode::Menu {
+                    main.show()?;
+                    main.set_focus()?;
+                }
             }
             Ok(())
         })
@@ -219,7 +257,16 @@ fn main() {
             list_snapshots,
             read_snapshot,
             pick_backup,
-            export_backup
+            export_backup,
+            preferences::read_preferences,
+            preferences::save_preferences,
+            preferences::menu_intent,
+            preferences::settings_window,
+            assistant::read_ai_settings,
+            assistant::save_ai_settings,
+            assistant::save_ai_key,
+            assistant::clear_ai_key,
+            assistant::generate_ai
         ])
         .build(tauri::generate_context!())
         .expect("无法启动待办清单")

@@ -1,13 +1,17 @@
+export type Priority = "low" | "normal" | "high";
+export const priorityLabels: Record<Priority,string> = { low:"低", normal:"普通", high:"高" };
+
 export interface Task {
   id: string;
   title: string;
   dueDate: string | null;
   completed: boolean;
   createdOrder: number;
+  priority: Priority;
 }
 
 export interface Backup {
-  version: 1;
+  version: 1 | 2;
   tasks: Task[];
 }
 
@@ -17,7 +21,12 @@ export interface Snapshot {
   kind: "daily" | "beforeRestore";
 }
 
+import type { AiAction } from "./assistant";
+import type { DisplayPreferences } from "./preferences";
+
 export type Mutation =
+  | { type: "setPriority"; id: string; priority: Priority }
+  | { type: "applyAi"; expected: Task[]; operations: AiAction[] }
   | { type: "create"; id: string; title: string; dueDate: string | null }
   | { type: "rename"; id: string; title: string }
   | { type: "reschedule"; id: string; dueDate: string | null }
@@ -70,4 +79,14 @@ export function operationId(): string {
 
 export function isCompositionKey(event: KeyboardEvent, composing: boolean): boolean {
   return composing || event.isComposing || event.keyCode === 229;
+}
+
+export function focusedTasks(tasks: readonly Task[], today: string, display: DisplayPreferences): Task[] {
+  const result = unfinished(tasks, today, display.focus === "today" ? "today" : "all");
+  if (display.focus === "deadline") return result.filter(task => task.dueDate !== null).slice(0, display.count);
+  if (display.focus === "priority") {
+    const rank = { high: 2, normal: 1, low: 0 };
+    result.sort((a, b) => rank[b.priority ?? "normal"] - rank[a.priority ?? "normal"]);
+  }
+  return result.slice(0, display.count);
 }

@@ -14,6 +14,33 @@ pub struct Task {
     pub due_date: Option<String>,
     pub completed: bool,
     pub created_order: i64,
+    #[serde(default)]
+    pub priority: Priority,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+impl Priority {
+    fn number(self) -> i64 {
+        match self {
+            Self::Low => 0,
+            Self::Normal => 1,
+            Self::High => 2,
+        }
+    }
+    fn from_number(v: i64) -> Self {
+        match v {
+            0 => Self::Low,
+            2 => Self::High,
+            _ => Self::Normal,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +58,14 @@ pub struct Backup {
     deny_unknown_fields
 )]
 pub enum Mutation {
+    SetPriority {
+        id: String,
+        priority: Priority,
+    },
+    ApplyAi {
+        expected: Vec<Task>,
+        operations: Vec<AiAction>,
+    },
     Create {
         id: String,
         title: String,
@@ -59,6 +94,43 @@ pub enum Mutation {
     },
 }
 
+// Narrow write contract: the AI has no delete, restore, SQL or shell command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AiAction {
+    Create {
+        id: String,
+        title: String,
+        due_date: Option<String>,
+        priority: Priority,
+    },
+    Reschedule {
+        id: String,
+        due_date: Option<String>,
+    },
+    SetPriority {
+        id: String,
+        priority: Priority,
+    },
+    Split {
+        id: String,
+        subtasks: Vec<AiSubtask>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiSubtask {
+    pub id: String,
+    pub title: String,
+    pub due_date: Option<String>,
+    pub priority: Priority,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSettings {
@@ -77,7 +149,7 @@ fn json<T>(result: serde_json::Result<T>) -> Result<T> {
     result.map_err(|error| format!("备份格式无效：{error}"))
 }
 
-fn valid_date(date: &str) -> bool {
+pub fn valid_date(date: &str) -> bool {
     let bytes = date.as_bytes();
     if bytes.len() != 10
         || bytes[4] != b'-'
@@ -148,7 +220,7 @@ fn validate_task(task: &Task) -> Result<()> {
 
 impl Backup {
     fn validate(&self) -> Result<()> {
-        if self.version != 1 || self.tasks.len() > 100_000 {
+        if !matches!(self.version, 1 | 2) || self.tasks.len() > 100_000 {
             return Err("不支持该备份版本或任务数量过多".into());
         }
         let mut ids = HashSet::new();
@@ -198,7 +270,7 @@ impl Store {
         let version: i64 = db(self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if version > 1 {
+        if version > 2 {
             return Err("此数据库由更新版本创建，请先升级应用".into());
         }
         let tx = db(self.connection.transaction())?;
@@ -220,9 +292,11 @@ impl Store {
                 content TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-            PRAGMA user_version = 1;
         ",
         ))?;
+        if version < 2 {
+            db(tx.execute_batch("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 1 CHECK(priority BETWEEN 0 AND 2); PRAGMA user_version=2;"))?;
+        }
         db(tx.commit())
     }
 
@@ -232,7 +306,7 @@ impl Store {
 
     pub fn backup(&self) -> Result<Backup> {
         Ok(Backup {
-            version: 1,
+            version: 2,
             tasks: self.tasks()?,
         })
     }
@@ -312,6 +386,25 @@ impl Store {
         Ok(tasks)
     }
 
+    pub fn setting<T: serde::de::DeserializeOwned + Default>(&self, name: &str) -> Result<T> {
+        let val: Option<String> = db(self
+            .connection
+            .query_row("SELECT value FROM settings WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional())?;
+        match val {
+            Some(value) => json(serde_json::from_str(&value)),
+            None => Ok(T::default()),
+        }
+    }
+
+    pub fn save_setting<T: Serialize>(&self, name: &str, setting: &T) -> Result<()> {
+        let value = json(serde_json::to_string(setting))?;
+        db(self.connection.execute("INSERT INTO settings(name,value) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", params![name,value]))?;
+        Ok(())
+    }
+
     pub fn window_settings(&self) -> Result<WindowSettings> {
         let value: Option<String> = db(self
             .connection
@@ -347,7 +440,7 @@ pub struct SnapshotInfo {
 
 fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
     let mut statement = db(connection.prepare(
-        "SELECT id,title,due_date,completed,created_order FROM tasks ORDER BY created_order",
+        "SELECT id,title,due_date,completed,created_order,priority FROM tasks ORDER BY created_order",
     ))?;
     let rows = db(statement.query_map([], |row| {
         Ok(Task {
@@ -356,6 +449,7 @@ fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
             due_date: row.get(2)?,
             completed: row.get(3)?,
             created_order: row.get(4)?,
+            priority: Priority::from_number(row.get(5)?),
         })
     }))?;
     db(rows.collect())
@@ -363,7 +457,7 @@ fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
 
 fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
     let content = Backup {
-        version: 1,
+        version: 2,
         tasks: read_tasks(tx)?,
     }
     .encode()?;
@@ -377,13 +471,13 @@ fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
 fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     validate_task(task)?;
     db(tx.execute(
-        "INSERT INTO tasks(id,title,due_date,completed,created_order) VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO tasks(id,title,due_date,completed,created_order,priority) VALUES(?1,?2,?3,?4,?5,?6)",
         params![
             task.id,
             task.title,
             task.due_date,
             task.completed,
-            task.created_order
+            task.created_order, task.priority.number()
         ],
     ))?;
     Ok(())
@@ -391,6 +485,17 @@ fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
 
 fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool> {
     let changes = match op {
+        Mutation::SetPriority { id, priority } => {
+            validate_id(id)?;
+            db(tx.execute(
+                "UPDATE tasks SET priority=?1 WHERE id=?2 AND priority<>?1",
+                params![priority.number(), id],
+            ))?
+        }
+        Mutation::ApplyAi {
+            expected,
+            operations,
+        } => apply_ai(tx, expected, operations)?,
         Mutation::Create {
             id,
             title,
@@ -446,6 +551,112 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
         }
     };
     Ok(changes != 0)
+}
+
+pub fn validate_ai(expected: &[Task], operations: &[AiAction]) -> Result<()> {
+    if operations.is_empty() || operations.len() > 20 || expected.len() > 20 {
+        return Err("操作预览必须包含 1–20 项".into());
+    }
+    let mut new_ids = HashSet::new();
+    let mut edited = HashSet::new();
+    let mut created = 0;
+    let mut check_new = |id: &str, title: &str, date: &Option<String>| -> Result<()> {
+        validate_id(id)?;
+        validate_title(title)?;
+        validate_date(date)?;
+        created += 1;
+        if created > 20 || expected.iter().any(|t| t.id == id) || !new_ids.insert(id.to_owned()) {
+            return Err("新增任务过多或标识重复".into());
+        }
+        Ok(())
+    };
+    let mut check_existing = |id: &str, field: &str| -> Result<()> {
+        if !expected.iter().any(|t| t.id == id && !t.completed)
+            || !edited.insert((id.to_owned(), field.to_owned()))
+        {
+            return Err("未授权、已完成或重复的任务操作".into());
+        }
+        Ok(())
+    };
+    for op in operations {
+        match op {
+            AiAction::Create {
+                id,
+                title,
+                due_date,
+                ..
+            } => check_new(id, title, due_date)?,
+            AiAction::Reschedule { id, due_date } => {
+                check_existing(id, "date")?;
+                validate_date(due_date)?;
+            }
+            AiAction::SetPriority { id, .. } => check_existing(id, "priority")?,
+            AiAction::Split { id, subtasks } => {
+                check_existing(id, "split")?;
+                if subtasks.is_empty() || subtasks.len() > 10 {
+                    return Err("每次拆分应有 1–10 个子任务".into());
+                }
+                for sub in subtasks {
+                    check_new(&sub.id, &sub.title, &sub.due_date)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_ai(tx: &Transaction<'_>, expected: &[Task], operations: &[AiAction]) -> Result<usize> {
+    validate_ai(expected, operations).map_err(|message| format!("AI_PLAN_REJECTED: {message}"))?;
+    let current = read_tasks(tx)?;
+    if expected.iter().any(|before| !current.contains(before)) {
+        return Err("AI_PLAN_REJECTED: 预览中的任务已发生变化，请重新生成方案".into());
+    }
+    for action in operations {
+        let occupied = |id: &str| current.iter().any(|t| t.id == id);
+        let conflict = match action {
+            AiAction::Create { id, .. } => occupied(id),
+            AiAction::Split { subtasks, .. } => subtasks.iter().any(|t| occupied(&t.id)),
+            _ => false,
+        };
+        if conflict {
+            return Err("AI_PLAN_REJECTED: 新任务标识已存在，请重新生成方案".into());
+        }
+    }
+    // All actions execute under the surrounding receipt transaction. Splitting
+    // creates independent subtasks and keeps the original task unchanged.
+    let mut changed = 0;
+    let insert = |id: &str, title: &str, due_date: &Option<String>, priority: Priority| {
+        db(tx.execute(
+            "INSERT INTO tasks(id,title,due_date,completed,priority) VALUES(?1,?2,?3,0,?4)",
+            params![id, title.trim(), due_date, priority.number()],
+        ))
+    };
+    for op in operations {
+        changed += match op {
+            AiAction::Create {
+                id,
+                title,
+                due_date,
+                priority,
+            } => insert(id, title, due_date, *priority)?,
+            AiAction::Reschedule { id, due_date } => db(tx.execute(
+                "UPDATE tasks SET due_date=?1 WHERE id=?2 AND due_date IS NOT ?1",
+                params![due_date, id],
+            ))?,
+            AiAction::SetPriority { id, priority } => db(tx.execute(
+                "UPDATE tasks SET priority=?1 WHERE id=?2 AND priority<>?1",
+                params![priority.number(), id],
+            ))?,
+            AiAction::Split { id: _, subtasks } => {
+                let mut n = 0;
+                for sub in subtasks {
+                    n += insert(&sub.id, &sub.title, &sub.due_date, sub.priority)?;
+                }
+                n
+            }
+        };
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -610,7 +821,7 @@ mod tests {
         assert!(!valid_date("2026-02-29"));
         assert!(!valid_date("2026-02-31"));
         assert!(!valid_date("💥26-12-22"));
-        assert!(Backup::decode(b"{\"version\":2,\"tasks\":[]}").is_err());
+        assert!(Backup::decode(b"{\"version\":3,\"tasks\":[]}").is_err());
         assert!(Backup::decode(b"{\"version\":1,\"tasks\":[],\"extra\":0}").is_err());
     }
     #[test]
@@ -640,6 +851,7 @@ mod tests {
                         due_date: None,
                         completed: false,
                         created_order: 1,
+                        priority: Priority::Normal,
                     },
                     Task {
                         id: "fail".into(),
@@ -647,6 +859,7 @@ mod tests {
                         due_date: None,
                         completed: false,
                         created_order: 2,
+                        priority: Priority::Normal,
                     },
                 ],
             };
@@ -668,6 +881,66 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(other_path).unwrap();
     }
+    #[test]
+    fn priority_migration_and_atomic_ai_receipts() {
+        let path = fresh_path();
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("CREATE TABLE tasks(created_order INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,title TEXT NOT NULL,due_date TEXT,completed INTEGER NOT NULL); INSERT INTO tasks(id,title,due_date,completed) VALUES('old','旧任务',NULL,0); PRAGMA user_version=1;").unwrap();
+        drop(old);
+        let mut store = Store::open(&path).unwrap();
+        let old = store.tasks().unwrap();
+        assert_eq!(old[0].priority, Priority::Normal);
+        let plan = Mutation::ApplyAi {
+            expected: old.clone(),
+            operations: vec![
+                AiAction::SetPriority {
+                    id: "old".into(),
+                    priority: Priority::High,
+                },
+                AiAction::Split {
+                    id: "old".into(),
+                    subtasks: vec![AiSubtask {
+                        id: "a".into(),
+                        title: "拆分步骤".into(),
+                        due_date: None,
+                        priority: Priority::Low,
+                    }],
+                },
+            ],
+        };
+        let result = store.apply("ai-1", "2026-12-22", &plan).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].priority, Priority::High);
+        assert_eq!(store.apply("ai-1", "2026-12-22", &plan).unwrap(), result);
+        assert!(store.apply("ai-2", "2026-12-22", &plan).is_err());
+        let invalid = Mutation::ApplyAi {
+            expected: result.clone(),
+            operations: vec![
+                AiAction::SetPriority {
+                    id: "old".into(),
+                    priority: Priority::Low,
+                },
+                AiAction::Create {
+                    id: "a".into(),
+                    title: "重复".into(),
+                    due_date: None,
+                    priority: Priority::Normal,
+                },
+            ],
+        };
+        assert!(store.apply("invalid", "2026-12-22", &invalid).is_err());
+        assert_eq!(store.tasks().unwrap(), result);
+        let v1=Backup::decode(br#"{"version":1,"tasks":[{"id":"old","title":"original","dueDate":null,"completed":false,"createdOrder":1}]}"#).unwrap();
+        assert_eq!(v1.tasks[0].priority, Priority::Normal);
+        let backup = store.backup().unwrap();
+        assert_eq!(
+            Backup::decode(backup.encode().unwrap().as_bytes()).unwrap(),
+            backup
+        );
+        drop(store);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn exported_backup_round_trip_and_window_settings_survive_restart() {
         let path = fresh_path();

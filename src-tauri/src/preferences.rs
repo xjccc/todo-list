@@ -1,0 +1,229 @@
+use crate::{Database, storage::Result};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
+use tauri_plugin_autostart::ManagerExt;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ViewMode {
+    #[default]
+    Full,
+    Compact,
+    Menu,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FocusMode {
+    Today,
+    #[default]
+    Priority,
+    Deadline,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Surface {
+    #[default]
+    System,
+    Dense,
+    Opaque,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DisplayPreferences {
+    pub mode: ViewMode,
+    pub focus: FocusMode,
+    pub count: u8,
+    pub surface: Surface,
+    pub theme: Theme,
+}
+impl Default for DisplayPreferences {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::Full,
+            focus: FocusMode::Priority,
+            count: 3,
+            surface: Surface::System,
+            theme: Theme::System,
+        }
+    }
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferencesState {
+    pub display: DisplayPreferences,
+    pub launch_at_login: Option<bool>,
+    pub warning: Option<String>,
+}
+#[derive(Default)]
+pub struct MenuIntent(pub AtomicBool);
+#[derive(Default)]
+pub struct StartupWarning(pub Mutex<Option<String>>);
+
+fn current(app: &AppHandle) -> Option<bool> {
+    app.autolaunch().is_enabled().ok()
+}
+#[tauri::command]
+pub fn read_preferences(app: AppHandle, database: State<Database>) -> Result<PreferencesState> {
+    Ok(PreferencesState {
+        display: database.with(|s| s.setting("display"))?,
+        launch_at_login: current(&app),
+        warning: app
+            .state::<StartupWarning>()
+            .0
+            .lock()
+            .ok()
+            .and_then(|warning| warning.clone()),
+    })
+}
+#[tauri::command]
+pub fn save_preferences(
+    app: AppHandle,
+    database: State<Database>,
+    window: WebviewWindow,
+    display: DisplayPreferences,
+    launch_at_login: Option<bool>,
+) -> Result<PreferencesState> {
+    if !(1..=3).contains(&display.count) {
+        return Err("悬浮窗可显示 1–3 项任务".into());
+    }
+    let prior: DisplayPreferences = database.with(|s| s.setting("display"))?;
+    let previous_launch = current(&app);
+    let launch_changed = launch_at_login != previous_launch && launch_at_login.is_some();
+    if launch_changed {
+        if previous_launch.is_none() {
+            return Err("无法读取开机启动状态，未更改设置".into());
+        }
+        change_launch(&app, launch_at_login.unwrap())?;
+    }
+    // Persist mode first so resize event handlers never store a compact
+    // rectangle as the previous full geometry.
+    if let Err(error) = database.with(|s| s.save_setting("display", &display)) {
+        if launch_changed {
+            let _ = change_launch(&app, previous_launch.unwrap());
+        }
+        return Err(error);
+    }
+    let applied = if display.mode != prior.mode {
+        apply_mode(&window, display.mode)
+    } else {
+        Ok(())
+    };
+    let result = applied.and_then(|_| {
+        if display.mode == ViewMode::Menu {
+            window.hide().map_err(|_| "无法隐藏窗口".into())
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = result {
+        let _ = database.with(|s| s.save_setting("display", &prior));
+        let _ = apply_mode(&window, prior.mode);
+        if launch_changed {
+            let _ = change_launch(&app, previous_launch.unwrap());
+        }
+        return Err(error);
+    }
+    if let Ok(mut warning) = app.state::<StartupWarning>().0.lock() {
+        *warning = None;
+    }
+    Ok(PreferencesState {
+        display,
+        launch_at_login: current(&app),
+        warning: None,
+    })
+}
+fn change_launch(app: &AppHandle, enabled: bool) -> Result<()> {
+    let manager = app.autolaunch();
+    let result = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    result.map_err(|_| "系统无法修改开机启动，请在系统设置中检查权限".into())
+}
+// The compact view is a real smaller native window, not merely hidden rows.
+// Full dimensions remain in SQLite; compact resize events don't overwrite them.
+pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    window
+        .app_handle()
+        .set_dock_visibility(mode != ViewMode::Menu)
+        .map_err(|_| "无法设置菜单栏模式")?;
+    #[cfg(target_os = "windows")]
+    window
+        .set_skip_taskbar(mode == ViewMode::Menu)
+        .map_err(|_| "无法设置托盘模式")?;
+    let size = if mode == ViewMode::Compact {
+        window
+            .set_always_on_top(true)
+            .map_err(|_| "无法开启悬浮置顶")?;
+        (320.0, 240.0)
+    } else {
+        let db = window.state::<Database>();
+        let saved = db.with(|s| s.window_settings())?;
+        window
+            .set_always_on_top(saved.always_on_top)
+            .map_err(|_| "无法恢复置顶设置")?;
+        (360.0, 460.0)
+    };
+    window
+        .set_min_size(Some(LogicalSize::new(
+            320.0,
+            if mode == ViewMode::Compact {
+                180.0
+            } else {
+                340.0
+            },
+        )))
+        .map_err(|_| "无法设置窗口尺寸")?;
+    if mode == ViewMode::Compact {
+        window
+            .set_size(LogicalSize::new(size.0, size.1))
+            .map_err(|_| "无法调整悬浮窗尺寸")?;
+    } else {
+        let saved = window.state::<Database>().with(|s| s.window_settings())?;
+        if saved.width.is_none() || saved.height.is_none() {
+            window
+                .set_size(LogicalSize::new(360.0, 460.0))
+                .map_err(|_| "无法恢复完整默认尺寸")?;
+        }
+        crate::window::restore(window, saved).map_err(|_| "无法恢复完整窗口")?;
+    }
+    Ok(())
+}
+#[tauri::command]
+pub fn menu_intent(app: AppHandle) -> bool {
+    app.state::<MenuIntent>().0.swap(false, Ordering::AcqRel)
+}
+pub fn request_settings(app: &AppHandle) {
+    app.state::<MenuIntent>().0.store(true, Ordering::Release);
+}
+#[tauri::command]
+pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
+    let pref: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
+    if pref.mode != ViewMode::Compact {
+        return Ok(());
+    }
+    if expanded {
+        window
+            .set_min_size(Some(LogicalSize::new(320.0, 340.0)))
+            .map_err(|_| "无法显示完整设置")?;
+        window
+            .set_size(LogicalSize::new(360.0, 460.0))
+            .map_err(|_| "无法显示完整设置")
+    } else {
+        apply_mode(&window, ViewMode::Compact)
+    }
+}

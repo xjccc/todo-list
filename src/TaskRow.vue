@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref } from "vue";
-import type { Task } from "./tasks";
-import { isCompositionKey } from "./tasks";
+import type { Priority, Task } from "./tasks";
+import { isCompositionKey, priorityLabels } from "./tasks";
 import DateControl from "./DateControl.vue";
 
 const props = defineProps<{ task: Task; today: string; locked: boolean }>();
@@ -10,6 +10,7 @@ const emit = defineEmits<{
   reschedule: [date: string | null];
   complete: [completed: boolean];
   remove: [];
+  priority: [priority: Priority];
 }>();
 
 const editing = ref(false);
@@ -76,7 +77,7 @@ function keydown(event: KeyboardEvent) {
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
           @compositionend="composing = false" @blur="save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
-          :aria-label="'修改：' + task.title" @click="startEditing">{{ task.title }}</button>
+          :aria-label="'修改：' + task.title" @click="startEditing">{{ task.title }}<span v-if="task.priority === 'high' || task.priority === 'low'" class="priority-tag" :class="task.priority"> · {{ priorityLabels[task.priority] }}</span></button>
       </div>
       <DateControl :value="task.dueDate" :today="today" :completed="task.completed" :disabled="locked"
         :label="'调整日期 ' + task.title" @change="emit('reschedule', $event)" />
@@ -84,6 +85,7 @@ function keydown(event: KeyboardEvent) {
         :disabled="locked" @click="menu = !menu">···</button>
     </div>
     <div v-if="menu" class="row-actions">
+      <label>优先级 <select :aria-label="'优先级：' + task.title" :value="task.priority ?? 'normal'" :disabled="locked" @change="emit('priority', ($event.target as HTMLSelectElement).value as Priority)"><option value="high">高</option><option value="normal">普通</option><option value="low">低</option></select></label>
       <button type="button" :disabled="locked" @click="menu = false; emit('remove')">删除任务</button>
       <button type="button" @click="menu = false">取消</button>
     </div>
@@ -112,7 +114,10 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-s
 .more-row { font-weight: 700; padding: 3px 0; color: var(--muted); }
 .row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 6px; }
 .row-actions button { background: var(--soft); border: 1px solid var(--line); padding: 5px 9px; font-size: 12px; }
-.row-actions button:first-child { color: var(--danger); }
+.row-actions button:nth-child(2) { color: var(--danger); }
+.priority-tag { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.priority-tag.high { color: var(--accent); font-weight: 700; }
+.row-actions label { display: flex; align-items: center; gap: 4px; font-size: 12px; }
 @media (forced-colors: active) {
   .task-check { appearance: auto; display: inline-block; }
   .task-check:checked::after { content: none; }

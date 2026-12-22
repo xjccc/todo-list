@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import SettingsPanel from "./SettingsPanel.vue";
+import AiPanel from "./AiPanel.vue";
+import { defaultDisplay, focusLabels } from "./preferences";
+import type { PreferencesState } from "./preferences";
+import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
 import { desktop } from "./desktop";
 import type { WindowMaterial } from "./desktop";
-import { isCompositionKey, localDay, nextDay, operationId, unfinished } from "./tasks";
+import { isCompositionKey, localDay, nextDay, operationId, unfinished, focusedTasks, dateLabel, priorityLabels } from "./tasks";
 import type { Backup, Mutation, Snapshot, Task } from "./tasks";
 
 interface Pending {
@@ -31,12 +36,38 @@ const issue = ref("");
 const notice = ref("");
 const undo = shallowRef<Mutation | null>(null);
 const pinned = ref(false);
+const prefs = ref<PreferencesState>({display:{...defaultDisplay},launchAtLogin:null});
+const settingsPanel = ref(false);
+const aiPanel = ref(false);
+const compact = computed(()=>prefs.value.display.mode === "compact" && !settingsPanel.value && !aiPanel.value);
+const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display));
+let menuPoll = false;
+async function checkMenu(){
+  if(!available || menuPoll || locked.value)return;
+  menuPoll=true;
+  try{if(await desktop.menuIntent()){openSettings();}}catch{/* Current app remains available. */}
+  finally{menuPoll=false;}
+}
+function openSettings(){menu.value=false;aiPanel.value=false;settingsPanel.value=true;if(prefs.value.display.mode==="compact")void desktop.settingsWindow(true).catch(()=>{});}
+function closeSettings(){settingsPanel.value=false;if(prefs.value.display.mode==="compact")void desktop.settingsWindow(false).catch(()=>{});}
+function applyAi(expected: Task[], operations: AiAction[]) {
+  mutate({type:"applyAi",expected,operations},()=>{notice.value="已确认写入 AI 建议";});
+}
+function pickAiDate(date:string){draftDate.value=date;customDraftDate.value=true;focusInput();}
+async function savedPreferences(value:PreferencesState){
+  prefs.value=value;
+  if(value.display.surface!=="opaque" && opaqueContent.value) {
+    opaqueContent.value=false;
+    try { localStorage.removeItem(preferenceKey); } catch {}
+  }
+  try{pinned.value=await desktop.pin();}catch{}
+}
 const nativeMaterial = ref<WindowMaterial>("opaque");
 const preferenceKey = "todo-window-opaque-content-v1";
 const opaqueContent = ref(false);
 try { opaqueContent.value = localStorage.getItem(preferenceKey) === "yes"; }
 catch { /* A blocked preference store must not block the checklist. */ }
-const effectiveMaterial = computed(() => opaqueContent.value ? "opaque" : nativeMaterial.value);
+const effectiveMaterial = computed(() => opaqueContent.value || prefs.value.display.surface==="opaque" ? "opaque" : nativeMaterial.value);
 
 function toggleOpaqueContent() {
   opaqueContent.value = !opaqueContent.value;
@@ -76,6 +107,8 @@ async function load() {
     try { pinned.value = await desktop.pin(); }
     catch (error) { issue.value = String(error); }
     await readMaterial();
+    try{ prefs.value=await desktop.preferences(); if(prefs.value.warning)issue.value=prefs.value.warning; }catch{/* Older local client or inaccessible preferences: default safely. */}
+    void checkMenu();
   } catch (error) {
     loaded.value = false;
     issue.value = String(error);
@@ -100,11 +133,12 @@ function onFocus() {
   refreshDay();
   // A WebView may start before native setup completes; re-read on show/focus.
   void readMaterial();
+  void checkMenu();
   if (loaded.value && !locked.value && document.activeElement === document.body) focusInput();
 }
 
 onMounted(() => {
-  clock = window.setInterval(refreshDay, 1000);
+  clock = window.setInterval(()=>{refreshDay();void checkMenu();}, 1000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -125,8 +159,15 @@ async function retry() {
     pending.value = null;
     refreshDay();
     request.done();
-  } catch (error) {
-    issue.value = String(error);
+  } catch(error) {
+    const message=String(error);
+    if (request.operation.type==="applyAi" && message.startsWith("AI_PLAN_REJECTED:")) {
+      // The database returned a known pre-commit rejection, not an ambiguous
+      // lost receipt. Refresh the snapshot and preserve user control.
+      pending.value=null;
+      issue.value=message.replace("AI_PLAN_REJECTED: ","AI 草案未写入：");
+      try {tasks.value=await desktop.tasks();}catch{loaded.value=false;}
+    }else{issue.value=message;}
   } finally {
     busy.value = false;
   }
@@ -223,7 +264,22 @@ function confirmRestore() {
 </script>
 
 <template>
-  <main class="todo" :data-material="effectiveMaterial">
+  <main class="todo" :data-material="effectiveMaterial" :data-theme="prefs.display.theme" :data-surface="prefs.display.surface" :class="{compact}">
+    <SettingsPanel v-if="settingsPanel" :preferences="prefs" @saved="savedPreferences" @close="closeSettings" />
+    <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :locked="locked" @close="aiPanel=false" @settings="openSettings" @apply="applyAi" @date="pickAiDate" />
+    <template v-else-if="compact">
+      <header class="header compact-header"><div><p class="muted compact-label">{{focusLabels[prefs.display.focus]}}</p><h1>专注待办</h1></div><button class="more" aria-label="悬浮窗设置" @click="openSettings">···</button></header>
+      <ul class="compact-list">
+        <li v-for="task in focusItems" :key="task.id">
+          <input type="checkbox" :aria-label="'完成：'+task.title" :disabled="locked" :checked="task.completed" @change="($event.target as HTMLInputElement).checked=false;mutate({type:'complete',id:task.id,completed:true})" />
+          <span class="compact-title">{{task.title}}<small>{{dateLabel(task.dueDate,today)}} · {{priorityLabels[task.priority??'normal']}}优先级</small></span>
+        </li>
+      </ul>
+      <p v-if="loaded&&!focusItems.length" class="muted">暂无符合条件的待办。</p>
+      <p v-if="issue" role="alert" class="panel-error">{{issue}} <button v-if="pending" :disabled="busy" @click="retry">重试保存</button></p>
+      <footer class="footer">本机保存 · 悬浮置顶</footer>
+    </template>
+    <template v-else>
     <header class="header">
       <h1>待办清单</h1>
       <div class="settings">
@@ -235,6 +291,8 @@ function confirmRestore() {
       </div>
     </header>
     <div v-if="menu" class="settings-menu">
+      <button type="button" :disabled="locked" @click="openSettings">应用设置</button>
+      <button type="button" :disabled="locked" @click="menu=false;aiPanel=true">AI 助手</button>
       <button type="button" :disabled="locked" @click="backupAction('export')">导出备份</button>
       <button type="button" :disabled="locked" @click="backupAction('pick')">从文件恢复</button>
       <button type="button" :disabled="locked" @click="backupAction('snapshots')">本机快照</button>
@@ -286,7 +344,7 @@ function confirmRestore() {
         <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :locked="locked"
           @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
           @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
-          @remove="remove(task)" />
+          @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
       </ul>
       <p v-if="loaded && visible.length === 0" class="empty">{{ view === 'today' ? '今天没有未完成的待办。' : '还没有未完成的待办。' }}</p>
       <button type="button" class="completed-toggle" :aria-expanded="showCompleted" :disabled="locked" @click="showCompleted = !showCompleted">
@@ -296,10 +354,11 @@ function confirmRestore() {
         <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :locked="locked"
           @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
           @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
-          @remove="remove(task)" />
+          @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
       </ul>
     </section>
     <footer class="footer">{{ busy ? '正在处理…' : pending ? '等待重试' : loaded ? '本机保存 · 无需联网' : '桌面待办清单' }}</footer>
+    </template>
   </main>
 </template>
 
@@ -400,7 +459,7 @@ h1 { margin: 0; font-size: 21px; font-weight: 680; letter-spacing: -.025em; line
 .actions { display: flex; justify-content: flex-end; gap: 5px; }
 .snapshot-row { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: 12px; padding: 4px 0; }
 @media (prefers-color-scheme: dark) {
-  :root {
+  .todo[data-theme="system"] {
     --text: #edf2f8;
     --muted: #bac8d4;
     --accent: #a1eef0;
@@ -423,13 +482,68 @@ h1 { margin: 0; font-size: 21px; font-weight: 680; letter-spacing: -.025em; line
     --hover: rgba(205, 225, 242, .07);
   }
 }
+.todo[data-theme="light"] { color-scheme:light; }
+.todo[data-theme="dark"] {
+  color-scheme:dark;
+    --text: #edf2f8;
+    --muted: #bac8d4;
+    --accent: #a1eef0;
+    --accent-fill: #237e84;
+    --accent-text: #ffffff;
+    --base: #202b35;
+    --glass: rgba(28, 40, 51, .88);
+    --vibrant: rgba(28, 40, 51, .89);
+    --mica: rgba(28, 40, 51, .93);
+    --surface: #273540;
+    --soft: rgba(199, 224, 242, .075);
+    --field: rgba(209, 230, 246, .065);
+    --segment: rgba(209, 230, 246, .09);
+    --line: rgba(213, 232, 247, .23);
+    --control-border: #b0c1cf;
+    --edge: rgba(222, 237, 249, .18);
+    --focus: #75d9de;
+    --danger: #ffc0ad;
+    --error-surface: #422c2f;
+    --hover: rgba(205, 225, 242, .07);
+}
+select { min-width:0; font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:7px; padding:7px; }
+.overlay-panel { display:flex; flex-direction:column; min-height:0; flex:1; gap:9px; }
+.panel-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.panel-heading h2 { font-size:20px; margin:0; }
+.panel-heading button,.panel-scroll button:not(.primary) { background:var(--soft); border:1px solid var(--line); padding:6px 9px; }
+.panel-tabs { display:flex; gap:6px; flex-shrink:0; }
+.panel-tabs button { flex:1; padding:8px; border:1px solid var(--line); }
+.panel-tabs button[aria-pressed="true"] { background:var(--segment); color:var(--accent); font-weight:650; }
+.panel-scroll { overflow:auto; min-height:0; display:flex; flex-direction:column; gap:10px; }
+.panel-scroll label:not(.checklabel) { display:flex; flex-direction:column; font-size:12px; font-weight:650; gap:4px; }
+.panel-scroll input:not([type=checkbox]),.panel-scroll textarea { padding:8px; border:1px solid var(--line); background:var(--field); width:100%; }
+.panel-scroll h3,.panel-scroll p { margin:0; line-height:1.5; overflow-wrap:anywhere; }
+.panel-scroll h3 { font-size:14px; }
+.panel-scroll fieldset { margin:0; border:1px solid var(--line); border-radius:8px; display:flex; flex-direction:column; gap:6px; min-width:0; }
+.panel-scroll .checklabel { display:flex; gap:7px; align-items:flex-start; font-size:13px; overflow-wrap:anywhere; }
+.muted { color:var(--muted); font-size:12px; }
+.panel-error { color:var(--danger); background:var(--error-surface); padding:8px; border-radius:8px; }
+.wide { width:100%; padding:9px; flex-shrink:0; }
+.action-preview { border:1px solid var(--line); border-radius:10px; padding:9px; display:flex; flex-direction:column; gap:8px; }
+.subtask { border-top:1px solid var(--line); display:flex; flex-direction:column; gap:5px; padding-top:8px; }
+.preview-list { margin:0; padding-left:18px; font-size:12px; overflow-wrap:anywhere; }
+.todo[data-surface="dense"]:not([data-material="opaque"]) { background:color-mix(in srgb,var(--base) 94%,transparent); }
+.todo.compact { gap:7px; padding:10px 12px 8px; }
+.compact-header h1 { font-size:17px; }
+.compact-label { margin:0 0 2px; font-weight:600; }
+.compact-list { list-style:none; padding:0; margin:0; overflow:auto; flex:1; }
+.compact-list li { display:flex; gap:9px; align-items:flex-start; padding:7px 0; border-bottom:1px solid var(--line); }
+.compact-list input { appearance:none; width:18px; height:18px; border:1.6px solid var(--control-border); border-radius:50%; margin:3px 0 0; flex-shrink:0; cursor:pointer; }
+.compact-list input:checked { background:var(--accent-fill); }
+.compact-title { display:block; min-width:0; overflow-wrap:anywhere; line-height:1.35; }
+.compact-title small { display:block; color:var(--muted); font-size:11px; margin-top:3px; }
 @media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
-  .todo[data-material] { background: var(--base); }
+  .todo[data-material], .todo[data-material][data-surface="dense"] { background: var(--base); }
   .tabs, .new-task, .pin { border-color: var(--control-border); }
   button:disabled, input:disabled, textarea:disabled { opacity: .75; }
 }
 @media (forced-colors: active) {
-  .todo[data-material] { background: Canvas; color: CanvasText; }
+  .todo[data-material], .todo[data-material][data-surface="dense"] { background: Canvas; color: CanvasText; }
   .tabs, .new-task, .pin, .banner, .dialog { border: 1px solid CanvasText; }
   .tabs button.selected, .pin.active { border-color: Highlight; outline: 1px solid Highlight; }
 }

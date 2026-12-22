@@ -1,10 +1,22 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { Backup, Mutation, Snapshot, Task } from "./tasks";
 
+import type { PreferencesState, DisplayPreferences } from "./preferences";
+import type { AiSettings, AiConfig, AiRequest, AiProposal } from "./assistant";
+
 export type WindowMaterial = "opaque" | "liquidGlass" | "vibrancy" | "mica";
 
 export const desktop = {
   available: isTauri,
+  preferences: () => invoke<PreferencesState>("read_preferences"),
+  savePreferences: (display: DisplayPreferences, launchAtLogin: boolean | null) => invoke<PreferencesState>("save_preferences", { display, launchAtLogin }),
+  settingsWindow: (expanded: boolean) => invoke<void>("settings_window", { expanded }),
+  menuIntent: () => invoke<boolean>("menu_intent"),
+  aiSettings: () => invoke<AiSettings>("read_ai_settings"),
+  saveAiSettings: (config: AiConfig) => invoke<AiSettings>("save_ai_settings", { config }),
+  saveAiKey: (key: string) => invoke<AiSettings>("save_ai_key", { key }),
+  clearAiKey: () => invoke<AiSettings>("clear_ai_key"),
+  generateAi: (requestId: string, request: AiRequest) => invoke<AiProposal>("generate_ai", { requestId, request, approved: true }),
   material: () => invoke<WindowMaterial>("window_material"),
   tasks: () => invoke<Task[]>("list_tasks"),
   mutate: (operationId: string, day: string, operation: Mutation) =>

@@ -42,3 +42,10 @@
 - Vue 严格类型与生产构建、存储/几何独立 Rust 临时真实 SQLite 测试通过；完整原生 Cargo 检查仍在当前 Linux 缺 `glib-2.0.pc` 阶段阻塞。未取得原生 App 构建结果。
 
 需补原生验收：macOS 26 + 旧版（启/停系统减少透明、明暗、窗口活跃/失焦）、Windows 11 + 10（开启/关闭透明、高对比、省电）；确认内容可读、系统窗饰与菜单栏/任务栏保留、拖动缩放/高 DPI/外接显示器恢复、中文输入法和原生文件选择无回归。核实 Tauri/Wry 真实材质层次及签名、公证/商店规则。参考 [Apple Liquid Glass](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass) 与 [Microsoft Mica](https://learn.microsoft.com/en-us/windows/apps/design/style/mica)；浏览器截图不可代替此放行验收。
+
+
+## 菜单栏、悬浮模式和可选 AI 扩展验证（当前草稿）
+- TypeScript 检查及 Vite build 通过。
+- Chromium 158 实际 Vue 入口：完整 360×460/320px 回归；精简 320×240；优先级和截止时间筛选；发送确认（取消0次请求）、未选任务不发送、放弃异步回复0写入、成功建议可编辑、响应丢失按原本地操作 ID 重试、明确过期拒绝后恢复普通操作。凭据与模型回复使用合成 IPC，不访问用户服务、不进行实际付费请求。
+- Rust 实际 core 模块：SQLite v1→v2、旧备份兼容、优先级、AI 原子写入、重复 ID、过期快照、严格 JSON 解析、最小外发字段及原有存储/几何测试 9/9；隔离 cargo harness 直接引入生产模块。
+- 当前 Linux 容器 native Cargo check 缺 WebView GTK/glib 开发库，未编译原生壳、未进行 Mac/Windows 实际钥匙串/凭据管理器、启动项、Dock/菜单栏/托盘、真实置顶玻璃材质或在线供应商调用验收。发布前需在 Windows 和 macOS 分别执行全量 cargo test + 安装/升级/切换模式/实际安全凭据系统验收；调用实际 AI 时由使用者自行配置授权。

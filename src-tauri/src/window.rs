@@ -73,6 +73,10 @@ pub fn persist_geometry(window: &WebviewWindow) {
         return;
     };
     if let Err(error) = database.with(|store| {
+        let display: crate::preferences::DisplayPreferences = store.setting("display")?;
+        if display.mode != crate::preferences::ViewMode::Full {
+            return Ok(());
+        }
         let mut settings = store.window_settings()?;
         (settings.x, settings.y, settings.width, settings.height) =
             (Some(x), Some(y), Some(width), Some(height));

@@ -89,7 +89,7 @@ jobs:
       - name: Package Windows test installers (UNSIGNED)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: pnpm tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis,msi --no-sign -- --locked
+        run: pnpm tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis msi --no-sign -- --locked
       - name: Ensure lockfiles unchanged
         shell: bash
         run: git diff --exit-code -- pnpm-lock.yaml src-tauri/Cargo.lock

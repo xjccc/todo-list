@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
 mod geometry;
 mod storage;
 mod window;
@@ -35,6 +36,13 @@ impl Database {
         }
         operation(guard.as_mut().expect("store opened"))
     }
+}
+
+#[tauri::command]
+fn window_material(app: AppHandle) -> appearance::WindowMaterial {
+    app.try_state::<appearance::WindowMaterial>()
+        .map(|material| *material)
+        .unwrap_or(appearance::WindowMaterial::Opaque)
 }
 
 #[tauri::command]
@@ -179,6 +187,14 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            // Native APIs are called once on the setup/main thread, before
+            // showing the window. Errors leave the Vue surface opaque.
+            let material = app
+                .get_webview_window("main")
+                .as_ref()
+                .map(appearance::apply)
+                .unwrap_or(appearance::WindowMaterial::Opaque);
+            app.manage(material);
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -195,6 +211,7 @@ fn main() {
         })
         .on_window_event(window::handle_event)
         .invoke_handler(tauri::generate_handler![
+            window_material,
             list_tasks,
             mutate_tasks,
             read_pin,

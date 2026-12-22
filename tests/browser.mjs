@@ -10,15 +10,18 @@ let browser;
 
 // Simulates the IPC boundary only; storage durability is separately tested by
 // the Rust SQLite tests, not this browser fixture.
-function installDesktopFixture(seed = []) {
+function installDesktopFixture(data = []) {
+  const seed = Array.isArray(data) ? data : data.tasks;
+  const material = Array.isArray(data) ? "liquidGlass" : data.material;
   window.isTauri = true;
   const state = window.todoFixture = {
-    tasks: seed, receipts: new Map(), calls: [], pin: false,
+    tasks: seed, receipts: new Map(), calls: [], pin: false, material,
     failAfterCommit: false, rejectBackup: false, nextBackup: null, nextOrder: seed.length + 1,
   };
   window.__TAURI_INTERNALS__ = {
     invoke: async (command, args) => {
       switch (command) {
+        case "window_material": return state.material;
         case "list_tasks": return structuredClone(state.tasks);
         case "read_pin": return state.pin;
         case "set_pin": return state.pin = args.pinned;
@@ -78,6 +81,32 @@ async function add(page, name) {
   assert.equal(await input.evaluate((node) => document.activeElement === node), true);
 }
 
+function contrastCheck(page, behind) {
+  return page.locator(".todo").evaluate((node, behind) => {
+    const rgba = (value) => value.match(/[\d.]+/g).map(Number);
+    const mix = (foreground, background) => background.map((value, i) => value * (1 - (foreground[3] ?? 1)) + foreground[i] * (foreground[3] ?? 1));
+    function background(element) {
+      const layers = [];
+      for (let current = element; current; current = current.parentElement) {
+        layers.unshift(rgba(getComputedStyle(current).backgroundColor));
+      }
+      return layers.reduce((color, layer) => mix(layer, color), [behind, behind, behind]);
+    }
+    const luminance = (rgb) => rgb.slice(0, 3).map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4).reduce((total, value, index) => total + value * [0.2126, 0.7152, 0.0722][index], 0);
+    const contrast = (fg, bg) => {
+      const a = luminance(fg), b = luminance(bg);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    };
+    const results = {};
+    for (const selector of ["h1", ".tabs .selected", ".tabs button:not(.selected)", ".new-task input", ".new-task .date-button", ".task-title", ".date-button.overdue", ".footer", ".completed-toggle"]) {
+      const element = node.querySelector(selector);
+      results[selector] = contrast(rgba(getComputedStyle(element, selector === ".new-task input" ? "::placeholder" : null).color), background(element));
+    }
+    const checkbox = node.querySelector(".task-check");
+    return { text: results, checkbox: contrast(rgba(getComputedStyle(checkbox).borderTopColor), background(checkbox)) };
+  }, behind);
+}
+
 async function run() {
   await ready();
   browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
@@ -87,6 +116,18 @@ async function run() {
   await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
   await page.goto(base);
   await settled(page);
+  await page.locator(".todo[data-material='liquidGlass']").waitFor();
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "不透明内容", exact: true }).click();
+  await page.locator(".todo[data-material='opaque']").waitFor();
+  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+  await page.reload();
+  await settled(page);
+  await page.locator(".todo[data-material='opaque']").waitFor();
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "使用系统材质", exact: true }).click();
+  await page.locator(".todo[data-material='liquidGlass']").waitFor();
+  assert.equal(await page.evaluate(() => window.todoFixture.calls.length), 0);
   const input = page.getByRole("textbox", { name: "添加待办", exact: true });
   await input.fill("中文输入");
   await input.dispatchEvent("compositionstart");
@@ -210,9 +251,10 @@ async function run() {
   await add(midnightPage, "跨日新任务");
   assert.equal(await midnightPage.evaluate(() => window.todoFixture.tasks.find(task => task.title === "跨日新任务").dueDate), "2026-12-23");
   await midnightPage.close();
-  const countsPage = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai" });
+  const countsPage = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "light" });
+  const titles = ["确认周五会议", "整理电子资料", "阅读新文章", "提交差旅报销", "下班取快递", "计划周末活动", "挑选书架", "整理项目文件", "更新采购清单", "练习外语"];
   const ten = ["2026-12-22", null, "2026-12-25", "2026-12-21", "2026-12-22", "2026-12-25", null, "2026-12-23", "2026-12-25", null]
-    .map((dueDate, index) => ({ id: `seed-${index}`, title: `任务 ${index + 1}`, dueDate, completed: false, createdOrder: index + 1 }));
+    .map((dueDate, index) => ({ id: `seed-${index}`, title: titles[index], dueDate, completed: false, createdOrder: index + 1 }));
   await countsPage.addInitScript(installDesktopFixture, ten);
   await countsPage.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
   await countsPage.goto(base);
@@ -222,8 +264,52 @@ async function run() {
   assert.deepEqual(await countsPage.locator(".task-row").evaluateAll((rows) => rows.map((row) => row.dataset.taskId)), ["seed-3", "seed-0", "seed-4", "seed-7", "seed-2", "seed-5", "seed-8", "seed-1", "seed-6", "seed-9"]);
   await countsPage.getByRole("button", { name: "今天 3", exact: true }).click();
   assert.deepEqual(await countsPage.locator(".task-row").evaluateAll((rows) => rows.map((row) => row.dataset.taskId)), ["seed-3", "seed-0", "seed-4"]);
+  const lightContrast = await contrastCheck(countsPage, 0);
+  assert.ok(Object.values(lightContrast.text).every(value => value >= 4.5) && lightContrast.checkbox >= 3, JSON.stringify(lightContrast));
   if (process.env.TODO_SCREENSHOT) await countsPage.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-counts.png") });
+  await countsPage.emulateMedia({ contrast: "more" });
+  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
   await countsPage.close();
+
+  const dark = await browser.newPage({ viewport: { width: 320, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "dark" });
+  const longTasks = ten.map(task => task.id === "seed-0" ? { ...task, title: "确认周五会议时间并整理需要提前准备的材料" } : task);
+  await dark.addInitScript(installDesktopFixture, { tasks: longTasks, material: "liquidGlass" });
+  await dark.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await dark.goto(base);
+  await settled(dark);
+  await dark.getByRole("button", { name: "今天 3", exact: true }).click();
+  const darkContrast = await contrastCheck(dark, 255);
+  assert.ok(Object.values(darkContrast.text).every(value => value >= 4.5) && darkContrast.checkbox >= 3, JSON.stringify(darkContrast));
+  await dark.getByRole("button", { name: "修改：确认周五会议时间并整理需要提前准备的材料", exact: true }).waitFor();
+  assert.ok(await dark.locator(".task-row").nth(1).evaluate(row => {
+    const title = row.querySelector(".task-title").getBoundingClientRect();
+    const date = row.querySelector(".date-button").getBoundingClientRect();
+    const check = row.querySelector(".task-check").getBoundingClientRect();
+    return title.height > 40 && check.right <= title.left && title.right <= date.left;
+  }));
+  if (process.env.TODO_SCREENSHOT) await dark.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-dark.png") });
+  await dark.emulateMedia({ forcedColors: "active" });
+  assert.equal(await dark.locator(".task-check").first().evaluate(node => getComputedStyle(node).appearance), "auto");
+  await dark.close();
+
+  for (const material of ["opaque", "unknown", "mica", "vibrancy"]) {
+    const fallback = await browser.newPage({ viewport: { width: 360, height: 460 }, colorScheme: "light" });
+    await fallback.addInitScript(installDesktopFixture, { tasks: [], material });
+    await fallback.goto(base);
+    await settled(fallback);
+    const expected = material === "unknown" ? "opaque" : material;
+    await fallback.locator(`.todo[data-material='${expected}']`).waitFor();
+    if (expected === "opaque") assert.equal(await fallback.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+    if (material === "unknown") {
+      await fallback.evaluate(() => {
+        window.todoFixture.material = "liquidGlass";
+        window.dispatchEvent(new Event("focus"));
+      });
+      await fallback.locator(".todo[data-material='liquidGlass']").waitFor();
+    }
+    await fallback.close();
+  }
+  console.log("Material contract, opaque preference and high-contrast fallback PASS; light/dark visible text contrast ≥ 4.5 and checkbox border ≥ 3 over worst-case canvases.");
   console.log("PASS: Chromium 360/320px, IME, rename/cancel, dates, views, counts, completion/restoration, deletion/undo, lost receipt retry, pin IPC, backup validation & confirmation, wrap, rollover.");
 }
 

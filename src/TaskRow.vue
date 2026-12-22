@@ -91,16 +91,30 @@ function keydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
-.task-row { border-bottom: 1px solid var(--line); padding: 9px 0; }
-.task-main { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto 22px; align-items: start; gap: 7px; }
-.task-check { margin: 4px 0 0; width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+.task-row { border-bottom: 1px solid var(--line); padding: 9px 1px; }
+.task-main { display: grid; grid-template-columns: 21px minmax(0, 1fr) auto 22px; align-items: start; gap: 8px; }
+.task-check {
+  appearance: none; display: grid; place-content: center; margin: 3px 0 0;
+  width: 19px; height: 19px; border: 1.6px solid var(--control-border);
+  border-radius: 50%; background: transparent; cursor: pointer;
+  accent-color: var(--accent-fill); flex-shrink: 0;
+}
+.task-check:checked { border-color: var(--accent-fill); background: var(--accent-fill); }
+.task-check:checked::after {
+  content: ""; width: 8px; height: 4px; transform: translateY(-1px) rotate(-45deg);
+  border-left: 2px solid var(--accent-text); border-bottom: 2px solid var(--accent-text);
+}
 .title-cell { min-width: 0; }
-.task-title { width: 100%; padding: 3px 0; text-align: left; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; }
-.task-title:hover:not(:disabled) { color: var(--accent); background: var(--soft); }
+.task-title { width: 100%; padding: 3px 1px; text-align: left; border-radius: 5px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; font-weight: 520; }
+.task-title:hover:not(:disabled) { color: var(--accent); background: var(--hover); }
 .completed .task-title { color: var(--muted); text-decoration: line-through; }
-textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-size: 14px; line-height: 1.45; }
+textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-size: 14px; line-height: 1.45; background: var(--field); }
 .more-row { font-weight: 700; padding: 3px 0; color: var(--muted); }
 .row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 6px; }
-.row-actions button { background: var(--soft); padding: 5px 9px; font-size: 12px; }
-.row-actions button:first-child { color: #a53625; }
+.row-actions button { background: var(--soft); border: 1px solid var(--line); padding: 5px 9px; font-size: 12px; }
+.row-actions button:first-child { color: var(--danger); }
+@media (forced-colors: active) {
+  .task-check { appearance: auto; display: inline-block; }
+  .task-check:checked::after { content: none; }
+}
 </style>

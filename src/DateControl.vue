@@ -70,10 +70,10 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", dismiss));
 
 <style scoped>
 .date-control { display: grid; justify-items: end; min-width: 0; }
-.date-button { color: var(--muted); max-width: 100%; font-size: 12px; padding: 5px 3px; white-space: nowrap; }
+.date-button { color: var(--muted); max-width: 100%; font-size: 12px; padding: 5px 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .date-button.today { color: var(--accent); font-weight: 600; }
-.date-button.overdue { color: #a53625; font-weight: 650; }
-.date-panel { padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 7px #17363312; margin-block: 4px; }
+.date-button.overdue { color: var(--danger); font-weight: 650; }
+.date-panel { padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 7px rgba(20, 30, 40, .12); margin-block: 4px; }
 .date-options { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
 .date-options button { font-size: 12px; padding: 7px 5px; background: var(--soft); }
 .custom-date { display: grid; gap: 5px; }

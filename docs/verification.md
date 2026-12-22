@@ -32,3 +32,13 @@
 - 正式分发前：按 README 完成六人易用性测试、两端安装签名验证、macOS 公证与升级测试。
 
 当前是开发候选，未视为发布验收通过。
+
+## 玻璃材质与外观调整验证
+
+开发候选已使用 platform-native material adapter（锁定 `window-vibrancy=0.8.1`），在 setup 主线程根据调用返回结果选择 LiquidGlass / Vibrancy / Mica / Opaque，并将结果以受限的只读命令提供给前端；WebView 启动尚未完成时安全实色，聚焦再读取。Windows Mica 与 macOS 玻璃不是同一效果，系统最终是否实际呈现由真实 OS 决定。未使用旧 `macOSPrivateApi` 开关，也未修改任务存储/事务或托盘窗口生命周期。
+
+- 完整 Chromium 合成 IPC 回归通过（360×460 浅色、320×460 深色/长标题）；实际渲染截图检查，不是原生玻璃截图。圆勾、胶囊分段、日期菜单、原位编辑、IME 模拟、撤销、完成恢复、备份与失败重试均保持可用。
+- 在合成底色最坏情况下，实际可见正文、标签、输入占位、分段文字及勾选框边界分别达到 4.5:1 和 3:1 的自动对比检查；手动不透明内容偏好持久化、未知材质实色回退/聚焦恢复、强制颜色和高对比媒体查询测试通过。
+- Vue 严格类型与生产构建、存储/几何独立 Rust 临时真实 SQLite 测试通过；完整原生 Cargo 检查仍在当前 Linux 缺 `glib-2.0.pc` 阶段阻塞。未取得原生 App 构建结果。
+
+需补原生验收：macOS 26 + 旧版（启/停系统减少透明、明暗、窗口活跃/失焦）、Windows 11 + 10（开启/关闭透明、高对比、省电）；确认内容可读、系统窗饰与菜单栏/任务栏保留、拖动缩放/高 DPI/外接显示器恢复、中文输入法和原生文件选择无回归。核实 Tauri/Wry 真实材质层次及签名、公证/商店规则。参考 [Apple Liquid Glass](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass) 与 [Microsoft Mica](https://learn.microsoft.com/en-us/windows/apps/design/style/mica)；浏览器截图不可代替此放行验收。

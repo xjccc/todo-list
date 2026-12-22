@@ -29,6 +29,16 @@ pnpm tauri dev
 
 导出 JSON 为版本化备份，请选新文件名，避免覆盖现有备份。恢复前会显示任务数并确认替换，原清单保存为恢复前快照；「更多设置 → 本机快照」可选择最近 7 份。详见 [验证记录](docs/verification.md)。
 
+## 窗口外观
+
+首版界面采用单层清单、紧凑分段切换和系统亮/暗色，无需登录或网络。
+
+- macOS 26 及更新版本：尝试系统公开 `NSGlassEffectView` Regular；较旧版本（原生 API 明确返回版本不支持时）退回 `NSVisualEffectView` Sidebar 毛玻璃。
+- Windows 11：尝试随系统主题的 Mica（Mica 是桌面背景着色的材质，不等同于 macOS Liquid Glass）；较旧系统或材质申请失败时，内容层保持实色。
+- 实际由已锁定的 [window-vibrancy 0.8.1](https://docs.rs/window-vibrancy/0.8.1/window_vibrancy/) 返回结果决定是否使用透明内容底色。不通过静态 CSS 模拟桌纸或宣称原生效果已成功显示。系统可能根据活跃状态、透明度和辅助功能设置改变实际材质。
+- 保留原生标题栏与窗口拖动、缩放、托盘、置顶。更多菜单中的「不透明内容」可始终使用实体色内容层；支持高对比、减少透明的 WebView 媒体查询时也自动使用实色。外观偏好仅保存在本机 WebView，与任务数据无关。
+- 没有设置 `macOSPrivateApi` 旧开关；当前锁定的 Tauri 2.13.1 已包含 [2.12.1 的相关变更](https://v2.tauri.app/release/tauri/v2.12.1/)。这并不等于 App Store、公证和系统效果已获验证，发布前必须原生验收。
+
 ## 产品需求
 
 下文是首版设计与验收合同。界面图为静态示意；自动验证、macOS/Windows 原生验收和正式发布应分别记录。[查看完整调研方案（PDF）](docs/research.pdf)

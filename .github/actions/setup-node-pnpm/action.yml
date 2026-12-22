@@ -1,0 +1,17 @@
+name: Set up locked frontend
+description: Install Node and the exact package manager and dependency lock
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      with:
+        node-version: '24.24.0'
+        package-manager-cache: false
+    - name: Install locked pnpm dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        corepack enable pnpm
+        expected=$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")
+        test "$(pnpm --version)" = "$expected"
+        pnpm install --frozen-lockfile

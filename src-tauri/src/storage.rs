@@ -308,7 +308,9 @@ impl Store {
     /// settings, receipts, snapshots and schema. A distinct, verified, durable
     /// file is mandatory for every attempt before an installer is invoked.
     pub fn verified_upgrade_backup(&self, path: &Path) -> Result<()> {
-        use std::fs::{self, File, OpenOptions};
+        #[cfg(unix)]
+        use std::fs::File;
+        use std::fs::{self, OpenOptions};
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

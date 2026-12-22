@@ -259,7 +259,7 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
             .map_err(|_| "无法显示完整设置")?;
         window
             .set_size(LogicalSize::new(360.0, 460.0))
-            .map_err(|_| "无法显示完整设置")
+            .map_err(|_| "无法显示完整设置".to_owned())
     } else {
         crate::window::set_settings_expanded(&window, false);
         apply_mode(&window, pref.mode)

@@ -1,13 +1,310 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
+mod assistant;
+mod assistant_contract;
+mod database;
+mod geometry;
+mod preferences;
+mod storage;
+mod update_contract;
+mod updater;
+mod window;
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+};
+use storage::{Backup, Mutation, Result, SnapshotInfo, Task};
+use tauri::{
+    AppHandle, Manager, State, WebviewWindow,
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+};
+use tauri_plugin_dialog::DialogExt;
+
+use database::Database;
+
 #[tauri::command]
-fn sqlite_version() -> &'static str {
-    rusqlite::version()
+fn window_material(app: AppHandle) -> appearance::WindowMaterial {
+    app.try_state::<appearance::WindowMaterial>()
+        .map(|material| *material)
+        .unwrap_or(appearance::WindowMaterial::Opaque)
+}
+
+#[tauri::command]
+fn list_tasks(database: State<Database>) -> Result<Vec<Task>> {
+    database.with(|store| store.tasks())
+}
+
+#[tauri::command]
+fn mutate_tasks(
+    database: State<Database>,
+    operation_id: String,
+    day: String,
+    operation: Mutation,
+) -> Result<Vec<Task>> {
+    database.with(|store| store.apply(&operation_id, &day, &operation))
+}
+
+#[tauri::command]
+fn read_pin(window: WebviewWindow) -> Result<bool> {
+    window
+        .is_always_on_top()
+        .map_err(|error| format!("读取置顶状态失败：{error}"))
+}
+
+#[tauri::command]
+fn set_pin(database: State<Database>, window: WebviewWindow, pinned: bool) -> Result<bool> {
+    let prior = read_pin(window.clone())?;
+    window
+        .set_always_on_top(pinned)
+        .map_err(|error| format!("置顶设置失败：{error}"))?;
+    if let Err(error) = database.with(|store| {
+        let mut settings = store.window_settings()?;
+        settings.always_on_top = pinned;
+        store.save_window_settings(settings)
+    }) {
+        let _ = window.set_always_on_top(prior);
+        return Err(error);
+    }
+    Ok(pinned)
+}
+
+#[tauri::command]
+fn list_snapshots(database: State<Database>) -> Result<Vec<SnapshotInfo>> {
+    database.with(|store| store.snapshots())
+}
+
+#[tauri::command]
+fn read_snapshot(database: State<Database>, id: i64) -> Result<Backup> {
+    database.with(|store| store.snapshot(id))
+}
+
+#[tauri::command]
+async fn pick_backup(app: AppHandle) -> Result<Option<Backup>> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("待办清单备份", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = file
+        .into_path()
+        .map_err(|error| format!("无法读取该文件：{error}"))?;
+    let file = File::open(path).map_err(|error| format!("无法打开备份：{error}"))?;
+    let mut bytes = Vec::new();
+    file.take(10 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取备份失败：{error}"))?;
+    Backup::decode(&bytes).map(Some)
+}
+
+#[tauri::command]
+async fn export_backup(app: AppHandle) -> Result<bool> {
+    let content = app
+        .state::<Database>()
+        .with(|store| store.backup()?.encode())?;
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("待办清单备份", &["json"])
+        .set_file_name("todo-backup.json")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = file
+        .into_path()
+        .map_err(|error| format!("无法访问所选位置：{error}"))?;
+    // A failed export must never truncate an earlier backup.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("导出失败，请选择不存在的文件名：{error}"))?;
+    if let Err(error) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(format!("导出失败：{error}"));
+    }
+    Ok(true)
 }
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![sqlite_version])
-        .run(tauri::generate_context!())
-        .expect("无法启动待办清单");
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Err(error) = window::show(app) {
+                eprintln!("显示窗口失败：{error}");
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .setup(|app| {
+            let data_directory = app.path().app_data_dir()?;
+            app.manage(Database::new(data_directory.join("tasks.sqlite3")));
+            app.manage(updater::Updates::new(app.handle()));
+            app.manage(preferences::MenuIntent::default());
+            app.manage(preferences::ModeIntent::default());
+            app.manage(window::WindowRuntime::default());
+            app.manage(preferences::StartupWarning::default());
+            app.manage(assistant::Requests::default());
+            let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "显示待办清单", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let full = MenuItem::with_id(app, "full", "完整清单", true, None::<&str>)?;
+            let compact = MenuItem::with_id(app, "compact", "专注悬浮窗", true, None::<&str>)?;
+            let edge = MenuItem::with_id(app, "edge", "单项贴条", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &full, &compact, &edge, &settings, &quit])?;
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("待办清单")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Err(error) = window::show(app) {
+                            eprintln!("显示窗口失败：{error}");
+                        }
+                    }
+                    "full" | "compact" | "edge" => {
+                        if app.state::<Database>().installing() {
+                            return;
+                        }
+                        let mode = match event.id().as_ref() {
+                            "compact" => preferences::ViewMode::Compact,
+                            "edge" => preferences::ViewMode::Edge,
+                            _ => preferences::ViewMode::Full,
+                        };
+                        preferences::request_mode(app, mode);
+                        if let Err(error) = window::show(app) {
+                            eprintln!("显示窗口失败：{error}");
+                        }
+                    }
+                    "settings" => {
+                        preferences::request_settings(app);
+                        if let Err(error) = window::show(app) {
+                            eprintln!("打开设置失败：{error}");
+                        }
+                    }
+                    "quit" => {
+                        if app.state::<Database>().installing() {
+                            return;
+                        }
+                        if let Some(window) = app.get_webview_window("main") {
+                            window::persist_geometry(&window);
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            // Native APIs are called once on the setup/main thread, before
+            // showing the window. Errors leave the Vue surface opaque.
+            let material = app
+                .get_webview_window("main")
+                .as_ref()
+                .map(appearance::apply)
+                .unwrap_or(appearance::WindowMaterial::Opaque);
+            app.manage(material);
+            if let Some(main) = app.get_webview_window("main") {
+                if let Ok(settings) = app
+                    .state::<Database>()
+                    .with(|store| store.window_settings())
+                {
+                    if let Err(error) = window::restore(&main, settings) {
+                        eprintln!("恢复窗口失败：{error}");
+                    }
+                }
+                let mut display: preferences::DisplayPreferences = app
+                    .state::<Database>()
+                    .with(|s| s.setting("display"))
+                    .unwrap_or_default();
+                if display.mode != preferences::ViewMode::Full {
+                    if let Err(error) = preferences::apply_mode(&main, display.mode) {
+                        let text = format!("系统窗口模式暂不可用，已恢复完整清单：{error}");
+                        eprintln!("{text}");
+                        if let Ok(mut warning) = app.state::<preferences::StartupWarning>().0.lock()
+                        {
+                            *warning = Some(text);
+                        }
+                        display.mode = preferences::ViewMode::Full;
+                        let _ = app
+                            .state::<Database>()
+                            .with(|s| s.save_setting("display", &display));
+                        let _ = preferences::apply_mode(&main, display.mode);
+                    }
+                }
+                if display.mode != preferences::ViewMode::Menu {
+                    main.show()?;
+                    main.set_focus()?;
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(window::handle_event)
+        .invoke_handler(tauri::generate_handler![
+            window_material,
+            list_tasks,
+            mutate_tasks,
+            read_pin,
+            set_pin,
+            list_snapshots,
+            read_snapshot,
+            pick_backup,
+            export_backup,
+            preferences::read_preferences,
+            preferences::save_preferences,
+            preferences::switch_display,
+            preferences::menu_intent,
+            preferences::mode_intent,
+            window::snap_window,
+            window::drag_window,
+            preferences::settings_window,
+            assistant::read_ai_settings,
+            assistant::save_ai_settings,
+            assistant::save_ai_key,
+            assistant::clear_ai_key,
+            assistant::generate_ai,
+            updater::update_status,
+            updater::set_auto_check,
+            updater::check_update,
+            updater::download_update,
+            updater::cancel_update,
+            updater::install_update
+        ])
+        .build(tauri::generate_context!())
+        .expect("无法启动待办清单")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+            {
+                if app.state::<Database>().installing() {
+                    api.prevent_exit();
+                    return;
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    window::persist_geometry(&window);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Err(error) = window::show(app) {
+                    eprintln!("显示窗口失败：{error}");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

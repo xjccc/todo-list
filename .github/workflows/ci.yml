@@ -1,0 +1,121 @@
+name: Desktop CI
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend:
+    # GitHub still records a workflow event for Draft PRs; no job runs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Check consistent version
+        id: version
+        shell: bash
+        run: echo "version=$(node scripts/ci-release.mjs version)" >> "$GITHUB_OUTPUT"
+      - name: Verify release guard and artifact contract
+        run: node --test tests/release.test.mjs
+      - name: Typecheck and build
+        run: pnpm build
+      - name: Install locked Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Browser regression (synthetic IPC, no paid AI)
+        run: pnpm test:ui
+
+  native:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            slug: macos-arm64
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            slug: windows-x64
+    name: Native ${{ matrix.slug }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Install pinned Rust and target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --target "$TARGET"
+          rustc --version
+      - name: Native format and test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --release --target "$TARGET"
+      - name: Package Mac test DMG (ad-hoc, NOT notarized)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: pnpm tauri build --ci --target aarch64-apple-darwin --bundles dmg --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' -- --locked
+      - name: Package Windows test installers (UNSIGNED)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: node scripts/build-windows.mjs ci
+      - name: Ensure lockfiles unchanged
+        shell: bash
+        run: git diff --exit-code -- pnpm-lock.yaml src-tauri/Cargo.lock
+      - name: Stage complete installers with SHA-256
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: node scripts/ci-release.mjs stage ci "$TARGET" packages
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: INTERNAL-TEST-${{ matrix.slug }}-${{ needs.frontend.outputs.version }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  required:
+    name: Desktop verification complete
+    needs: [frontend, native]
+    # A single stable branch-protection check. Draft has no runner/job.
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require each preceding job to succeed
+        env:
+          FRONTEND: ${{ needs.frontend.result }}
+          NATIVE: ${{ needs.native.result }}
+        run: test "$FRONTEND" = success && test "$NATIVE" = success

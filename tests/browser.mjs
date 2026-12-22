@@ -1,0 +1,668 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { chromium } from "playwright";
+
+const port = Number(process.env.TODO_TEST_PORT || 1436);
+const server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { stdio: "inherit" });
+const base = `http://127.0.0.1:${port}`;
+let browser;
+
+// Simulates the IPC boundary only; storage durability is separately tested by
+// the Rust SQLite tests, not this browser fixture.
+function installDesktopFixture(data = []) {
+  const seed = Array.isArray(data) ? data : data.tasks;
+  const material = Array.isArray(data) ? "liquidGlass" : data.material;
+  window.isTauri = true;
+  const state = window.todoFixture = {
+    tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
+    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,marqueeTitles:true},launchAtLogin:false},
+    aiConfig:{enabled:false,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
+    credential:false, aiCalls:[], menuRequested:false, delayAi:false,
+    updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,...(Array.isArray(data)?{}:data.update)},
+    updateCalls:[], updateResult:"available", updateCancel:false, signatureFail:false, backupFail:false, installs:0,
+
+    failAfterCommit: false, rejectAi: false, rejectBackup: false, nextBackup: null, nextOrder: seed.length + 1,
+  };
+  window.__TAURI_INTERNALS__ = {
+    invoke: async (command, args) => {
+      switch (command) {
+        case "window_material": return state.material;
+        case "update_status": return structuredClone(state.updateStatus);
+        case "set_auto_check": state.updateStatus.autoCheck=args.enabled;return structuredClone(state.updateStatus);
+        case "check_update": {
+          state.updateCalls.push("check");
+          state.updateStatus.phase="checking"; state.updateStatus.offer=null;
+          if(state.updateResult==="offline"){state.updateStatus.phase="failed";state.updateStatus.message="更新服务暂不可用";}
+          else if(state.updateResult==="unsupported"){state.updateStatus.phase="failed";state.updateStatus.message="不支持当前安装包";}
+          else if(state.updateResult==="badManifest"){state.updateStatus.phase="failed";state.updateStatus.message="更新清单格式无效";}
+          else if(state.updateResult==="older"){state.updateStatus.phase="failed";state.updateStatus.message="不允许降级";}
+          else if(state.updateResult==="none"){state.updateStatus.phase="noRelease";state.updateStatus.message="暂无稳定公开版本";}
+          else if(state.updateResult==="current"){state.updateStatus.phase="current";state.updateStatus.message="已是最新正式版本";}
+          else{state.updateStatus.phase="available";state.updateStatus.offer={version:"0.2.0",notes:"新增合成更新说明",publishedAt:"2026-12-22T00:00:00Z"};state.updateStatus.message=null;}
+          return structuredClone(state.updateStatus);
+        }
+        case "download_update": {
+          if(!args.confirmed||args.version!==state.updateStatus.offer?.version)throw Error("confirmation required");
+          state.updateCalls.push("download");state.updateCancel=false;state.updateStatus.phase="downloading";state.updateStatus.received=100;state.updateStatus.total=200;
+          await new Promise(resolve=>setTimeout(resolve,1600));
+          if(state.updateCancel){state.updateStatus.phase="cancelled";state.updateStatus.offer=null;}
+          else if(state.signatureFail){state.updateStatus.phase="failed";state.updateStatus.offer=null;state.updateStatus.message="更新包数字签名或绑定版本不匹配，已拒绝安装";}
+          else{state.updateStatus.phase="ready";state.updateStatus.received=200;state.updateStatus.message="更新包签名及版本已验证";}
+          return structuredClone(state.updateStatus);
+        }
+        case "cancel_update":state.updateCalls.push("cancel");state.updateCancel=true;state.updateStatus.phase="cancelled";state.updateStatus.message="已取消更新";state.updateStatus.offer=null;return structuredClone(state.updateStatus);
+        case "install_update":{
+          if(!args.confirmed||state.updateStatus.phase!=="ready"||args.version!==state.updateStatus.offer?.version)throw Error("confirmation required");
+          state.updateCalls.push("backup");
+          if(state.backupFail){state.updateStatus.phase="failed";state.updateStatus.message="升级备份失败，未安装";state.updateStatus.offer=null;}
+          else{state.updateStatus.backupName="synthetic-before-upgrade.sqlite3";state.updateStatus.phase="installing";state.updateCalls.push("install");state.installs++;}
+          return structuredClone(state.updateStatus);
+        }
+        case "read_preferences": return structuredClone(state.prefs);
+        case "switch_display": state.prefs=structuredClone({...state.prefs,display:args.display});return structuredClone(state.prefs);
+        case "save_preferences": state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
+        case "mode_intent": {const answer=state.modeRequested??null;state.modeRequested=null;return answer;}
+        case "snap_window": state.snapCount=(state.snapCount??0)+1;return null;
+        case "drag_window": state.dragCount=(state.dragCount??0)+1;return null;
+        case "menu_intent": {const answer=state.menuRequested;state.menuRequested=false;return answer;}
+        case "settings_window": return null;
+        case "read_ai_settings": return {config:structuredClone(state.aiConfig),credentialSaved:state.credential,credentialSupported:true};
+        case "save_ai_settings": state.aiConfig=structuredClone(args.config);return {config:structuredClone(state.aiConfig),credentialSaved:state.credential,credentialSupported:true};
+        case "save_ai_key": state.credential=true;return {config:structuredClone(state.aiConfig),credentialSaved:true,credentialSupported:true};
+        case "clear_ai_key": state.credential=false;return {config:structuredClone(state.aiConfig),credentialSaved:false,credentialSupported:true};
+        case "generate_ai": {
+          state.aiCalls.push(structuredClone(args));
+          if(state.delayAi) await new Promise(resolve=>setTimeout(resolve,300));
+          return { summary:"建议先完成要紧任务",date:null,actions:[{type:"create",id:"mock-ai-new",title:"行动建议",dueDate:"2026-12-22",priority:"high"}] };
+        }
+        case "list_tasks": return structuredClone(state.tasks);
+        case "read_pin": return state.pin;
+        case "set_pin": return state.pin = args.pinned;
+        case "pick_backup":
+          if (state.rejectBackup) throw "备份格式无效";
+          return structuredClone(state.nextBackup);
+        case "export_backup": return true;
+        case "list_snapshots": return [];
+        case "mutate_tasks": {
+          const { operationId, operation } = args;
+          state.calls.push(structuredClone(args));
+          if(state.rejectAi && operation.type==="applyAi") throw "AI_PLAN_REJECTED: 预览中的任务已发生变化，请重新生成方案";
+          if (!state.receipts.has(operationId)) {
+            const task = state.tasks.find(({ id }) => id === operation.id);
+            switch (operation.type) {
+              case "create": state.tasks.push({ id: operation.id, title: operation.title, dueDate: operation.dueDate, completed: false, createdOrder: state.nextOrder++, priority:"normal" }); break;
+              case "setPriority": task.priority=operation.priority;break;
+              case "applyAi": for (const action of operation.operations) {
+                if(action.type==="create")state.tasks.push({...action,completed:false,createdOrder:state.nextOrder++});
+                else if(action.type==="setPriority")state.tasks.find(t=>t.id===action.id).priority=action.priority;
+                else if(action.type==="reschedule")state.tasks.find(t=>t.id===action.id).dueDate=action.dueDate;
+                else if(action.type==="split")state.tasks.push(...action.subtasks.map(t=>({...t,completed:false,createdOrder:state.nextOrder++})));
+              } break;
+              case "rename": task.title = operation.title; break;
+              case "reschedule": task.dueDate = operation.dueDate; break;
+              case "complete": task.completed = operation.completed; break;
+              case "delete": state.tasks = state.tasks.filter(({ id }) => id !== operation.id); break;
+              case "undoDelete": state.tasks.push(structuredClone(operation.task)); break;
+              case "restore": state.tasks = structuredClone(operation.backup.tasks); break;
+              default: throw Error("unexpected operation");
+            }
+            state.tasks.sort((a,b) => a.createdOrder - b.createdOrder);
+            state.receipts.set(operationId, true);
+            if (state.failAfterCommit) {
+              state.failAfterCommit = false;
+              throw "模拟响应丢失";
+            }
+          }
+          return structuredClone(state.tasks);
+        }
+        default: throw Error(`Unexpected IPC: ${command}`);
+      }
+    },
+  };
+}
+
+async function ready() {
+  for (let i = 0; i < 50; i++) {
+    if (await fetch(base).then((response) => response.ok).catch(() => false)) return;
+    await sleep(200);
+  }
+  throw Error("Vite did not become ready");
+}
+
+async function settled(page) {
+  await page.getByText("本机保存 · 无需联网", { exact: true }).waitFor();
+}
+
+async function add(page, name) {
+  const input = page.getByRole("textbox", { name: "添加待办", exact: true });
+  await input.fill(name);
+  await input.press("Enter");
+  await settled(page);
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await input.evaluate((node) => document.activeElement === node), true);
+}
+
+function contrastCheck(page, behind) {
+  return page.locator(".todo").evaluate((node, behind) => {
+    const rgba = (value) => value.match(/[\d.]+/g).map(Number);
+    const mix = (foreground, background) => background.map((value, i) => value * (1 - (foreground[3] ?? 1)) + foreground[i] * (foreground[3] ?? 1));
+    function background(element) {
+      const layers = [];
+      for (let current = element; current; current = current.parentElement) {
+        layers.unshift(rgba(getComputedStyle(current).backgroundColor));
+      }
+      return layers.reduce((color, layer) => mix(layer, color), [behind, behind, behind]);
+    }
+    const luminance = (rgb) => rgb.slice(0, 3).map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4).reduce((total, value, index) => total + value * [0.2126, 0.7152, 0.0722][index], 0);
+    const contrast = (fg, bg) => {
+      const a = luminance(fg), b = luminance(bg);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    };
+    const results = {};
+    for (const selector of ["h1", ".tabs .selected", ".tabs button:not(.selected)", ".new-task input", ".new-task .date-button", ".task-title", ".date-button.overdue", ".footer", ".completed-toggle"]) {
+      const element = node.querySelector(selector);
+      results[selector] = contrast(rgba(getComputedStyle(element, selector === ".new-task input" ? "::placeholder" : null).color), background(element));
+    }
+    const checkbox = node.querySelector(".task-check");
+    return { text: results, checkbox: contrast(rgba(getComputedStyle(checkbox).borderTopColor), background(checkbox)) };
+  }, behind);
+}
+
+async function testSettingsAndAi() {
+  const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
+  await page.addInitScript(installDesktopFixture,{tasks:[
+    {id:"low",title:"普通事项",dueDate:"2026-12-21",completed:false,createdOrder:1,priority:"low"},
+    {id:"high",title:"重要事项",dueDate:"2026-12-24",completed:false,createdOrder:2,priority:"high"},
+    {id:"next",title:"最近事项",dueDate:"2026-12-22",completed:false,createdOrder:3,priority:"normal"}
+  ],material:"liquidGlass"});
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await page.goto(base);await settled(page);
+  await page.getByRole("button",{name:"更多设置"}).click();
+  await page.getByRole("button",{name:"应用设置"}).click();
+  await page.getByLabel("显示方式").selectOption("compact");
+  await page.getByLabel("悬浮窗事项数量").selectOption("2");
+  await page.getByRole("button",{name:"保存窗口设置"}).click();
+  await page.getByText("专注待办").waitFor();
+  assert.deepEqual(await page.locator(".compact-title").allTextContents(),["重要事项2026-12-24 · 高优先级","最近事项今天 · 普通优先级"]);
+  await page.setViewportSize({width:320,height:240});
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-compact.png")});
+  await page.getByRole("button",{name:"悬浮窗设置"}).click();
+  await page.setViewportSize({width:360,height:460});
+  await page.getByLabel("悬浮窗显示").selectOption("deadline");
+  await page.getByRole("button",{name:"保存窗口设置"}).click();
+  await page.getByText("专注待办").waitFor();
+  assert.match(await page.locator(".compact-title").first().innerText(),/普通事项/);
+  await page.getByRole("button",{name:"悬浮窗设置"}).click();
+  await page.getByLabel("显示方式").selectOption("full");
+  await page.getByRole("button",{name:"保存窗口设置"}).click();
+  await settled(page);
+  await page.getByRole("button",{name:"更多设置"}).click();
+  await page.getByRole("button",{name:"应用设置"}).click();
+  await page.getByRole("button",{name:"AI 助手",exact:true}).click();
+  await page.getByLabel("启用 AI 助手").check();
+  await page.getByLabel("模型名称").fill("fixture-model");
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+  await page.getByLabel("新 API Key").fill("test-placeholder-not-secret");
+  await page.getByRole("button",{name:"安全保存"}).click();
+  await page.getByText("已保存至系统凭据库。").waitFor();
+  assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("button",{name:"更多设置"}).click();
+  await page.getByRole("button",{name:"AI 助手",exact:true}).click();
+  await page.getByLabel("补充说明").fill("按今天安排");
+  await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
+  await page.getByRole("button",{name:"预览发送内容"}).click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
+  await page.getByRole("button",{name:"返回",exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+  await page.getByRole("button",{name:"预览发送内容"}).click();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-send-preview.png")});
+  await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
+  await page.getByText("建议预览 · 尚未保存").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls[0].request.tasks.map(t=>t.id)),["high"]);
+  await page.getByLabel("标题",{exact:true}).fill("用户编辑后的建议");
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-preview.png")});
+  await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
+  await page.getByRole("button",{name:"确认写入 1 项"}).click();
+  await page.getByRole("button",{name:"重试保存"}).waitFor();
+  await page.getByRole("button",{name:"重试保存"}).click();
+  await page.getByText("已确认写入 AI 建议").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.filter(t=>t.id==="mock-ai-new").length),1);
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),2);
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls[0].operationId===window.todoFixture.calls[1].operationId),true);
+  await page.getByRole("button",{name:"更多设置"}).click();
+  await page.getByRole("button",{name:"AI 助手",exact:true}).click();
+  await page.getByLabel("补充说明").fill("重试场景");
+  await page.getByRole("button",{name:"预览发送内容"}).click();
+  await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
+  await page.getByText("建议预览 · 尚未保存").waitFor();
+  await page.evaluate(()=>window.todoFixture.rejectAi=true);
+  await page.getByRole("button",{name:"确认写入 1 项"}).click();
+  await page.getByText(/AI 草案未写入/).waitFor();
+  assert.equal(await page.getByRole("textbox",{name:"添加待办",exact:true}).isEnabled(),true);
+  await page.getByRole("button",{name:"更多设置"}).click();
+  await page.getByRole("button",{name:"AI 助手",exact:true}).click();
+  await page.getByLabel("补充说明").fill("放弃结果");
+  await page.evaluate(()=>{window.todoFixture.delayAi=true;window.todoFixture.rejectAi=false;});
+  await page.getByRole("button",{name:"预览发送内容"}).click();
+  await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
+  await page.getByRole("button",{name:"放弃结果"}).click();
+  await page.getByText("已放弃此请求结果。").waitFor();
+  await page.getByRole("button",{name:"预览发送内容"}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),3);
+  assert.equal(await page.getByText("建议预览 · 尚未保存").count(),0);
+  await page.getByRole("button",{name:"关闭",exact:true}).first().click();
+  await page.getByRole("button",{name:"任务操作：重要事项"}).click();
+  await page.getByLabel("优先级：重要事项").selectOption("low");
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="high").priority),"low");
+  await page.close();
+  console.log("PASS: compact priority/deadline modes, optional AI settings/key mock, selected outbound preview, cancellation, lost-receipt replay, editable confirmation and stale-plan recovery.");
+
+}
+async function testWindowModes() {
+ const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
+ const long="这是一条非常长的中文重要待办事项需要保留逾期状态并能够返回完整清单进行编辑";
+ await page.addInitScript(installDesktopFixture,{tasks:[
+ {id:"important",title:long,dueDate:"2026-12-21",completed:false,createdOrder:1,priority:"high"},
+ {id:"deadline",title:"更早截止的普通事项",dueDate:"2026-12-20",completed:false,createdOrder:2,priority:"normal"},
+ ],material:"mica"});
+ await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+ await page.goto(base);await settled(page);
+ await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("行内输入未提交");
+ await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+ await page.getByText("请先保存或取消待办草稿，再切换窗口").waitFor();
+ assert.equal(await page.getByRole("textbox",{name:"添加待办",exact:true}).inputValue(),"行内输入未提交");
+ await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("");
+ await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+ await page.getByText("专注待办", {exact:true}).waitFor();
+ await page.setViewportSize({width:320,height:180});
+ assert.equal(await page.locator(".compact-title").count(),2);
+ await page.getByRole("button",{name:"缩为单项贴条"}).click();
+ await page.getByText("单项贴条",{exact:true}).waitFor();
+ assert.equal(await page.locator(".compact-title").count(),1);
+ assert.equal(await page.locator(".focus-task-name").getAttribute("title"),long);
+ assert.match(await page.locator(".compact-title small").innerText(),/逾期/);
+ const fits=await page.locator(".focus-task-name").evaluate(el=>el.dataset.overflow==="true"&&getComputedStyle(el).textOverflow==="ellipsis");
+ assert.equal(fits,true);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
+ if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-edge.png")});
+ await page.getByRole("button",{name:"贴到最近边角"}).click();
+ assert.equal(await page.evaluate(()=>window.todoFixture.snapCount),1);
+ await page.getByRole("button",{name:/切换悬浮排序/}).click();
+ await page.getByText("更早截止的普通事项",{exact:true}).waitFor();
+ await page.getByRole("checkbox",{name:"完成：更早截止的普通事项"}).click();
+ await page.getByText(long,{exact:true}).waitFor();
+ await page.getByRole("checkbox",{name:"完成："+long}).click();
+ await page.getByText(/暂无符合条件的待办/).waitFor();
+ await page.getByRole("button",{name:"展开悬浮窗"}).click();await page.getByText("专注待办",{exact:true}).waitFor();
+ await page.getByRole("button",{name:"恢复完整清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
+ await page.setViewportSize({width:360,height:460});
+ await page.evaluate(()=>window.todoFixture.modeRequested="edge");
+ await page.getByText("单项贴条",{exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.mode),"edge");
+ await page.getByRole("button",{name:"展开清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
+ await page.close();
+ console.log("PASS: three window modes, preserved draft, single-task priority/deadline, long title/overdue at 320x180, explicit snap, completion/empty/full recovery, tray mode intent (native IPC mocked).");
+}
+async function testLongTitles(){
+ const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai",reducedMotion:"no-preference"});
+ const long="重要中文任务：".concat("需要完整查看的事项与 mixed English 123 ".repeat(50));
+ const medium="这是一条中等长度的标题用于检查窗口宽度变化时停止滚动";
+ await page.addInitScript(installDesktopFixture,{tasks:[
+ {id:"long",title:long,dueDate:"2026-12-21",completed:false,createdOrder:1,priority:"high"},
+ {id:"short",title:"短标题",dueDate:null,completed:false,createdOrder:2,priority:"normal"},
+ {id:"medium",title:medium,dueDate:null,completed:false,createdOrder:3,priority:"normal"}
+ ],material:"liquidGlass"});
+ await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+ await page.goto(base);await settled(page);
+ await page.getByRole("button",{name:"缩为悬浮窗"}).click();await page.getByText("专注待办",{exact:true}).waitFor();
+ await page.setViewportSize({width:320,height:240});
+ const title=page.locator(".focus-task-name").first();
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
+ assert.equal(await page.locator(".focus-task-name").nth(1).getAttribute("data-running"),"false");
+ assert.equal(await page.locator(".focus-task-name").nth(1).getAttribute("data-overflow"),"false");
+ assert.equal(await page.locator(".focus-task-name").nth(1).getAttribute("aria-disabled"),"true");
+ await page.waitForFunction(()=>[...document.querySelectorAll(".focus-task-name")].find(el=>el.title.includes("中等长度"))?.dataset.running==="true");
+ await page.setViewportSize({width:1100,height:240});
+ await page.waitForFunction(()=>[...document.querySelectorAll(".focus-task-name")].find(el=>el.title.includes("中等长度"))?.dataset.running==="false");
+ await page.setViewportSize({width:320,height:240});
+ const baseline=await page.evaluate(()=>window.todoFixture.calls.length);
+ await page.getByRole("button",{name:"缩为单项贴条"}).click();await page.getByText("单项贴条",{exact:true}).waitFor();
+ await page.setViewportSize({width:320,height:180});
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
+ await page.mouse.move(300,160);
+ await page.waitForFunction(()=>{const a=document.querySelector(".moving-title")?.getAnimations()[0];return a&&a.currentTime>2700;});
+ const transform=await title.locator(".moving-title").evaluate(el=>getComputedStyle(el).transform);
+ assert.notEqual(transform,"matrix(1, 0, 0, 1, 0, 0)");
+ const meta=await page.locator(".compact-title small").innerText();
+ assert.match(meta,/逾期.*高优先级/);
+ await title.hover();
+ await page.waitForFunction(()=>document.querySelector(".moving-title")?.getAnimations()[0]?.playState==="paused");
+ await title.focus();
+ await page.mouse.move(300,160);
+ assert.equal(await title.locator(".moving-title").evaluate(el=>el.getAnimations()[0]?.playState),"paused");
+ await title.press("Enter");
+ const dialog=page.getByRole("dialog",{name:"待办全文"});
+ await dialog.waitFor();
+ await page.waitForFunction(()=>document.activeElement?.classList.contains("title-preview-body"));
+ assert.equal(await dialog.locator(".title-preview-body").textContent(),long);
+ assert.ok(await dialog.locator(".title-preview-body").evaluate(el=>el.scrollHeight>el.clientHeight));
+ assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),baseline);
+ if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-title-preview.png")});
+ await dialog.locator(".title-preview-body").focus();
+ await page.keyboard.press("Escape");await dialog.waitFor({state:"detached"});
+ assert.equal(await title.evaluate(el=>document.activeElement===el),true);
+ await title.press("Space");await dialog.waitFor();
+ await page.locator(".title-preview-backdrop").click({position:{x:2,y:2}});await dialog.waitFor({state:"detached"});
+ await page.emulateMedia({reducedMotion:"reduce"});
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="false");
+ await page.emulateMedia({reducedMotion:"no-preference"});
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
+ await page.getByRole("button",{name:"悬浮窗设置"}).click();await page.setViewportSize({width:360,height:460});
+ await page.getByLabel("悬浮窗长标题自动缓慢滚动").uncheck();
+ await page.getByRole("button",{name:"保存窗口设置"}).click();await page.setViewportSize({width:320,height:180});
+ await page.getByText("单项贴条",{exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.marqueeTitles),false);
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="false");
+ await title.click();await dialog.waitFor();
+ await dialog.getByRole("button",{name:"在完整清单打开"}).click();
+ await page.setViewportSize({width:360,height:460});
+ await page.getByRole("button",{name:"修改："+long}).waitFor();
+ assert.equal(await page.getByRole("button",{name:"修改："+long}).evaluate(el=>document.activeElement===el),true);
+ assert.equal(await page.getByRole("textbox",{name:"修改任务标题"}).count(),0);
+ assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),baseline);
+ await page.close();
+ console.log("PASS: overflow-only measured animation, short static, title-only motion, reduced-motion, hover/focus pause, accessible full title preview, no task writes, persisted off switch, exact full-list target.");
+}
+async function testUpdater() {
+  const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
+  await page.addInitScript(installDesktopFixture,{tasks:[{id:"edit-protect",title:"编辑保护项",dueDate:null,completed:false,createdOrder:1,priority:"normal"}],material:"liquidGlass",update:{enabled:true,reason:null,autoCheck:false}});
+  await page.goto(base);await settled(page);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls),[]);
+  const open=async()=>{await page.getByRole("button",{name:"更多设置"}).click();await page.getByRole("button",{name:"应用设置"}).click();await page.getByRole("button",{name:"关于",exact:true}).click();await page.getByText("当前版本 0.1.0").waitFor();};
+  await open();
+  await page.getByLabel("每次启动时后台检查更新").check();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls),[]);
+  for(const [result,message] of [["offline","更新服务暂不可用"],["unsupported","不支持当前安装包"],["badManifest","更新清单格式无效"],["older","不允许降级"],["none","暂无稳定公开版本"],["current","已是最新正式版本"]]){
+    await page.evaluate(value=>window.todoFixture.updateResult=value,result);
+    await page.getByRole("button",{name:"检查更新",exact:true}).click();
+    await page.getByText(message,{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"确认下载"}).count(),0);
+  }
+  await page.evaluate(()=>window.todoFixture.updateResult="available");
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByText("发现新版本 0.2.0",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.updateCalls.includes("download")),false);
+  assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).count(),0);
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("button",{name:"修改：编辑保护项"}).click();
+  const editor=page.getByRole("textbox",{name:"修改任务标题"});
+  await editor.fill("未提交行草稿");
+  await editor.dispatchEvent("compositionstart");
+  await page.getByRole("button",{name:"查看更新"}).evaluate(button=>button.click());
+  assert.equal(await editor.inputValue(),"未提交行草稿");
+  await page.getByText("请先完成或取消正在编辑的事项",{exact:true}).waitFor();
+  await editor.dispatchEvent("compositionend");
+  await editor.press("Escape");
+  await open();
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByText(/正在下载/).waitFor();
+  await page.getByRole("button",{name:"取消更新"}).click();
+  await page.getByText("已取消更新",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"检查更新",exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByText("发现新版本 0.2.0",{exact:true}).waitFor();
+  await page.evaluate(()=>window.todoFixture.signatureFail=true);
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByText(/数字签名或绑定版本不匹配/).waitFor();
+  assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).count(),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.evaluate(()=>window.todoFixture.signatureFail=false);
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("未保存草稿");
+  await open();
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).isEnabled(),false);
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("");
+  await open();
+  await page.evaluate(()=>window.todoFixture.backupFail=true);
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).click();
+  await page.getByText("升级备份失败，未安装",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.evaluate(()=>window.todoFixture.backupFail=false);
+  await page.getByRole("button",{name:"检查更新",exact:true}).click();
+  await page.getByRole("button",{name:"确认下载"}).click();
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-update.png")});
+  await page.getByRole("button",{name:"确认备份、安装并重启"}).click();
+  await page.waitForFunction(()=>window.todoFixture.installs===1);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls.slice(-2)),["backup","install"]);
+  await page.close();
+  const auto=await browser.newPage({viewport:{width:360,height:460}});
+  await auto.addInitScript(installDesktopFixture,{tasks:[],material:"opaque",update:{enabled:true,reason:null,autoCheck:true}});
+  await auto.goto(base);await settled(auto);
+  await auto.waitForFunction(()=>window.todoFixture.updateCalls.length===1);
+  assert.deepEqual(await auto.evaluate(()=>window.todoFixture.updateCalls),["check"]);
+  await auto.close();
+  console.log("PASS: updater opt-in, offline/no-release/current/unsupported/bad-manifest/downgrade, download confirmation, cancel, signature failure, unsaved draft protection, backup failure, explicit installation ordering (synthetic IPC only).");
+}
+async function run() {
+  await ready();
+  browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
+  await testSettingsAndAi();
+  await testWindowModes();
+  await testLongTitles();
+  await testUpdater();
+  const page = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai" });
+  await page.addInitScript(installDesktopFixture, []);
+  page.setDefaultTimeout(7000);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await page.goto(base);
+  await settled(page);
+  await page.locator(".todo[data-material='liquidGlass']").waitFor();
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "不透明内容", exact: true }).click();
+  await page.locator(".todo[data-material='opaque']").waitFor();
+  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+  await page.reload();
+  await settled(page);
+  await page.locator(".todo[data-material='opaque']").waitFor();
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "使用系统材质", exact: true }).click();
+  await page.locator(".todo[data-material='liquidGlass']").waitFor();
+  assert.equal(await page.evaluate(() => window.todoFixture.calls.length), 0);
+  const input = page.getByRole("textbox", { name: "添加待办", exact: true });
+  await input.fill("中文输入");
+  await input.dispatchEvent("compositionstart");
+  await input.dispatchEvent("keydown", { key: "Enter", bubbles: true, isComposing: true, keyCode: 229 });
+  await input.dispatchEvent("compositionend");
+  assert.equal(await page.evaluate(() => window.todoFixture.calls.length), 0);
+  await input.press("Enter");
+  await settled(page);
+  await add(page, "第二条");
+  await add(page, "第三条");
+  assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 3);
+  await page.getByRole("button", { name: "修改：第二条", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "修改任务标题" });
+  await editor.fill("改好的标题");
+  await editor.press("Enter");
+  await settled(page);
+  await page.getByRole("button", { name: "修改：改好的标题", exact: true }).click();
+  await editor.fill("不保存");
+  await editor.press("Escape");
+  assert.equal(await page.getByRole("button", { name: "修改：改好的标题", exact: true }).count(), 1);
+  const beforeCancel = await page.evaluate(() => window.todoFixture.calls.length);
+  await page.getByRole("button", { name: "调整日期 中文输入：今天", exact: true }).click();
+  await page.getByRole("button", { name: "选择日期", exact: true }).click();
+  await page.getByLabel("指定日期").fill("2026-12-21");
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await page.evaluate(() => window.todoFixture.calls.length), beforeCancel);
+  await page.getByRole("button", { name: "调整日期 中文输入：今天", exact: true }).click();
+  await page.getByRole("button", { name: "选择日期", exact: true }).click();
+  await page.getByLabel("指定日期").fill("2026-12-21");
+  await page.getByRole("button", { name: "确定", exact: true }).click();
+  await settled(page);
+  await page.getByRole("button", { name: "今天 3", exact: true }).click();
+  assert.match(await page.locator(".task-list .task-row").first().innerText(), /逾期 1 天/);
+  await page.getByRole("button", { name: "调整日期 第三条：今天", exact: true }).click();
+  await page.getByRole("button", { name: "明天", exact: true }).click();
+  await settled(page);
+  await page.getByText("已移至明天", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "今天 2", exact: true }).waitFor();
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await settled(page);
+  await page.getByRole("button", { name: "今天 3", exact: true }).waitFor();
+  await page.evaluate(() => { window.todoFixture.failAfterCommit = true; });
+  await page.getByRole("checkbox", { name: "完成：改好的标题", exact: true }).click();
+  await page.getByRole("alert").waitFor();
+  assert.equal(await page.getByRole("checkbox", { name: "完成：改好的标题", exact: true }).isChecked(), false);
+  await page.getByRole("button", { name: "重试保存" }).click();
+  await settled(page);
+  await page.getByRole("button", { name: "已完成 1", exact: true }).click();
+  await page.getByRole("checkbox", { name: "恢复：改好的标题", exact: true }).click();
+  await settled(page);
+  await page.getByRole("button", { name: "任务操作：改好的标题", exact: true }).click();
+  await page.getByRole("button", { name: "删除任务", exact: true }).click();
+  await settled(page);
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await settled(page);
+  assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 3);
+  await page.evaluate(() => { window.todoFixture.failAfterCommit = true; });
+  await input.fill("重试不可重复");
+  await input.press("Enter");
+  await page.getByRole("alert").waitFor();
+  assert.equal(await input.inputValue(), "重试不可重复");
+  await page.getByRole("button", { name: "重试保存" }).click();
+  await settled(page);
+  const retryEvidence = await page.evaluate(() => ({ count: window.todoFixture.tasks.filter(task => task.title === "重试不可重复").length, ids: window.todoFixture.calls.slice(-2).map(call => call.operationId) }));
+  assert.equal(retryEvidence.count, 1);
+  assert.equal(retryEvidence.ids[0], retryEvidence.ids[1]);
+  await page.getByRole("button", { name: "置顶", exact: true }).click();
+  await page.getByRole("button", { name: "已置顶", exact: true }).waitFor();
+  await page.evaluate(() => { window.todoFixture.rejectBackup = true; });
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "从文件恢复" }).click();
+  await page.getByRole("alert").waitFor();
+  assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 4);
+  await page.getByRole("button", { name: "关闭", exact: true }).first().click();
+  await page.evaluate(() => {
+    window.todoFixture.rejectBackup = false;
+    window.todoFixture.nextBackup = { version: 1, tasks: [{ id: "restore-id", title: "非常长的待办标题".repeat(10), dueDate: "2026-12-22", completed: false, createdOrder: 42 }] };
+  });
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "从文件恢复" }).click();
+  await page.getByText("恢复 1 条任务？", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 4);
+  await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", { name: "从文件恢复" }).click();
+  await page.getByRole("button", { name: "确认替换", exact: true }).click();
+  await settled(page);
+  await page.setViewportSize({ width: 320, height: 460 });
+  const layout = await page.locator(".task-row").evaluate((row) => {
+    const title = row.querySelector(".task-title").getBoundingClientRect();
+    const date = row.querySelector(".date-button").getBoundingClientRect();
+    const check = row.querySelector(".task-check").getBoundingClientRect();
+    return { titleHeight: title.height, titleRight: title.right, dateLeft: date.left, dateRight: date.right, checkRight: check.right, titleLeft: title.left, rowRight: row.getBoundingClientRect().right };
+  });
+  assert.ok(layout.titleHeight > 40 && layout.titleRight <= layout.dateLeft && layout.dateRight <= layout.rowRight && layout.checkRight <= layout.titleLeft, JSON.stringify(layout));
+  await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.getByText("逾期 1 天", { exact: true }).waitFor();
+  if (process.env.TODO_SCREENSHOT) await page.screenshot({ path: process.env.TODO_SCREENSHOT });
+  await page.close();
+  const midnightPage = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai" });
+  await midnightPage.addInitScript(installDesktopFixture, []);
+  await midnightPage.clock.setFixedTime(new Date("2026-12-22T15:59:00Z"));
+  await midnightPage.goto(base);
+  await settled(midnightPage);
+  await add(midnightPage, "跨日旧任务");
+  await midnightPage.getByRole("button", { name: "修改：跨日旧任务", exact: true }).click();
+  await midnightPage.getByRole("textbox", { name: "修改任务标题" }).fill("失焦保存");
+  await midnightPage.getByRole("heading", { name: "待办清单" }).click();
+  await settled(midnightPage);
+  await midnightPage.getByRole("button", { name: "修改：失焦保存", exact: true }).waitFor();
+  await midnightPage.evaluate(() => { window.todoFixture.failAfterCommit = true; });
+  await midnightPage.getByRole("button", { name: "修改：失焦保存", exact: true }).click();
+  await midnightPage.getByRole("textbox", { name: "修改任务标题" }).fill("等待重试的改名");
+  await midnightPage.getByRole("textbox", { name: "修改任务标题" }).press("Enter");
+  await midnightPage.getByRole("alert").waitFor();
+  await midnightPage.clock.setFixedTime(new Date("2026-12-22T16:01:00Z"));
+  await midnightPage.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await midnightPage.getByRole("button", { name: "重试保存" }).click();
+  await settled(midnightPage);
+  await add(midnightPage, "跨日新任务");
+  assert.equal(await midnightPage.evaluate(() => window.todoFixture.tasks.find(task => task.title === "跨日新任务").dueDate), "2026-12-23");
+  await midnightPage.close();
+  const countsPage = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "light" });
+  const titles = ["确认周五会议", "整理电子资料", "阅读新文章", "提交差旅报销", "下班取快递", "计划周末活动", "挑选书架", "整理项目文件", "更新采购清单", "练习外语"];
+  const ten = ["2026-12-22", null, "2026-12-25", "2026-12-21", "2026-12-22", "2026-12-25", null, "2026-12-23", "2026-12-25", null]
+    .map((dueDate, index) => ({ id: `seed-${index}`, title: titles[index], dueDate, completed: false, createdOrder: index + 1 }));
+  await countsPage.addInitScript(installDesktopFixture, ten);
+  await countsPage.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await countsPage.goto(base);
+  await settled(countsPage);
+  await countsPage.getByRole("button", { name: "全部 10", exact: true }).waitFor();
+  await countsPage.getByRole("button", { name: "今天 3", exact: true }).waitFor();
+  assert.deepEqual(await countsPage.locator(".task-row").evaluateAll((rows) => rows.map((row) => row.dataset.taskId)), ["seed-3", "seed-0", "seed-4", "seed-7", "seed-2", "seed-5", "seed-8", "seed-1", "seed-6", "seed-9"]);
+  await countsPage.getByRole("button", { name: "今天 3", exact: true }).click();
+  assert.deepEqual(await countsPage.locator(".task-row").evaluateAll((rows) => rows.map((row) => row.dataset.taskId)), ["seed-3", "seed-0", "seed-4"]);
+  const lightContrast = await contrastCheck(countsPage, 0);
+  assert.ok(Object.values(lightContrast.text).every(value => value >= 4.5) && lightContrast.checkbox >= 3, JSON.stringify(lightContrast));
+  if (process.env.TODO_SCREENSHOT) await countsPage.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-counts.png") });
+  await countsPage.emulateMedia({ contrast: "more" });
+  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+  await countsPage.close();
+
+  const dark = await browser.newPage({ viewport: { width: 320, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "dark" });
+  const longTasks = ten.map(task => task.id === "seed-0" ? { ...task, title: "确认周五会议时间并整理需要提前准备的材料" } : task);
+  await dark.addInitScript(installDesktopFixture, { tasks: longTasks, material: "liquidGlass" });
+  await dark.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await dark.goto(base);
+  await settled(dark);
+  await dark.getByRole("button", { name: "今天 3", exact: true }).click();
+  const darkContrast = await contrastCheck(dark, 255);
+  assert.ok(Object.values(darkContrast.text).every(value => value >= 4.5) && darkContrast.checkbox >= 3, JSON.stringify(darkContrast));
+  await dark.getByRole("button", { name: "修改：确认周五会议时间并整理需要提前准备的材料", exact: true }).waitFor();
+  assert.ok(await dark.locator(".task-row").nth(1).evaluate(row => {
+    const title = row.querySelector(".task-title").getBoundingClientRect();
+    const date = row.querySelector(".date-button").getBoundingClientRect();
+    const check = row.querySelector(".task-check").getBoundingClientRect();
+    return title.height > 40 && check.right <= title.left && title.right <= date.left;
+  }));
+  if (process.env.TODO_SCREENSHOT) await dark.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-dark.png") });
+  await dark.emulateMedia({ forcedColors: "active" });
+  assert.equal(await dark.locator(".task-check").first().evaluate(node => getComputedStyle(node).appearance), "auto");
+  await dark.close();
+
+  for (const material of ["opaque", "unknown", "mica", "vibrancy"]) {
+    const fallback = await browser.newPage({ viewport: { width: 360, height: 460 }, colorScheme: "light" });
+    await fallback.addInitScript(installDesktopFixture, { tasks: [], material });
+    await fallback.goto(base);
+    await settled(fallback);
+    const expected = material === "unknown" ? "opaque" : material;
+    await fallback.locator(`.todo[data-material='${expected}']`).waitFor();
+    if (expected === "opaque") assert.equal(await fallback.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+    if (material === "unknown") {
+      await fallback.evaluate(() => {
+        window.todoFixture.material = "liquidGlass";
+        window.dispatchEvent(new Event("focus"));
+      });
+      await fallback.locator(".todo[data-material='liquidGlass']").waitFor();
+    }
+    await fallback.close();
+  }
+  console.log("Material contract, opaque preference and high-contrast fallback PASS; light/dark visible text contrast ≥ 4.5 and checkbox border ≥ 3 over worst-case canvases.");
+  console.log("PASS: Chromium 360/320px, IME, rename/cancel, dates, views, counts, completion/restoration, deletion/undo, lost receipt retry, pin IPC, backup validation & confirmation, wrap, rollover.");
+}
+
+try { await run(); } finally { await browser?.close(); server.kill(); }

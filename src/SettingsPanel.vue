@@ -60,6 +60,7 @@ function clearKey(){return run(async()=>{
       <label>悬浮窗显示<select v-model="display.focus"><option value="priority">最重要事项优先</option><option value="deadline">最近截止事项</option><option value="today">今日未完成（含逾期）</option></select></label>
       <label>悬浮窗事项数量<select v-model.number="display.count"><option :value="1">1 项</option><option :value="2">2 项</option><option :value="3">3 项</option></select></label>
       <label class="checklabel"><input type="checkbox" v-model="display.snapEdge"> 进入单项贴条时自动吸附最近边角</label><p class="muted">拖动标题区可调整位置，也可手动贴到最近边角；不会自动收起。</p>
+      <label class="checklabel"><input type="checkbox" v-model="display.marqueeTitles"> 悬浮窗长标题自动缓慢滚动</label><p class="muted">仅超出宽度的标题滚动；悬停、键盘聚焦时暂停，系统减少动态效果时停用。</p>
       <label>主题<select v-model="display.theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
       <label>窗口材质<select v-model="display.surface"><option value="system">系统玻璃材质</option><option value="dense">低透明度（更清晰）</option><option value="opaque">不透明</option></select></label>
       <label class="checklabel"><input type="checkbox" :checked="launch===true" :disabled="launch===null" @change="launch=($event.target as HTMLInputElement).checked"> 开机自动启动</label>

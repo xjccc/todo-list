@@ -49,6 +49,7 @@ pub struct DisplayPreferences {
     pub surface: Surface,
     pub theme: Theme,
     pub snap_edge: bool,
+    pub marquee_titles: bool,
 }
 impl Default for DisplayPreferences {
     fn default() -> Self {
@@ -59,6 +60,7 @@ impl Default for DisplayPreferences {
             surface: Surface::System,
             theme: Theme::System,
             snap_edge: false,
+            marquee_titles: true,
         }
     }
 }

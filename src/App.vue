@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
 import { defaultDisplay, focusLabels } from "./preferences";
@@ -8,6 +8,7 @@ import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
+import FocusTitle from "./FocusTitle.vue";
 import { desktop } from "./desktop";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, localDay, nextDay, operationId, unfinished, focusedTasks, dateLabel, priorityLabels } from "./tasks";
@@ -65,6 +66,47 @@ const compact = computed(()=>["compact","edge"].includes(prefs.value.display.mod
 const edge = computed(()=>compact.value && prefs.value.display.mode==="edge");
 const modeBusy = ref(false);
 const visibleFocusItems = computed(()=>edge.value?focusItems.value.slice(0,1):focusItems.value);
+const previewId=ref<string|null>(null);
+const previewTask=computed(()=>previewId.value?visibleFocusItems.value.find(task=>task.id===previewId.value):undefined);
+const previewBody=ref<HTMLElement>();
+let previewTrigger:HTMLElement|null=null;
+async function openTitlePreview(task:Task,trigger:HTMLElement){
+  if(locked.value)return;
+  previewTrigger=trigger;previewId.value=task.id;
+  await nextTick();previewBody.value?.focus();
+}
+async function closeTitlePreview(restoreFocus=true){
+  const previous=previewTrigger;
+  previewId.value=null;previewTrigger=null;
+  if(restoreFocus){await nextTick();if(previous?.isConnected)previous.focus();}
+}
+async function openFullTask(){
+  const id=previewId.value;
+  if(!id||locked.value)return;
+  await switchDisplay("full");
+  if(prefs.value.display.mode!=="full")return;
+  await closeTitlePreview(false);
+  view.value="all";await nextTick();
+  const row=Array.from(document.querySelectorAll<HTMLElement>("[data-task-id]")).find(item=>item.dataset.taskId===id);
+  const title=row?.querySelector<HTMLElement>(".task-title");
+  row?.scrollIntoView({block:"nearest"});
+  title?.focus({preventScroll:true});
+}
+watch(()=>updateStatus.value?.phase,phase=>{if(phase==="installing")void closeTitlePreview(false);});
+function previewEscape(event:KeyboardEvent){
+  if(previewId.value!==null&&event.key==="Escape"){event.preventDefault();event.stopPropagation();void closeTitlePreview();}
+}
+function trapPreview(event:KeyboardEvent){
+  if(event.key!=="Tab")return;
+  const focusable=Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>("button:not(:disabled),[tabindex=\"0\"]"));
+  if(!focusable.length)return;
+  const first=focusable[0],last=focusable[focusable.length-1];
+  if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+  else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+}
+watch(()=>[compact.value,previewTask.value?.id] as const,([isCompact,id])=>{
+  if(previewId.value&&(!isCompact||!id))void closeTitlePreview(false);
+});
 async function switchDisplay(mode:ViewMode,focus:FocusMode=prefs.value.display.focus) {
   if(modeBusy.value||locked.value||settingsPanel.value||aiPanel.value)return;
   if(hasRowEdits.value||draft.value.trim()||composing.value){notice.value="请先保存或取消待办草稿，再切换窗口";return;}
@@ -80,7 +122,7 @@ async function snapWindow(){try{await desktop.snapWindow();}catch(error){issue.v
 const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display));
 let menuPoll = false;
 async function checkMenu(){
-  if(!available || menuPoll || locked.value || hasRowEdits.value || settingsPanel.value || aiPanel.value)return;
+  if(!available || menuPoll || locked.value || hasRowEdits.value || settingsPanel.value || aiPanel.value || previewId.value)return;
   menuPoll=true;
   try{const mode=await desktop.modeIntent();if(mode){await switchDisplay(mode);}else if(await desktop.menuIntent()){openSettings();}}catch{/* Current app remains available. */}
   finally{menuPoll=false;}
@@ -117,7 +159,7 @@ const snapshots = ref<Snapshot[]>([]);
 const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
 
-const installationBlocked=computed(()=>hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
+const installationBlocked=computed(()=>previewId.value!==null||hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
 const locked = computed(() => modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const visible = computed(() => unfinished(tasks.value, today.value, view.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
@@ -177,12 +219,14 @@ function onFocus() {
 }
 
 onMounted(() => {
+  document.addEventListener("keydown",previewEscape,true);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
 });
 onBeforeUnmount(() => {
+  document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
   window.removeEventListener("focus", onFocus);
   document.removeEventListener("visibilitychange", refreshDay);
@@ -307,7 +351,7 @@ function confirmRestore() {
     <SettingsPanel v-if="settingsPanel" :preferences="prefs" :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked" @update="updateStatus=$event" @saved="savedPreferences" @close="closeSettings" />
     <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :locked="locked" @close="aiPanel=false" @settings="openSettings" @apply="applyAi" @date="pickAiDate" />
     <template v-else-if="compact">
-      <header class="header compact-header" @pointerdown="dragHeader">
+      <header class="header compact-header" :inert="previewId!==null" @pointerdown="dragHeader">
         <div class="focus-heading"><button class="focus-filter" :aria-label="'切换悬浮排序：'+focusLabels[prefs.display.focus]" @click="cycleFocus" :disabled="locked||modeBusy">{{focusLabels[prefs.display.focus]}} <span aria-hidden="true">⌄</span></button><h1>{{edge?'单项贴条':'专注待办'}}</h1></div>
         <div class="settings compact-controls">
           <button class="window-control" :aria-label="edge?'展开悬浮窗':'缩为单项贴条'" :title="edge?'展开悬浮窗':'缩为单项贴条'" :disabled="locked||modeBusy" @click="switchDisplay(edge?'compact':'edge')">{{edge?'↗':'↘'}}</button>
@@ -316,15 +360,22 @@ function confirmRestore() {
           <button class="more" aria-label="悬浮窗设置" @click="openSettings()" :disabled="modeBusy">···</button>
         </div>
       </header>
-      <ul class="compact-list">
+      <ul class="compact-list" :inert="previewId!==null">
         <li v-for="task in visibleFocusItems" :key="task.id">
           <input type="checkbox" :aria-label="'完成：'+task.title" :disabled="locked" :checked="task.completed" @change="($event.target as HTMLInputElement).checked=false;mutate({type:'complete',id:task.id,completed:true})" />
-          <span class="compact-title"><span class="focus-task-name" :title="task.title">{{task.title}}</span><small :class="{overdue:!task.completed&&task.dueDate&&task.dueDate<today}">{{dateLabel(task.dueDate,today)}} · {{priorityLabels[task.priority??'normal']}}优先级</small></span>
+          <span class="compact-title"><FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked" :preview-open="previewId!==null" @preview="openTitlePreview(task,$event)" /><small :class="{overdue:!task.completed&&task.dueDate&&task.dueDate<today}">{{dateLabel(task.dueDate,today)}} · {{priorityLabels[task.priority??'normal']}}优先级</small></span>
         </li>
       </ul>
       <p v-if="loaded&&!visibleFocusItems.length" class="muted focus-empty">暂无符合条件的待办。<button @click="switchDisplay('full')">展开清单</button></p>
       <p v-if="issue" role="alert" class="panel-error">{{issue}} <button v-if="pending" :disabled="busy" @click="retry">重试保存</button></p>
-      <footer class="footer">本机保存 · 悬浮置顶 <button v-if="updateStatus?.offer && updateStatus.phase==='available'" @click="openUpdateSettings">新版可用</button></footer>
+      <div v-if="previewTask" class="title-preview-backdrop" @click.self="closeTitlePreview()">
+        <section class="title-preview-dialog" role="dialog" aria-modal="true" aria-label="待办全文" @keydown="trapPreview">
+          <header><strong>待办全文</strong><button type="button" aria-label="关闭全文" @click="closeTitlePreview()">关闭</button></header>
+          <div ref="previewBody" tabindex="0" class="title-preview-body">{{previewTask.title}}</div>
+          <footer><small>{{dateLabel(previewTask.dueDate,today)}} · {{priorityLabels[previewTask.priority??'normal']}}优先级</small><button type="button" :disabled="locked" @click="openFullTask">在完整清单打开</button></footer>
+        </section>
+      </div>
+      <footer class="footer" :inert="previewId!==null">本机保存 · 悬浮置顶 <button v-if="updateStatus?.offer && updateStatus.phase==='available'" @click="openUpdateSettings">新版可用</button></footer>
     </template>
     <template v-else>
     <header class="header" @pointerdown="dragHeader">
@@ -583,7 +634,7 @@ select { min-width:0; font:inherit; color:var(--text); background:var(--surface)
 .subtask { border-top:1px solid var(--line); display:flex; flex-direction:column; gap:5px; padding-top:8px; }
 .preview-list { margin:0; padding-left:18px; font-size:12px; overflow-wrap:anywhere; }
 .todo[data-surface="dense"]:not([data-material="opaque"]) { background:color-mix(in srgb,var(--base) 94%,transparent); }
-.todo.compact { gap:7px; padding:10px 12px 8px; }
+.todo.compact { position:relative; gap:7px; padding:10px 12px 8px; }
 .compact-header h1 { font-size:17px; }
 .compact-label { margin:0 0 2px; font-weight:600; }
 .compact-list { list-style:none; padding:0; margin:0; overflow:auto; flex:1; }
@@ -591,7 +642,14 @@ select { min-width:0; font:inherit; color:var(--text); background:var(--surface)
 .compact-list input { appearance:none; width:18px; height:18px; border:1.6px solid var(--control-border); border-radius:50%; margin:3px 0 0; flex-shrink:0; cursor:pointer; }
 .compact-list input:checked { background:var(--accent-fill); }
 .compact-title { display:block; min-width:0; overflow-wrap:anywhere; line-height:1.35; }
-.focus-task-name {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+ .title-preview-backdrop{position:absolute;inset:0;background:color-mix(in srgb,var(--base) 80%,transparent);display:flex;align-items:stretch;padding:8px;z-index:10;}
+.title-preview-dialog{display:flex;flex-direction:column;gap:5px;width:100%;min-height:0;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:8px;box-shadow:0 5px 16px rgba(0,0,0,.10);}
+.title-preview-dialog header,.title-preview-dialog footer{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-shrink:0;}
+.title-preview-dialog header strong{font-size:14px;}
+.title-preview-dialog button{background:var(--soft);padding:4px 6px;font-size:12px;white-space:nowrap;}
+.title-preview-body{flex:1;min-height:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5;padding:2px;}
+.title-preview-dialog small{font-size:11px;color:var(--muted);}
+
 .focus-heading {min-width:0;}
 .focus-filter {color:var(--muted);font-size:11px;padding:3px 0;white-space:nowrap;}
 .window-control {font-size:16px;line-height:1;width:25px;height:28px;color:var(--muted);border:1px solid transparent;padding:2px;}

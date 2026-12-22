@@ -16,7 +16,7 @@ function installDesktopFixture(data = []) {
   window.isTauri = true;
   const state = window.todoFixture = {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
-    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false},launchAtLogin:false},
+    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,marqueeTitles:true},launchAtLogin:false},
     aiConfig:{enabled:false,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
     credential:false, aiCalls:[], menuRequested:false, delayAi:false,
     updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,...(Array.isArray(data)?{}:data.update)},
@@ -287,7 +287,7 @@ async function testWindowModes() {
  assert.equal(await page.locator(".compact-title").count(),1);
  assert.equal(await page.locator(".focus-task-name").getAttribute("title"),long);
  assert.match(await page.locator(".compact-title small").innerText(),/逾期/);
- const fits=await page.locator(".focus-task-name").evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).textOverflow==="ellipsis");
+ const fits=await page.locator(".focus-task-name").evaluate(el=>el.dataset.overflow==="true"&&getComputedStyle(el).textOverflow==="ellipsis");
  assert.equal(fits,true);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-edge.png")});
@@ -308,6 +308,76 @@ async function testWindowModes() {
  await page.getByRole("button",{name:"展开清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
  await page.close();
  console.log("PASS: three window modes, preserved draft, single-task priority/deadline, long title/overdue at 320x180, explicit snap, completion/empty/full recovery, tray mode intent (native IPC mocked).");
+}
+async function testLongTitles(){
+ const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai",reducedMotion:"no-preference"});
+ const long="重要中文任务：".concat("需要完整查看的事项与 mixed English 123 ".repeat(50));
+ const medium="这是一条中等长度的标题用于检查窗口宽度变化时停止滚动";
+ await page.addInitScript(installDesktopFixture,{tasks:[
+ {id:"long",title:long,dueDate:"2026-12-21",completed:false,createdOrder:1,priority:"high"},
+ {id:"short",title:"短标题",dueDate:null,completed:false,createdOrder:2,priority:"normal"},
+ {id:"medium",title:medium,dueDate:null,completed:false,createdOrder:3,priority:"normal"}
+ ],material:"liquidGlass"});
+ await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+ await page.goto(base);await settled(page);
+ await page.getByRole("button",{name:"缩为悬浮窗"}).click();await page.getByText("专注待办",{exact:true}).waitFor();
+ await page.setViewportSize({width:320,height:240});
+ const title=page.locator(".focus-task-name").first();
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
+ assert.equal(await page.locator(".focus-task-name").nth(1).getAttribute("data-running"),"false");
+ assert.equal(await page.locator(".focus-task-name").nth(1).getAttribute("data-overflow"),"false");
+ assert.equal(await page.locator(".focus-task-name").nth(1).getAttribute("aria-disabled"),"true");
+ await page.waitForFunction(()=>[...document.querySelectorAll(".focus-task-name")].find(el=>el.title.includes("中等长度"))?.dataset.running==="true");
+ await page.setViewportSize({width:1100,height:240});
+ await page.waitForFunction(()=>[...document.querySelectorAll(".focus-task-name")].find(el=>el.title.includes("中等长度"))?.dataset.running==="false");
+ await page.setViewportSize({width:320,height:240});
+ const baseline=await page.evaluate(()=>window.todoFixture.calls.length);
+ await page.getByRole("button",{name:"缩为单项贴条"}).click();await page.getByText("单项贴条",{exact:true}).waitFor();
+ await page.setViewportSize({width:320,height:180});
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
+ await page.mouse.move(300,160);
+ await page.waitForFunction(()=>{const a=document.querySelector(".moving-title")?.getAnimations()[0];return a&&a.currentTime>2700;});
+ const transform=await title.locator(".moving-title").evaluate(el=>getComputedStyle(el).transform);
+ assert.notEqual(transform,"matrix(1, 0, 0, 1, 0, 0)");
+ const meta=await page.locator(".compact-title small").innerText();
+ assert.match(meta,/逾期.*高优先级/);
+ await title.hover();
+ await page.waitForFunction(()=>document.querySelector(".moving-title")?.getAnimations()[0]?.playState==="paused");
+ await title.focus();
+ await page.mouse.move(300,160);
+ assert.equal(await title.locator(".moving-title").evaluate(el=>el.getAnimations()[0]?.playState),"paused");
+ await title.press("Enter");
+ const dialog=page.getByRole("dialog",{name:"待办全文"});
+ await dialog.waitFor();
+ await page.waitForFunction(()=>document.activeElement?.classList.contains("title-preview-body"));
+ assert.equal(await dialog.locator(".title-preview-body").textContent(),long);
+ assert.ok(await dialog.locator(".title-preview-body").evaluate(el=>el.scrollHeight>el.clientHeight));
+ assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),baseline);
+ if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-title-preview.png")});
+ await dialog.locator(".title-preview-body").focus();
+ await page.keyboard.press("Escape");await dialog.waitFor({state:"detached"});
+ assert.equal(await title.evaluate(el=>document.activeElement===el),true);
+ await title.press("Space");await dialog.waitFor();
+ await page.locator(".title-preview-backdrop").click({position:{x:2,y:2}});await dialog.waitFor({state:"detached"});
+ await page.emulateMedia({reducedMotion:"reduce"});
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="false");
+ await page.emulateMedia({reducedMotion:"no-preference"});
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
+ await page.getByRole("button",{name:"悬浮窗设置"}).click();await page.setViewportSize({width:360,height:460});
+ await page.getByLabel("悬浮窗长标题自动缓慢滚动").uncheck();
+ await page.getByRole("button",{name:"保存窗口设置"}).click();await page.setViewportSize({width:320,height:180});
+ await page.getByText("单项贴条",{exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.marqueeTitles),false);
+ await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="false");
+ await title.click();await dialog.waitFor();
+ await dialog.getByRole("button",{name:"在完整清单打开"}).click();
+ await page.setViewportSize({width:360,height:460});
+ await page.getByRole("button",{name:"修改："+long}).waitFor();
+ assert.equal(await page.getByRole("button",{name:"修改："+long}).evaluate(el=>document.activeElement===el),true);
+ assert.equal(await page.getByRole("textbox",{name:"修改任务标题"}).count(),0);
+ assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),baseline);
+ await page.close();
+ console.log("PASS: overflow-only measured animation, short static, title-only motion, reduced-motion, hover/focus pause, accessible full title preview, no task writes, persisted off switch, exact full-list target.");
 }
 async function testUpdater() {
   const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
@@ -390,6 +460,7 @@ async function run() {
   browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
   await testSettingsAndAi();
   await testWindowModes();
+  await testLongTitles();
   await testUpdater();
   const page = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai" });
   await page.addInitScript(installDesktopFixture, []);

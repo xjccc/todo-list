@@ -1,3 +1,4 @@
+import { windowsBuildArguments } from "../scripts/build-windows.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile, stat } from "node:fs/promises";
@@ -140,4 +141,13 @@ test("release stage rejects missing updater signature",async t=>{
   await bundle(root,"universal-apple-darwin","dmg","test.dmg");
   await bundle(root,"universal-apple-darwin","macos","test.app.tar.gz");
   await assert.rejects(stagePackages(root,"release","universal-apple-darwin",join(root,"missing-sig")));
+});
+
+test("Windows direct argv keeps bundle types and cargo delimiter, release never uses no-sign",()=>{
+ const base=["build","--ci","--target","x86_64-pc-windows-msvc","--bundles","nsis","msi"];
+ assert.deepEqual(windowsBuildArguments("ci"),[...base,"--no-sign","--","--locked"]);
+ const paths=["C:/path with space/signing.json","C:/path with space/updater.json"];
+ assert.deepEqual(windowsBuildArguments("release",paths),[...base,"--config",paths[0],"--config",paths[1],"--","--locked"]);
+ assert.throws(()=>windowsBuildArguments("release",[]));
+ assert.throws(()=>windowsBuildArguments("ci",["config.json"]));
 });

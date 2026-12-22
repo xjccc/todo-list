@@ -18,7 +18,7 @@ try {
     $updaterConfig=Join-Path $work 'updater.json'
     node scripts/update-release-config.mjs $updaterConfig
     if ($LASTEXITCODE -ne 0) { throw 'Updater trust configuration invalid' }
-    pnpm tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis msi --config $config --config $updaterConfig -- --locked
+    node scripts/build-windows.mjs release $config $updaterConfig
     if ($LASTEXITCODE -ne 0) { throw 'Windows build/signing failed' }
     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY,Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
     $bundle = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'

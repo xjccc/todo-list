@@ -8,6 +8,15 @@
 - 在 GitHub **Actions → Desktop CI** 进入成功运行，下载 Artifacts。Mac 为 arm64 DMG（ad-hoc 签名、**未公证**）；Windows 为 x64 NSIS EXE 和 MSI（**未签名**）。名称明确含 INTERNAL-TEST 和认证状态，包含各自 SHA-256，不作为正式公开版。测试产物保留 7 天。Main 合并后可自动取得本次内部验收包；无 tag 就没有正式发布。
 - 主分支保护可选稳定检查 **Desktop verification complete**（全部前置 job 成功才通过）。手动运行 Desktop CI 用于明确选择分支的验证，不会发布。
 
+## 仅 Mac 正式签名验收（不发布）
+
+如需先验证 Mac 的 Developer ID 签名和公证而暂不具备 Windows 签名条件，使用独立 **Verify signed Mac installer** 手动工作流，不需要创建版本 tag。
+
+1. 管理员先创建独立 `desktop-mac-signing` environment，设置只允许 `main` 分支执行，并配置必要的 required reviewers（如方案支持）。若仅有一位管理员，禁止 self-review 会导致无法审批，不应强制启用该设置。确认保护真实生效后，再仅在该受保护 environment 中配置下文 macOS 六项签名 secret，以及匹配的 `TAURI_SIGNING_PRIVATE_KEY`、可选密码 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；不要将这些凭据配置成仓库级 secret，也不要依赖自动创建的无保护 environment。可信更新公钥仍使用 repo `DESKTOP_UPDATER_PUBLIC_KEY`，不要生成临时替代密钥或关闭验签。确认保护和凭据全部就绪后才将 repo Variable `DESKTOP_MAC_SIGNING_ENABLED` 设为 `true`；本路径不启用正式双平台 `DESKTOP_RELEASE_ENABLED`。
+2. 管理员在最新 `main` 上选择 **Run workflow**，填写当时完整 40 位十六进制提交 SHA。工作流在进入签名环境前核对当前主线，并要求该 SHA 最新匹配的 main push **Desktop CI** 已完成且通过（未找到、失败、跳过、进行中或查询失败均停止）；环境审批后再次核实当前主线。SHA、分支、配置或测试不满足即停止。密钥仅供受保护 Mac 签名路径读取，普通 PR/CI 不读。
+3. 复用正式 Mac 脚本进行 Developer ID Application 签名、公证、实际 DMG 内 app 签名及双架构、更新包签名/版本校验；只上传 `MAC-SIGNED-VERIFICATION-*` 的公证 DMG 与对应 SHA-256，保留 14 天。它是从 Actions 下载用于 Intel/Apple Silicon 真机安装的签名候选，不是公开 Release，也不表示已完成真机验收。
+4. Mac 验收路径不生成 `latest.json`、不创建 tag 或 GitHub Release、不公开上传更新包、不执行 Windows、不变更正式发版规则。仍需按 A01–A10、真实原生窗口/输入法/系统材质、安装与数据保留进行验收；实际应用更新发现仍依赖正式双端发布。原内部试用包不会因为此路径自动启用 updater。
+
 ## 正式发版（管理员操作）
 1. 在 GitHub 仓库设置 **Environments → desktop-release**，配置 required reviewers（如方案支持）、限制可部署的 tag（例如 `v*`），并保护版本 tag 防止改写。PR job 不取任何这些凭据。未配置环境保护时 GitHub 可能创建普通 environment，因此**请在启用前真实设置保护**。
 2. 由管理员在环境配置下列签名材料，不要写入仓库或聊天；不要把系统密码、API key 或证书作为普通 CI 日志。

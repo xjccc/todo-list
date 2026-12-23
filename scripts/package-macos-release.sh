@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
 # Executed only by explicit protected signing workflows on a fresh Mac runner.
 set -euo pipefail
+# Protect secrets even when invoked from a debugging shell.
+set +x
+source scripts/macos-notarization-auth.sh
+validate_macos_signing_configuration
+notary_mode=$(macos_notarization_mode)
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:?}/todo-mac-sign.XXXXXX")
 keychain="$work/build.keychain-db"
 p12="$work/certificate.p12"
 mount="$work/mounted"
-mkdir "$mount"
 cleanup() {
   hdiutil detach "$mount" >/dev/null 2>&1 || true
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$mount"
+prepare_macos_notarization_auth "$notary_mode" "$work"
 password=$(openssl rand -hex 32)
 printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$p12"
 security create-keychain -p "$password" "$keychain"
@@ -42,7 +50,7 @@ codesign -dv --verbose=4 "$app" 2>&1 | grep -Fq 'Authority=Developer ID Applicat
 xcrun stapler validate "$app"
 # Also sign and notarize the actual outer DMG. No unsigned fallback.
 codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg"
-xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --timeout 30m --output-format json > "$work/notary.json"
+submit_macos_notarization "$notary_mode" "$dmg" > "$work/notary.json"
 node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status !== "Accepted") process.exit(1)' "$work/notary.json"
 xcrun stapler staple "$dmg"
 xcrun stapler validate "$dmg"

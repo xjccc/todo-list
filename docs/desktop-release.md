@@ -12,18 +12,34 @@
 
 如需先验证 Mac 的 Developer ID 签名和公证而暂不具备 Windows 签名条件，使用独立 **Verify signed Mac installer** 手动工作流。默认仅生成验收包，不需要创建版本 tag；显式勾选 `prepare_release_draft` 可准备仅 Mac 的 GitHub Release 草稿。
 
-1. 管理员先创建独立 `desktop-mac-signing` environment，设置只允许 `main` 分支执行，并配置必要的 required reviewers（如方案支持）。若仅有一位管理员，禁止 self-review 会导致无法审批，不应强制启用该设置。确认保护真实生效后，再仅在该受保护 environment 中配置下文 macOS 六项签名 secret，以及匹配的 `TAURI_SIGNING_PRIVATE_KEY`、可选密码 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；不要将这些凭据配置成仓库级 secret，也不要依赖自动创建的无保护 environment。可信更新公钥仍使用 repo `DESKTOP_UPDATER_PUBLIC_KEY`，不要生成临时替代密钥或关闭验签。确认保护和凭据全部就绪后才将 repo Variable `DESKTOP_MAC_SIGNING_ENABLED` 设为 `true`；本路径不启用正式双平台 `DESKTOP_RELEASE_ENABLED`。
+1. 管理员先创建独立 `desktop-mac-signing` environment，设置只允许 `main` 分支执行，并配置必要的 required reviewers（如方案支持）。若仅有一位管理员，禁止 self-review 会导致无法审批，不应强制启用该设置。确认保护真实生效后，再仅在该受保护 environment 中配置下文 macOS 三项代码签名 secret 和一套完整公证认证凭据，以及匹配的 `TAURI_SIGNING_PRIVATE_KEY`、可选密码 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；不要将这些凭据配置成仓库级 secret，也不要依赖自动创建的无保护 environment。可信更新公钥仍使用 repo `DESKTOP_UPDATER_PUBLIC_KEY`，不要生成临时替代密钥或关闭验签。确认保护和凭据全部就绪后才将 repo Variable `DESKTOP_MAC_SIGNING_ENABLED` 设为 `true`；本路径不启用正式双平台 `DESKTOP_RELEASE_ENABLED`。
 2. 管理员在最新 `main` 上选择 **Run workflow**，填写当时完整 40 位十六进制提交 SHA。工作流在进入签名环境前核对当前主线，并要求该 SHA 最新匹配的 main push **Desktop CI** 已完成且通过（未找到、失败、跳过、进行中或查询失败均停止）；环境审批后再次核实当前主线。SHA、分支、配置或测试不满足即停止。密钥仅供受保护 Mac 签名路径读取，普通 PR/CI 不读。
 3. 复用正式 Mac 脚本进行 Developer ID Application 签名、公证、实际 DMG 内 app 签名及双架构、更新包签名/版本校验；上传 `MAC-SIGNED-VERIFICATION-*` 的公证 DMG 与对应 SHA-256，保留 14 天。它是从 Actions 下载用于 Intel/Apple Silicon 真机安装的签名候选，不是公开 Release，也不表示已完成真机验收。
-4. 默认不勾选 `prepare_release_draft`：只走上述验收路径，不生成 `latest.json`、不创建 tag 或 GitHub Release、不上传更新包。两种模式都不执行 Windows 签名、不启用 `DESKTOP_RELEASE_ENABLED`、不变更正式双平台流程；原内部试用包不会因此自动启用 updater。
+4. 默认不勾选 `prepare_release_draft`：只走上述验收路径，不生成 `latest.json`、不创建 tag 或 GitHub Release、不上传更新包。两种模式都不执行 Windows 签名、不启用 `DESKTOP_RELEASE_ENABLED`、不变更正式双平台发布门禁；原内部试用包不会因此自动启用 updater。
 5. 明确要准备仅 Mac 正式发布时，勾选 `prepare_release_draft`：签名前核验四处版本、release notes、没有现有同版本 tag 和可见的 release；签名成功后另上传同一 workflow run/attempt 的公证 DMG、通用更新包、签名和对应 SHA-256（`MAC-SIGNED-RELEASE-*`）。后置任务只从该精确 artifact 读取，重新核对签名文件集合与哈希，生成仅含 `darwin-aarch64`、`darwin-x86_64` 的 `latest.json` 和 `SHA256SUMS.txt`。不纳入或声称支持 Windows 更新。
 6. 只有上述显式选中的后置任务有 repository contents 写权限；不接触签名私钥。它再次检查当前 main 仍是构建 SHA，拒绝任何现有同版本 tag/release（包括此时有写权限可见的私有草稿），建立指向确切 SHA 的 GitHub Release **草稿**并回读 REST release ID、目标提交、草稿状态及全部 5 个资产的名称、大小和 SHA-256。只有资产收据完整才允许创建尚不存在的同版本 tag；使用 workflow 的 `GITHUB_TOKEN` 创建该 tag，不触发独立的双平台 push-tag 签名工作流。已有 tag 不允许重定向或覆盖，且在退出前核对它仍指向构建 SHA。遇到上传、分支、tag、保护规则、收据或审批失败应停止，不得将不完整草稿作为已发布版本；重跑应使用 **Re-run all jobs**，而已存在草稿不重复覆盖。
 7. 工作流成功仅表明正式签名的 Mac-only Release 草稿和签名资产准备完成。管理员在 **GitHub Releases** 草稿中核对版本及提交，再使用对应公证 DMG 做真机验收：使用合成任务和测试凭据（不要调用计费 API）验证安装、A01–A10、离线数据、系统主题/窗口材质、Spotlight 唤起与输入法、菜单栏、钥匙串可读/未知状态和覆盖升级的数据保留。已有内部 0.1 安装应先备份，再验证替换安装 0.2 后任务、偏好和测试密钥状态；不要把仅干净安装当成升级验收。确认通过且 tag 和全部资产与收据一致，管理员才可点击 **Publish release**。公开前不能宣称实际应用内更新已验证；公开后核验 GitHub Release/manifest 下载端点和对应签名资产，真实安装升级仍以设备证据为准。
 
+## macOS 公证认证配置（推荐独立 API Key）
+
+代码签名证书、证书密码和 `Developer ID Application` 身份与 Apple 公证认证是两件事；更换公证认证不要求轮换现有签名证书或 Tauri 更新密钥。对于自动化公证，推荐 [Tauri 文档](https://v2.tauri.app/distribute/sign/macos/#notarization) 所述的 **App Store Connect Team API Key**（Developer 权限即可）：
+
+1. 由账号所有者或有权限的管理员在 [App Store Connect](https://appstoreconnect.apple.com/) 的 **Users and Access → Integrations → App Store Connect API → Team Keys** 创建专用 Team Key，权限选择 Developer。记录 Issuer ID 和 Key ID，并在可信本机下载 `AuthKey_<KeyID>.p8`。Issuer ID 不是 Apple Team ID；不要选择 Individual Key。`.p8` 是私钥，通常只能下载一次，妥善保管，不提交 Git、不发聊天或日志。
+2. 在 GitHub **Settings → Environments → desktop-mac-signing → Environment secrets** 中配置 `APPLE_API_ISSUER`（Issuer ID）、`APPLE_API_KEY`（Key ID，不是私钥）、`APPLE_API_KEY_P8`（`.p8` 原始完整文本，保留 PEM 头尾与换行，不是路径或 Base64）。也可在可信本机已有 GitHub CLI 登录时使用以下命令（前两条按提示输入，第三条通过输入重定向读取私钥，不打印其内容）：
+
+   ```sh
+   gh secret set APPLE_API_ISSUER --repo xjccc/todo-list --env desktop-mac-signing
+   gh secret set APPLE_API_KEY --repo xjccc/todo-list --env desktop-mac-signing
+   gh secret set APPLE_API_KEY_P8 --repo xjccc/todo-list --env desktop-mac-signing < '/可信本地路径/AuthKey_<KeyID>.p8'
+   ```
+
+3. 三项必须完整配置。任何一项已填写但三项不齐即停止；完整 API Key 优先，即使旧 Apple ID 凭据仍然存在也不会混用或回退。只有三项均未设置时，才使用旧的 `APPLE_ID`、`APPLE_PASSWORD`（App 专用密码）、`APPLE_TEAM_ID` 完整三项。Apple 拒绝公证时流程停止，不自动重新尝试旧账号，不改为未公证发布。
+4. 仅受保护 Mac 签名步骤将原始 `.p8` 写入 runner 临时私有目录（权限 `0600`，检查可解析），传递 Tauri 需要的 `APPLE_API_KEY_PATH`；不需用户配置该路径，不写入 `GITHUB_ENV`。完成准备后即移除子进程环境中的原始私钥和未选择的旧凭据。外层 DMG 也使用相同认证，必须提交并获 Apple Accepted，然后验证公证票据及签名；临时文件随打包退出（失败或取消也执行清理），不进入任何打包产物或 artifact。正式双平台流程使用独立 `desktop-release` environment，需要启用 API Key 时在其受保护配置中单独设置上述三项。
+
 ## 正式发版（管理员操作）
 1. 在 GitHub 仓库设置 **Environments → desktop-release**，配置 required reviewers（如方案支持）、限制可部署的 tag（例如 `v*`），并保护版本 tag 防止改写。PR job 不取任何这些凭据。未配置环境保护时 GitHub 可能创建普通 environment，因此**请在启用前真实设置保护**。
 2. 由管理员在环境配置下列签名材料，不要写入仓库或聊天；不要把系统密码、API key 或证书作为普通 CI 日志。
-   - macOS：`APPLE_CERTIFICATE`（Developer ID Application 的 .p12 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（完整 Developer ID Application 身份）、`APPLE_ID`、`APPLE_PASSWORD`（Apple 专用密码，不是普通 Apple ID 密码）、`APPLE_TEAM_ID`。App 签名与外层 DMG 都必须验证；DMG 提交 Apple 公证并 staple，解挂前验证安装包内部 app 签名、公证票据和 Intel/arm64 双架构。
+   - macOS：`APPLE_CERTIFICATE`（Developer ID Application 的 .p12 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（完整 Developer ID Application 身份）；公证认证按上节配置完整 API Key 三项（推荐），或仅在 API Key 三项均未设置时使用 `APPLE_ID`、`APPLE_PASSWORD`（Apple 专用密码，不是普通 Apple ID 密码）、`APPLE_TEAM_ID`。App 签名与外层 DMG 都必须验证；DMG 提交 Apple 公证并 staple，解挂前验证安装包内部 app 签名、公证票据和 Intel/arm64 双架构。
    - Windows：`WINDOWS_CERTIFICATE`（受信任可导出的代码签名 .pfx base64）、`WINDOWS_CERTIFICATE_PASSWORD`；设置 environment variable `WINDOWS_TIMESTAMP_URL` 为该证书供应商支持的 RFC3161 时间戳地址。NSIS 和 MSI、以及各自实际内含主 exe 的 Authenticode 签名均须可信且带时间戳（用 7-Zip 和 MSI 管理提取验证，不安装/启动应用）。采用硬件安全密钥/云签名的 Windows 证书无法导出 PFX 时，请先另行接入其批准的签名服务；不可当作已签名。
    - Tauri 更新验签：repo Variables 设置 `DESKTOP_UPDATER_PUBLIC_KEY`（真实公钥内容），受保护的 desktop-release environment secrets 配置与其匹配的 `TAURI_SIGNING_PRIVATE_KEY`；如有密码配 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。密钥由管理员按官方 Tauri signer 在自己的可信设备生成和保管，私钥不要进入 git、日志或聊天。缺少公钥或密钥即停止正式构建。不受保护的 PR 不读取任何私钥。
    - 在 repo Variables 配置 `DESKTOP_RELEASE_ENABLED=true`，只有签名材料和审批保护就绪时才开启。没有签名设置时，tag 流程会失败，**不会产生正式 Release**。可继续用日常 CI 内部包做验收。
@@ -32,8 +48,8 @@
 5. 管理员在 Mac Intel/Apple Silicon 和 Windows x64 实机安装、验证升级及存量数据、自启动、菜单栏/托盘/钥匙串、离线清单及可选 AI 后，自行按 **Publish release** 公开。重跑需选择 **Re-run all jobs**（同一 workflow attempt 的签名包，不混用失败前的历史文件）；已出现 release 草稿时不重复覆盖，检查现有草稿，确需修订应使用新版本/tag。更换签名证书前亦需梳理升级验证。
 
 ## 本地验证与限制
-- `node --test tests/release.test.mjs`：使用模拟文件检查版本/tag、缺少/重复/空包、文件名、checksum、拒绝额外 unsigned 和篡改。不能把 fixture 当作实际安装包。
-- `bash -n scripts/package-macos-release.sh`：shell 静态语法；PowerShell 脚本需在 Windows runner 验证。GitHub Actions yaml 静态检查不能替代 GitHub hosted workflow。
+- `node --test tests/release.test.mjs`：使用模拟文件检查版本/tag、缺少/重复/空包、文件名、checksum、拒绝额外 unsigned 和篡改；公证认证测试只使用临时生成的测试私钥和模拟命令，检查认证选择、部分配置拒绝、权限、错误不回退及失败清理（需 Bash/openssl）。不能把 fixture 当作实际安装包，也不能证明 Apple 已接受公证。
+- `bash -n scripts/macos-notarization-auth.sh` 和 `bash -n scripts/package-macos-release.sh`：shell 静态语法；PowerShell 脚本需在 Windows runner 验证。GitHub Actions yaml 静态检查不能替代 GitHub hosted workflow。
 - 本次未配置任何 secret、未跑 GitHub Actions、未打包 Mac/Windows 原生安装包、未调用 Apple/Windows 签名服务、未创建 tag 或 Release。
 - 官方资料：[Tauri GitHub pipeline](https://v2.tauri.app/distribute/pipelines/github/)，[macOS 签名/公证](https://v2.tauri.app/distribute/sign/macos/)，[Windows Authenticode](https://v2.tauri.app/distribute/sign/windows/)，[GitHub runner labels](https://docs.github.com/en/actions/reference/runners/github-hosted-runners/)，[GitHub environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)。
 

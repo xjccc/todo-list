@@ -1,17 +1,23 @@
 export type Priority = "low" | "normal" | "high";
 export const priorityLabels: Record<Priority,string> = { low:"低", normal:"普通", high:"高" };
 
+export interface Deadline {
+  dueDate: string | null;
+  dueTime: string | null;
+}
+
 export interface Task {
   id: string;
   title: string;
   dueDate: string | null;
+  dueTime?: string | null;
   completed: boolean;
   createdOrder: number;
   priority: Priority;
 }
 
 export interface Backup {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   tasks: Task[];
 }
 
@@ -27,16 +33,28 @@ import type { DisplayPreferences } from "./preferences";
 export type Mutation =
   | { type: "setPriority"; id: string; priority: Priority }
   | { type: "applyAi"; expected: Task[]; operations: AiAction[] }
-  | { type: "create"; id: string; title: string; dueDate: string | null }
+  | ({ type: "create"; id: string; title: string } & Deadline)
   | { type: "rename"; id: string; title: string }
-  | { type: "reschedule"; id: string; dueDate: string | null }
+  | ({ type: "reschedule"; id: string; expected: Deadline } & Deadline)
   | { type: "complete"; id: string; completed: boolean }
-  | { type: "delete"; id: string }
+  | { type: "delete"; id: string; expected: Task }
   | { type: "undoDelete"; task: Task }
   | { type: "restore"; backup: Backup };
 
 export function localDay(date = new Date()): string {
   return [String(date.getFullYear()).padStart(4, "0"), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
+}
+
+export function localTime(date = new Date()): string {
+  return [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, "0")).join(":");
+}
+
+export function validClockTime(value: string): boolean {
+  return value.length === 5 && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+export function validDeadline(date: string | null, time?: string | null): boolean {
+  return date === null ? time == null : validCalendarDate(date) && (time == null || validClockTime(time));
 }
 
 /** Match the native SQLite date contract (Gregorian years 0001–9999). */
@@ -61,26 +79,42 @@ export function nextDay(day: string): string {
   return value.toISOString().slice(0, 10);
 }
 
-export function dateLabel(day: string | null, today: string, completed = false): string {
+export function isOverdue(day: string | null, today: string, time?: string | null, now = localTime()): boolean {
+  return day !== null && (day < today || (day === today && time != null && time < now));
+}
+
+function dayLabel(day: string | null, today: string, completed: boolean, short: boolean): string {
   if (!day) return "无日期";
   if (day === today) return "今天";
   if (day === nextDay(today)) return "明天";
   if (day < today && !completed) {
     return `逾期 ${Math.round((utcCalendarDay(today) - utcCalendarDay(day)) / 86_400_000)} 天`;
   }
+  if (short && day.slice(0, 4) === today.slice(0, 4)) {
+    return `${Number(day.slice(5, 7))}月${Number(day.slice(8))}日`;
+  }
   return day;
 }
 
-export function shortDateLabel(day: string | null, today: string, completed = false): string {
-  const label = dateLabel(day, today, completed);
-  if (!day || label !== day || day.slice(0, 4) !== today.slice(0, 4)) return label;
-  return `${Number(day.slice(5, 7))}月${Number(day.slice(8))}日`;
+export function dateLabel(day: string | null, today: string, completed = false, time?: string | null, now = localTime(), short = false): string {
+  const label = dayLabel(day, today, completed, short);
+  if (!day || !time) return label;
+  if (!completed && day === today && time < now) return `逾期 ${time}`;
+  return `${label} ${time}`;
+}
+
+export function shortDateLabel(day: string | null, today: string, completed = false, time?: string | null, now = localTime()): string {
+  return dateLabel(day, today, completed, time, now, true);
 }
 
 export function unfinished(tasks: readonly Task[], today: string, view: "all" | "today"): Task[] {
   return tasks.filter((task) => !task.completed && (view === "all" || (task.dueDate !== null && task.dueDate <= today)))
     .sort((a, b) => {
-      if (a.dueDate === b.dueDate) return a.createdOrder - b.createdOrder;
+      if (a.dueDate === b.dueDate) {
+        // A date without a time stays current through the whole day.
+        const left = a.dueTime ?? "24:00", right = b.dueTime ?? "24:00";
+        return left === right ? a.createdOrder - b.createdOrder : left < right ? -1 : 1;
+      }
       if (a.dueDate === null) return 1;
       if (b.dueDate === null) return -1;
       return a.dueDate < b.dueDate ? -1 : 1;

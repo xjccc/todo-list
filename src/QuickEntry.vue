@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
-import { isCompositionKey, localDay, operationId, shortDateLabel, validCalendarDate, type Task } from "./tasks";
+import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type Task } from "./tasks";
 import UiIcon from "./UiIcon.vue";
 
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
@@ -12,18 +12,38 @@ type EntryReceipt = { kind:"create"; request:QuickEntryRequest } | { kind:"edit"
 const pending=shallowRef<EntryReceipt|null>(null);
 const conflict=ref(false);
 const matches=ref<Task[]>([]), selected=ref(0), searching=ref(false), searchIssue=ref("");
-const edit=ref<{expected:Task;title:string;dueDate:string;completed:boolean;query:string}|null>(null);
+const edit=ref<{expected:Task;title:string;dueDate:string;dueTime:string;completed:boolean;query:string}|null>(null);
 const editInput=ref<HTMLInputElement|null>(null);
 const editDateInput=ref<HTMLInputElement|null>(null);
+const editTimeInput=ref<HTMLInputElement|null>(null);
 const dateError="截止日期无效，请选择 0001-01-01 至 9999-12-31，或清空日期。";
+const timeError="截止时间无效，请选择 00:00 至 23:59，或清空时间。";
 const titleError="待办不能为空或超过 2000 个字符";
+const editFields = {
+  invalidDate: { message: dateError, input: editDateInput },
+  invalidTime: { message: timeError, input: editTimeInput },
+  invalidTitle: { message: titleError, input: editInput },
+};
 const showingResults=computed(()=>!edit.value&&!pending.value&&!composing.value&&matches.value.length>0);
 const selectedTask=computed(()=>showingResults.value?matches.value[selected.value]:undefined);
+const today = ref(localDay());
+const now = ref(localTime());
+watch(showingResults, (visible, _, onCleanup) => {
+  if (!visible) return;
+  function refreshClock() {
+    const date = new Date();
+    today.value = localDay(date);
+    now.value = localTime(date);
+  }
+  refreshClock();
+  const timer = window.setInterval(refreshClock, 1000);
+  onCleanup(() => window.clearInterval(timer));
+});
 const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
 const expandedHeight = computed(() => {
   if (edit.value) {
-    const editorHeight = stacked.value ? 202 : 168;
+    const editorHeight = stacked.value ? 202 : 218;
     return issue.value ? editorHeight + 90 : editorHeight;
   }
   // Include the explicit new-task row. Longer result sets scroll within the native limit.
@@ -63,7 +83,7 @@ function beginEdit(task:Task){
   if(busy.value||pending.value||composing.value)return;
   const query=draft.value.trim();
   resetSearch();
-  edit.value={expected:task,title:task.title,dueDate:task.dueDate??"",completed:task.completed,query};
+  edit.value={expected:task,title:task.title,dueDate:task.dueDate??"",dueTime:task.dueTime??"",completed:task.completed,query};
   conflict.value=false;issue.value="";notice.value="";
   void nextTick(()=>editInput.value?.focus());
 }
@@ -124,10 +144,22 @@ async function add(){
   resetSearch();
   await write();
 }
+function clearTime() {
+  if (!edit.value || busy.value || pending.value || conflict.value) return;
+  edit.value.dueTime = "";
+  // A partially filled native control can already have an empty model value.
+  if (editTimeInput.value) editTimeInput.value.value = "";
+  if (issue.value === timeError) issue.value = "";
+}
+function dateChanged(event: Event) {
+  const field = event.currentTarget as HTMLInputElement;
+  if (!field.value && !field.validity.badInput) clearTime();
+  if (issue.value === dateError) issue.value = "";
+}
 async function saveEdit(){
   if(busy.value||composing.value||!edit.value||conflict.value)return;
   if(pending.value){await write();return;}
-  const {expected,title,dueDate,completed,query}=edit.value;
+  const {expected,title,dueDate,dueTime,completed,query}=edit.value;
   if(!title.trim()||Array.from(title.trim()).length>2000){issue.value=titleError;return;}
   // Native date inputs can represent years beyond the SQLite contract, and
   // a partially entered date can have an empty value but badInput=true.
@@ -138,7 +170,17 @@ async function saveEdit(){
     dateControl?.focus();
     return;
   }
-  pending.value={kind:"edit",request:{operationId:operationId(),day:localDay(),query,expected:{...expected},title:title.trim(),dueDate:dueDate||null,completed}};
+  const timeControl = editTimeInput.value;
+  if (!timeControl || !timeControl.validity.valid || timeControl.value !== dueTime
+      || !validDeadline(dueDate || null, dueTime || null)) {
+    issue.value = timeError;
+    timeControl?.focus();
+    return;
+  }
+  pending.value={kind:"edit",request:{
+    operationId:operationId(),day:localDay(),query,expected:{...expected},title:title.trim(),
+    dueDate:dueDate||null,dueTime:dueTime||null,completed,
+  }};
   await write();
 }
 async function write(){
@@ -154,11 +196,12 @@ async function write(){
         issue.value="待办已在其他窗口修改或删除。请返回搜索重新选择；本次没有保存。";
         return;
       }
-      if(result==="invalidDate"||result==="invalidTitle"){
+      if(result==="invalidDate"||result==="invalidTime"||result==="invalidTitle"){
         // Only an explicit native no-write result can release this receipt.
+        const field = editFields[result];
         pending.value=null;
-        issue.value=result==="invalidDate"?dateError:titleError;
-        void nextTick(()=>(result==="invalidDate"?editDateInput.value:editInput.value)?.focus());
+        issue.value=field.message;
+        void nextTick(()=>field.input.value?.focus());
         return;
       }
       if(result!=="saved")throw Error("无法确认编辑回执");
@@ -245,7 +288,7 @@ onBeforeUnmount(()=>{
         <span class="indicator"><UiIcon v-if="task.completed" name="check" :size="17" /></span>
         <span class="result-title">{{task.title}}</span>
         <span class="result-state">{{task.completed?"已完成":"待完成"}}</span>
-        <span class="result-date">{{shortDateLabel(task.dueDate,localDay(),task.completed)}}</span>
+        <span class="result-date">{{shortDateLabel(task.dueDate,today,task.completed,task.dueTime,now)}}</span>
       </button>
     </div>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
@@ -256,19 +299,36 @@ onBeforeUnmount(()=>{
           @input="issue===titleError&&(issue='')"
           @compositionstart="composing=true" @compositionend="composing=false" />
       </div>
-      <div class="date-field">
-        <input ref="editDateInput" type="date" aria-label="截止日期" min="0001-01-01" max="9999-12-31"
-          v-model="edit.dueDate" :disabled="busy||!!pending||conflict" :aria-invalid="issue===dateError"
-          :aria-describedby="issue===dateError?'quick-info':undefined" @input="issue===dateError&&(issue='')" />
-        <span class="date-caption" aria-hidden="true">
-          <UiIcon name="calendar" :size="19" />
-          {{ shortDateLabel(edit.dueDate,localDay(),edit.completed) }}
-          <UiIcon name="chevron-down" :size="15" />
-        </span>
-      </div>
       <label class="completion">
         <input type="checkbox" class="task-check" v-model="edit.completed" :disabled="busy||!!pending||conflict" />已完成
       </label>
+      <div class="deadline">
+        <div class="date-field">
+          <input ref="editDateInput" type="date" aria-label="截止日期" min="0001-01-01" max="9999-12-31"
+            v-model="edit.dueDate" :disabled="busy||!!pending||conflict" :aria-invalid="issue===dateError"
+            :aria-describedby="issue===dateError?'quick-info':undefined" @input="dateChanged" />
+          <span class="date-caption" aria-hidden="true">
+            <UiIcon name="calendar" :size="18" />
+            {{ shortDateLabel(edit.dueDate,localDay(),edit.completed) }}
+            <UiIcon name="chevron-down" :size="15" />
+          </span>
+        </div>
+        <div class="date-field time-field">
+          <input ref="editTimeInput" type="time" step="60" aria-label="截止时间"
+            v-model="edit.dueTime" :disabled="busy||!!pending||conflict||!edit.dueDate"
+            :aria-invalid="issue===timeError" :aria-describedby="issue===timeError?'quick-info':undefined"
+            @input="issue===timeError&&(issue='')" />
+          <span class="date-caption" aria-hidden="true">
+            <UiIcon name="clock" :size="18" />
+            <span>{{ edit.dueDate ? edit.dueTime || '不设时间' : '先选日期' }}</span>
+            <UiIcon v-if="!edit.dueTime" name="chevron-down" :size="15" />
+          </span>
+          <button v-if="edit.dueTime||issue===timeError" type="button" aria-label="清除截止时间"
+            :disabled="busy||!!pending||conflict||!edit.dueDate" @click="clearTime(); editTimeInput?.focus()">
+            <UiIcon name="x" :size="16" />
+          </button>
+        </div>
+      </div>
     </form>
     <p v-if="issue||searchIssue" id="quick-info" class="error" :class="{ warning: conflict||pending||searchIssue }" role="alert">
       <UiIcon name="circle-alert" :size="18" /><span>{{issue||searchIssue}}</span>
@@ -397,14 +457,16 @@ onBeforeUnmount(()=>{
 .result-state { padding:3px 10px; border-radius:20px; background:var(--soft); color:var(--muted); font-size:13px; }
 .completed .result-state { color:var(--accent); background:var(--tint); }
 .result[aria-selected="true"] .result-state { color:var(--text); background:var(--soft); }
-.result-date { min-width:5em; text-align:right; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; }
+.result-date { min-width:5em; text-align:right; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .results .new-result { color:var(--accent); font-weight:550; background:var(--subtle); border-color:var(--tint-line); }
 .results button[aria-selected="true"] { border-color:var(--focus); background:var(--tint); }
 .results button:hover:not(:disabled),.edit-actions button:hover:not(:disabled,.primary) { box-shadow:inset 0 0 0 1px var(--tint-line); }
+.editor { flex-wrap:wrap; gap:10px; }
 .editor-title { flex:1; }
+.deadline { display:grid; grid-template-columns:1.1fr 1fr; width:100%; gap:10px; }
 .date-field {
   display:grid;
-  width:152px;
+  min-width:0;
   min-height:38px;
   background:var(--soft);
   border:1px solid var(--line);
@@ -412,6 +474,12 @@ onBeforeUnmount(()=>{
   font-size:14px;
 }
 .date-field input,.date-caption { grid-area:1/1; min-width:0; padding:6px 8px; }
+.time-field { grid-template-columns:minmax(0,1fr) auto; align-items:stretch; }
+.time-field input { font-variant-numeric:tabular-nums; }
+.time-field input:disabled + .date-caption { opacity:.54; }
+.time-field button { display:grid; place-items:center; padding:4px; min-width:28px; }
+.time-field button:focus-visible { outline-offset:0; }
+.time-field .date-caption span { flex:1; text-align:center; }
 .date-caption {
   display:none;
   align-items:center;
@@ -421,8 +489,9 @@ onBeforeUnmount(()=>{
   pointer-events:none;
 }
 /* Keep incomplete dates and the focused native date editor visible. */
-.date-field input:valid:not(:focus,[aria-invalid="true"]) { opacity:0; cursor:pointer; }
-.date-field input:valid:not(:focus,[aria-invalid="true"]) + .date-caption { display:flex; }
+.date-field input:is(:valid,:disabled):not(:focus,[aria-invalid="true"]) { opacity:0; }
+.date-field input:enabled:valid:not(:focus) { cursor:pointer; }
+.date-field input:is(:valid,:disabled):not(:focus,[aria-invalid="true"]) + .date-caption { display:flex; }
 .date-field:hover { border-color:var(--control-border); }
 .editor input[aria-invalid="true"] { color:var(--danger); outline:2px solid var(--danger); }
 .completion { gap:8px; min-height:38px; font-size:15px; cursor:pointer; }
@@ -455,9 +524,10 @@ onBeforeUnmount(()=>{
   .result::after { left:35px; }
   .result-state { font-size:11px; padding-inline:5px; }
   .result-date { min-width:0; font-size:12px; }
-  .editor { flex-wrap:wrap; justify-content:space-between; }
-  .editor-title { flex-basis:100%; }
-  .date-field { flex:1; }
+  .deadline { gap:6px; }
+  .date-field { font-size:13px; }
+  .date-field input,.date-caption { padding-inline:5px; }
+  .time-field .date-caption { gap:4px; }
   .edit-actions { gap:9px; padding:12px 0 0; }
   .edit-actions button { font-size:14px; }
 }

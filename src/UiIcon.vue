@@ -1,6 +1,7 @@
 <script lang="ts">
 const paths = {
   plus: "M12 5v14M5 12h14",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6.5V12l3.5 2",
   calendar: "M7 3v4m10-4v4M4 10h16M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM8 14h.01m4 0h.01m4 0h.01M8 17h.01m4 0h.01m4 0h.01",
   "chevron-down": "m6 9 6 6 6-6",
   "chevron-left": "m15 6-6 6 6 6",

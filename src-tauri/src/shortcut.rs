@@ -5,8 +5,8 @@ use crate::{
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
     storage::{
-        Mutation, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TITLE, Result,
-        Task,
+        Mutation, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TIME,
+        QUICK_EDIT_INVALID_TITLE, Result, Task,
     },
 };
 use serde::Serialize;
@@ -351,6 +351,7 @@ pub fn quick_entry_submit(
                     id,
                     title,
                     due_date: Some(day.clone()),
+                    due_time: None,
                 },
             )
             .map(|_| ())
@@ -388,6 +389,7 @@ pub enum QuickEditResult {
     Saved,
     Conflict,
     InvalidDate,
+    InvalidTime,
     InvalidTitle,
 }
 
@@ -401,6 +403,7 @@ pub fn quick_entry_edit(
     expected: Task,
     title: String,
     due_date: Option<String>,
+    due_time: Option<String>,
     completed: bool,
 ) -> Result<QuickEditResult> {
     only(&window, WINDOW)?;
@@ -423,6 +426,7 @@ pub fn quick_entry_edit(
                     expected,
                     title,
                     due_date,
+                    due_time,
                     completed,
                 },
             )
@@ -435,6 +439,7 @@ pub fn quick_entry_edit(
         }
         Err(error) if error == QUICK_EDIT_CONFLICT => Ok(QuickEditResult::Conflict),
         Err(error) if error == QUICK_EDIT_INVALID_DATE => Ok(QuickEditResult::InvalidDate),
+        Err(error) if error == QUICK_EDIT_INVALID_TIME => Ok(QuickEditResult::InvalidTime),
         Err(error) if error == QUICK_EDIT_INVALID_TITLE => Ok(QuickEditResult::InvalidTitle),
         Err(error) => Err(error),
     }

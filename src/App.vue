@@ -16,8 +16,8 @@ import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
 import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
-import { isCompositionKey, localDay, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels } from "./tasks";
-import type { Backup, Mutation, Snapshot, Task } from "./tasks";
+import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
+import type { Backup, Deadline, Mutation, Snapshot, Task } from "./tasks";
 
 interface Pending {
   id: string;
@@ -28,13 +28,14 @@ interface Pending {
 const available = desktop.available();
 const tasks = ref<Task[]>([]);
 const today = ref(localDay());
+const now = ref(localTime());
 const view = ref<"all" | "today">("all");
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
 const input = ref<HTMLInputElement>();
 const draft = ref("");
-const draftDate = ref<string | null>(today.value);
-const customDraftDate = ref(false);
+const customDeadline = ref<Deadline | null>(null);
+const draftDeadline = computed(() => customDeadline.value ?? { dueDate: today.value, dueTime: null });
 const composing = ref(false);
 const loaded = ref(false);
 const loading = ref(false);
@@ -180,7 +181,11 @@ function closeSettings(){if(updateStatus.value?.phase==="installing")return;sett
 function applyAi(expected: Task[], operations: AiAction[]) {
   mutate({type:"applyAi",expected,operations},()=>{notice.value="已确认写入 AI 建议";});
 }
-function pickAiDate(date:string){draftDate.value=date;customDraftDate.value=true;focusInput();}
+function pickAiDate(dueDate: string, dueTime: string | null) {
+  if (!validDeadline(dueDate, dueTime)) return;
+  customDeadline.value = { dueDate, dueTime };
+  focusInput();
+}
 async function savedPreferences(value:PreferencesState){
   prefs.value=value;
   if(value.display.surface!=="opaque" && opaqueContent.value) {
@@ -220,7 +225,7 @@ const restorePreview = shallowRef<Backup | null>(null);
 let backupTrigger: HTMLElement | undefined;
 
 const locked = computed(() => modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
-const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value ||
+const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value || draftDeadline.value.dueTime !== null ||
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
 const visible = computed(() => unfinished(tasks.value, today.value, view.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
@@ -229,11 +234,9 @@ const completed = computed(() => tasks.value.filter((task) => task.completed));
 let clock: number | undefined;
 
 function refreshDay() {
-  const current = localDay();
-  today.value = current;
-  // The default date follows local midnight even if an unrelated save is
-  // waiting for a receipt. A submitted operation retains its captured date.
-  if (!customDraftDate.value && !pending.value) draftDate.value = current;
+  const current = new Date();
+  today.value = localDay(current);
+  now.value = localTime(current);
 }
 
 function focusInput() { nextTick(() => input.value?.focus()); }
@@ -306,14 +309,17 @@ async function retry() {
     refreshDay();
     request.done();
   } catch(error) {
-    const message=String(error);
-    if (request.operation.type==="applyAi" && message.startsWith("AI_PLAN_REJECTED:")) {
-      // The database returned a known pre-commit rejection, not an ambiguous
-      // lost receipt. Refresh the snapshot and preserve user control.
-      pending.value=null;
-      issue.value=message.replace("AI_PLAN_REJECTED: ","AI 草案未写入：");
-      try {tasks.value=await desktop.tasks();}catch{loaded.value=false;}
-    }else{issue.value=message;}
+    const message = String(error);
+    const stalePlan = request.operation.type === "applyAi" && message.startsWith("AI_PLAN_REJECTED:");
+    const staleTask = (request.operation.type === "reschedule" || request.operation.type === "delete")
+      && message.startsWith("TASK_CONFLICT:");
+    if (stalePlan || staleTask) {
+      // Both rejections precede any write. Other failures keep the original receipt.
+      pending.value = null;
+      if (staleTask) dismissNotice();
+      issue.value = message.replace("AI_PLAN_REJECTED: ", "AI 草案未写入：").replace("TASK_CONFLICT: ", "");
+      try { tasks.value = await desktop.tasks(); } catch { loaded.value = false; }
+    } else { issue.value = message; }
   } finally {
     busy.value = false;
   }
@@ -338,29 +344,33 @@ function create(event?: KeyboardEvent) {
   const title = draft.value.trim();
   if (!title || locked.value) return;
   refreshDay();
-  mutate({ type: "create", id: operationId(), title, dueDate: draftDate.value }, () => {
+  // Freeze the displayed deadline with the request until a write is confirmed.
+  customDeadline.value = draftDeadline.value;
+  mutate({ type: "create", id: operationId(), title, ...draftDeadline.value }, () => {
     draft.value = "";
-    customDraftDate.value = false;
-    draftDate.value = today.value;
+    customDeadline.value = null;
     focusInput();
   });
 }
 
-function postpone(task: Task, dueDate: string | null) {
-  if (task.dueDate === dueDate) return;
+function postpone(task: Task, { dueDate, dueTime }: Deadline) {
+  if (task.dueDate === dueDate && (task.dueTime ?? null) === dueTime) return;
+  const previous = { dueDate: task.dueDate, dueTime: task.dueTime ?? null };
+  const next = { dueDate, dueTime };
   const moved = view.value === "today" && (dueDate === null || dueDate > today.value);
-  mutate({ type: "reschedule", id: task.id, dueDate }, () => {
+  mutate({ type: "reschedule", id: task.id, expected: previous, ...next }, () => {
     if (moved && !task.completed) {
       notice.value = dueDate === nextDay(today.value) ? "已移至明天" : dueDate ? `已移至 ${dueDate}` : "已移至无日期";
-      undo.value = { type: "reschedule", id: task.id, dueDate: task.dueDate };
+      if (dueTime) notice.value += " " + dueTime;
+      undo.value = { type: "reschedule", id: task.id, expected: next, ...previous };
     }
   });
 }
 
-function remove(task: Task) {
-  mutate({ type: "delete", id: task.id }, () => {
+function remove(expected: Task) {
+  mutate({ type: "delete", id: expected.id, expected }, () => {
     notice.value = "已删除";
-    undo.value = { type: "undoDelete", task: { ...task } };
+    undo.value = { type: "undoDelete", task: expected };
   });
 }
 
@@ -441,7 +451,7 @@ function confirmRestore() {
       :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked"
       :backup-busy="locked || showSnapshots" @backup="backupAction" @update="updateStatus = $event"
       @saved="savedPreferences" @close="closeSettings" />
-    <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :locked="locked"
+    <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :now="now" :locked="locked"
       @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" />
 
     <template v-else-if="compact">
@@ -459,8 +469,8 @@ function confirmRestore() {
             <div class="compact-title">
               <FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked"
                 :preview-open="previewId !== null" @preview="openTitlePreview(task, $event)" />
-              <small v-if="task.dueDate || task.priority !== 'normal'" :class="{ overdue: task.dueDate && task.dueDate < today }">
-                {{ shortDateLabel(task.dueDate, today) }}<template v-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
+              <small v-if="task.dueDate || task.priority !== 'normal'" :class="{ overdue: isOverdue(task.dueDate, today, task.dueTime, now) }">
+                {{ shortDateLabel(task.dueDate, today, false, task.dueTime, now) }}<template v-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
               </small>
             </div>
             <button class="edge-check" aria-label="完成当前待办" title="完成当前待办" :disabled="locked"
@@ -471,11 +481,11 @@ function confirmRestore() {
             @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
         </div>
         <ul v-else-if="visibleFocusItems.length" class="task-list">
-          <TaskRow v-for="task in visibleFocusItems" :key="task.id" :task="task" :today="today" :locked="locked"
+          <TaskRow v-for="task in visibleFocusItems" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
             compact :marquee-titles="prefs.display.marqueeTitles" :preview-open="previewId !== null"
             @preview="openTitlePreview(task, $event)" @reschedule="postpone(task, $event)"
             @complete="mutate({ type:'complete', id:task.id, completed:$event })"
-            @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove(task)" />
+            @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
         </ul>
         <div v-else class="empty">
           <UiIcon name="check-square" :size="34" />暂无符合条件的待办。
@@ -499,7 +509,7 @@ function confirmRestore() {
         <section class="title-preview-dialog" role="dialog" aria-modal="true" aria-label="待办全文" @keydown="trapPreview">
           <header>
             <strong>待办全文</strong>
-            <small>{{ shortDateLabel(previewTask.dueDate,today) }} · {{ priorityLabels[previewTask.priority ?? 'normal'] }}优先级</small>
+            <small>{{ shortDateLabel(previewTask.dueDate, today, false, previewTask.dueTime, now) }} · {{ priorityLabels[previewTask.priority ?? 'normal'] }}优先级</small>
           </header>
           <div ref="previewBody" tabindex="0" class="title-preview-body">{{ previewTask.title }}</div>
           <footer>
@@ -544,8 +554,8 @@ function confirmRestore() {
         <button class="plus" aria-label="添加新任务" :disabled="locked" @click="draft.trim() ? create() : focusInput()"><UiIcon name="plus" :size="22" /></button>
         <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
           @keydown.enter="create" @compositionstart="composing = true" @compositionend="composing = false" />
-        <DateControl :value="draftDate" :today="today" :disabled="locked" label="新任务日期" icon
-          @change="draftDate = $event; customDraftDate = true" />
+        <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
+          :disabled="locked" label="新任务日期" draft @change="customDeadline = $event" />
       </section>
       <section class="list-area" aria-label="待办任务" :aria-busy="busy || loading">
         <div v-if="loading" role="status" class="loading">
@@ -555,10 +565,10 @@ function confirmRestore() {
         <template v-else-if="loaded">
           <h2 v-if="windows && visible.length && view === 'today'" class="group-heading">今天 {{ todayCount }}</h2>
           <ul class="task-list">
-            <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :locked="locked"
+            <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
               @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
               @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
-              @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
+              @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
           <div v-if="!visible.length" class="empty">
             <UiIcon name="check-square" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : '还没有未完成的待办。' }}
@@ -567,10 +577,10 @@ function confirmRestore() {
             <UiIcon :name="showCompleted ? 'chevron-down' : 'chevron-right'" :size="16" /> 已完成 {{ completed.length }}
           </button>
           <ul v-if="showCompleted" class="task-list" aria-label="已完成任务">
-            <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :locked="locked"
+            <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
               @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
               @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
-              @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
+              @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
         </template>
       </section>

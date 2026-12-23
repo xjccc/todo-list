@@ -32,7 +32,7 @@ function installDesktopFixture(data = []) {
     return {
       config:structuredClone(state.aiConfig),credentialSaved:state.credentialUnknown?null:state.credential,credentialSupported:true,
       endpoint:state.aiConfig.model ? state.aiConfig.baseUrl+"/chat/completions" : null,
-      systemPrompt:"仅输出待办建议。",scenarioPrompts:{plan:"安排今日任务。",dates:"只提取日期。",split:"拆分任务。",priority:"建议优先级。"},
+      systemPrompt:"仅输出待办建议。",scenarioPrompts:{plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
       profiles:[...profiles.values()].map(p=>({id:p.config.profileId,name:p.config.profileName,model:p.config.model,enabled:p.config.enabled}))
     };
   }
@@ -118,8 +118,8 @@ function installDesktopFixture(data = []) {
           if(!args.approved||JSON.stringify(args.request.config)!==JSON.stringify(state.aiConfig))throw Error("stale preview");
           state.aiCalls.push(structuredClone(args));
           if(state.delayAi) await new Promise(resolve=>setTimeout(resolve,300));
-          if(args.request.scenario==="dates")return {summary:"日期建议",date:"2026-12-24",actions:[]};
-          return { summary:"建议先完成要紧任务",date:null,actions:[{type:"create",id:"mock-ai-new",title:"行动建议",dueDate:"2026-12-22",priority:"high"}] };
+          if(args.request.scenario==="dates")return {summary:"请确认截止日期和时间",date:"2026-12-24",dueTime:"10:00",actions:[]};
+          return { summary:"建议先完成要紧任务",date:null,dueTime:null,actions:[{type:"create",id:"mock-ai-new",title:"行动建议",dueDate:"2026-12-22",dueTime:"14:30",priority:"high"}] };
         }
         case "quick_entry_revision": return state.quickRevision;
         case "shortcut_status": return structuredClone(state.shortcut);
@@ -161,18 +161,33 @@ function installDesktopFixture(data = []) {
           if (!state.receipts.has(operationId)) {
             const task = state.tasks.find(({ id }) => id === operation.id);
             switch (operation.type) {
-              case "create": state.tasks.push({ id: operation.id, title: operation.title, dueDate: operation.dueDate, completed: false, createdOrder: state.nextOrder++, priority:"normal" }); break;
+              case "create": state.tasks.push({ id: operation.id, title: operation.title, dueDate: operation.dueDate, dueTime: operation.dueTime, completed: false, createdOrder: state.nextOrder++, priority:"normal" }); break;
               case "setPriority": task.priority=operation.priority;break;
               case "applyAi": for (const action of operation.operations) {
                 if(action.type==="create")state.tasks.push({...action,completed:false,createdOrder:state.nextOrder++});
                 else if(action.type==="setPriority")state.tasks.find(t=>t.id===action.id).priority=action.priority;
-                else if(action.type==="reschedule")state.tasks.find(t=>t.id===action.id).dueDate=action.dueDate;
+                else if(action.type==="reschedule")Object.assign(state.tasks.find(t=>t.id===action.id),{dueDate:action.dueDate,dueTime:action.dueTime});
                 else if(action.type==="split")state.tasks.push(...action.subtasks.map(t=>({...t,completed:false,createdOrder:state.nextOrder++})));
               } break;
               case "rename": task.title = operation.title; break;
-              case "reschedule": task.dueDate = operation.dueDate; break;
+              case "reschedule": {
+                const {expected}=operation;
+                if (!task || task.dueDate!==expected.dueDate || (task.dueTime??null)!==expected.dueTime) {
+                  throw "TASK_CONFLICT: 截止日期或时间已在其他窗口更改，请重新选择。";
+                }
+                task.dueDate = operation.dueDate;
+                task.dueTime = operation.dueTime;
+                break;
+              }
               case "complete": task.completed = operation.completed; break;
-              case "delete": state.tasks = state.tasks.filter(({ id }) => id !== operation.id); break;
+              case "delete": {
+                const expected = operation.expected;
+                if (!task || !expected || Object.keys(task).some(key => task[key] !== expected[key])) {
+                  throw "TASK_CONFLICT: 待办已在其他窗口更改，请重新确认删除。";
+                }
+                state.tasks = state.tasks.filter(({ id }) => id !== operation.id);
+                break;
+              }
               case "undoDelete": state.tasks.push(structuredClone(operation.task)); break;
               case "restore": state.tasks = structuredClone(operation.backup.tasks); break;
               default: throw Error("unexpected operation");
@@ -428,6 +443,150 @@ async function testRealWindowFeedback() {
   console.log("PASS: date calendar fixed layer/no row expansion/month nav, Escape/focus/outside; delete confirmation; explicit and live system theme; true 320x148 edge completed disclosure/restore.");
 }
 
+async function testDeadlines() {
+  const page = await browser.newPage({viewport:{width:320,height:460},colorScheme:"dark",timezoneId:"Asia/Shanghai"});
+  const button = name => page.getByRole("button",{name,exact:true});
+  const date = page.getByLabel("指定日期",{exact:true});
+  const time = page.getByLabel("截止时间",{exact:true});
+  const title = "提交周报";
+  const deadline = page.getByRole("button",{name:/^调整日期 提交周报：/});
+  const calls = () => page.evaluate(()=>window.todoFixture.calls.length);
+  const saved = () => page.evaluate(()=>window.todoFixture.tasks.find(t=>t.title==="提交周报"));
+  const capture = async name => {
+    if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png",`-deadline-${name}.png`)});
+  };
+  await page.addInitScript(installDesktopFixture,[
+    {id:"all-day",title:"整理资料",dueDate:"2026-12-23",completed:false,createdOrder:1},
+    {id:"later",title:"产品评审",dueDate:"2026-12-23",dueTime:"14:30",completed:false,createdOrder:2}
+  ]);
+  await page.clock.setFixedTime(new Date("2026-12-23T01:59:00Z"));
+  await page.goto(base);
+  await settled(page);
+  await button("新任务日期：今天").click();
+  await button("添加时间").click();
+  assert.ok(await button("确定").isDisabled());
+  await time.fill("10:00");
+  await capture("edit");
+  await button("确定").click();
+  assert.equal(await calls(),0);
+  await add(page,title);
+  assert.equal((await saved()).dueTime,"10:00");
+  await button("新任务日期：今天").waitFor();
+  assert.deepEqual(await page.locator(".task-title").allInnerTexts(),[title,"产品评审","整理资料"]);
+  await capture("before");
+  await page.clock.setFixedTime(new Date("2026-12-23T02:00:00Z"));
+  await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+  assert.equal(await deadline.innerText(),"今天 10:00");
+  await page.clock.setFixedTime(new Date("2026-12-23T02:01:00Z"));
+  await button("调整日期 提交周报：逾期 10:00").waitFor();
+  assert.equal(await page.locator(".date-button.overdue").count(),1);
+  assert.equal(await calls(),1,"minute changes are display-only");
+  await capture("overdue");
+  await deadline.click();
+  await button("调整时间 10:00").click();
+  await time.fill("12:00");
+  await button("取消").click();
+  assert.equal(await calls(),1);
+  await button("今天 3").click();
+  await deadline.click();
+  await button("调整时间 10:00").click();
+  await time.fill("15:00");
+  await page.evaluate(()=>{
+    const f=window.todoFixture;
+    f.tasks.at(-1).dueTime="10:30";
+    f.quickRevision++;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.getByRole("dialog").getByRole("alert").filter({hasText:"其他窗口"}).waitFor();
+  await button("关闭").click();
+  assert.equal(await calls(),1);
+  assert.equal(await deadline.innerText(),"今天 10:30");
+  await deadline.click();
+  await button("明天").click();
+  await button("今天 2").waitFor();
+  assert.equal((await saved()).dueTime,"10:30");
+  // The second window saves after the previous poll but before undo.
+  await page.evaluate(()=>{window.todoFixture.tasks.at(-1).dueTime="13:30";});
+  await button("撤销").click();
+  await page.getByRole("alert").filter({hasText:"其他窗口"}).waitFor();
+  assert.equal(await button("重试保存").count(),0);
+  assert.equal(await button("撤销").count(),0);
+  assert.equal((await saved()).dueTime,"13:30");
+  await button("关闭").click();
+  await button("全部 3").click();
+  await deadline.click();
+  await button("今天").click();
+  await button("今天 3").click();
+  await deadline.click();
+  await button("明天").click();
+  await button("今天 2").waitFor();
+  await button("撤销").click();
+  await button("今天 3").waitFor();
+  assert.equal(await deadline.innerText(),"今天 13:30");
+  await button("全部 3").click();
+  const askDelete = async () => {
+    await button("任务操作：提交周报").click();
+    await button("删除任务…").click();
+    await button("确认删除").waitFor();
+  };
+  await askDelete();
+  // A quick edit can commit between opening the confirmation and the next poll.
+  await page.evaluate(() => {
+    const f = window.todoFixture;
+    f.tasks.at(-1).dueTime = "13:45";
+    f.quickRevision++;
+    document.querySelector(".danger-button").click();
+  });
+  await page.getByRole("alert").filter({hasText:"重新确认删除"}).waitFor();
+  assert.equal(await button("重试保存").count(),0);
+  assert.equal(await button("撤销").count(),0);
+  assert.equal(await deadline.innerText(),"今天 13:45");
+  await button("关闭").click();
+  await askDelete();
+  await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
+  await button("确认删除").click();
+  await button("重试保存").click();
+  await button("撤销").click();
+  await button("全部 3").waitFor();
+  assert.equal((await saved()).dueTime,"13:45");
+  await deadline.click();
+  await button("调整时间 13:45").click();
+  await page.getByLabel("设置截止时间").uncheck();
+  await button("确定").click();
+  assert.equal((await saved()).dueTime,null);
+  await deadline.click();
+  await button("添加时间").click();
+  await date.fill("2026-12-23");
+  await time.fill("00:00");
+  await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
+  await button("确定").click();
+  await button("重试保存").click();
+  await settled(page);
+  const [first,replayed] = await page.evaluate(()=>window.todoFixture.calls.slice(-2));
+  assert.deepEqual(first,replayed);
+  assert.equal(first.operation.dueTime,"00:00");
+  await button("缩为悬浮窗").click();
+  await page.setViewportSize({width:320,height:240});
+  await button("调整日期 提交周报：逾期 00:00").waitFor();
+  await deadline.click();
+  await button("调整时间 00:00").click();
+  await time.fill("09:00");
+  await button("确定").click();
+  await button("缩为单项贴条").click();
+  await page.setViewportSize({width:320,height:148});
+  await page.getByText("逾期 09:00",{exact:true}).waitFor();
+  await capture("edge");
+  await button("贴条选项").click();
+  await button("恢复完整清单").click();
+  await page.setViewportSize({width:320,height:460});
+  await deadline.click();
+  await button("清除日期").click();
+  assert.equal((await saved()).dueTime,null);
+  assert.equal((await saved()).dueDate,null);
+  await page.close();
+  console.log("PASS: local deadline order and minute cutoff, create, edit, cancel, postpone, undo, clear, retry, compact and edge.");
+}
+
 async function testShortcutRecorder() {
   for (const modifier of ["Ctrl + Shift", "⌘ + Shift"]) {
     const page = await browser.newPage({viewport:{width:320,height:460},colorScheme:modifier.startsWith("Ctrl")?"dark":"light"});
@@ -544,7 +703,7 @@ async function testSettingsAndAi() {
   const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,{tasks:[
     {id:"low",title:"普通事项",dueDate:"2026-12-21",completed:false,createdOrder:1,priority:"low"},
-    {id:"high",title:"重要事项",dueDate:"2026-12-24",completed:false,createdOrder:2,priority:"high"},
+    {id:"high",title:"重要事项",dueDate:"2026-12-24",dueTime:"10:00",completed:false,createdOrder:2,priority:"high"},
     {id:"next",title:"最近事项",dueDate:"2026-12-22",completed:false,createdOrder:3,priority:"normal"}
   ],material:"liquidGlass"});
   await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
@@ -556,7 +715,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"保存窗口设置"}).click();
   await page.getByText("专注待办").waitFor({state:"attached"});
   assert.deepEqual(await page.locator(".compact-title").allTextContents(),["重要事项","最近事项"]);
-  assert.deepEqual(await page.locator(".focus-row .date-button").allInnerTexts(),["12月24日","今天"]);
+  assert.deepEqual(await page.locator(".focus-row .date-button").allInnerTexts(),["12月24日 10:00","今天"]);
   assert.match(await page.getByRole("button",{name:"任务操作：重要事项"}).getAttribute("title"),/高优先级/);
   await page.setViewportSize({width:320,height:240});
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-compact.png")});
@@ -645,6 +804,8 @@ async function testSettingsAndAi() {
   await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByText("https://api.deepseek.com/chat/completions",{exact:true}).waitFor();
+  await page.getByText(/本地时间 2026-12-22 12:00/).waitFor();
+  await page.getByText(/2026-12-24 10:00/).waitFor();
   await page.getByText("查看内置提示词").click();
   await page.getByText("仅输出待办建议。 安排今日任务。",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
@@ -657,6 +818,11 @@ async function testSettingsAndAi() {
   await page.getByText("建议预览 · 尚未保存").waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls[0].request.tasks.map(t=>t.id)),["high"]);
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls[0].request.tasks[0].dueTime),"10:00");
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls[0].request.localTime),"12:00");
+  const time = page.getByLabel("截止时间",{exact:true});
+  assert.equal(await time.inputValue(),"14:30");
+  await time.fill("15:45");
   await page.getByLabel("标题",{exact:true}).fill("用户编辑后的建议");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-preview.png")});
   await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
@@ -665,6 +831,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"重试保存"}).click();
   await page.getByText("已确认写入 AI 建议").waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").dueTime),"15:45");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.filter(t=>t.id==="mock-ai-new").length),1);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),2);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls[0].operationId===window.todoFixture.calls[1].operationId),true);
@@ -692,14 +859,19 @@ async function testSettingsAndAi() {
   await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
   await page.getByRole("button",{name:"识别日期",exact:true}).click();
   assert.equal(await page.getByRole("checkbox").count(),0);
-  await page.getByLabel("补充说明").fill("后天");
+  await page.getByLabel("补充说明").fill("后天上午 10 点前交周报");
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByText("将发送的待办（0 项）").waitFor();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
+  assert.equal(await time.inputValue(),"10:00");
+  await time.fill("09:50");
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-time.png")});
   await page.getByRole("button",{name:"使用此日期添加待办"}).click();
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls.at(-1).request.tasks),[]);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),3);
-  await page.getByRole("button",{name:"新任务日期：2026-12-24"}).waitFor();
+  await page.getByRole("button",{name:"新任务日期：2026-12-24 09:50",exact:true}).waitFor();
+  await add(page,"交周报");
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.at(-1).dueTime),"09:50");
   await page.getByRole("button",{name:"任务操作：重要事项"}).click();
   await page.getByRole("button",{name:"优先级：低",exact:true}).click();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="high").priority),"low");
@@ -891,6 +1063,15 @@ async function testUpdater() {
   assert.equal(await page.getByRole("button",{name:"确认备份、安装并重启"}).isEnabled(),false);
   await page.getByRole("button",{name:"关闭",exact:true}).click();
   await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("");
+  await page.locator(".new-task .date-button").click();
+  await page.getByRole("button",{name:"添加时间"}).click();
+  await page.getByLabel("截止时间",{exact:true}).fill("17:20");
+  await page.getByRole("button",{name:"确定",exact:true}).click();
+  await open();
+  assert.ok(await page.getByRole("button",{name:"确认备份、安装并重启"}).isDisabled());
+  await page.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.locator(".new-task .date-button").click();
+  await page.getByRole("button",{name:"清除日期"}).click();
   await open();
   await page.evaluate(()=>window.todoFixture.backupFail=true);
   await page.getByRole("button",{name:"确认备份、安装并重启"}).click();
@@ -947,6 +1128,7 @@ async function run() {
   await testPolishedSurfaces();
   await testQuickEntryRefresh();
   await testRealWindowFeedback();
+  await testDeadlines();
   await testShortcutRecorder();
   await testSettingsRecovery();
   await testSettingsAndAi();

@@ -5,8 +5,10 @@ use std::{collections::HashSet, path::Path, time::Duration};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const QUICK_EDIT_INVALID_DATE: &str = "快速编辑日期无效";
+pub const QUICK_EDIT_INVALID_TIME: &str = "快速编辑时间无效";
 pub const QUICK_EDIT_INVALID_TITLE: &str = "快速编辑标题无效";
 pub const QUICK_EDIT_CONFLICT: &str = "该待办已在其他窗口修改或删除，请重新选择。";
+const BACKUP_VERSION: u32 = 3;
 const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +17,9 @@ pub struct Task {
     pub id: String,
     pub title: String,
     pub due_date: Option<String>,
+    // Omitting absent times keeps date-only operation receipts byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_time: Option<String>,
     pub completed: bool,
     pub created_order: i64,
     #[serde(default)]
@@ -54,6 +59,13 @@ pub struct Backup {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Deadline {
+    due_date: Option<String>,
+    due_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -73,11 +85,15 @@ pub enum Mutation {
         id: String,
         title: String,
         due_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_time: Option<String>,
     },
     QuickEdit {
         expected: Task,
         title: String,
         due_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_time: Option<String>,
         completed: bool,
     },
     Rename {
@@ -87,6 +103,10 @@ pub enum Mutation {
     Reschedule {
         id: String,
         due_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_time: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Deadline>,
     },
     Complete {
         id: String,
@@ -94,6 +114,8 @@ pub enum Mutation {
     },
     Delete {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Task>,
     },
     UndoDelete {
         task: Task,
@@ -116,11 +138,15 @@ pub enum AiAction {
         id: String,
         title: String,
         due_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_time: Option<String>,
         priority: Priority,
     },
     Reschedule {
         id: String,
         due_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_time: Option<String>,
     },
     SetPriority {
         id: String,
@@ -137,6 +163,8 @@ pub struct AiSubtask {
     pub id: String,
     pub title: String,
     pub due_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_time: Option<String>,
     pub priority: Priority,
 }
 
@@ -198,6 +226,29 @@ fn validate_date(date: &Option<String>) -> Result<()> {
     Ok(())
 }
 
+pub fn valid_time(time: &str) -> bool {
+    matches!(
+        time.as_bytes(),
+        [b'0'..=b'1', b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9']
+            | [b'2', b'0'..=b'3', b':', b'0'..=b'5', b'0'..=b'9']
+    )
+}
+
+fn validate_time(date: &Option<String>, time: &Option<String>) -> Result<()> {
+    if time
+        .as_deref()
+        .is_some_and(|value| date.is_none() || !valid_time(value))
+    {
+        return Err("请先选择日期，并输入 00:00 至 23:59 的截止时间".into());
+    }
+    Ok(())
+}
+
+pub fn validate_deadline(date: &Option<String>, time: &Option<String>) -> Result<()> {
+    validate_date(date)?;
+    validate_time(date, time)
+}
+
 fn validate_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 100
@@ -220,7 +271,7 @@ fn validate_title(title: &str) -> Result<()> {
 fn validate_task(task: &Task) -> Result<()> {
     validate_id(&task.id)?;
     validate_title(&task.title)?;
-    validate_date(&task.due_date)?;
+    validate_deadline(&task.due_date, &task.due_time)?;
     if task.created_order <= 0 || task.created_order > 1_000_000_000_000 {
         return Err("任务创建顺序无效".into());
     }
@@ -229,12 +280,15 @@ fn validate_task(task: &Task) -> Result<()> {
 
 impl Backup {
     fn validate(&self) -> Result<()> {
-        if !matches!(self.version, 1 | 2) || self.tasks.len() > 100_000 {
+        if !(1..=BACKUP_VERSION).contains(&self.version) || self.tasks.len() > 100_000 {
             return Err("不支持该备份版本或任务数量过多".into());
         }
         let mut ids = HashSet::new();
         let mut orders = HashSet::new();
         for task in &self.tasks {
+            if self.version < 3 && task.due_time.is_some() {
+                return Err("旧版备份不能包含截止时间".into());
+            }
             validate_task(task)?;
             if !ids.insert(&task.id) || !orders.insert(task.created_order) {
                 return Err("备份包含重复任务或创建顺序".into());
@@ -279,7 +333,7 @@ impl Store {
         let version: i64 = db(self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if version > 2 {
+        if version > 3 {
             return Err("此数据库由更新版本创建，请先升级应用".into());
         }
         let tx = db(self.connection.transaction())?;
@@ -305,6 +359,16 @@ impl Store {
         ))?;
         if version < 2 {
             db(tx.execute_batch("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 1 CHECK(priority BETWEEN 0 AND 2); PRAGMA user_version=2;"))?;
+        }
+        if version < 3 {
+            db(tx.execute_batch(
+                "ALTER TABLE tasks ADD COLUMN due_time TEXT CHECK(
+                    due_time IS NULL OR (
+                        due_date IS NOT NULL AND due_time GLOB '[0-2][0-9]:[0-5][0-9]' AND due_time < '24:00'
+                    )
+                );
+                PRAGMA user_version=3;",
+            ))?;
         }
         db(tx.commit())
     }
@@ -397,7 +461,7 @@ impl Store {
 
     pub fn backup(&self) -> Result<Backup> {
         Ok(Backup {
-            version: 2,
+            version: BACKUP_VERSION,
             tasks: self.tasks()?,
         })
     }
@@ -563,18 +627,36 @@ fn match_normalized(query: &str, title: &str) -> Option<u8> {
         .then_some(2)
 }
 
+fn task_matches(tx: &Transaction<'_>, task: &Task) -> Result<bool> {
+    db(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND title=?2 AND due_date IS ?3
+         AND due_time IS ?4 AND completed=?5 AND created_order=?6 AND priority=?7)",
+        params![
+            task.id,
+            task.title,
+            task.due_date,
+            task.due_time,
+            task.completed,
+            task.created_order,
+            task.priority.number()
+        ],
+        |row| row.get(0),
+    ))
+}
+
 fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
     let mut statement = db(connection.prepare(
-        "SELECT id,title,due_date,completed,created_order,priority FROM tasks ORDER BY created_order",
+        "SELECT id,title,due_date,due_time,completed,created_order,priority FROM tasks ORDER BY created_order",
     ))?;
     let rows = db(statement.query_map([], |row| {
         Ok(Task {
             id: row.get(0)?,
             title: row.get(1)?,
             due_date: row.get(2)?,
-            completed: row.get(3)?,
-            created_order: row.get(4)?,
-            priority: Priority::from_number(row.get(5)?),
+            due_time: row.get(3)?,
+            completed: row.get(4)?,
+            created_order: row.get(5)?,
+            priority: Priority::from_number(row.get(6)?),
         })
     }))?;
     db(rows.collect())
@@ -582,7 +664,7 @@ fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
 
 fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
     let content = Backup {
-        version: 2,
+        version: BACKUP_VERSION,
         tasks: read_tasks(tx)?,
     }
     .encode()?;
@@ -596,16 +678,44 @@ fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
 fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     validate_task(task)?;
     db(tx.execute(
-        "INSERT INTO tasks(id,title,due_date,completed,created_order,priority) VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO tasks(id,title,due_date,due_time,completed,created_order,priority) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             task.id,
             task.title,
             task.due_date,
+            task.due_time,
             task.completed,
-            task.created_order, task.priority.number()
+            task.created_order,
+            task.priority.number()
         ],
     ))?;
     Ok(())
+}
+
+fn insert_new_task(
+    tx: &Transaction<'_>,
+    id: &str,
+    title: &str,
+    date: &Option<String>,
+    time: &Option<String>,
+    priority: Priority,
+) -> Result<usize> {
+    db(tx.execute(
+        "INSERT INTO tasks(id,title,due_date,due_time,completed,priority) VALUES(?1,?2,?3,?4,0,?5)",
+        params![id, title.trim(), date, time, priority.number()],
+    ))
+}
+
+fn update_deadline(
+    tx: &Transaction<'_>,
+    id: &str,
+    date: &Option<String>,
+    time: &Option<String>,
+) -> Result<usize> {
+    db(tx.execute(
+        "UPDATE tasks SET due_date=?1,due_time=?2 WHERE id=?3 AND (due_date IS NOT ?1 OR due_time IS NOT ?2)",
+        params![date, time, id],
+    ))
 }
 
 fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool> {
@@ -625,35 +735,33 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             id,
             title,
             due_date,
+            due_time,
         } => {
             validate_id(id)?;
             validate_title(title)?;
-            validate_date(due_date)?;
-            db(tx.execute(
-                "INSERT INTO tasks(id,title,due_date,completed) VALUES(?1,?2,?3,0)",
-                params![id, title.trim(), due_date],
-            ))?
+            validate_deadline(due_date, due_time)?;
+            insert_new_task(tx, id, title, due_date, due_time, Priority::Normal)?
         }
         Mutation::QuickEdit {
             expected,
             title,
             due_date,
+            due_time,
             completed,
         } => {
             validate_task(expected)?;
-            // Store::apply has already checked operation receipts. These two
+            // Store::apply has already checked operation receipts. These
             // explicit rejections prove that this new operation did not write.
             validate_title(title).map_err(|_| QUICK_EDIT_INVALID_TITLE.to_owned())?;
             validate_date(due_date).map_err(|_| QUICK_EDIT_INVALID_DATE.to_owned())?;
-            let current = read_tasks(tx)?
-                .into_iter()
-                .find(|task| task.id == expected.id);
-            if current.as_ref() != Some(expected) {
+            validate_time(due_date, due_time).map_err(|_| QUICK_EDIT_INVALID_TIME.to_owned())?;
+            if !task_matches(tx, expected)? {
                 return Err(QUICK_EDIT_CONFLICT.into());
             }
             db(tx.execute(
-                "UPDATE tasks SET title=?1,due_date=?2,completed=?3 WHERE id=?4 AND (title<>?1 OR due_date IS NOT ?2 OR completed<>?3)",
-                params![title.trim(), due_date, completed, expected.id],
+                "UPDATE tasks SET title=?1,due_date=?2,due_time=?3,completed=?4
+                 WHERE id=?5 AND (title<>?1 OR due_date IS NOT ?2 OR due_time IS NOT ?3 OR completed<>?4)",
+                params![title.trim(), due_date, due_time, completed, expected.id],
             ))?
         }
         Mutation::Rename { id, title } => {
@@ -664,13 +772,29 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
                 params![title.trim(), id],
             ))?
         }
-        Mutation::Reschedule { id, due_date } => {
+        Mutation::Reschedule {
+            id,
+            due_date,
+            due_time,
+            expected,
+        } => {
             validate_id(id)?;
-            validate_date(due_date)?;
-            db(tx.execute(
-                "UPDATE tasks SET due_date=?1 WHERE id=?2 AND due_date IS NOT ?1",
-                params![due_date, id],
-            ))?
+            validate_deadline(due_date, due_time)?;
+            // A replay of a committed operation has already returned above. An
+            // old editor or undo must not replace a more recent quick edit.
+            if let Some(previous) = expected {
+                let matches: bool = db(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND due_date IS ?2 AND due_time IS ?3)",
+                    params![id, previous.due_date, previous.due_time],
+                    |row| row.get(0),
+                ))?;
+                if !matches {
+                    return Err(
+                        "TASK_CONFLICT: 截止日期或时间已在其他窗口更改，请重新选择。".into(),
+                    );
+                }
+            }
+            update_deadline(tx, id, due_date, due_time)?
         }
         Mutation::Complete { id, completed } => {
             validate_id(id)?;
@@ -679,8 +803,15 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
                 params![completed, id],
             ))?
         }
-        Mutation::Delete { id } => {
+        Mutation::Delete { id, expected } => {
             validate_id(id)?;
+            // Undo restores the snapshot shown when the user asked to delete.
+            if let Some(task) = expected {
+                validate_task(task)?;
+                if task.id != *id || !task_matches(tx, task)? {
+                    return Err("TASK_CONFLICT: 待办已在其他窗口更改，请重新确认删除。".into());
+                }
+            }
             db(tx.execute("DELETE FROM tasks WHERE id=?1", [id]))?
         }
         Mutation::UndoDelete { task } => {
@@ -707,16 +838,18 @@ pub fn validate_ai(expected: &[Task], operations: &[AiAction]) -> Result<()> {
     let mut new_ids = HashSet::new();
     let mut edited = HashSet::new();
     let mut created = 0;
-    let mut check_new = |id: &str, title: &str, date: &Option<String>| -> Result<()> {
-        validate_id(id)?;
-        validate_title(title)?;
-        validate_date(date)?;
-        created += 1;
-        if created > 20 || expected.iter().any(|t| t.id == id) || !new_ids.insert(id.to_owned()) {
-            return Err("新增任务过多或标识重复".into());
-        }
-        Ok(())
-    };
+    let mut check_new =
+        |id: &str, title: &str, date: &Option<String>, time: &Option<String>| -> Result<()> {
+            validate_id(id)?;
+            validate_title(title)?;
+            validate_deadline(date, time)?;
+            created += 1;
+            if created > 20 || expected.iter().any(|t| t.id == id) || !new_ids.insert(id.to_owned())
+            {
+                return Err("新增任务过多或标识重复".into());
+            }
+            Ok(())
+        };
     let mut check_existing = |id: &str, field: &str| -> Result<()> {
         if !expected.iter().any(|t| t.id == id && !t.completed)
             || !edited.insert((id.to_owned(), field.to_owned()))
@@ -731,11 +864,16 @@ pub fn validate_ai(expected: &[Task], operations: &[AiAction]) -> Result<()> {
                 id,
                 title,
                 due_date,
+                due_time,
                 ..
-            } => check_new(id, title, due_date)?,
-            AiAction::Reschedule { id, due_date } => {
+            } => check_new(id, title, due_date, due_time)?,
+            AiAction::Reschedule {
+                id,
+                due_date,
+                due_time,
+            } => {
                 check_existing(id, "date")?;
-                validate_date(due_date)?;
+                validate_deadline(due_date, due_time)?;
             }
             AiAction::SetPriority { id, .. } => check_existing(id, "priority")?,
             AiAction::Split { id, subtasks } => {
@@ -744,7 +882,7 @@ pub fn validate_ai(expected: &[Task], operations: &[AiAction]) -> Result<()> {
                     return Err("每次拆分应有 1–10 个子任务".into());
                 }
                 for sub in subtasks {
-                    check_new(&sub.id, &sub.title, &sub.due_date)?;
+                    check_new(&sub.id, &sub.title, &sub.due_date, &sub.due_time)?;
                 }
             }
         }
@@ -772,24 +910,20 @@ fn apply_ai(tx: &Transaction<'_>, expected: &[Task], operations: &[AiAction]) ->
     // All actions execute under the surrounding receipt transaction. Splitting
     // creates independent subtasks and keeps the original task unchanged.
     let mut changed = 0;
-    let insert = |id: &str, title: &str, due_date: &Option<String>, priority: Priority| {
-        db(tx.execute(
-            "INSERT INTO tasks(id,title,due_date,completed,priority) VALUES(?1,?2,?3,0,?4)",
-            params![id, title.trim(), due_date, priority.number()],
-        ))
-    };
     for op in operations {
         changed += match op {
             AiAction::Create {
                 id,
                 title,
                 due_date,
+                due_time,
                 priority,
-            } => insert(id, title, due_date, *priority)?,
-            AiAction::Reschedule { id, due_date } => db(tx.execute(
-                "UPDATE tasks SET due_date=?1 WHERE id=?2 AND due_date IS NOT ?1",
-                params![due_date, id],
-            ))?,
+            } => insert_new_task(tx, id, title, due_date, due_time, *priority)?,
+            AiAction::Reschedule {
+                id,
+                due_date,
+                due_time,
+            } => update_deadline(tx, id, due_date, due_time)?,
             AiAction::SetPriority { id, priority } => db(tx.execute(
                 "UPDATE tasks SET priority=?1 WHERE id=?2 AND priority<>?1",
                 params![priority.number(), id],
@@ -797,7 +931,14 @@ fn apply_ai(tx: &Transaction<'_>, expected: &[Task], operations: &[AiAction]) ->
             AiAction::Split { id: _, subtasks } => {
                 let mut n = 0;
                 for sub in subtasks {
-                    n += insert(&sub.id, &sub.title, &sub.due_date, sub.priority)?;
+                    n += insert_new_task(
+                        tx,
+                        &sub.id,
+                        &sub.title,
+                        &sub.due_date,
+                        &sub.due_time,
+                        sub.priority,
+                    )?;
                 }
                 n
             }
@@ -835,6 +976,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             due_date: due_date.map(str::to_owned),
+            due_time: None,
         }
     }
 
@@ -883,6 +1025,7 @@ mod tests {
             expected: created.clone(),
             title: "更新计划".into(),
             due_date: Some("2026-12-25".into()),
+            due_time: None,
             completed: true,
         };
         let changed = store.apply("edit", "2026-12-23", &edit).unwrap()[0].clone();
@@ -899,7 +1042,14 @@ mod tests {
             vec![changed.clone()]
         );
         store
-            .apply("delete", "2026-12-23", &Mutation::Delete { id: "a".into() })
+            .apply(
+                "delete",
+                "2026-12-23",
+                &Mutation::Delete {
+                    id: "a".into(),
+                    expected: None,
+                },
+            )
             .unwrap();
         assert_eq!(
             store.apply("deleted", "2026-12-23", &edit).unwrap_err(),
@@ -919,6 +1069,7 @@ mod tests {
             expected: expected.clone(),
             title: title.into(),
             due_date: date.map(str::to_owned),
+            due_time: None,
             completed: true,
         };
         for date in ["0000-01-01", "10000-01-01", "2026-02-29", "1900-02-29"] {
@@ -958,6 +1109,141 @@ mod tests {
     }
 
     #[test]
+    fn quick_edit_time_validation_conflicts_and_exact_retry() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let day = "2026-12-23";
+        let expected = store
+            .apply("create", day, &create("a", "计划", Some(day)))
+            .unwrap();
+        let edit = |date: Option<&str>, time: &str| Mutation::QuickEdit {
+            expected: expected[0].clone(),
+            title: "计划".into(),
+            due_date: date.map(str::to_owned),
+            due_time: Some(time.into()),
+            completed: false,
+        };
+        for rejected in [edit(None, "10:00"), edit(Some(day), "24:00")] {
+            assert_eq!(
+                store.apply("edit", day, &rejected).unwrap_err(),
+                QUICK_EDIT_INVALID_TIME
+            );
+            assert_eq!(store.tasks().unwrap(), expected);
+        }
+        let valid = edit(Some(day), "10:00");
+        let saved = store.apply("edit", day, &valid).unwrap();
+        assert_eq!(saved[0].due_time.as_deref(), Some("10:00"));
+        assert_eq!(store.quick_search("计划").unwrap(), saved);
+        assert_eq!(store.apply("edit", day, &valid).unwrap(), saved);
+        let later = edit(Some(day), "10:01");
+        assert_eq!(
+            store.apply("stale", day, &later).unwrap_err(),
+            QUICK_EDIT_CONFLICT
+        );
+        for mismatch in [later, edit(Some(day), "25:00")] {
+            assert_eq!(
+                store.apply("edit", day, &mismatch).unwrap_err(),
+                "重复请求与原操作不一致"
+            );
+        }
+        assert_eq!(store.tasks().unwrap(), saved);
+    }
+
+    #[test]
+    fn reschedule_and_undo_check_the_previous_deadline_after_receipt_lookup() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let day = "2026-12-23";
+        store
+            .apply("create", day, &create("a", "周报", Some(day)))
+            .unwrap();
+        let change = |from: Option<&str>, to: &str| Mutation::Reschedule {
+            id: "a".into(),
+            expected: Some(Deadline {
+                due_date: Some(day.into()),
+                due_time: from.map(str::to_owned),
+            }),
+            due_date: Some(day.into()),
+            due_time: Some(to.into()),
+        };
+        let first = change(None, "10:00");
+        store.apply("first", day, &first).unwrap();
+        let current = store
+            .apply("second", day, &change(Some("10:00"), "13:30"))
+            .unwrap();
+        assert_eq!(store.apply("first", day, &first).unwrap(), current);
+        let stale = change(Some("10:00"), "12:00");
+        assert!(
+            store
+                .apply("undo", day, &stale)
+                .unwrap_err()
+                .starts_with("TASK_CONFLICT:")
+        );
+        assert_eq!(store.tasks().unwrap(), current);
+        assert!(
+            store
+                .apply("undo", day, &change(Some("13:30"), "12:00"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn delete_rejects_stale_snapshot_and_replay_preserves_undo() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let day = "2026-12-23";
+        let original = store
+            .apply("create", day, &create("a", "周报", Some(day)))
+            .unwrap();
+        let edit = Mutation::QuickEdit {
+            expected: original[0].clone(),
+            title: "周报".into(),
+            due_date: Some(day.into()),
+            due_time: Some("13:30".into()),
+            completed: false,
+        };
+        let current = store.apply("edit", day, &edit).unwrap();
+        let delete = |task: &Task| Mutation::Delete {
+            id: task.id.clone(),
+            expected: Some(task.clone()),
+        };
+        let stale = delete(&original[0]);
+        assert!(
+            store
+                .apply("delete", day, &stale)
+                .unwrap_err()
+                .starts_with("TASK_CONFLICT:")
+        );
+        assert_eq!(store.tasks().unwrap(), current);
+        let confirmed = delete(&current[0]);
+        assert!(store.apply("delete", day, &confirmed).unwrap().is_empty());
+        assert!(store.apply("delete", day, &confirmed).unwrap().is_empty());
+        let undo = Mutation::UndoDelete {
+            task: current[0].clone(),
+        };
+        assert_eq!(store.apply("undo", day, &undo).unwrap(), current);
+        assert_eq!(store.apply("delete", day, &confirmed).unwrap(), current);
+    }
+
+    #[test]
+    fn date_only_receipts_keep_the_original_serialization() {
+        // Receipts hash these bytes, including nested tasks, in declared field order.
+        let task = r#"{"id":"a","title":"A","dueDate":null,"completed":false,"createdOrder":1,"priority":"normal"}"#;
+        let actions = r#"[{"type":"create","id":"b","title":"B","dueDate":null,"priority":"normal"},{"type":"reschedule","id":"a","dueDate":"2026-12-23"},{"type":"split","id":"a","subtasks":[{"id":"c","title":"C","dueDate":null,"priority":"low"}]}]"#;
+        for old in [
+            r#"{"type":"create","id":"a","title":"A","dueDate":null}"#.to_owned(),
+            r#"{"type":"reschedule","id":"a","dueDate":"2026-12-23"}"#.to_owned(),
+            r#"{"type":"delete","id":"a"}"#.to_owned(),
+            format!(
+                r#"{{"type":"quickEdit","expected":{task},"title":"B","dueDate":null,"completed":false}}"#
+            ),
+            format!(r#"{{"type":"undoDelete","task":{task}}}"#),
+            format!(r#"{{"type":"restore","backup":{{"version":2,"tasks":[{task}]}}}}"#),
+            format!(r#"{{"type":"applyAi","expected":[{task}],"operations":{actions}}}"#),
+        ] {
+            let operation: Mutation = serde_json::from_str(&old).unwrap();
+            assert_eq!(serde_json::to_string(&operation).unwrap(), old);
+        }
+    }
+
+    #[test]
     fn durable_receipts_and_original_position_after_undo() {
         let path = fresh_path();
         {
@@ -985,7 +1271,14 @@ mod tests {
                 .unwrap()[0]
                 .clone();
             store
-                .apply("delete", "2026-12-22", &Mutation::Delete { id: "a".into() })
+                .apply(
+                    "delete",
+                    "2026-12-22",
+                    &Mutation::Delete {
+                        id: "a".into(),
+                        expected: None,
+                    },
+                )
                 .unwrap();
             store
                 .apply(
@@ -1094,8 +1387,116 @@ mod tests {
         assert!(!valid_date("2026-02-29"));
         assert!(!valid_date("2026-02-31"));
         assert!(!valid_date("💥26-12-22"));
-        assert!(Backup::decode(b"{\"version\":3,\"tasks\":[]}").is_err());
+        assert!(Backup::decode(b"{\"version\":4,\"tasks\":[]}").is_err());
         assert!(Backup::decode(b"{\"version\":1,\"tasks\":[],\"extra\":0}").is_err());
+        for value in ["00:00", "09:30", "10:00", "19:59", "23:59"] {
+            assert!(valid_time(value), "{value}");
+        }
+        for value in [
+            "",
+            "9:30",
+            "24:00",
+            "10:60",
+            "10:00:00",
+            "10:00Z",
+            "10:00\n",
+            "１０:００",
+            "💥0",
+        ] {
+            assert!(!valid_time(value), "{value}");
+        }
+        let backup = r#"{"version":3,"tasks":[{"id":"a","title":"A","dueDate":"2026-12-23","dueTime":"10:00","completed":false,"createdOrder":1}]}"#;
+        assert!(Backup::decode(backup.as_bytes()).is_ok());
+        for invalid in [
+            backup.replace("10:00", "24:00"),
+            backup.replace("\"2026-12-23\"", "null"),
+            backup.replace("\"version\":3", "\"version\":1"),
+            backup.replace("\"version\":3", "\"version\":2"),
+        ] {
+            assert!(Backup::decode(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn migrate_v2_database_and_recover_timed_snapshots_and_undo() {
+        let path = fresh_path();
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE tasks(created_order INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,due_date TEXT,completed INTEGER NOT NULL,priority INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO tasks(id,title,due_date,completed,priority) VALUES('a','A','2026-12-23',0,2);
+             CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,day TEXT NOT NULL,kind TEXT NOT NULL,content TEXT NOT NULL);
+             PRAGMA user_version=2;"
+        ).unwrap();
+        let v2 = r#"{"version":2,"tasks":[{"id":"a","title":"A","dueDate":"2026-12-23","completed":false,"createdOrder":1,"priority":"high"}]}"#;
+        old.execute(
+            "INSERT INTO snapshots(day,kind,content) VALUES('2026-12-22','daily',?1)",
+            [v2],
+        )
+        .unwrap();
+        drop(old);
+
+        let day = "2026-12-23";
+        let mut store = Store::open(&path).unwrap();
+        let legacy = store.snapshot(1).unwrap();
+        assert_eq!(store.tasks().unwrap(), legacy.tasks);
+        assert!(legacy.tasks[0].due_time.is_none());
+        assert_eq!(legacy.tasks[0].priority, Priority::High);
+        let change = |time: Option<&str>| Mutation::Reschedule {
+            id: "a".into(),
+            expected: None,
+            due_date: Some(day.into()),
+            due_time: time.map(str::to_owned),
+        };
+        let timed = store.apply("time", day, &change(Some("00:00"))).unwrap();
+        assert_eq!(timed[0].due_time.as_deref(), Some("00:00"));
+        let daily = store.snapshot(store.snapshots().unwrap()[0].id).unwrap();
+        assert_eq!(daily.version, 3);
+        assert_eq!(daily.tasks, timed);
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.tasks().unwrap(), timed);
+        let export = store.backup().unwrap().encode().unwrap();
+        let restored = store
+            .apply(
+                "legacy",
+                day,
+                &Mutation::Restore {
+                    backup: legacy.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(restored, legacy.tasks);
+        let before = store.snapshot(store.snapshots().unwrap()[0].id).unwrap();
+        assert_eq!(before.tasks, timed);
+        let backup = Backup::decode(export.as_bytes()).unwrap();
+        assert_eq!(
+            store
+                .apply("restore", day, &Mutation::Restore { backup })
+                .unwrap(),
+            timed
+        );
+        store
+            .apply(
+                "delete",
+                day,
+                &Mutation::Delete {
+                    id: "a".into(),
+                    expected: None,
+                },
+            )
+            .unwrap();
+        let undo = Mutation::UndoDelete {
+            task: timed[0].clone(),
+        };
+        assert_eq!(store.apply("undo", day, &undo).unwrap(), timed);
+        assert_eq!(
+            store.apply("clear", day, &change(None)).unwrap(),
+            legacy.tasks
+        );
+        drop(store);
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn restore_write_failure_leaves_original_intact_and_databases_are_isolated() {
@@ -1122,6 +1523,7 @@ mod tests {
                         id: "good".into(),
                         title: "新任务".into(),
                         due_date: None,
+                        due_time: None,
                         completed: false,
                         created_order: 1,
                         priority: Priority::Normal,
@@ -1130,6 +1532,7 @@ mod tests {
                         id: "fail".into(),
                         title: "失败".into(),
                         due_date: None,
+                        due_time: None,
                         completed: false,
                         created_order: 2,
                         priority: Priority::Normal,
@@ -1163,6 +1566,7 @@ mod tests {
         let mut store = Store::open(&path).unwrap();
         let old = store.tasks().unwrap();
         assert_eq!(old[0].priority, Priority::Normal);
+        assert_eq!(old[0].due_time, None);
         let plan = Mutation::ApplyAi {
             expected: old.clone(),
             operations: vec![
@@ -1170,12 +1574,18 @@ mod tests {
                     id: "old".into(),
                     priority: Priority::High,
                 },
+                AiAction::Reschedule {
+                    id: "old".into(),
+                    due_date: Some("2026-12-23".into()),
+                    due_time: Some("10:00".into()),
+                },
                 AiAction::Split {
                     id: "old".into(),
                     subtasks: vec![AiSubtask {
                         id: "a".into(),
                         title: "拆分步骤".into(),
-                        due_date: None,
+                        due_date: Some("2026-12-23".into()),
+                        due_time: Some("09:30".into()),
                         priority: Priority::Low,
                     }],
                 },
@@ -1184,6 +1594,8 @@ mod tests {
         let result = store.apply("ai-1", "2026-12-22", &plan).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].priority, Priority::High);
+        assert_eq!(result[0].due_time.as_deref(), Some("10:00"));
+        assert_eq!(result[1].due_time.as_deref(), Some("09:30"));
         assert_eq!(store.apply("ai-1", "2026-12-22", &plan).unwrap(), result);
         assert!(store.apply("ai-2", "2026-12-22", &plan).is_err());
         let invalid = Mutation::ApplyAi {
@@ -1197,6 +1609,7 @@ mod tests {
                     id: "a".into(),
                     title: "重复".into(),
                     due_date: None,
+                    due_time: None,
                     priority: Priority::Normal,
                 },
             ],

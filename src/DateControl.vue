@@ -1,28 +1,52 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
-import { dateLabel, nextDay, shortDateLabel, validCalendarDate } from "./tasks";
+import { dateLabel, isOverdue, nextDay, shortDateLabel, validCalendarDate, validClockTime, validDeadline, type Deadline } from "./tasks";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import UiIcon from "./UiIcon.vue";
 
-const props = defineProps<{ value: string | null; today: string; disabled: boolean; completed?: boolean; label: string; icon?: boolean }>();
-const emit = defineEmits<{ change: [value: string | null] }>();
+const props = defineProps<{
+  value: string | null;
+  time?: string | null;
+  today: string;
+  now: string;
+  disabled: boolean;
+  completed?: boolean;
+  label: string;
+  draft?: boolean;
+}>();
+const emit = defineEmits<{ change: [deadline: Deadline] }>();
 const open = ref(false);
+const stale = ref(false);
+const staleClose = ref<HTMLButtonElement>();
 const trigger = ref<HTMLButtonElement>();
 const month = ref("");
 const entering = ref(false);
 const custom = ref("");
+const timed = ref(false);
+const customTime = ref("");
 const dateInput = ref<HTMLInputElement>();
+const timeInput = ref<HTMLInputElement>();
 const grid = ref<HTMLElement>();
 const activeDay = ref("");
-const description = computed(() => dateLabel(props.value, props.today, props.completed));
+const description = computed(() => dateLabel(props.value, props.today, props.completed, props.time, props.now));
 const customValid = computed(() => validCalendarDate(custom.value));
+const timeValid = computed(() => !timed.value || validClockTime(customTime.value));
 const tomorrow = computed(() => props.today < "9999-12-31" ? nextDay(props.today) : null);
 
-async function enterDate() {
+async function enterDate(editTime = false) {
   entering.value = true;
   custom.value = props.value ?? props.today;
+  timed.value = editTime || !!props.time;
+  customTime.value = props.time ?? "";
   await nextTick();
-  dateInput.value?.focus();
+  (editTime ? timeInput.value : dateInput.value)?.focus();
+}
+function toggleTime() {
+  if (timed.value) nextTick(() => timeInput.value?.focus());
+}
+function confirmDeadline() {
+  if (!dateInput.value?.validity.valid || (timed.value && !timeInput.value?.validity.valid)) return;
+  choose(custom.value, timed.value ? customTime.value : null);
 }
 const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
 function calendarDate(year: number, month: number, date: number) {
@@ -74,46 +98,64 @@ function close(focus = false) {
   activeDay.value = "";
   if (focus) trigger.value?.focus();
 }
-function choose(value: string | null) {
-  if (props.disabled || (value !== null && !validCalendarDate(value))) return;
+function choose(dueDate: string | null, dueTime = dueDate ? props.time ?? null : null) {
+  if (props.disabled || stale.value || !validDeadline(dueDate, dueTime)) return;
   close(true);
-  if (value !== props.value) emit("change", value);
+  if (dueDate !== props.value || dueTime !== (props.time ?? null)) emit("change", { dueDate, dueTime });
 }
 function toggle() {
   if (open.value) close();
   else {
     month.value = (props.value ?? props.today).slice(0, 7);
+    stale.value = false;
     open.value = true;
   }
 }
 watch(() => props.disabled, disabled => { if (disabled) close(); });
+watch([() => props.value, () => props.time], () => {
+  if (open.value && !props.draft) {
+    stale.value = true;
+    nextTick(() => staleClose.value?.focus());
+  }
+});
 </script>
 
 <template>
   <div class="date-control">
     <button ref="trigger" type="button" class="date-button"
-      :class="{ overdue: !completed && value && value < today, today: value === today, 'with-icon': icon }"
-      :aria-label="label + '：' + description" :title="value ?? description"
+      :class="{ overdue: !completed && isOverdue(value, today, time, now), today: value === today, 'with-icon': draft }"
+      :aria-label="label + '：' + description" :title="value ? [value, time].filter(Boolean).join(' ') : description"
       aria-haspopup="dialog" :aria-expanded="open" :disabled="disabled" @click="toggle">
-      <UiIcon v-if="icon" name="calendar" :size="17" />
-      {{ shortDateLabel(value, today, completed) }}
-      <UiIcon v-if="icon" name="chevron-down" :size="14" />
+      <UiIcon v-if="draft" name="calendar" :size="17" />
+      {{ shortDateLabel(value, today, completed, time, now) }}
+      <UiIcon v-if="draft" name="chevron-down" :size="14" />
     </button>
     <AnchoredPopover v-if="open && trigger" :anchor="trigger" label="选择日期" :width="258" @dismiss="close">
-      <div v-if="entering" class="custom-date">
-        <header><strong>输入日期</strong><button type="button" aria-label="关闭日期输入" @click="close(true)"><UiIcon name="x" :size="16" /></button></header>
+      <div v-if="stale" class="custom-date">
+        <p role="alert">截止日期或时间已在其他窗口更改，请重新选择。</p>
+        <div class="date-options"><button ref="staleClose" class="primary" @click="close(true)">关闭</button></div>
+      </div>
+      <form v-else-if="entering" class="custom-date" novalidate @submit.prevent="confirmDeadline">
+        <header><strong>截止日期与时间</strong><button type="button" aria-label="关闭日期输入" @click="close(true)"><UiIcon name="x" :size="16" /></button></header>
         <input ref="dateInput" v-model="custom" type="date" min="0001-01-01" max="9999-12-31" required
           aria-label="指定日期" :aria-invalid="!customValid" />
         <p v-if="!customValid" role="alert"><UiIcon name="circle-alert" :size="15" /> 请输入有效日期（0001–9999 年）</p>
+        <label class="time-switch">
+          <UiIcon name="clock" :size="16" />设置截止时间
+          <input class="switch" type="checkbox" v-model="timed" @change="toggleTime">
+        </label>
+        <input v-if="timed" ref="timeInput" v-model="customTime" type="time" step="60" required
+          aria-label="截止时间" :aria-invalid="!timeValid && !!customTime" />
+        <p v-if="timed && !timeValid" class="time-hint">请填入本地时间（时、分）</p>
         <div class="date-options">
-          <button type="button" class="primary" :disabled="!customValid" @click="choose(custom)">确定</button>
           <button type="button" @click="close(true)">取消</button>
+          <button type="submit" class="primary" :disabled="!customValid || !timeValid">确定</button>
         </div>
-      </div>
+      </form>
       <template v-else>
         <div class="calendar-header">
           <button type="button" aria-label="上个月" :disabled="!canPrevious" @click="shiftMonth(-1)"><UiIcon name="chevron-left" /></button>
-          <button class="month-title" type="button" aria-label="输入日期" @click="enterDate" title="输入指定日期">{{ monthTitle }}</button>
+          <button class="month-title" type="button" aria-label="输入日期" @click="enterDate()" title="输入指定日期">{{ monthTitle }}</button>
           <button type="button" aria-label="下个月" :disabled="!canNext" @click="shiftMonth(1)"><UiIcon name="chevron-right" /></button>
         </div>
         <div ref="grid" class="calendar-grid" @keydown="moveDay">
@@ -131,6 +173,10 @@ watch(() => props.disabled, disabled => { if (disabled) close(); });
           <button type="button" :class="{ active: tomorrow && value === tomorrow }" :disabled="!tomorrow" @click="choose(tomorrow)">明天</button>
           <button type="button" :class="{ active: !value }" @click="choose(null)">清除日期</button>
         </div>
+        <button type="button" class="time-entry" @click="enterDate(true)">
+          <UiIcon name="clock" :size="16" />{{ time ? '调整时间' : '添加时间' }}
+          <span>{{ time }}</span><UiIcon name="chevron-right" :size="15" />
+        </button>
       </template>
     </AnchoredPopover>
   </div>
@@ -171,7 +217,16 @@ watch(() => props.disabled, disabled => { if (disabled) close(); });
 .calendar-shortcuts button:last-child { flex: 1.32; }
 .custom-date { padding: 0 5px 5px; }
 .custom-date strong { font-size: 16px; }
-.custom-date input { width: 100%; padding: 8px; background: var(--field); border: 1px solid var(--line); border-radius: 9px; font-size: 15px; }
+.custom-date input:not([type=checkbox]) { width: 100%; min-height: 36px; padding: 7px; background: var(--field); border: 1px solid var(--line); border-radius: 9px; font-size: 15px; }
+.time-switch, .time-entry {
+  width: 100%; display: flex; align-items: center; gap: 8px; min-height: 35px;
+  padding: 4px; font-size: 13px; font-weight: 550; cursor: pointer;
+}
+.time-switch { margin-block: 7px; }
+.time-switch .switch, .time-entry span { margin-left: auto; }
+.time-entry { margin-top: 5px; padding-inline: 8px; color: var(--accent); }
+.time-entry span { font-variant-numeric: tabular-nums; }
+.custom-date .time-hint { color: var(--muted); margin: 4px 0; }
 .custom-date input[aria-invalid="true"] { border-color: var(--danger); }
 .custom-date p { font-size: 12px; margin: 8px 0; color: var(--danger); }
 .custom-date .date-options { margin-top: 14px; }
@@ -193,7 +248,7 @@ watch(() => props.disabled, disabled => { if (disabled) close(); });
   .calendar-header button { height: 24px; }
   .calendar-header .month-title { font-size: 14px; }
   .calendar-grid {
-    max-height: calc(100vh - 100px); overflow: auto; scrollbar-width: thin;
+    max-height: max(68px, calc(100vh - 129px)); overflow: auto; scrollbar-width: thin;
     scroll-padding-block: 19px 2px;
   }
   .calendar-grid small {
@@ -202,5 +257,12 @@ watch(() => props.disabled, disabled => { if (disabled) close(); });
   }
   .calendar-shortcuts { padding-top: 4px; margin: 4px 1px 0; }
   .calendar-shortcuts button { min-height: 27px; padding-block: 2px; font-size: 12px; }
+  .time-entry { min-height: 26px; margin-top: 2px; }
+  .custom-date { padding: 0; }
+  .custom-date header { margin-bottom: 2px; }
+  .custom-date input:not([type=checkbox]) { min-height: 28px; padding: 3px 6px; font-size: 13px; }
+  .time-switch { margin-block: 1px; min-height: 29px; }
+  .custom-date .date-options { margin-top: 4px; }
+  .custom-date .date-options button { min-height: 28px; padding-block: 4px; }
 }
 </style>

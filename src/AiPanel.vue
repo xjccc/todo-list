@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue";
 import { desktop } from "./desktop";
-import { localDay, operationId, priorityLabels, shortDateLabel, validCalendarDate, type Task } from "./tasks";
+import { localDay, localTime, operationId, priorityLabels, shortDateLabel, validDeadline, type Task } from "./tasks";
 import { scenarioLabels, scenarioDescriptions } from "./assistant";
 import type { AiAction, AiSettings, AiProposal, AiRequest, Scenario } from "./assistant";
 import UiIcon from "./UiIcon.vue";
 
-const props = defineProps<{ tasks: Task[]; today: string; locked: boolean }>();
-const emit = defineEmits<{ close: []; settings: []; apply: [expected: Task[], actions: AiAction[]]; date: [date: string] }>();
+const props = defineProps<{ tasks: Task[]; today: string; now?: string; locked: boolean }>();
+const emit = defineEmits<{ close: []; settings: []; apply: [expected: Task[], actions: AiAction[]]; date: [date: string, time: string | null] }>();
 const scenarioIcons = { plan: "calendar", dates: "calendar", split: "layers", priority: "flag" } as const;
-const actionLabels = { create: "新增待办", reschedule: "调整日期", setPriority: "调整优先级", split: "拆分任务（保留原任务）" };
+const actionLabels = { create: "新增待办", reschedule: "调整截止时间", setPriority: "调整优先级", split: "拆分任务（保留原任务）" };
 const settings = shallowRef<AiSettings | null>(null);
 const loading = ref(true);
 const scenario = ref<Scenario>("plan");
@@ -62,7 +62,11 @@ function preview() {
     issue.value = "请先选择需要处理的待办。";
     return;
   }
-  outgoing.value = { scenario: scenario.value, day: localDay(), instruction: instruction.value, tasks, config: settings.value.config };
+  const now = new Date();
+  outgoing.value = {
+    scenario: scenario.value, day: localDay(now), localTime: localTime(now),
+    instruction: instruction.value, tasks, config: settings.value.config,
+  };
   issue.value = "";
 }
 
@@ -84,10 +88,9 @@ async function send() {
 }
 
 function validAction(action: AiAction) {
-  const validDate = (value: string | null) => value === null || validCalendarDate(value);
-  if (action.type === "create") return !!action.title.trim() && validDate(action.dueDate);
-  if (action.type === "reschedule") return validDate(action.dueDate);
-  if (action.type === "split") return action.subtasks.length > 0 && action.subtasks.every(task => !!task.title.trim() && validDate(task.dueDate));
+  if (action.type === "create") return !!action.title.trim() && validDeadline(action.dueDate, action.dueTime);
+  if (action.type === "reschedule") return validDeadline(action.dueDate, action.dueTime);
+  if (action.type === "split") return action.subtasks.length > 0 && action.subtasks.every(task => !!task.title.trim() && validDeadline(task.dueDate, task.dueTime));
   return true;
 }
 
@@ -100,7 +103,29 @@ function apply() {
 }
 
 function taskTitle(id: string) { return expected.value.find(task => task.id === id)?.title ?? id; }
-function dateChange(event: Event) { return (event.target as HTMLInputElement).value || null; }
+
+type SuggestedDeadline = Pick<Task, "dueDate" | "dueTime"> | AiProposal;
+
+function changeDate(item: SuggestedDeadline, event: Event) {
+  const field = event.currentTarget as HTMLInputElement;
+  if (field.validity.badInput) return;
+  const date = field.value || null;
+  if ("dueDate" in item) item.dueDate = date;
+  else item.date = date;
+  if (!date) item.dueTime = null;
+}
+
+function changeTime(item: SuggestedDeadline, event: Event) {
+  const field = event.currentTarget as HTMLInputElement;
+  if (!field.validity.badInput) item.dueTime = field.value || null;
+}
+
+function useDate() {
+  const result = proposal.value;
+  if (!result?.date || props.locked || !validDeadline(result.date, result.dueTime) || !editor.value?.reportValidity()) return;
+  emit("date", result.date, result.dueTime ?? null);
+  emit("close");
+}
 </script>
 
 <template>
@@ -138,12 +163,12 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
         <ul v-if="outgoing.tasks.length" class="preview-list">
           <li v-for="task in outgoing.tasks" :key="task.id">
             {{ task.title }}
-            <div class="muted">{{ task.dueDate||'无日期' }} · {{ priorityLabels[task.priority] }}优先级 · ID {{ task.id }}</div>
+            <div class="muted">{{ task.dueDate||'无日期' }} {{ task.dueTime }} · {{ priorityLabels[task.priority] }}优先级 · ID {{ task.id }}</div>
           </li>
         </ul>
         <h3>发送内容</h3>
         <div class="message">
-          <p>{{ scenarioLabels[outgoing.scenario] }} · 本地日期 {{ outgoing.day }}</p>
+          <p>{{ scenarioLabels[outgoing.scenario] }} · 本地时间 {{ outgoing.day }} {{ outgoing.localTime }}</p>
           <p v-if="outgoing.instruction">补充说明　{{ outgoing.instruction }}</p>
           <p v-if="outgoing.config.prompts[outgoing.scenario]">自定义提示词　{{ outgoing.config.prompts[outgoing.scenario] }}</p>
           <p class="muted">未选任务不会发送。</p>
@@ -165,7 +190,20 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
     <template v-else-if="proposal">
       <form ref="editor" class="panel-scroll proposal" @submit.prevent>
         <p v-if="proposal.summary">{{ proposal.summary }}</p>
-        <p v-if="scenario==='dates'" class="date-result"><UiIcon name="calendar" />{{ proposal.date||'未识别到明确日期' }}</p>
+        <template v-if="scenario==='dates'">
+          <h3>{{ proposal.date ? '核对日期和截止时间' : '未识别到明确日期，可手动选择' }}</h3>
+          <div class="chips">
+            <input type="date" aria-label="日期" min="0001-01-01" max="9999-12-31"
+              :value="proposal.date??''" @input="changeDate(proposal,$event)">
+            <!-- A partial native time can have an empty value. Reset the control when its date is removed. -->
+            <input :key="proposal.date ? 'timed' : 'undated'" type="time" aria-label="截止时间" step="60" :disabled="!proposal.date"
+              :value="proposal.dueTime??''" @input="changeTime(proposal,$event)">
+            <button v-if="proposal.dueTime" type="button" aria-label="清除时间" title="清除时间"
+              @click="proposal.dueTime=null"><UiIcon name="x" :size="15" /></button>
+          </div>
+          <p v-if="!validDeadline(proposal.date,proposal.dueTime)" class="panel-error" role="alert">请检查日期和时间。</p>
+          <p class="muted">请确认日期和上下午。时间可留空，设置后不会发送提醒。</p>
+        </template>
         <p v-else-if="!proposal.actions.length" class="muted">没有待写入的操作。</p>
         <template v-else>
           <section v-for="(action,index) in proposal.actions" :key="action.type+action.id" class="suggestion">
@@ -176,27 +214,33 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
             <p v-if="action.type!=='create'">{{ taskTitle(action.id) }}</p>
             <div v-for="(item,i) in action.type==='split'?action.subtasks:[action]" :key="item.id" class="suggestion-fields">
               <input v-if="'title' in item" v-model="item.title" :aria-label="action.type==='split'?'步骤 '+(i+1):'标题'" maxlength="2000" required>
+              <button v-if="action.type==='split'" type="button" class="remove-step" aria-label="移除此步骤" title="移除此步骤"
+                @click="action.subtasks.splice(i,1)"><UiIcon name="trash" :size="15" /></button>
               <div class="chips">
-                <input v-if="'dueDate' in item" type="date" aria-label="日期" min="0001-01-01" max="9999-12-31"
-                  :value="item.dueDate??''" @change="item.dueDate=dateChange($event)">
+                <template v-if="'dueDate' in item">
+                  <input type="date" aria-label="日期" min="0001-01-01" max="9999-12-31"
+                    :value="item.dueDate??''" @input="changeDate(item,$event)">
+                  <input :key="item.dueDate ? 'timed' : 'undated'" type="time" aria-label="截止时间" step="60" :disabled="!item.dueDate"
+                    :value="item.dueTime??''" @input="changeTime(item,$event)">
+                  <button v-if="item.dueTime" type="button" aria-label="清除时间" title="清除时间"
+                    @click="item.dueTime=null"><UiIcon name="x" :size="15" /></button>
+                </template>
                 <div v-if="'priority' in item" class="priority" :class="item.priority">
                   <UiIcon name="flag" :size="15" />
                   <select v-model="item.priority" :aria-label="action.type==='setPriority'?'新优先级':'优先级'">
                     <option value="high">高</option><option value="normal">普通</option><option value="low">低</option>
                   </select>
                 </div>
-                <button v-if="action.type==='split'" type="button" aria-label="移除此步骤" title="移除此步骤"
-                  @click="action.subtasks.splice(i,1)"><UiIcon name="x" :size="15" /></button>
               </div>
             </div>
-            <p v-if="!validAction(action)" class="panel-error">请补全标题、日期或步骤，或移除此建议。</p>
+            <p v-if="!validAction(action)" class="panel-error">请检查标题、日期、时间和步骤，或移除此建议。</p>
           </section>
         </template>
       </form>
       <footer class="assistant-actions">
         <button @click="proposal=null">放弃建议</button>
         <template v-if="scenario==='dates'">
-          <button v-if="proposal.date" class="primary" :disabled="locked" @click="emit('date',proposal.date);emit('close')">使用此日期添加待办</button>
+          <button class="primary use-date" :disabled="locked||!proposal.date||!validDeadline(proposal.date,proposal.dueTime)" @click="useDate">使用此日期添加待办</button>
         </template>
         <button v-else class="primary" :disabled="locked||!proposal.actions.length||!proposal.actions.every(validAction)" @click="apply">
           确认写入 {{ proposal.actions.length }} 项
@@ -212,14 +256,14 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
           </button>
         </div>
         <textarea aria-label="补充说明" rows="2" maxlength="2000" v-model="instruction"
-          :placeholder="scenario==='dates'?'输入含有日期的文字…':'补充说明…'"></textarea>
+          :placeholder="scenario==='dates'?'例如，明天上午 10 点前交周报':'补充说明…'"></textarea>
         <section v-if="scenario!=='dates'" class="task-picker" aria-label="本次允许发送的任务（默认不选）">
           <h3>本地待办（未完成）<span class="muted">{{ selected.length ? '已选 '+selected.length+' / 20' : '共 '+candidates.length+' 项' }}</span></h3>
           <p v-if="!candidates.length" class="muted">当前没有未完成的任务。</p>
           <label v-for="task in candidates" :key="task.id" class="checklabel">
             <input type="checkbox" v-model="selected" :aria-label="task.title" :value="task.id"
               :disabled="!selected.includes(task.id)&&selected.length>=20">
-            <span>{{ task.title }}</span><small class="muted">{{ shortDateLabel(task.dueDate,today) }}</small>
+            <span>{{ task.title }}</span><small class="muted">{{ shortDateLabel(task.dueDate,today,false,task.dueTime,now) }}</small>
           </label>
         </section>
       </div>
@@ -234,7 +278,7 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
 <style scoped>
 .assistant-panel { gap: 10px; min-width: 0; font-size: 13px; }
 .assistant-heading h2 { font-size: 18px; font-weight: 650; }
-.assistant-heading button, .suggestion-title button, .chips button {
+.assistant-heading button, .suggestion-title button, .suggestion-fields .remove-step, .chips button {
   display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
   border: 0; background: transparent; color: var(--muted); flex: none;
 }
@@ -265,6 +309,7 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
 .assistant-panel .panel-error { max-height: 17vh; overflow-y: auto; font-size: 12px; }
 .assistant-panel .assistant-actions { display: flex; gap: 10px; }
 .assistant-actions button { flex: 1; min-height: 36px; border-radius: 10px; font-size: 13px; }
+.assistant-actions .use-date { flex-grow: 1.4; }
 .assistant-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 .assistant-actions button:not(.primary):hover { background: var(--hover); }
 .assistant-panel .wide { font-size: 14px; min-height: 35px; }
@@ -306,13 +351,14 @@ function dateChange(event: Event) { return (event.target as HTMLInputElement).va
 .message summary { margin-top: 6px; cursor: pointer; color: var(--accent); font-weight: 550; }
 .message details p { margin-top: 6px; font-size: 12px; }
 .suggestion { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; padding: 9px 0; border-top: 1px solid var(--line); }
-.suggestion-title, .chips, .priority, .date-result { display: flex; align-items: center; gap: 7px; }
+.suggestion-title, .chips, .priority { display: flex; align-items: center; gap: 7px; }
 .suggestion-title { justify-content: space-between; }
-.suggestion-title button:hover, .chips button:hover { color: var(--danger); background: var(--error-surface); }
-.suggestion-fields { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; }
+.suggestion-title button:hover, .chips button:hover, .suggestion-fields .remove-step:hover { color: var(--danger); background: var(--error-surface); }
+.suggestion-fields { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; align-items: center; }
+.suggestion-fields:has(.remove-step) { grid-template-columns: minmax(0,1fr) auto; }
 .suggestion-fields > input { font-size: 14px; font-weight: 550; border-radius: 9px; }
-.suggestion-fields .chips { flex-wrap: wrap; }
-.suggestion-fields input[type=date], .priority, .date-result {
+.chips { flex-wrap: wrap; grid-column: 1 / -1; }
+.chips input[type=date], .chips input[type=time], .priority {
   width: auto; min-height: 31px; border: 0; border-radius: 9px; background: var(--tint); color: var(--accent);
   padding: 5px 7px; font-size: 13px;
 }

@@ -131,7 +131,8 @@ mod tests {
                     &Mutation::Create {
                         id: "staged".into(),
                         title: "合成待办".into(),
-                        due_date: None,
+                        due_date: Some("2026-12-23".into()),
+                        due_time: Some("10:00".into()),
                     },
                 )?;
                 s.save_setting("fixture", &"local-only")
@@ -152,13 +153,16 @@ mod tests {
                     &Mutation::Create {
                         id: "late".into(),
                         title: "不可写".into(),
-                        due_date: None
+                        due_date: None,
+                        due_time: None,
                     }
                 ))
                 .is_err()
         );
         let backup = Store::open(&root.join("pre-update-backups").join(&lease.filename)).unwrap();
-        assert_eq!(backup.tasks().unwrap()[0].id, "staged");
+        let tasks = backup.tasks().unwrap();
+        assert_eq!(tasks[0].id, "staged");
+        assert_eq!(tasks[0].due_time.as_deref(), Some("10:00"));
         assert_eq!(backup.setting::<String>("fixture").unwrap(), "local-only");
         drop(backup);
         drop(lease);
@@ -171,7 +175,8 @@ mod tests {
                     &Mutation::Create {
                         id: "staged".into(),
                         title: "合成待办".into(),
-                        due_date: None
+                        due_date: Some("2026-12-23".into()),
+                        due_time: Some("10:00".into()),
                     }
                 ))
                 .is_ok()

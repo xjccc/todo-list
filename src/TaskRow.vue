@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
-import type { Priority, Task } from "./tasks";
+import { nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import type { Deadline, Priority, Task } from "./tasks";
 import { isCompositionKey, priorityLabels } from "./tasks";
 import DateControl from "./DateControl.vue";
 import FocusTitle from "./FocusTitle.vue";
@@ -10,6 +10,7 @@ import UiIcon from "./UiIcon.vue";
 const props = defineProps<{
   task: Task;
   today: string;
+  now: string;
   locked: boolean;
   compact?: boolean;
   marqueeTitles?: boolean;
@@ -18,9 +19,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   editing: [active: boolean];
   rename: [title: string, done: () => void];
-  reschedule: [date: string | null];
+  reschedule: [deadline: Deadline];
   complete: [completed: boolean];
-  remove: [];
+  remove: [expected: Task];
   priority: [priority: Priority];
   preview: [trigger: HTMLElement];
 }>();
@@ -32,7 +33,7 @@ const editor = ref<HTMLTextAreaElement>();
 const titleButton = ref<HTMLButtonElement>();
 const composing = ref(false);
 const menu = ref(false);
-const deleting = ref(false);
+const deleting = shallowRef<Task | null>(null);
 const menuTrigger = ref<HTMLButtonElement>();
 const cancelDelete = ref<HTMLButtonElement>();
 const priorities: Priority[] = ["high", "normal", "low"];
@@ -49,9 +50,9 @@ function rememberTrigger(saved: () => boolean) {
   pendingFocus = { trigger: document.activeElement, saved };
   document.addEventListener("focusin", clearPendingFocus, { once: true });
 }
-function reschedule(value: string | null) {
-  rememberTrigger(() => props.task.dueDate === value);
-  emit("reschedule", value);
+function reschedule(deadline: Deadline) {
+  rememberTrigger(() => props.task.dueDate === deadline.dueDate && (props.task.dueTime ?? null) === deadline.dueTime);
+  emit("reschedule", deadline);
 }
 function navigateMenu(event: KeyboardEvent) {
   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
@@ -62,13 +63,13 @@ function navigateMenu(event: KeyboardEvent) {
   buttons[(current + step + buttons.length) % buttons.length].focus();
 }
 async function askDelete() {
-  deleting.value = true;
+  deleting.value = { ...props.task };
   await nextTick();
   cancelDelete.value?.focus({ preventScroll: true });
 }
 function closeMenu(focus = false) {
   menu.value = false;
-  deleting.value = false;
+  deleting.value = null;
   if (focus) menuTrigger.value?.focus();
 }
 function changePriority(priority: Priority) {
@@ -78,8 +79,9 @@ function changePriority(priority: Priority) {
   emit("priority", priority);
 }
 function confirmDelete() {
+  const expected = deleting.value;
   closeMenu(true);
-  if (!props.locked) emit("remove");
+  if (!props.locked && expected) emit("remove", expected);
 }
 watch(() => props.locked, locked => {
   if (locked) closeMenu();
@@ -159,7 +161,7 @@ function keydown(event: KeyboardEvent) {
             v-if="task.priority === 'high' || task.priority === 'low'" class="priority-flag"
             :class="task.priority" name="flag" :size="14" /></button>
       </div>
-      <DateControl :value="task.dueDate" :today="today" :completed="task.completed" :disabled="locked"
+      <DateControl :value="task.dueDate" :time="task.dueTime" :today="today" :now="now" :completed="task.completed" :disabled="locked"
         :label="'调整日期 ' + task.title" @change="reschedule" />
       <button ref="menuTrigger" class="more-row" type="button" :aria-label="'任务操作：' + task.title" aria-haspopup="dialog" :aria-expanded="menu"
         :title="(priorityLabels[task.priority] ?? priorityLabels.normal) + '优先级 · 任务操作'"

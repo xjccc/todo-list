@@ -49,8 +49,10 @@ jobs:
         run: |
           set -euo pipefail
           version=$(node scripts/ci-release.mjs version "$TAG")
-          node scripts/ci-release.mjs notes "$TAG" >/dev/null
           commit=$(git rev-parse HEAD)
+          git cat-file -e "$commit:docs/release-notes/$TAG.md"
+          git diff --exit-code "$commit" -- "docs/release-notes/$TAG.md"
+          node scripts/ci-release.mjs notes "$TAG" >/dev/null
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$commit"
           test "$(git rev-parse origin/main)" = "$commit" || { echo "::error::Release tag must be on current main"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -251,8 +253,10 @@ jobs:
           test "$current" = "$COMMIT"
           tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
           if grep -Fxq "$TAG" <<< "$tags"; then echo "::error::Release already exists"; exit 1; fi
-          node scripts/ci-release.mjs notes "$TAG" > "$RUNNER_TEMP/desktop-release-notes.md"
-          printf '\n已验证平台签名、公证及 updater 签名版本。此为待人工安装与升级验收后的发布草稿，尚未公开。\n' >> "$RUNNER_TEMP/desktop-release-notes.md"
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          git cat-file -e "$COMMIT:docs/release-notes/$TAG.md"
+          git diff --exit-code "$COMMIT" -- "docs/release-notes/$TAG.md"
+          node scripts/ci-release.mjs body "$TAG" desktop "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md"
           gh release create "$TAG" packages/*.dmg packages/*.exe packages/*.msi packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \
             --verify-tag --draft --title "桌面待办清单 $TAG" \
             --notes-file "$RUNNER_TEMP/desktop-release-notes.md"

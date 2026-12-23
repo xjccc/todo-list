@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt } from "../scripts/ci-release.mjs";
+import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt, releaseNotes, releaseBody } from "../scripts/ci-release.mjs";
 
 const version = "0.1.0";
 const metadata = {
@@ -20,8 +20,8 @@ async function fixture(t) {
   const root=await mkdtemp(join(tmpdir(),"todo-release-test-"));
   t.after(()=>rm(root,{recursive:true,force:true}));
   await mkdir(join(root,"src-tauri"));
-  await mkdir(join(root,"docs"));
-  await writeFile(join(root,"docs/release-notes.md"),"# fixture\n\n## 0.1.0\nSynthetic release notes.\n");
+  await mkdir(join(root,"docs/release-notes"),{recursive:true});
+  await writeFile(join(root,"docs/release-notes/v0.1.0.md"),"# v0.1.0 · Fixture\n\n## Features\nSynthetic release notes.\n\n## Fixes\nSynthetic repair.\n");
   await writeFile(join(root,"package.json"),JSON.stringify(metadata.pkg));
   await writeFile(join(root,"src-tauri/tauri.conf.json"),JSON.stringify(metadata.tauri));
   await writeFile(join(root,"src-tauri/Cargo.toml"),metadata.cargo);
@@ -60,12 +60,75 @@ async function stageSigned(root){
 test("project metadata and exact stable tag",async()=>{
   const actual=JSON.parse(await readFile(join(process.cwd(),"package.json"),"utf8")).version;
   assert.equal(await projectVersion(process.cwd(),`v${actual}`),actual);
+  assert.match(await releaseNotes(process.cwd(),`v${actual}`),/^# v/);
   assert.equal(validateVersions(metadata),version);
   const nextVersion="0.2.0";
   const next={pkg:{...metadata.pkg,version:nextVersion},tauri:{version:nextVersion},cargo:metadata.cargo.replace(version,nextVersion),lock:metadata.lock.replace(version,nextVersion)};
   assert.equal(validateVersions(next,"v0.2.0"),nextVersion);
   assert.throws(()=>validateVersions(next,"v0.1.0"),/Tag/);
   for(const tag of ["0.1.0","v0.1.1","v01.1.0","v0.1.0-rc.1","v0.1.0/foo"]) assert.throws(()=>validateVersions(metadata,tag),/Tag/);
+});
+test("release notes are mandatory per exact stable tag and preserve Markdown sections",async t=>{
+  const root=await fixture(t);
+  const path=join(root,"docs/release-notes/v0.1.0.md");
+  const notes=await releaseNotes(root,"v0.1.0");
+  assert.match(notes,/^# v0\.1\.0 · Fixture/);
+  assert.match(notes,/## Features[\s\S]*## Fixes[\s\S]*Synthetic repair/);
+  await assert.rejects(releaseNotes(root),/explicit/);
+  await assert.rejects(releaseNotes(root,"v0.1.1"),/Tag/);
+  await assert.rejects(releaseNotes(root,"v0.1.0/../v0.1.0"),/Tag/);
+  await rm(path);
+  await writeFile(join(root,"docs/release-notes.md"),"# Old format\n\n## 0.1.0\nLegacy description.\n");
+  await assert.rejects(releaseNotes(root,"v0.1.0"),/Missing release notes/);
+  for(const invalid of [
+    "# v0.1.1\n\nWrong release.",
+    "# v0.1.0",
+    "# v0.1.0\n\n# v0.1.0\n\nDuplicate version.",
+    "# v0.1.0\n\n"+"a".repeat(4000),
+    "# v0.1.0\n\nNull\0byte",
+  ]){
+    await writeFile(path,invalid);
+    await assert.rejects(releaseNotes(root,"v0.1.0"),/Release notes|Invalid release notes/);
+  }
+  await rm(path);
+  await mkdir(path);
+  await assert.rejects(releaseNotes(root,"v0.1.0"),/regular file/);
+});
+
+test("release body includes version features, exact platform install names and verified commit",async t=>{
+  const root=await fixture(t),commit="a".repeat(40);
+  for(const mode of ["macos","desktop"]){
+    const body=await releaseBody(root,"v0.1.0",mode,commit);
+    assert.match(body,/## Features[\s\S]*## Fixes/);
+    assert.match(body,/todo-list-0\.1\.0-macos-universal-notarized\.dmg/);
+    assert.match(body,/SHA256SUMS\.txt/);
+    assert.match(body,/管理员完成实际安装与升级验收/);
+    assert(body.includes("https://github.com/xjccc/todo-list/commit/"+commit));
+    if(mode==="macos"){
+      assert.doesNotMatch(body,/windows-x64-signed/);
+      assert.match(body,/Windows 安装包不在本发行资产中/);
+    }else{
+      assert.match(body,/todo-list-0\.1\.0-windows-x64-signed-setup\.exe/);
+      assert.match(body,/todo-list-0\.1\.0-windows-x64-signed\.msi/);
+    }
+  }
+  await assert.rejects(releaseBody(root,"v0.1.0","bad",commit),/platform/);
+  await assert.rejects(releaseBody(root,"v0.1.0","macos","main"),/commit SHA/);
+});
+
+test("both signed workflows validate notes from the verified commit and create draft only",async()=>{
+  for(const [workflow,mode,commit] of [
+    ["mac-signing-verification.yml","macos","GITHUB_SHA"],
+    ["release.yml","desktop","COMMIT"],
+  ]){
+    const text=await readFile(join(process.cwd(),".github/workflows",workflow),"utf8");
+    assert.match(text,/git cat-file -e .*docs\/release-notes\/.*\.md/);
+    assert.match(text,/git diff --exit-code .*docs\/release-notes\/.*\.md/);
+    assert(text.includes(`node scripts/ci-release.mjs body "$TAG" ${mode} "$${commit}"`));
+    assert.match(text,/gh release create[\s\S]*--draft[\s\S]*--notes-file/);
+    assert.doesNotMatch(text,/gh release edit[\s\S]*--draft=false/);
+    assert.match(text,/node scripts\/ci-release\.mjs receipt(?:-macos)?/);
+  }
 });
 test("reject inconsistent Cargo, tauri, lock and non-stable version",()=>{
   assert.throws(()=>validateVersions({...metadata,cargo:metadata.cargo.replace(version,"0.2.0")}),/same version/);
@@ -103,6 +166,7 @@ test("signed-type installer/archive/signature fixtures and manifest have exact c
   assert.equal(sums.trim().split("\n").length,8);
   const manifest=JSON.parse(await readFile(join(merged,"latest.json"),"utf8"));
   assert.equal(manifest.version,"0.1.0");
+  assert.equal(manifest.notes,await releaseNotes(root,"v0.1.0"));
   assert.deepEqual(manifest.platforms["darwin-aarch64"],manifest.platforms["darwin-x86_64"]);
   assert.match(manifest.platforms["windows-x86_64-msi"].url,/v0.1.0\/todo-list-0.1.0-windows-x64-signed.msi$/);
   assert.match(manifest.platforms["windows-x86_64-nsis"].url,/signed-setup.exe$/);

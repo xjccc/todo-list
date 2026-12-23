@@ -87,6 +87,8 @@ jobs:
           set -euo pipefail
           version=$(node scripts/ci-release.mjs version)
           tag="v$version"
+          git cat-file -e "$GITHUB_SHA:docs/release-notes/$tag.md"
+          git diff --exit-code "$GITHUB_SHA" -- "docs/release-notes/$tag.md"
           node scripts/ci-release.mjs notes "$tag" >/dev/null
           existing_tag=$(git ls-remote origin "refs/tags/$tag")
           test -z "$existing_tag" || { echo "::error::Release tag already exists"; exit 1; }
@@ -247,8 +249,9 @@ jobs:
           test -z "$existing_tag" || { echo "::error::Release tag already exists"; exit 1; }
           tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
           if grep -Fxq "$TAG" <<< "$tags"; then echo "::error::Release already exists"; exit 1; fi
-          node scripts/ci-release.mjs notes "$TAG" > "$RUNNER_TEMP/mac-release-notes.md"
-          printf '\nMac 通用安装包已验证签名、公证及更新包签名版本；本次仅准备 Mac 发布，Windows 未签名、未纳入。待管理员实机安装和升级验收后公开。\n构建提交：%s\n' "$GITHUB_SHA" >> "$RUNNER_TEMP/mac-release-notes.md"
+          git cat-file -e "$GITHUB_SHA:docs/release-notes/$TAG.md"
+          git diff --exit-code "$GITHUB_SHA" -- "docs/release-notes/$TAG.md"
+          node scripts/ci-release.mjs body "$TAG" macos "$GITHUB_SHA" > "$RUNNER_TEMP/mac-release-notes.md"
           # A draft can be prepared for an exact commit without creating a separate tag first.
           gh release create "$TAG" packages/*.dmg packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \
             --draft --target "$GITHUB_SHA" --title "桌面待办清单 $TAG（Mac）" \

@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path, time::Duration};
 
 pub type Result<T> = std::result::Result<T, String>;
+pub const QUICK_EDIT_INVALID_DATE: &str = "快速编辑日期无效";
+pub const QUICK_EDIT_INVALID_TITLE: &str = "快速编辑标题无效";
 pub const QUICK_EDIT_CONFLICT: &str = "该待办已在其他窗口修改或删除，请重新选择。";
 const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
 
@@ -639,8 +641,10 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             completed,
         } => {
             validate_task(expected)?;
-            validate_title(title)?;
-            validate_date(due_date)?;
+            // Store::apply has already checked operation receipts. These two
+            // explicit rejections prove that this new operation did not write.
+            validate_title(title).map_err(|_| QUICK_EDIT_INVALID_TITLE.to_owned())?;
+            validate_date(due_date).map_err(|_| QUICK_EDIT_INVALID_DATE.to_owned())?;
             let current = read_tasks(tx)?
                 .into_iter()
                 .find(|task| task.id == expected.id);
@@ -895,6 +899,55 @@ mod tests {
             QUICK_EDIT_CONFLICT
         );
         assert!(store.apply("edit", "2026-12-23", &edit).unwrap().is_empty());
+    }
+
+    #[test]
+    fn quick_edit_invalid_fields_are_definite_rejections_and_do_not_consume_receipt() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let expected = store
+            .apply("create", "2026-12-23", &create("a", "计划", None))
+            .unwrap()[0]
+            .clone();
+        let edit = |title: &str, date: Option<&str>| Mutation::QuickEdit {
+            expected: expected.clone(),
+            title: title.into(),
+            due_date: date.map(str::to_owned),
+            completed: true,
+        };
+        for date in ["0000-01-01", "10000-01-01", "2026-02-29", "1900-02-29"] {
+            assert_eq!(
+                store
+                    .apply("edit-date", "2026-12-23", &edit("改期", Some(date)))
+                    .unwrap_err(),
+                QUICK_EDIT_INVALID_DATE
+            );
+            assert_eq!(store.tasks().unwrap(), vec![expected.clone()]);
+        }
+        assert_eq!(
+            store
+                .apply("edit-date", "2026-12-23", &edit("\u{0085}", None))
+                .unwrap_err(),
+            QUICK_EDIT_INVALID_TITLE
+        );
+        assert_eq!(store.tasks().unwrap(), vec![expected.clone()]);
+        let valid = edit("改期", Some("9999-12-31"));
+        let committed = store.apply("edit-date", "2026-12-23", &valid).unwrap();
+        assert_eq!(committed[0].due_date.as_deref(), Some("9999-12-31"));
+        assert_eq!(
+            store.apply("edit-date", "2026-12-23", &valid).unwrap(),
+            committed
+        );
+        // An already committed ID with a different payload must NOT become an
+        // editable rejection. The prior receipt still wins before validation.
+        let mismatch = store
+            .apply(
+                "edit-date",
+                "2026-12-23",
+                &edit("改期", Some("10000-01-01")),
+            )
+            .unwrap_err();
+        assert_ne!(mismatch, QUICK_EDIT_INVALID_DATE);
+        assert_ne!(mismatch, QUICK_EDIT_INVALID_TITLE);
     }
 
     #[test]

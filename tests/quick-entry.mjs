@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
+import { validCalendarDate } from "../src/tasks.ts";
+for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
+  assert.equal(validCalendarDate(valid),true,valid);
+}
+for(const invalid of ["","0000-01-01","10000-01-01","1900-02-29","2026-02-29","2026-02-31","2026-04-31","2026-00-01","2026-01-00","2026-01-32","2026-1-01","2026-01-01\n","💥26-12-22"]) {
+  assert.equal(validCalendarDate(invalid),false,invalid);
+}
 const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
 const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
 let browser;
 function fixture(){
   window.isTauri=true;
-  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],searchCalls:[],editCalls:[],expands:[],searchDelays:{},failAfterCommit:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
+  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],searchCalls:[],editCalls:[],expands:[],searchDelays:{},failAfterCommit:false,rejectNextEditDate:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
   window.__TAURI_INTERNALS__={
     metadata:{currentWindow:{label:"quick-entry"},currentWebview:{label:"quick-entry"}},
     transformCallback:(handler)=>{const id=++state.next;state.callbacks.set(id,handler);return id;},
@@ -33,6 +40,7 @@ function fixture(){
         state.editCalls.push(structuredClone(args));
         const prior=state.receipts.get(args.operationId);
         if(prior){if(prior!==JSON.stringify(args))throw "重复请求不同";return "saved";}
+        if(state.rejectNextEditDate){state.rejectNextEditDate=false;return "invalidDate";}
         const index=state.tasks.findIndex(task=>task.id===args.expected.id);
         if(index<0||JSON.stringify(state.tasks[index])!==JSON.stringify(args.expected))return "conflict";
         state.tasks[index]={...state.tasks[index],title:args.title,dueDate:args.dueDate,completed:args.completed};
@@ -195,8 +203,31 @@ try{
     await page.getByRole("option",{name:/复盘用户输入细节/}).waitFor();
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
     await page.getByRole("option",{name:/复盘用户输入细节/}).click();
+    const editDate=page.locator('input[type="date"]');
+    assert.equal(await editDate.getAttribute("min"),"0001-01-01");
+    assert.equal(await editDate.getAttribute("max"),"9999-12-31");
+    // Chromium date controls accept five-digit years even with rangeOverflow.
+    // Exercise the actual field and its input events, not a mocked validity.
+    await editDate.fill("10000-01-01");
+    assert.equal(await editDate.inputValue(),"10000-01-01");
+    assert.equal(await editDate.evaluate(el=>el.validity.rangeOverflow),true);
+    await page.getByRole("button",{name:"保存修改"}).click();
+    assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
+    assert.equal(await editDate.getAttribute("aria-invalid"),"true");
+    assert.equal(await editDate.isEnabled(),true);
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
+    assert.equal(await page.getByRole("textbox",{name:"标题"}).evaluate(el=>el.readOnly),false);
+    assert.equal(await page.getByRole("button",{name:"重试原操作"}).count(),0);
+    await page.getByRole("button",{name:"返回搜索"}).click();
+    await page.getByRole("option",{name:/复盘用户输入细节/}).click();
+    assert.equal(await editDate.inputValue(),"");
+    await editDate.fill("10000-01-01");
+    await page.getByRole("button",{name:"保存修改"}).click();
+    assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
     await page.getByRole("textbox",{name:"标题"}).fill("修改待办");
-    await page.locator('input[type="date"]').fill("2026-12-25");
+    await editDate.fill("2026-12-25");
+    assert.equal(await editDate.evaluate(el=>el.validity.valid),true);
     const completed=page.getByRole("checkbox",{name:"已完成"});
     assert.equal(await completed.isChecked(),true,"编辑应保留原完成状态");
     assert.equal(await completed.isVisible(),true,"完成控件必须真实可见");
@@ -238,6 +269,27 @@ try{
     await page.getByRole("option",{name:/新建/}).click();
     await page.waitForFunction(n=>window.quickFixture.tasks.length===n+1,before);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    // All inclusive limits and clearing the optional date really save.
+    await page.evaluate(()=>{window.quickFixture.tasks.push({id:"date-edge",title:"日期边界验证",dueDate:null,completed:false,createdOrder:10,priority:"normal"});});
+    for(const boundary of ["0001-01-01","9999-12-31",""]){
+      await input.fill("日期边界验证");
+      await page.getByRole("option",{name:/日期边界验证/}).first().click();
+      await editDate.fill(boundary);
+      if(boundary==="0001-01-01"){
+        await page.evaluate(()=>{window.quickFixture.rejectNextEditDate=true;});
+        await page.getByRole("button",{name:"保存修改"}).click();
+        assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
+        assert.equal(await editDate.isEnabled(),true);
+        assert.equal(await page.getByRole("button",{name:"重试原操作"}).count(),0);
+        const rejected=await page.evaluate(()=>window.quickFixture.editCalls.at(-1));
+        assert.equal(await page.evaluate(id=>window.quickFixture.receipts.has(id),rejected.operationId),false);
+      }
+      assert.equal(await editDate.inputValue(),boundary);
+      assert.equal(await editDate.evaluate(el=>el.validity.valid),true);
+      await page.getByRole("button",{name:"保存修改"}).click();
+      await input.waitFor();
+      assert.equal(await page.evaluate(()=>window.quickFixture.tasks.find(t=>t.id==="date-edge").dueDate),boundary||null);
+    }
     await page.close();
     console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure.");
   }

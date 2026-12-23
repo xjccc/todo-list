@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
-import { dateLabel, isCompositionKey, localDay, operationId, type Task } from "./tasks";
+import { dateLabel, isCompositionKey, localDay, operationId, validCalendarDate, type Task } from "./tasks";
 
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
@@ -13,6 +13,9 @@ const conflict=ref(false);
 const matches=ref<Task[]>([]), selected=ref(0), searching=ref(false), searchIssue=ref("");
 const edit=ref<{expected:Task;title:string;dueDate:string;completed:boolean;query:string}|null>(null);
 const editInput=ref<HTMLInputElement|null>(null);
+const editDateInput=ref<HTMLInputElement|null>(null);
+const dateError="截止日期无效，请选择 0001-01-01 至 9999-12-31，或清空日期。";
+const titleError="待办不能为空或超过 2000 个字符";
 const showingResults=computed(()=>!edit.value&&!pending.value&&!composing.value&&matches.value.length>0);
 const expanded=computed(()=>!!edit.value||showingResults.value);
 let querySequence=0;
@@ -111,7 +114,16 @@ async function saveEdit(){
   if(busy.value||composing.value||!edit.value||conflict.value)return;
   if(pending.value){await write();return;}
   const {expected,title,dueDate,completed,query}=edit.value;
-  if(!title.trim()||Array.from(title.trim()).length>2000){issue.value="待办不能为空或超过 2000 个字符";return;}
+  if(!title.trim()||Array.from(title.trim()).length>2000){issue.value=titleError;return;}
+  // Native date inputs can represent years beyond the SQLite contract, and
+  // a partially entered date can have an empty value but badInput=true.
+  const dateControl=editDateInput.value;
+  if(!dateControl||!dateControl.validity.valid||dateControl.value!==dueDate
+    ||(dueDate!==""&&!validCalendarDate(dueDate))){
+    issue.value=dateError;
+    dateControl?.focus();
+    return;
+  }
   pending.value={kind:"edit",request:{operationId:operationId(),day:localDay(),query,expected:{...expected},title:title.trim(),dueDate:dueDate||null,completed}};
   await write();
 }
@@ -126,6 +138,13 @@ async function write(){
       if(result==="conflict"){
         pending.value=null;conflict.value=true;
         issue.value="待办已在其他窗口修改或删除。请返回搜索重新选择；本次没有保存。";
+        return;
+      }
+      if(result==="invalidDate"||result==="invalidTitle"){
+        // Only an explicit native no-write result can release this receipt.
+        pending.value=null;
+        issue.value=result==="invalidDate"?dateError:titleError;
+        void nextTick(()=>(result==="invalidDate"?editDateInput.value:editInput.value)?.focus());
         return;
       }
       if(result!=="saved")throw Error("无法确认编辑回执");
@@ -195,10 +214,10 @@ onBeforeUnmount(()=>{
       </button>
       <button :id="'quick-option-'+matches.length" :class="{active:selected===matches.length}" role="option" :aria-selected="selected===matches.length" type="button" :disabled="busy" class="new-result" @click="add">＋ 新建「{{draft.trim()}}」</button>
     </div>
-    <form v-if="edit" class="editor" @submit.prevent="saveEdit">
+    <form v-if="edit" class="editor" novalidate @submit.prevent="saveEdit">
       <header><span>编辑待办</span><button type="button" :disabled="busy||!!pending" @click="backToSearch">返回搜索</button></header>
       <label>标题<input ref="editInput" v-model="edit.title" :readonly="busy||!!pending||conflict" @compositionstart="composing=true" @compositionend="composing=false"></label>
-      <label>截止日期<input type="date" v-model="edit.dueDate" :disabled="busy||!!pending||conflict"></label>
+      <label>截止日期<input ref="editDateInput" type="date" min="0001-01-01" max="9999-12-31" v-model="edit.dueDate" :disabled="busy||!!pending||conflict" :aria-invalid="issue===dateError" :aria-describedby="issue===dateError?'quick-info':undefined" @input="issue===dateError&&(issue='')"></label>
       <label class="completion"><input type="checkbox" v-model="edit.completed" :disabled="busy||!!pending||conflict">已完成</label>
       <button ref="submitButton" type="submit" class="submit" :disabled="busy||conflict||!edit.title.trim()">{{pending?"重试原操作":"保存修改"}}</button>
     </form>

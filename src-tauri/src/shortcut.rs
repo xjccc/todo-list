@@ -4,7 +4,10 @@ use crate::{
     preferences::{self, DisplayPreferences, Surface, Theme},
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
-    storage::{Mutation, QUICK_EDIT_CONFLICT, Result, Task},
+    storage::{
+        Mutation, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TITLE, Result,
+        Task,
+    },
 };
 use serde::Serialize;
 use std::sync::{
@@ -384,6 +387,8 @@ pub fn quick_entry_search(
 pub enum QuickEditResult {
     Saved,
     Conflict,
+    InvalidDate,
+    InvalidTitle,
 }
 
 #[tauri::command]
@@ -429,6 +434,8 @@ pub fn quick_entry_edit(
             Ok(QuickEditResult::Saved)
         }
         Err(error) if error == QUICK_EDIT_CONFLICT => Ok(QuickEditResult::Conflict),
+        Err(error) if error == QUICK_EDIT_INVALID_DATE => Ok(QuickEditResult::InvalidDate),
+        Err(error) if error == QUICK_EDIT_INVALID_TITLE => Ok(QuickEditResult::InvalidTitle),
         Err(error) => Err(error),
     }
 }

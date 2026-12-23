@@ -1,11 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "quick-entry",
-  "description": "快速输入窗口仅监听关闭与聚焦事件",
+  "description": "快速输入窗口仅允许添加待办、关闭和监听事件",
   "windows": [
     "quick-entry"
   ],
   "permissions": [
+    "allow-hide-quick-entry",
+    "allow-quick-entry-submit",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

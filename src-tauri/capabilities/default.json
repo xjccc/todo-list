@@ -1,7 +1,44 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "本机待办清单主窗口",
-  "windows": ["main"],
-  "permissions": []
+  "description": "本机待办清单主窗口独立命令权限",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-window-material",
+    "allow-list-tasks",
+    "allow-mutate-tasks",
+    "allow-read-pin",
+    "allow-set-pin",
+    "allow-list-snapshots",
+    "allow-read-snapshot",
+    "allow-pick-backup",
+    "allow-export-backup",
+    "allow-read-preferences",
+    "allow-save-preferences",
+    "allow-switch-display",
+    "allow-menu-intent",
+    "allow-mode-intent",
+    "allow-snap-window",
+    "allow-drag-window",
+    "allow-settings-window",
+    "allow-read-ai-settings",
+    "allow-save-ai-settings",
+    "allow-add-ai-profile",
+    "allow-switch-ai-profile",
+    "allow-delete-ai-profile",
+    "allow-save-ai-key",
+    "allow-clear-ai-key",
+    "allow-generate-ai",
+    "allow-update-status",
+    "allow-set-auto-check",
+    "allow-check-update",
+    "allow-download-update",
+    "allow-cancel-update",
+    "allow-install-update",
+    "allow-shortcut-status",
+    "allow-save-shortcut",
+    "allow-quick-entry-revision"
+  ]
 }

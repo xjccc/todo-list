@@ -28,7 +28,7 @@ function installDesktopFixture(data = []) {
   };
   const profiles=new Map([["legacy",{config:structuredClone(state.aiConfig),credential:false}]]);
   function snapshot(){
-    return {config:structuredClone(state.aiConfig),credentialSaved:state.credential,credentialSupported:true,profiles:[...profiles.values()].map(p=>({id:p.config.profileId,name:p.config.profileName,model:p.config.model,enabled:p.config.enabled}))};
+    return {config:structuredClone(state.aiConfig),credentialSaved:state.credentialUnknown?null:state.credential,credentialSupported:true,profiles:[...profiles.values()].map(p=>({id:p.config.profileId,name:p.config.profileName,model:p.config.model,enabled:p.config.enabled}))};
   }
   function saveActive(){ profiles.set(state.aiConfig.profileId,{config:structuredClone(state.aiConfig),credential:state.credential}); }
   function assertRevision(revision){if(revision!==state.aiConfig.revision) throw Error("stale settings");}
@@ -77,7 +77,10 @@ function installDesktopFixture(data = []) {
         case "menu_intent": {const answer=state.menuRequested;state.menuRequested=false;return answer;}
         case "settings_window": return null;
         case "read_ai_settings": return snapshot();
-        case "save_ai_settings": assertRevision(args.config.revision);state.aiConfig=structuredClone(args.config);state.aiConfig.revision++;saveActive();return snapshot();
+        case "save_ai_settings":
+          assertRevision(args.config.revision);
+          if(state.credentialUnknown && (args.config.baseUrl!==state.aiConfig.baseUrl || args.config.provider!==state.aiConfig.provider))throw Error("无法确认系统凭据状态");
+          state.aiConfig=structuredClone(args.config);state.aiConfig.revision++;saveActive();return snapshot();
         case "save_ai_key": assertRevision(args.revision);state.credential=true;state.aiConfig.revision++;saveActive();return snapshot();
         case "clear_ai_key": assertRevision(args.revision);state.credential=false;state.aiConfig.revision++;saveActive();return snapshot();
         case "add_ai_profile": {
@@ -89,9 +92,15 @@ function installDesktopFixture(data = []) {
           state.aiConfig={...structuredClone(p.config),revision:state.aiConfig.revision+1};state.credential=p.credential;return snapshot();
         }
         case "delete_ai_profile": {
-          assertRevision(args.revision);profiles.delete(state.aiConfig.profileId);
-          const p=profiles.values().next().value;if(!p)throw Error("cannot delete last profile");
-          state.aiConfig={...structuredClone(p.config),revision:state.aiConfig.revision+1};state.credential=p.credential;return snapshot();
+          assertRevision(args.revision);
+          if(profiles.size<=1)throw Error("cannot delete last profile");
+          state.aiConfig.revision++;saveActive();
+          if(state.credentialUnknown)throw Error("无法确认系统凭据状态，已保留服务商");
+          state.credential=false;saveActive();
+          if(state.failDeleteProfileCommit){state.failDeleteProfileCommit=false;throw Error("已删除密钥，但未能删除服务商");}
+          profiles.delete(state.aiConfig.profileId);
+          const p=profiles.values().next().value;
+          state.aiConfig={...structuredClone(p.config),revision:state.aiConfig.revision};state.credential=p.credential;return snapshot();
         }
         case "generate_ai": {
           if(!args.approved||JSON.stringify(args.request.config)!==JSON.stringify(state.aiConfig))throw Error("stale preview");
@@ -366,6 +375,29 @@ async function testSettingsAndAi() {
   await page.getByLabel("当前服务商").selectOption(second);
   await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-second-model");
+  // A keychain that locks immediately before an address change must reject
+  // the mutation, preserve the old endpoint, and show an unknown key state.
+  await page.getByLabel("API 基础地址").fill("https://example.invalid/v1");
+  await page.evaluate(()=>{window.todoFixture.credentialUnknown=true;});
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByText("API Key · 状态未知").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.baseUrl),"https://api.siliconflow.cn/v1");
+  assert.equal(await page.getByRole("button",{name:"删除服务商",exact:true}).isEnabled(),false);
+  assert.equal(await page.getByRole("button",{name:"安全保存"}).isEnabled(),false);
+  await page.evaluate(()=>{window.todoFixture.credentialUnknown=false;});
+  await page.getByRole("button",{name:"重新读取 AI 设置"}).click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.siliconflow.cn/v1");
+  // After a confirmed key deletion but failed final database write, the
+  // profile survives with no usable key and the refreshed revision permits retry.
+  const oldRevision=await page.evaluate(()=>window.todoFixture.aiConfig.revision);
+  await page.evaluate(()=>{window.todoFixture.failDeleteProfileCommit=true;});
+  await page.getByRole("button",{name:"删除服务商",exact:true}).click();
+  await page.getByRole("button",{name:"确认删除服务商"}).click();
+  await page.getByText(/已删除密钥，但未能删除服务商/).waitFor();
+  await page.getByText("API Key · 未保存").waitFor();
+  assert.equal(await page.getByLabel("当前服务商").inputValue(),second);
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.revision),oldRevision+1);
   await page.getByRole("button",{name:"删除服务商",exact:true}).click();
   await page.getByRole("button",{name:"确认删除服务商"}).click();
   await page.getByText("已删除此服务商及其本机凭据。").waitFor();

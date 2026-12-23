@@ -64,7 +64,7 @@ function dateChange(event:Event){return (event.target as HTMLInputElement).value
 <section class="overlay-panel" aria-label="AI 助手">
   <div class="panel-heading"><h2>AI 助手</h2><button @click="discard();emit('close')">关闭</button></div>
   <div class="panel-scroll">
-    <p v-if="!settings?.config.enabled || !settings?.credentialSaved" class="muted">请先启用 AI 并安全保存 API Key。任务仍然可离线处理。<button @click="emit('settings')">打开设置</button></p>
+    <p v-if="!settings?.config.enabled || !settings?.credentialSaved" class="muted">{{ settings?.credentialSaved===null ? '当前无法确认系统凭据状态，请解锁凭据库或检查权限后重试。' : '请先启用 AI 并安全保存 API Key。' }}任务仍然可离线处理。<button @click="emit('settings')">打开设置</button></p>
     <template v-else-if="!outgoing&&!proposal">
       <label>智能操作<select v-model="scenario" :disabled="busy" @change="changeScenario"><option v-for="(label,id) in scenarioLabels" :value="id" :key="id">{{label}}</option></select></label>
       <p class="muted">{{scenarioDescriptions[scenario]}}</p>

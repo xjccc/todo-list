@@ -19,10 +19,15 @@ mod secret {
     pub fn supported() -> bool {
         true
     }
-    pub fn has(config: &Config) -> bool {
-        entry(config)
-            .and_then(|e| e.get_password().map_err(|_| "凭据未保存".into()))
-            .is_ok()
+    pub fn has(config: &Config) -> Result<bool> {
+        if config.base_url.trim().is_empty() {
+            return Ok(false);
+        }
+        match entry(config)?.get_password() {
+            Ok(_) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err("无法确认系统凭据状态，请先解锁或检查权限".into()),
+        }
     }
     pub fn get(config: &Config) -> Result<String> {
         entry(config)?
@@ -47,8 +52,12 @@ mod secret {
     pub fn supported() -> bool {
         false
     }
-    pub fn has(_: &Config) -> bool {
-        false
+    pub fn has(config: &Config) -> Result<bool> {
+        if config.base_url.trim().is_empty() {
+            Ok(false)
+        } else {
+            Err("当前系统无法检查系统凭据".into())
+        }
     }
     pub fn get(_: &Config) -> Result<String> {
         Err("当前系统没有配置可用的系统凭据库".into())
@@ -57,12 +66,12 @@ mod secret {
         Err("当前系统不支持安全保存 API Key".into())
     }
     pub fn clear(_: &Config) -> Result<()> {
-        Ok(())
+        Err("当前系统无法删除系统凭据".into())
     }
 }
 fn settings(profiles: &Profiles) -> Result<AiSettings> {
     let config = profiles.active()?;
-    let credential_saved = secret::has(&config);
+    let credential_saved = secret::has(&config).ok();
     Ok(AiSettings {
         config,
         profiles: profiles
@@ -90,9 +99,7 @@ pub fn save_ai_settings(database: tauri::State<Database>, config: Config) -> Res
         let old = profiles.active()?;
         profiles.adjust_active(config, &old)?;
         let next = profiles.active()?;
-        if next.slot_version != old.slot_version && secret::has(&old) {
-            return Err("请先删除原地址的 API Key，再修改服务商地址".into());
-        }
+        ensure_endpoint_change_allowed(&old, &next, secret::has)?;
         store.save_setting("ai-profiles-v1", &profiles)?;
         settings(&profiles)
     })
@@ -126,15 +133,13 @@ pub fn switch_ai_profile(
 #[tauri::command]
 pub fn delete_ai_profile(database: tauri::State<Database>, revision: u64) -> Result<AiSettings> {
     database.with(|store| {
-        let mut profiles = read_profiles(store)?;
-        let old = profiles.active()?;
-        profiles.remove_active(revision)?;
-        // Explicit profile deletion also deletes its usable key; if deletion
-        // fails retain the profile and report the error.
-        if old.credential_slot().is_ok() {
-            secret::clear(&old)?;
-        }
-        store.save_setting("ai-profiles-v1", &profiles)?;
+        let profiles = delete_profile_safely(
+            read_profiles(store)?,
+            revision,
+            |state| store.save_setting("ai-profiles-v1", state),
+            secret::has,
+            secret::clear,
+        )?;
         settings(&profiles)
     })
 }

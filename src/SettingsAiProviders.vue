@@ -29,7 +29,22 @@ async function run(task:()=>Promise<void>){
   catch(error){issue.value=String(error);}
   finally{busy.value=false;}
 }
-onMounted(()=>run(async()=>sync(await desktop.aiSettings())));
+function reload(){return run(async()=>sync(await desktop.aiSettings()));}
+onMounted(reload);
+async function refreshAfterError(preserveDraft=false){
+  key.value="";
+  try{
+    const next=await desktop.aiSettings();
+    if(preserveDraft && ai.value?.config.profileId===next.config.profileId &&
+       ai.value?.config.revision===next.config.revision){
+      // The rejected edit is still only a draft; update the observed credential state.
+      ai.value=next;
+    }else{sync(next);}
+  }catch{
+    // Do not leave a stale "saved" badge or an old revision actionable.
+    ai.value=null;confirmDelete.value=false;adding.value=false;
+  }
+}
 function newProfile(){
   if(!ai.value||dirty.value||busy.value)return;
   adding.value=true;confirmDelete.value=false;
@@ -49,23 +64,26 @@ function switchProfile(event:Event){
 function saveConfig(){return run(async()=>{
   if(!ai.value)return;
   const value=clone(config.value);
-  sync(adding.value?await desktop.addAiProfile(value,ai.value.config.revision):await desktop.saveAiSettings(value));
-  notice.value="AI 设置已保存。没有发送请求。";
+  try{
+    sync(adding.value?await desktop.addAiProfile(value,ai.value.config.revision):await desktop.saveAiSettings(value));
+    notice.value="AI 设置已保存。没有发送请求。";
+  }catch(error){await refreshAfterError(true);throw error;}
 });}
 function saveKey(){return run(async()=>{
   if(!ai.value||dirtyConfig.value)throw "请先保存供应商、地址和模型。";
   try{sync(await desktop.saveAiKey(key.value,ai.value.config.revision));notice.value="已保存至系统凭据库。";}
-  catch(error){try{sync(await desktop.aiSettings());}catch{ /* retain original error */ }throw error;}
+  catch(error){await refreshAfterError();throw error;}
   finally{key.value="";}
 });}
 function clearKey(){return run(async()=>{
   if(!ai.value||dirtyConfig.value)throw "请先保存供应商和地址。";
   try{sync(await desktop.clearAiKey(ai.value.config.revision));notice.value="此配置的已保存凭据已移除。";}
-  catch(error){try{sync(await desktop.aiSettings());}catch{ /* retain original error */ }throw error;}
+  catch(error){await refreshAfterError();throw error;}
 });}
 function deleteProfile(){return run(async()=>{
   if(!ai.value||dirty.value||!confirmDelete.value)return;
-  sync(await desktop.deleteAiProfile(ai.value.config.revision));notice.value="已删除此服务商及其本机凭据。";
+  try{sync(await desktop.deleteAiProfile(ai.value.config.revision));notice.value="已删除此服务商及其本机凭据。";}
+  catch(error){await refreshAfterError();throw error;}
 });}
 </script>
 <template>
@@ -75,7 +93,7 @@ function deleteProfile(){return run(async()=>{
     <label>当前服务商<select :value="ai.config.profileId" :disabled="busy||dirty" @change="switchProfile">
       <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{item.name}} · {{item.model||'未设置模型'}}</option>
     </select></label>
-    <div class="actions"><button type="button" :disabled="busy||dirty||ai.profiles.length>=20" @click="newProfile">新增服务商</button><button type="button" :disabled="busy||dirty||ai.profiles.length<=1" @click="confirmDelete=true">删除服务商</button></div>
+    <div class="actions"><button type="button" :disabled="busy||dirty||ai.profiles.length>=20" @click="newProfile">新增服务商</button><button type="button" :disabled="busy||dirty||ai.profiles.length<=1||ai.credentialSaved===null" @click="confirmDelete=true">删除服务商</button></div>
     <div v-if="confirmDelete" role="alert">
       <p>删除 {{ai.config.profileName}} 将移除此配置和当前地址的本机密钥，无法撤销；其他配置不受影响。</p><button @click="confirmDelete=false">取消</button><button :disabled="busy||dirty" @click="deleteProfile">确认删除服务商</button>
     </div>
@@ -93,13 +111,15 @@ function deleteProfile(){return run(async()=>{
     <button class="wide primary" :disabled="busy||!dirtyConfig" @click="saveConfig">{{adding?'保存新服务商（默认关闭）':'保存 AI 设置'}}</button>
     <button v-if="dirty" :disabled="busy" @click="cancelEdit">取消未保存修改</button>
     <template v-if="!adding">
-      <h3>API Key · {{ ai.credentialSaved?'已保存':'未保存' }}</h3>
+      <h3>API Key · {{ ai.credentialSaved===null?'状态未知':ai.credentialSaved?'已保存':'未保存' }}</h3>
       <p class="muted">只保存在操作系统凭据库，不展示原密钥，不进入清单备份。切换服务商和地址不复用其他配置密钥。</p>
-      <label>新 API Key<input v-model="key" type="password" :disabled="busy||dirtyConfig||!ai.credentialSupported" autocomplete="new-password" spellcheck="false" placeholder="在此输入你的密钥"></label>
-      <div class="actions"><button :disabled="busy||dirtyConfig||!ai.credentialSupported||!key" @click="saveKey">安全保存</button><button :disabled="busy||dirtyConfig||!ai.credentialSaved" @click="clearKey">删除此密钥</button></div>
+      <label>新 API Key<input v-model="key" type="password"  :disabled="busy||dirtyConfig||!ai.credentialSupported||ai.credentialSaved===null" autocomplete="new-password" spellcheck="false" placeholder="在此输入你的密钥"></label>
+      <div class="actions"><button  :disabled="busy||dirtyConfig||!ai.credentialSupported||ai.credentialSaved===null||!key" @click="saveKey">安全保存</button><button :disabled="busy||dirtyConfig||!ai.credentialSaved" @click="clearKey">删除此密钥</button></div>
+      <p v-if="ai.credentialSupported&&ai.credentialSaved===null" role="status">无法确认系统凭据状态，请解锁钥匙串或检查权限后重新读取；不会把未知当作未保存。</p>
       <p v-if="!ai.credentialSupported" class="muted">当前环境未提供受支持的系统凭据库，无法调用付费模型。</p>
     </template>
   </template>
+  <button v-if="!ai||ai.credentialSaved===null" :disabled="busy" @click="reload">重新读取 AI 设置</button>
   <p v-if="issue" role="alert" class="panel-error">{{issue}}</p>
   <p v-if="notice" role="status" class="muted">{{notice}}</p>
 </div>

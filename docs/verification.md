@@ -55,5 +55,7 @@
 - 整合基线：main `5c73cea51dc968373940e1826cf379e2e412c277`。版本号 0.2.0；应用标识、本地数据库路径、更新签名策略不变。
 - 使用 Node 24.24、缓存 pnpm 11.25 依赖：`pnpm build`（Vue 类型检查与 Vite 构建）、`pnpm test:ui`（真实 Chromium、合成 IPC）通过。验收包含日期浮层/删除确认、明暗/实色回退、贴边完成项、长标题、窗口/草稿恢复、服务商与凭据模拟隔离、发送确认、旧响应隔离、快捷录入明暗/IME/Esc/重复 Enter/断线重试、主窗并发旧快照保护。截图是浏览器合成桌面状态，不是原生系统玻璃效果证据。
 - `node --test tests/release.test.mjs` 10/10，release version/notes `v0.2.0` 核对通过；Tauri 配置 schema、Rust fmt、锁文件 metadata 校验通过。
-- 离线隔离 Cargo harness 直接引入生产存储、几何、AI contract、更新 contract 和快捷键策略模块，真实合成 SQLite 20/20；特别覆盖历史 0.1 JSON 配置、原凭据槽保留、多服务商切换重开和任务保留，不读取真实账户密钥或用户数据库。
+- 离线隔离 Cargo harness 直接引入生产存储、几何、AI contract、更新 contract 和快捷键策略模块，真实合成 SQLite 22/22；特别覆盖历史 0.1 JSON 配置、原凭据槽保留、多服务商切换重开和任务保留，不读取真实账户密钥或用户数据库。
 - 完整原生 `cargo check --locked --offline` 在缓存缺少既有 `filetime 0.2.30` 时停止，尚未编译应用壳。默认关闭快捷键；系统注册冲突、退出/关闭行为、真实焦点、系统材质、Mac/Windows 实际凭据系统、0.1 安装后升级均需两平台 CI 和真机验证。没有实际调用付费 AI、打包、签名或发布。
+- 独立审查补强：Tauri 应用 manifest 显式登记全部 36 个自定义命令；主窗口 34 项、快速录入仅添加/关闭及监听/取消监听，远程来源无授权。`tests/acl.test.mjs` 已纳入前端 CI，3/3；锁定 tauri-utils 2.11.1 的真实 ACL 自动生成与解析在 macOS/Windows 目标逐项验证通过。`src-tauri/tests/command_acl.rs` 用正式生成 Context 再验证实际运行时访问判定，须待原生 CI；本地未运行真实窗口 IPC。
+- 独立审查补强：系统密钥状态无法读取不视为无 Key，显示未知并禁止危险迁移/删除；删除服务商先持久化保留原配置的新 revision，再处理凭据、最后持久化移除，失败后重新核对。真实合成 SQLite 和注入的钥匙串/写入失败覆盖初次持久化失败时零凭据副作用、凭据读取/清除失败、最终写入失败保留原服务商且旧预览失效。本地不读取真实系统凭据。

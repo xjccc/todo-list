@@ -258,6 +258,48 @@ impl Profiles {
         Ok(())
     }
 }
+pub(crate) fn ensure_endpoint_change_allowed(
+    old: &Config,
+    next: &Config,
+    presence: impl FnOnce(&Config) -> Result<bool>,
+) -> Result<()> {
+    if old.slot_version != next.slot_version {
+        if presence(old)? {
+            return Err("请先删除原地址的 API Key，再修改服务商地址".into());
+        }
+    }
+    Ok(())
+}
+
+/// Keep the revision and credential effects ordered. Both persisted states use
+/// the next revision; a failed later step cannot revive an old approved preview.
+pub(crate) fn delete_profile_safely(
+    mut retained: Profiles,
+    revision: u64,
+    mut persist: impl FnMut(&Profiles) -> Result<()>,
+    presence: impl FnOnce(&Config) -> Result<bool>,
+    clear: impl FnOnce(&Config) -> Result<()>,
+) -> Result<Profiles> {
+    let old = retained.active()?;
+    let mut removed = retained.clone();
+    removed.remove_active(revision)?;
+    retained.bump()?;
+    persist(&retained).map_err(|_| "无法保存失效记录，未删除服务商或密钥")?;
+    let saved =
+        presence(&old).map_err(|_| "无法确认系统凭据状态，已保留服务商；请解锁凭据库后重试")?;
+    if saved {
+        clear(&old).map_err(|_| "无法确认密钥删除结果，已保留服务商；请核对凭据状态")?;
+    }
+    persist(&removed).map_err(|_| {
+        if saved {
+            "已删除密钥，但未能删除服务商；服务商仍保留，请核对后重试"
+        } else {
+            "当前配置无已保存密钥，但未能删除服务商；请重试"
+        }
+    })?;
+    Ok(removed)
+}
+
 pub(crate) fn read_profiles(store: &crate::storage::Store) -> Result<Profiles> {
     if let Some(profiles) = store.setting::<Option<Profiles>>("ai-profiles-v1")? {
         return Ok(profiles);
@@ -277,7 +319,8 @@ pub struct ProfileSummary {
 pub struct AiSettings {
     pub config: Config,
     pub profiles: Vec<ProfileSummary>,
-    pub credential_saved: bool,
+    // None means keyring access failed; never report unknown as absent.
+    pub credential_saved: Option<bool>,
     pub credential_supported: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -580,6 +623,98 @@ mod tests {
             assert_eq!(store.tasks().unwrap(), old_tasks);
         }
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn endpoint_change_fails_closed_when_keyring_state_unknown() {
+        let old = request(Scenario::Plan).config;
+        let mut changed = old.clone();
+        changed.slot_version = 1;
+        for result in [
+            Err("keychain locked".into()),
+            Err("access denied".into()),
+            Ok(true),
+        ] {
+            assert!(ensure_endpoint_change_allowed(&old, &changed, |_| result).is_err());
+        }
+        assert!(ensure_endpoint_change_allowed(&old, &changed, |_| Ok(false)).is_ok());
+        assert!(
+            ensure_endpoint_change_allowed(&old, &old, |_| panic!(
+                "unchanged address must not probe keyring"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn profile_delete_failure_order_invalidates_previews_before_key_effect() {
+        use std::cell::{Cell, RefCell};
+        for (fail_write, fail_presence, fail_clear, saved) in [
+            (1, false, false, true),
+            (0, true, false, false),
+            (0, false, true, true),
+            (2, false, false, true),
+            (2, false, false, false),
+            (0, false, false, true),
+            (0, false, false, false),
+        ] {
+            let mut base = Profiles::migrate(request(Scenario::Plan).config);
+            let mut other = base.active().unwrap();
+            other.profile_id = "11111111111111111111111111111111".into();
+            base.add(other, 0).unwrap();
+            base.switch("legacy", 1).unwrap();
+            let old = base.active().unwrap();
+            let persisted = RefCell::new(base.clone());
+            let writes = Cell::new(0);
+            let probed = Cell::new(false);
+            let cleared = Cell::new(false);
+            let key_present = Cell::new(saved);
+            let result = delete_profile_safely(
+                base,
+                old.revision,
+                |next| {
+                    let n = writes.get() + 1;
+                    writes.set(n);
+                    if n == fail_write {
+                        return Err("synthetic database write failure".into());
+                    }
+                    *persisted.borrow_mut() = next.clone();
+                    Ok(())
+                },
+                |_| {
+                    assert_ne!(persisted.borrow().active().unwrap(), old);
+                    probed.set(true);
+                    if fail_presence {
+                        Err("synthetic keyring locked".into())
+                    } else {
+                        Ok(key_present.get())
+                    }
+                },
+                |_| {
+                    assert_ne!(persisted.borrow().active().unwrap(), old);
+                    cleared.set(true);
+                    if fail_clear {
+                        return Err("synthetic permission failure".into());
+                    }
+                    key_present.set(false);
+                    Ok(())
+                },
+            );
+            let current = persisted.borrow();
+            let success = fail_write == 0 && !fail_presence && !fail_clear;
+            assert_eq!(result.is_ok(), success);
+            if fail_write == 1 {
+                assert_eq!(current.active().unwrap(), old);
+                assert!(!probed.get());
+                assert!(!cleared.get());
+                assert_eq!(key_present.get(), saved);
+            } else {
+                assert_ne!(current.active().unwrap(), old);
+                assert_eq!(current.revision, old.revision + 1);
+                assert_eq!(current.profiles.len(), if success { 1 } else { 2 });
+                assert_eq!(cleared.get(), saved && !fail_presence);
+                assert_eq!(key_present.get(), saved && (fail_presence || fail_clear));
+            }
+        }
     }
     #[test]
     fn profile_migration_and_namespace_isolation() {

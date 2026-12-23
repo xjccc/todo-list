@@ -43,7 +43,7 @@
    - Windows：`WINDOWS_CERTIFICATE`（受信任可导出的代码签名 .pfx base64）、`WINDOWS_CERTIFICATE_PASSWORD`；设置 environment variable `WINDOWS_TIMESTAMP_URL` 为该证书供应商支持的 RFC3161 时间戳地址。NSIS 和 MSI、以及各自实际内含主 exe 的 Authenticode 签名均须可信且带时间戳（用 7-Zip 和 MSI 管理提取验证，不安装/启动应用）。采用硬件安全密钥/云签名的 Windows 证书无法导出 PFX 时，请先另行接入其批准的签名服务；不可当作已签名。
    - Tauri 更新验签：repo Variables 设置 `DESKTOP_UPDATER_PUBLIC_KEY`（真实公钥内容），受保护的 desktop-release environment secrets 配置与其匹配的 `TAURI_SIGNING_PRIVATE_KEY`；如有密码配 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。密钥由管理员按官方 Tauri signer 在自己的可信设备生成和保管，私钥不要进入 git、日志或聊天。缺少公钥或密钥即停止正式构建。不受保护的 PR 不读取任何私钥。
    - 在 repo Variables 配置 `DESKTOP_RELEASE_ENABLED=true`，只有签名材料和审批保护就绪时才开启。没有签名设置时，tag 流程会失败，**不会产生正式 Release**。可继续用日常 CI 内部包做验收。
-3. 新版本同步修改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的 package.version，并由 Cargo 更新锁文件里的本项目版本；同时更新必要 release notes。不接受不一致或 prerelease/带前导零的 tag。执行 `node scripts/ci-release.mjs version vX.Y.Z` 和 CI。经代码审查合并，确认 main 的正式检查全部通过后，**手动在 main 当前提交创建并推送唯一稳定 tag**（版本示例 `v0.2.0`，这不是本次指令）。
+3. 新版本同步修改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的 package.version，并由 Cargo 更新锁文件里的本项目版本；同时新增该版本的 `docs/release-notes/vX.Y.Z.md`（首行 `# vX.Y.Z`，可加 ` · 标题`，正文不能为空）。不接受不一致或 prerelease/带前导零的 tag。执行 `node scripts/ci-release.mjs version vX.Y.Z` 和 CI。经代码审查合并，确认 main 的正式检查全部通过后，**手动在 main 当前提交创建并推送唯一稳定 tag**（版本示例 `v0.2.0`，这不是本次指令）。
 4. 手动推送版本 tag 才启动 **Prepare signed desktop release**。再次核对 tag 指向当时 main HEAD、四处版本、无既有 release，运行前端和双平台原生检查，再用受保护环境的凭据构建 Mac universal 安装包及 Windows x64 EXE/MSI；签名/公证有失败直接停止，无 unsigned fallback。只有通过精确安装包、更新包、签名、清单及 SHA-256 校验的后置 job 拥有 release 写权限，创建 **GitHub Release 草稿**，不会自动公开、不会覆盖已有 tag/release，也不发布到商店。创建后回读确认 tag、草稿状态和资产名/大小（可用时校验远端 SHA-256）；若上传中断，可能存在未完成的私有草稿，不得将失败当作发布成功。
 5. 管理员在 Mac Intel/Apple Silicon 和 Windows x64 实机安装、验证升级及存量数据、自启动、菜单栏/托盘/钥匙串、离线清单及可选 AI 后，自行按 **Publish release** 公开。重跑需选择 **Re-run all jobs**（同一 workflow attempt 的签名包，不混用失败前的历史文件）；已出现 release 草稿时不重复覆盖，检查现有草稿，确需修订应使用新版本/tag。更换签名证书前亦需梳理升级验证。
 
@@ -57,7 +57,7 @@
 
 设置 → 关于可查看当前版本，手动检查更新；可选的启动后台检查默认关闭，不会自动下载或安装。只从固定 GitHub Release 地址读取 latest.json，限正式稳定版本与受支持安装类型。确认下载后按 Tauri 官方 minisign 机制验证包与签名绑定版本；需再确认备份、安装并重启，校验失败、取消或备份失败均不安装。
 
-正式 tag 构建生成 Mac 通用 app.tar.gz 与签名、Windows NSIS EXE/MSI 与各自签名，以及 DMG、latest.json、SHA256SUMS。双平台清单包括真实的 Intel/Apple Silicon 和 Windows x64 NSIS/MSI 条目；仅 Mac 草稿使用独立校验契约，只包括两个 Darwin 条目。没有匹配平台的安装不应下载其它平台包。清单仅可在 GitHub 公开稳定 Release 后被发现；草稿不会被自动更新发现。更新公钥在构建时固化，未设置可信公钥的内部包明确停用应用内更新；第一次启用请手动安装正式签名包。正式发行说明更新在 docs/release-notes.md 下的对应版本标题。不要从网络清单导入公钥或轮换信任根。
+正式 tag 构建生成 Mac 通用 app.tar.gz 与签名、Windows NSIS EXE/MSI 与各自签名，以及 DMG、latest.json、SHA256SUMS。双平台清单包括真实的 Intel/Apple Silicon 和 Windows x64 NSIS/MSI 条目；仅 Mac 草稿使用独立校验契约，只包括两个 Darwin 条目。没有匹配平台的安装不应下载其它平台包。清单仅可在 GitHub 公开稳定 Release 后被发现；草稿不会被自动更新发现。更新公钥在构建时固化，未设置可信公钥的内部包明确停用应用内更新；第一次启用请手动安装正式签名包。正式发行说明使用逐版本 Markdown（[索引](release-notes.md)）：签名前验证对应提交中的版本文件，创建草稿时再次校验，并通过 `node scripts/ci-release.mjs body vX.Y.Z macos/desktop <40位提交SHA>` 自动拼接实际平台安装说明与构建提交，再使用 `gh release create --notes-file`。不回退到旧的聚合说明；历史版本说明只描述当时构建，后续功能必须使用新版本说明。不要从网络清单导入公钥或轮换信任根。
 
 升级在 SQLite 同一写入门禁下创建独立、经 quick_check 验证的完整数据库备份并同步写盘，新事务暂停；退出后再恢复正常操作。备份位于应用数据目录的 pre-update-backups 子目录（macOS 通常 ~/Library/Application Support/wang.xjccc.todolist，Windows 通常 %APPDATA%\wang.xjccc.todolist）。凭据留在系统钥匙串/凭据管理器，不进入备份。若需恢复，先完全退出应用、保留当前数据库及伴随文件，核验备份可读性，由管理员使用相应版本进行恢复；不要直接覆盖运行中数据库。操作系统强制杀死进程不属于安全恢复承诺。
 

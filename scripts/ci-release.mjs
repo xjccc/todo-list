@@ -1,6 +1,6 @@
 /** Deterministic package/version contract, shared by CI and tagged release. */
 import { createHash } from "node:crypto";
-import { readFile, readdir, mkdir, copyFile, writeFile, stat } from "node:fs/promises";
+import { readFile, readdir, mkdir, copyFile, writeFile, stat, lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
@@ -64,14 +64,48 @@ function fullReleaseContract(version){
   };
 }
 export async function releaseNotes(root,tag){
+  assert(typeof tag==="string","An explicit stable release tag is required");
   const version=await projectVersion(root,tag);
-  const content=await readFile(join(root,"docs","release-notes.md"),"utf8");
-  const sections=content.split(/^## (.+)\s*$/m);
-  const index=sections.findIndex((value,i)=>i%2===1&&value.trim()===version);
-  assert(index>=1,"Missing release notes for current stable version");
-  const notes=sections[index+1].trim();
-  assert(notes.length>0&&Array.from(notes).length<=4000,"Invalid release notes length");
+  const path=join(root,"docs","release-notes",`v${version}.md`);
+  const entry=await lstat(path).catch(error=>{
+    if(error.code==="ENOENT")throw new Error(`Missing release notes: docs/release-notes/v${version}.md`);
+    throw error;
+  });
+  assert(entry.isFile(),"Release notes must be a regular file");
+  const notes=(await readFile(path,"utf8")).trim();
+  const [heading,...body]=notes.split(/\r?\n/);
+  assert(heading===`# v${version}`||heading.startsWith(`# v${version} · `),"Release notes heading must match the exact version");
+  const content=body.join("\n").trim();
+  assert(content.length>0&&Array.from(notes).length<=4000&&!notes.includes("\0"),"Invalid release notes content or length");
+  assert(!/^# [^\r\n]+$/m.test(content),"Release notes must describe only one version");
   return notes;
+}
+
+/** The version file describes features; installation instructions reflect only
+ * the signed asset contract selected by this workflow, not inferred platforms. */
+export async function releaseBody(root,tag,mode,commit){
+  assert(["macos","desktop"].includes(mode),"Unexpected release notes platform");
+  assert(typeof commit==="string"&&/^[0-9a-f]{40}$/.test(commit),"Release notes require the verified commit SHA");
+  const version=await projectVersion(root,tag);
+  const notes=await releaseNotes(root,tag);
+  const dmg=fileNames(version,"release","universal-apple-darwin").find(file=>file.ext===".dmg").name;
+  const install=[
+    "## 下载与安装",
+    "- **macOS（Apple Silicon / Intel）**：在下方 Assets 下载 `"+dmg+"`，打开 DMG 后将待办清单拖入应用程序。",
+  ];
+  if(mode==="desktop"){
+    const windows=fileNames(version,"release","x86_64-pc-windows-msvc");
+    install.push("- **Windows（x64）**：下载 `"+windows.find(file=>file.ext===".exe").name+"`（NSIS 安装程序）或 `"+windows.find(file=>file.ext===".msi").name+"`（MSI 安装包）。");
+  }else{
+    install.push("- 本次仅提供 Mac 正式安装包，Windows 安装包不在本发行资产中。");
+  }
+  install.push("- `.app.tar.gz`、`.sig` 与 `latest.json` 用于可信应用内更新；普通用户下载对应的安装包即可。");
+  return [notes,"",...install,"","## 校验与兼容性",
+    "- 安装包已通过对应平台的正式签名校验；Mac 安装包已通过公证及更新包签名版本校验。",
+    "- `SHA256SUMS.txt` 可用于校验下载文件完整性；不同平台的更新包不可混用。",
+    "- 公开前须由管理员完成实际安装与升级验收；通过 CI、签名、公证并不替代真机体验。",
+    `- 构建提交：[${commit.slice(0,7)}](https://github.com/xjccc/todo-list/commit/${commit})`,
+  ].join("\n");
 }
 const digest = async file => createHash("sha256").update(await readFile(file)).digest("hex");
 
@@ -166,10 +200,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const root = process.cwd();
   if (action === "version") console.log(await projectVersion(root,modeOrTag));
   else if(action==="notes") console.log(await releaseNotes(root,modeOrTag));
+  else if(action==="body") console.log(await releaseBody(root,modeOrTag,targetOrOutput,output));
   else if (action === "stage") await stagePackages(root,modeOrTag,targetOrOutput,resolve(output));
   else if (action === "verify") await verifyPackages(root,modeOrTag,resolve(targetOrOutput));
   else if (action === "receipt") await verifyReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
   else if (action === "verify-macos") await verifyMacPackages(root,modeOrTag,resolve(targetOrOutput));
   else if (action === "receipt-macos") await verifyMacReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
-  else throw new Error("Usage: ci-release.mjs version [vX.Y.Z] | notes vX.Y.Z | stage ci/release target output | verify/verify-macos vX.Y.Z output | receipt/receipt-macos vX.Y.Z output receipt.json");
+  else throw new Error("Usage: ci-release.mjs version [vX.Y.Z] | notes vX.Y.Z | body vX.Y.Z macos/desktop commit | stage ci/release target output | verify/verify-macos vX.Y.Z output | receipt/receipt-macos vX.Y.Z output receipt.json");
 }

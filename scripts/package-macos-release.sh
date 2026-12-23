@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Executed only by the signed, explicit tag workflow on a fresh Mac runner.
+# Executed only by explicit protected signing workflows on a fresh Mac runner.
 set -euo pipefail
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:?}/todo-mac-sign.XXXXXX")

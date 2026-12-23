@@ -4,7 +4,7 @@ use crate::{
     preferences::{self, DisplayPreferences, Surface, Theme},
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
-    storage::{Mutation, Result},
+    storage::{Mutation, QUICK_EDIT_CONFLICT, Result, Task},
 };
 use serde::Serialize;
 use std::sync::{
@@ -366,4 +366,99 @@ pub fn quick_entry_revision(app: AppHandle, window: WebviewWindow) -> Result<u32
         .state::<ShortcutRuntime>()
         .revision
         .load(Ordering::Acquire))
+}
+
+#[tauri::command]
+pub fn quick_entry_search(
+    app: AppHandle,
+    window: WebviewWindow,
+    query: String,
+) -> Result<Vec<Task>> {
+    only(&window, WINDOW)?;
+    app.state::<Database>()
+        .with(|store| store.quick_search(&query))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuickEditResult {
+    Saved,
+    Conflict,
+}
+
+#[tauri::command]
+pub fn quick_entry_edit(
+    app: AppHandle,
+    window: WebviewWindow,
+    operation_id: String,
+    day: String,
+    query: String,
+    expected: Task,
+    title: String,
+    due_date: Option<String>,
+    completed: bool,
+) -> Result<QuickEditResult> {
+    only(&window, WINDOW)?;
+    if query.chars().count() > 2000 || crate::storage::quick_match(&query, &expected.title).is_none() {
+        return Err("请先搜索并选择待办".into());
+    }
+    let runtime = app.state::<ShortcutRuntime>();
+    let _submitting = runtime
+        .gate
+        .begin_submit()
+        .ok_or("快速输入窗正在处理，请重试原待办")?;
+    let result = app.state::<Database>().with(|store| {
+        store
+            .apply(
+                &operation_id,
+                &day,
+                &Mutation::QuickEdit {
+                    expected,
+                    title,
+                    due_date,
+                    completed,
+                },
+            )
+            .map(|_| ())
+    });
+    match result {
+        Ok(()) => {
+            runtime.revision.fetch_add(1, Ordering::AcqRel);
+            Ok(QuickEditResult::Saved)
+        }
+        Err(error) if error == QUICK_EDIT_CONFLICT => Ok(QuickEditResult::Conflict),
+        Err(error) => Err(error),
+    }
+}
+
+#[tauri::command]
+pub fn quick_entry_expand(window: WebviewWindow, expanded: bool) -> Result<()> {
+    only(&window, WINDOW)?;
+    let position = window.outer_position().map_err(|_| "无法读取窗口位置")?;
+    let size = window.inner_size().map_err(|_| "无法读取窗口尺寸")?;
+    let Some(monitor) = window.current_monitor().map_err(|_| "无法读取屏幕")? else {
+        return Err("无法读取屏幕".into());
+    };
+    let area = monitor.work_area();
+    let height = if expanded { 366.0 } else { 112.0 };
+    let target = crate::geometry::clamp_window(
+        crate::geometry::Bounds {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: (height * monitor.scale_factor()).round() as u32,
+        },
+        crate::geometry::Bounds {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width,
+            height: area.size.height,
+        },
+    );
+    window
+        .set_size(tauri::PhysicalSize::new(target.width, target.height))
+        .map_err(|_| "无法调整快速输入窗")?;
+    window
+        .set_position(tauri::PhysicalPosition::new(target.x, target.y))
+        .map_err(|_| "无法调整快速输入窗位置".into())
 }

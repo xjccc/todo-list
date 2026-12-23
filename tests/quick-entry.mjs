@@ -7,7 +7,7 @@ const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","1
 let browser;
 function fixture(){
   window.isTauri=true;
-  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],failAfterCommit:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
+  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],searchCalls:[],editCalls:[],expands:[],searchDelays:{},failAfterCommit:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
   window.__TAURI_INTERNALS__={
     metadata:{currentWindow:{label:"quick-entry"},currentWebview:{label:"quick-entry"}},
     transformCallback:(handler)=>{const id=++state.next;state.callbacks.set(id,handler);return id;},
@@ -21,12 +21,31 @@ function fixture(){
         return value;
       }
       if(command==="hide_quick_entry"){state.hideCalls.push(structuredClone(args));state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
+      if(command==="quick_entry_expand"){state.expands.push(args.expanded);return null;}
+      if(command==="quick_entry_search"){
+        state.searchCalls.push(args.query);
+        const normalized=v=>v.toLowerCase().replace(/\s/g,"");
+        const query=normalized(args.query), results=state.tasks.filter(task=>normalized(task.title).includes(query));
+        if(state.searchDelays[args.query])await new Promise(resolve=>setTimeout(resolve,state.searchDelays[args.query]));
+        return structuredClone(results);
+      }
+      if(command==="quick_entry_edit"){
+        state.editCalls.push(structuredClone(args));
+        const prior=state.receipts.get(args.operationId);
+        if(prior){if(prior!==JSON.stringify(args))throw "重复请求不同";return "saved";}
+        const index=state.tasks.findIndex(task=>task.id===args.expected.id);
+        if(index<0||JSON.stringify(state.tasks[index])!==JSON.stringify(args.expected))return "conflict";
+        state.tasks[index]={...state.tasks[index],title:args.title,dueDate:args.dueDate,completed:args.completed};
+        state.receipts.set(args.operationId,JSON.stringify(args));
+        if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟编辑响应丢失";}
+        return "saved";
+      }
       if(command==="quick_entry_submit"){
         state.calls.push(structuredClone(args));
         if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
         if(!state.receipts.has(args.operationId)){
           state.receipts.set(args.operationId,JSON.stringify(args));
-          state.tasks.push({id:args.id,title:args.title,dueDate:args.day});
+          state.tasks.push({id:args.id,title:args.title,dueDate:args.day,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
           if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟保存后响应丢失，请保留当前记录并重试原待办。".repeat(8);}
         }else if(state.receipts.get(args.operationId)!==JSON.stringify(args))throw "重复请求不同";
         return null;
@@ -45,7 +64,7 @@ try{
     await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
     await page.addInitScript(fixture);
     await page.goto(base);
-    const input=page.getByRole("textbox",{name:"今天要做什么？"});
+    const input=page.getByRole("combobox",{name:"今天要做什么？"});
     await input.waitFor();
     await page.waitForFunction(()=>document.activeElement?.id==="quick-title");
     assert.equal(await page.locator(".todo").count(),0);
@@ -106,6 +125,8 @@ try{
     await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     await page.waitForFunction(()=>document.activeElement?.id==="quick-title");
     await input.fill("复盘用户输入");
+    await page.getByRole("button",{name:"新建待办"}).waitFor();
+    await page.waitForFunction(()=>!document.querySelector(".submit").disabled);
     await page.evaluate(()=>{window.quickFixture.failAfterCommit=true;window.quickFixture.delay=true;});
     await input.press("Enter");await input.press("Enter");
     await page.getByRole("alert").waitFor();
@@ -135,14 +156,72 @@ try{
     assert.equal(await input.inputValue(),"");
     await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     await input.fill("确认保存后关闭失败");
+    await page.waitForFunction(()=>!document.querySelector(".submit").disabled);
     await page.evaluate(()=>{window.quickFixture.failHide=true;});
     await input.press("Enter");await page.getByRole("alert").waitFor();
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),2);
     assert.equal(await input.inputValue(),"");
-    assert.equal(await page.getByRole("button",{name:"添加 · Enter"}).isDisabled(),true);
+    assert.equal(await page.getByRole("button",{name:"新建待办"}).isDisabled(),true);
     await page.evaluate(()=>{window.quickFixture.failHide=false; window.quickFixture.emit("quick-entry-close-requested");});
     await page.waitForFunction(()=>window.quickFixture.hidden===5);
     assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),3);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    // Existing rows are read-only until a separate editor is explicitly saved.
+    await page.evaluate(()=>{
+      const f=window.quickFixture;
+      f.tasks.push({id:"similar",title:"复盘用户输入细节",dueDate:null,completed:true,createdOrder:9,priority:"high"});
+      f.emit("quick-entry-focus");
+      f.searchDelays["复盘"]=350;
+    });
+    await input.fill("复盘");
+    await page.waitForFunction(()=>window.quickFixture.searchCalls.includes("复盘"));
+    await input.fill("确认保存");
+    await page.getByRole("option",{name:/确认保存/}).first().waitFor();
+    await page.waitForTimeout(380);
+    assert.equal(await page.getByRole("option",{name:/复盘用户输入细节/}).count(),0);
+    await input.fill("复盘");
+    await page.getByRole("option",{name:/复盘用户输入细节/}).waitFor();
+    await page.setViewportSize({width,height:366});
+    const before=await page.evaluate(()=>window.quickFixture.tasks.length);
+    assert((await page.getByRole("option",{name:/已完成.*无日期/}).count())>=1);
+    await input.press("ArrowDown");
+    await input.press("Enter");
+    await page.getByRole("button",{name:"保存修改"}).waitFor();
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
+    assert.equal(await page.getByRole("textbox",{name:"标题"}).evaluate(node=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",repeat:true,bubbles:true,cancelable:true}))),false);
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
+    await page.getByRole("textbox",{name:"标题"}).fill("改了但取消");
+    await page.keyboard.press("Escape");
+    await page.getByRole("option",{name:/复盘用户输入细节/}).waitFor();
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
+    await page.getByRole("option",{name:/复盘用户输入细节/}).click();
+    await page.getByRole("textbox",{name:"标题"}).fill("修改待办");
+    await page.locator('input[type="date"]').fill("2026-12-25");
+    await page.getByRole("checkbox",{name:"已完成"}).uncheck();
+    await page.evaluate(()=>{window.quickFixture.failAfterCommit=true;});
+    await page.getByRole("button",{name:"保存修改"}).click();
+    await page.getByRole("alert").waitFor();
+    const editRequest=await page.evaluate(()=>window.quickFixture.editCalls[0]);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(()=>window.quickFixture.hideCalls.at(-1)?.pendingReceipt===true);
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    await page.getByRole("button",{name:"重试原操作"}).click();
+    await page.waitForFunction(()=>window.quickFixture.hideCalls.at(-1)?.pendingReceipt===false);
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.editCalls[1]),editRequest);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),before);
+    assert.deepEqual(await page.evaluate(()=>{const t=window.quickFixture.tasks.find(t=>t.id==="similar");return [t.title,t.dueDate,t.completed,t.priority];}),["修改待办","2026-12-25",false,"high"]);
+    await input.fill("修改待办");
+    await page.getByRole("option",{name:/修改待办/}).first().click();
+    await page.getByRole("textbox",{name:"标题"}).fill("会冲突");
+    await page.evaluate(()=>{window.quickFixture.tasks.find(t=>t.id==="similar").title="修改待办－主窗变更";});
+    await page.getByRole("button",{name:"保存修改"}).click();
+    await page.getByRole("alert").waitFor();
+    assert.equal(await page.getByRole("button",{name:"保存修改"}).isDisabled(),true);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.find(t=>t.id==="similar").title),"修改待办－主窗变更");
+    await page.getByRole("button",{name:"返回搜索"}).click();
+    await page.getByRole("option",{name:/修改待办－主窗变更/}).waitFor();
+    await page.getByRole("option",{name:/新建/}).click();
+    await page.waitForFunction(n=>window.quickFixture.tasks.length===n+1,before);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
     await page.close();
     console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure.");

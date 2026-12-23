@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path, time::Duration};
 
 pub type Result<T> = std::result::Result<T, String>;
+pub const QUICK_EDIT_CONFLICT: &str = "该待办已在其他窗口修改或删除，请重新选择。";
 const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,12 @@ pub enum Mutation {
         id: String,
         title: String,
         due_date: Option<String>,
+    },
+    QuickEdit {
+        expected: Task,
+        title: String,
+        due_date: Option<String>,
+        completed: bool,
     },
     Rename {
         id: String,
@@ -300,6 +307,24 @@ impl Store {
         db(tx.commit())
     }
 
+    pub fn quick_search(&self, query: &str) -> Result<Vec<Task>> {
+        if query.trim().is_empty() || query.chars().count() > 2000 {
+            return Ok(Vec::new());
+        }
+        let query = normalize_search(query);
+        let mut candidates: Vec<_> = self
+            .tasks()?
+            .into_iter()
+            .filter_map(|task| match_normalized(&query, &task.title).map(|rank| (rank, task)))
+            .collect();
+        candidates.sort_by_key(|(rank, task)| (*rank, task.completed, task.created_order));
+        Ok(candidates
+            .into_iter()
+            .take(8)
+            .map(|(_, task)| task)
+            .collect())
+    }
+
     pub fn tasks(&self) -> Result<Vec<Task>> {
         read_tasks(&self.connection)
     }
@@ -502,6 +527,40 @@ pub struct SnapshotInfo {
     pub kind: String,
 }
 
+// Local deterministic title search, independent of provider/network settings.
+fn normalize_search(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn quick_match(query: &str, title: &str) -> Option<u8> {
+    match_normalized(&normalize_search(query), title)
+}
+
+fn match_normalized(query: &str, title: &str) -> Option<u8> {
+    if query.is_empty() || query.chars().count() > 2000 {
+        return None;
+    }
+    let title = normalize_search(title);
+    if title == query {
+        return Some(0);
+    }
+    if title.contains(query) {
+        return Some(1);
+    }
+    if query.chars().count() < 2 {
+        return None;
+    }
+    let mut remaining = title.chars();
+    query
+        .chars()
+        .all(|wanted| remaining.any(|ch| ch == wanted))
+        .then_some(2)
+}
+
 fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
     let mut statement = db(connection.prepare(
         "SELECT id,title,due_date,completed,created_order,priority FROM tasks ORDER BY created_order",
@@ -571,6 +630,26 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             db(tx.execute(
                 "INSERT INTO tasks(id,title,due_date,completed) VALUES(?1,?2,?3,0)",
                 params![id, title.trim(), due_date],
+            ))?
+        }
+        Mutation::QuickEdit {
+            expected,
+            title,
+            due_date,
+            completed,
+        } => {
+            validate_task(expected)?;
+            validate_title(title)?;
+            validate_date(due_date)?;
+            let current = read_tasks(tx)?
+                .into_iter()
+                .find(|task| task.id == expected.id);
+            if current.as_ref() != Some(expected) {
+                return Err(QUICK_EDIT_CONFLICT.into());
+            }
+            db(tx.execute(
+                "UPDATE tasks SET title=?1,due_date=?2,completed=?3 WHERE id=?4 AND (title<>?1 OR due_date IS NOT ?2 OR completed<>?3)",
+                params![title.trim(), due_date, completed, expected.id],
             ))?
         }
         Mutation::Rename { id, title } => {
@@ -746,6 +825,77 @@ mod tests {
             title: title.into(),
             due_date: due_date.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn quick_search_orders_exact_substring_and_subsequence_and_bounds() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        for (id, title) in [
+            ("a", "写计划报告"),
+            ("b", "计 划"),
+            ("c", "计今日划"),
+            ("d", "Plan Review"),
+            ("e", "无关"),
+        ] {
+            store
+                .apply(id, "2026-12-23", &create(id, title, None))
+                .unwrap();
+        }
+        let found = store.quick_search("计划").unwrap();
+        assert_eq!(
+            found.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a", "c"]
+        );
+        assert_eq!(store.quick_search("planreview").unwrap()[0].id, "d");
+        assert!(store.quick_search("").unwrap().is_empty());
+        assert!(store.quick_search(&"x".repeat(2001)).unwrap().is_empty());
+        for i in 0..10 {
+            let id = format!("extra{i}");
+            store
+                .apply(&id, "2026-12-23", &create(&id, "计划", None))
+                .unwrap();
+        }
+        assert_eq!(store.quick_search("计划").unwrap().len(), 8);
+    }
+
+    #[test]
+    fn quick_edit_is_atomic_and_retries_receipt_before_stale_check() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let created = store
+            .apply("create", "2026-12-23", &create("a", "计划", None))
+            .unwrap()[0]
+            .clone();
+        let edit = Mutation::QuickEdit {
+            expected: created.clone(),
+            title: "更新计划".into(),
+            due_date: Some("2026-12-25".into()),
+            completed: true,
+        };
+        let changed = store.apply("edit", "2026-12-23", &edit).unwrap()[0].clone();
+        assert_eq!(changed.title, "更新计划");
+        assert_eq!(changed.due_date.as_deref(), Some("2026-12-25"));
+        assert!(changed.completed);
+        assert_eq!(changed.priority, created.priority);
+        assert_eq!(
+            store.apply("stale", "2026-12-23", &edit).unwrap_err(),
+            QUICK_EDIT_CONFLICT
+        );
+        assert_eq!(
+            store.apply("edit", "2026-12-23", &edit).unwrap(),
+            vec![changed.clone()]
+        );
+        store
+            .apply(
+                "delete",
+                "2026-12-23",
+                &Mutation::Delete { id: "a".into() },
+            )
+            .unwrap();
+        assert_eq!(
+            store.apply("deleted", "2026-12-23", &edit).unwrap_err(),
+            QUICK_EDIT_CONFLICT
+        );
+        assert!(store.apply("edit", "2026-12-23", &edit).unwrap().is_empty());
     }
 
     #[test]

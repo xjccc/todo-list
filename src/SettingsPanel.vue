@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import SettingsAiProviders from "./SettingsAiProviders.vue";
 import SettingsShortcut from "./SettingsShortcut.vue";
+import UiIcon from "./UiIcon.vue";
 import type { UpdateStatus } from "./update";
 import { desktop } from "./desktop";
 import type { WindowMaterial } from "./desktop";
@@ -25,11 +26,11 @@ const displayDirty = computed(() => JSON.stringify(display.value) !== JSON.strin
   || launch.value !== props.preferences.launchAtLogin);
 const dirtySettings = computed(() => displayDirty.value || aiState.value.dirty || shortcutState.value.dirty);
 const navigationBlocked = computed(() => busy.value || aiState.value.busy || shortcutState.value.busy || props.updateStatus?.phase === "installing");
-const modes: Array<{ id: ViewMode; label: string; symbol: string; hint: string }> = [
-  {id:"full",label:"完整清单",symbol:"▤",hint:"全部待办"},
-  {id:"compact",label:"悬浮窗",symbol:"▣",hint:"精简置顶"},
-  {id:"edge",label:"边角贴条",symbol:"▱",hint:"单项置顶"},
-  {id:"menu",label:"仅菜单栏",symbol:"···",hint:"按需打开"},
+const modes: Array<{ id: ViewMode; label: string; icon: "expand"|"compact"|"snap"|"ellipsis"; hint: string }> = [
+  {id:"full",label:"完整清单",icon:"expand",hint:"全部待办"},
+  {id:"compact",label:"悬浮窗",icon:"compact",hint:"精简置顶"},
+  {id:"edge",label:"边角贴条",icon:"snap",hint:"单项置顶"},
+  {id:"menu",label:"仅菜单栏",icon:"ellipsis",hint:"按需打开"},
 ];
 const materialName = computed(() => ({
   liquidGlass:"macOS Liquid Glass", vibrancy:"macOS 毛玻璃", mica:"Windows Mica", opaque:"系统不透明回退",
@@ -53,7 +54,7 @@ async function saveDisplay() {
 
 <template>
   <section class="overlay-panel settings-panel" aria-label="应用设置">
-    <div class="panel-heading"><h2>设置</h2><button type="button" :disabled="navigationBlocked" @click="requestClose">关闭</button></div>
+    <div class="panel-heading settings-heading"><h2>设置</h2><button type="button" aria-label="关闭" :disabled="navigationBlocked" @click="requestClose"><UiIcon name="x" /></button></div>
     <nav class="panel-tabs" aria-label="设置类别">
       <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'">外观与窗口</button>
       <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="tab='ai'">AI 助手</button>
@@ -66,7 +67,7 @@ async function saveDisplay() {
           <div class="setting-label">显示方式</div>
           <div class="mode-grid" role="group" aria-label="显示方式">
             <button v-for="mode in modes" :key="mode.id" type="button" :aria-pressed="display.mode===mode.id" @click="display.mode=mode.id">
-              <span aria-hidden="true" class="mode-symbol">{{mode.symbol}}</span><strong>{{mode.label}}</strong><small>{{mode.hint}}</small>
+              <UiIcon :name="mode.icon" /><strong>{{mode.label}}</strong><small>{{mode.hint}}</small>
             </button>
           </div>
           <div class="setting-row"><label for="focus-order">悬浮窗显示</label><select id="focus-order" v-model="display.focus"><option value="priority">最重要优先</option><option value="deadline">最近截止</option><option value="today">今日未完成</option></select></div>
@@ -103,37 +104,42 @@ async function saveDisplay() {
 
 <style scoped>
 .settings-panel {gap:12px;}
-.settings-panel .panel-tabs {padding:3px;gap:2px;border-radius:11px;background:var(--soft);border:1px solid var(--edge);}
-.settings-panel .panel-tabs button {border:0;border-radius:8px;font-size:12px;padding:8px 4px;}
-.settings-panel .panel-tabs button[aria-pressed="true"] {box-shadow:0 1px 3px rgb(0 0 0 / .08);}
-.display-sections {display:flex;flex-direction:column;gap:7px;padding:0 1px 7px;}
-.display-sections h3 {font-size:12px;color:var(--muted);margin:5px 4px 0;font-weight:650;letter-spacing:.02em;}
-.setting-card {border:1px solid var(--line);border-radius:13px;background:var(--field);padding:0 10px;min-width:0;}
-.setting-label {font-size:13px;font-weight:600;padding:11px 0 7px;}
-.mode-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding-bottom:10px;}
-.mode-grid button {display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0;border-radius:10px;text-align:left;}
-.mode-grid button[aria-pressed="true"] {border-color:var(--accent);color:var(--accent);background:var(--segment);}
-.mode-symbol {font-size:21px;line-height:1.15;}
+.settings-heading h2 {font-size:22px;font-weight:650;letter-spacing:-.035em;}
+.settings-panel .settings-heading button {width:30px;height:30px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;color:var(--muted);}
+.settings-heading svg {width:16px;height:16px;}
+.settings-panel .panel-tabs {padding:3px;gap:3px;border-radius:13px;background:var(--soft);border:0;}
+.settings-panel .panel-tabs button {border:0;border-radius:10px;font-size:12px;font-weight:550;padding:8px 4px;}
+.settings-panel .panel-tabs button[aria-pressed="true"] {color:var(--accent);background:var(--segment);font-weight:650;box-shadow:0 1px 4px rgb(0 0 0 / .07);}
+.display-sections {display:flex;flex-direction:column;gap:3px;padding:0 1px 7px;}
+.display-sections h3 {font-size:12px;color:var(--muted);margin:14px 0 3px;font-weight:650;letter-spacing:.045em;}
+.display-sections h3:first-child {margin-top:4px;}
+.setting-card {border:0;border-radius:0;background:transparent;padding:0;min-width:0;}
+.setting-label {font-size:13px;font-weight:600;padding:2px 0 6px;}
+.mode-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding-bottom:7px;}
+.mode-grid button {display:grid;grid-template-columns:22px minmax(0,1fr);grid-template-rows:auto auto;align-items:center;column-gap:9px;row-gap:2px;min-width:0;border:1px solid transparent!important;padding:8px 9px!important;border-radius:12px;text-align:left;}
+.mode-grid button[aria-pressed="true"] {border-color:var(--control-border)!important;color:var(--accent);background:var(--segment)!important;}
+.mode-grid svg {grid-row:1/3;width:20px;height:20px;justify-self:center;}
 .mode-grid strong {font-size:12px;font-weight:650;}
-.mode-grid small,.switch-row small {color:var(--muted);font-size:10.5px;line-height:1.45;display:block;font-weight:400;}
-.setting-row,.switch-row {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:42px;padding:8px 0;border-top:1px solid var(--line);font-size:12px;}
+.mode-grid small,.switch-row small {color:var(--muted);font-size:11px;line-height:1.45;display:block;font-weight:400;}
+.setting-row,.switch-row {display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:40px;padding:8px 0;border-top:1px solid var(--line);font-size:12px;}
 .setting-card > :first-child {border-top:0;}
 .setting-row > span,.setting-row > label {flex:1;min-width:0;font-weight:600;}
-.setting-row select {max-width:52%;text-align:right;padding:6px;border:0;background:var(--soft);font-size:12px;}
+.setting-row select {max-width:52%;text-align:right;padding:7px 9px;border:0;border-radius:9px;background:var(--soft);font-size:12px;}
 .setting-segment {display:flex;gap:1px;border-radius:9px;background:var(--soft);padding:2px;flex-shrink:0;}
 .setting-segment button {padding:5px 6px;font-size:11px;white-space:nowrap;border:0!important;background:transparent!important;}
 .setting-segment button[aria-pressed="true"] {background:var(--segment)!important;color:var(--accent);font-weight:650;}
 .settings-panel .panel-scroll label.switch-row {display:flex;flex-flow:row nowrap;gap:8px;align-items:center;font-weight:600;}
 .switch-row span {flex:1;min-width:0;}
-.switch-row input {appearance:none;width:30px;height:18px;position:relative;background:var(--soft);border:1px solid var(--control-border);border-radius:12px;flex-shrink:0;margin:0;cursor:pointer;}
-.switch-row input::before {content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);}
+.switch-row input {appearance:none;width:34px;height:20px;position:relative;background:var(--soft);border:1px solid var(--control-border);border-radius:12px;flex-shrink:0;margin:0;cursor:pointer;}
+.switch-row input::before {content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--muted);}
 .switch-row input:checked {background:var(--accent-fill);border-color:var(--accent-fill);}
-.switch-row input:checked::before {left:14px;background:var(--accent-text);}
-.material-note {font-size:10.5px;color:var(--muted);padding:3px 0 9px;text-align:left;}
+.switch-row input:checked::before {left:16px;background:var(--accent-text);}
+.switch-row input:focus-visible {outline:2px solid var(--focus);outline-offset:2px;}
+.material-note {font-size:11px;color:var(--muted);padding:6px 0 9px;text-align:left;}
 .material-dot {display:inline-block;width:6px;height:6px;background:var(--accent);border-radius:50%;vertical-align:1px;}
-.settings-footer {display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:7px;border-top:1px solid var(--line);flex-shrink:0;}
-.settings-footer button {padding:9px 13px;font-size:13px;}
-.shortcut-card {padding-block:10px;}
+.settings-footer {display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:10px;border-top:1px solid var(--line);flex-shrink:0;}
+.settings-footer button {padding:9px 15px;font-size:13px;border-radius:11px;}
+.shortcut-card {padding-block:6px;}
 .settings-close {padding:9px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:12px;}
 .settings-close p {margin:0 0 7px;}
 .settings-close div {display:flex;justify-content:flex-end;gap:5px;}

@@ -12,6 +12,10 @@ pub enum WindowMaterial {
     Mica,
 }
 
+/// Native material is negotiated separately for each window. A successful
+/// main-window material must not imply a successful quick-entry material.
+pub struct QuickMaterial(pub WindowMaterial);
+
 #[cfg(target_os = "macos")]
 pub fn apply(window: &WebviewWindow) -> WindowMaterial {
     use window_vibrancy::{

@@ -170,6 +170,9 @@ pub fn save_preferences(
     if let Ok(mut warning) = app.state::<StartupWarning>().0.lock() {
         *warning = None;
     }
+    // The independent quick-entry surface follows saved appearance even
+    // when the main window stays in its current geometry.
+    crate::shortcut::refresh_appearance(&app);
     Ok(PreferencesState {
         display,
         launch_at_login: current(&app),

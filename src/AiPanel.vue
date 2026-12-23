@@ -4,6 +4,7 @@ import { desktop } from "./desktop";
 import { localDay, operationId, priorityLabels } from "./tasks";
 import type { Task } from "./tasks";
 import { scenarioLabels, scenarioDescriptions } from "./assistant";
+import UiIcon from "./UiIcon.vue";
 import type { AiAction, AiSettings, AiProposal, AiRequest, Scenario } from "./assistant";
 
 const props=defineProps<{tasks:Task[];today:string;locked:boolean}>();
@@ -61,11 +62,12 @@ function validAction(a:AiAction){
 function dateChange(event:Event){return (event.target as HTMLInputElement).value||null;}
 </script>
 <template>
-<section class="overlay-panel" aria-label="AI 助手">
-  <div class="panel-heading"><h2>AI 助手</h2><button @click="discard();emit('close')">关闭</button></div>
+<section class="overlay-panel assistant-panel" aria-label="AI 助手">
+  <div class="panel-heading assistant-heading"><h2>AI 助手</h2><button aria-label="关闭" @click="discard();emit('close')"><UiIcon name="x" /></button></div>
   <div class="panel-scroll">
-    <p v-if="!settings?.config.enabled || !settings?.credentialSaved" class="muted">{{ settings?.credentialSaved===null ? '当前无法确认系统凭据状态，请解锁凭据库或检查权限后重试。' : '请先启用 AI 并安全保存 API Key。' }}任务仍然可离线处理。<button @click="emit('settings')">打开设置</button></p>
+    <div v-if="!settings?.config.enabled || !settings?.credentialSaved" class="assistant-empty"><p class="muted">{{ settings?.credentialSaved===null ? '当前无法确认系统凭据状态，请解锁凭据库或检查权限后重试。' : '请先启用 AI 并安全保存 API Key。' }}任务仍然可离线处理。</p><button @click="emit('settings')">打开设置</button></div>
     <template v-else-if="!outgoing&&!proposal">
+      <p class="provider-caption"><span class="provider-dot"></span>{{settings.config.profileName}} <span class="model-caption">{{settings.config.model}}</span></p>
       <label>智能操作<select v-model="scenario" :disabled="busy" @change="changeScenario"><option v-for="(label,id) in scenarioLabels" :value="id" :key="id">{{label}}</option></select></label>
       <p class="muted">{{scenarioDescriptions[scenario]}}</p>
       <label>补充说明<textarea rows="3" maxlength="2000" v-model="instruction" :disabled="busy" placeholder="例如：把做旅行攻略拆成三个步骤"></textarea></label>
@@ -115,3 +117,22 @@ function dateChange(event:Event){return (event.target as HTMLInputElement).value
   </div>
 </section>
 </template>
+<style scoped>
+.assistant-panel {gap:13px;}
+.assistant-heading h2 {font-size:22px;font-weight:650;letter-spacing:-.035em;}
+.assistant-heading button {width:30px;height:30px;display:grid;place-items:center;padding:0!important;border:0!important;border-radius:50%;color:var(--muted);}
+.assistant-heading svg {width:16px;height:16px;}
+.assistant-panel .panel-scroll {gap:12px;}
+.assistant-panel select,.assistant-panel input:not([type=checkbox]),.assistant-panel textarea {border-radius:10px;min-width:0;padding:9px 10px;}
+.assistant-panel .panel-scroll h3 {font-size:15px;font-weight:650;}
+.assistant-panel .panel-scroll button {border-radius:10px;}
+.assistant-panel fieldset {border:0;padding:10px 0 7px;border-top:1px solid var(--line);border-radius:0;gap:8px;}
+.assistant-panel legend {font-size:12px;color:var(--muted);padding:0 5px 0 0;}
+.assistant-panel .checklabel {padding:2px 0;}
+.assistant-panel .action-preview {border:0;border-top:1px solid var(--line);border-radius:0;padding:12px 0;}
+.assistant-empty {padding:6px 0;display:grid;gap:12px;}
+.assistant-empty button {justify-self:start;}
+.provider-caption {display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;min-width:0;flex-wrap:wrap;color:var(--text);}
+.provider-dot {width:6px;height:6px;background:var(--accent);border-radius:50%;flex-shrink:0;}
+.model-caption {font-weight:400;color:var(--muted);overflow-wrap:anywhere;}
+</style>

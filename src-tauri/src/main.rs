@@ -209,6 +209,13 @@ fn main() {
                     }
                     _ => {}
                 });
+            // macOS uses its monochrome check-mark template, recolored by
+            // AppKit for the menu bar. Other platforms retain the app icon.
+            #[cfg(target_os = "macos")]
+            {
+                tray = tray.native_icon(tauri::menu::NativeIcon::MenuOnState);
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
@@ -221,6 +228,12 @@ fn main() {
                 .map(appearance::apply)
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(material);
+            let quick_material = app
+                .get_webview_window("quick-entry")
+                .as_ref()
+                .map(appearance::apply)
+                .unwrap_or(appearance::WindowMaterial::Opaque);
+            app.manage(appearance::QuickMaterial(quick_material));
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -257,6 +270,7 @@ fn main() {
                     main.set_focus()?;
                 }
             }
+            shortcut::refresh_appearance(app.handle());
             shortcut::restore_on_startup(app.handle().clone());
             Ok(())
         })
@@ -300,6 +314,7 @@ fn main() {
             shortcut::save_shortcut,
             shortcut::hide_quick_entry,
             shortcut::quick_entry_submit,
+            shortcut::quick_entry_appearance,
             shortcut::quick_entry_revision
         ])
         .build(tauri::generate_context!())

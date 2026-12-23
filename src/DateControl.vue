@@ -2,8 +2,9 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { dateLabel, nextDay } from "./tasks";
 import AnchoredPopover from "./AnchoredPopover.vue";
+import UiIcon from "./UiIcon.vue";
 
-const props = defineProps<{ value: string | null; today: string; disabled: boolean; completed?: boolean; label: string }>();
+const props = defineProps<{ value: string | null; today: string; disabled: boolean; completed?: boolean; label: string; icon?: boolean }>();
 const emit = defineEmits<{ change: [value: string | null] }>();
 const open = ref(false);
 const trigger = ref<HTMLButtonElement>();
@@ -70,13 +71,15 @@ watch(() => props.disabled, disabled => { if (disabled) close(); });
       :class="{ overdue: !completed && value && value < today, today: value === today }"
       :aria-label="label + '：' + dateLabel(value, today, completed)"
       :aria-haspopup="'dialog'" :aria-expanded="open" :disabled="disabled" @click="toggle">
+      <UiIcon v-if="icon" name="calendar" :size="15" />
       {{ dateLabel(value, today, completed) }}
+      <UiIcon v-if="icon" name="chevron-down" :size="13" />
     </button>
     <AnchoredPopover v-if="open && trigger" :anchor="trigger" label="选择日期" :width="278" @dismiss="close">
       <div class="calendar-header">
-        <button type="button" aria-label="上个月" :disabled="!canPrevious" @click="shiftMonth(-1)">‹</button>
+        <button type="button" aria-label="上个月" :disabled="!canPrevious" @click="shiftMonth(-1)"><UiIcon name="chevron-left" /></button>
         <button class="month-title" type="button" aria-label="输入日期" @click="enterDate" title="输入指定日期">{{ monthTitle }}</button>
-        <button type="button" aria-label="下个月" :disabled="!canNext" @click="shiftMonth(1)">›</button>
+        <button type="button" aria-label="下个月" :disabled="!canNext" @click="shiftMonth(1)"><UiIcon name="chevron-right" /></button>
       </div>
       <div v-if="entering" class="custom-date">
         <input ref="dateInput" v-model="custom" type="date" min="0001-01-01" max="9999-12-31" aria-label="指定日期" />
@@ -101,16 +104,16 @@ watch(() => props.disabled, disabled => { if (disabled) close(); });
 
 <style scoped>
 .date-control { display:grid; justify-items:end; min-width:0; }
-.date-button { color:var(--muted); max-width:100%; font-size:12px; padding:5px 3px; white-space:nowrap; font-variant-numeric:tabular-nums; }
-.date-button.today { color:var(--accent); font-weight:600; }
+.date-button { display:inline-flex; align-items:center; justify-content:center; gap:4px; color:var(--muted); max-width:100%; font-size:12px; padding:5px 7px; border-radius:12px; white-space:nowrap; font-variant-numeric:tabular-nums; min-height:28px; }
+.date-button.today { color:var(--accent); font-weight:650; background:var(--soft); }
 .date-button.overdue { color:var(--danger); font-weight:650; }
 .calendar-header {display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:4px;}
-.calendar-header button {width:30px;height:29px;font-size:21px;line-height:1;color:var(--accent);}
+.calendar-header button {display:grid;place-items:center;width:30px;height:29px;line-height:1;color:var(--muted);border-radius:10px;}
 .calendar-header .month-title {width:auto;font-size:14px;font-weight:650;padding:5px;color:var(--text);}
 .custom-date input {width:100%;padding:8px;background:var(--soft);border:1px solid var(--line);}
 .calendar-grid {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px;text-align:center;}
 .calendar-grid small {font-size:11px;color:var(--muted);padding:3px 0;}
-.calendar-grid button {font-size:12px;min-width:0;height:28px;line-height:1;padding:0;border:1px solid transparent;border-radius:9px;}
+.calendar-grid button {font-size:12px;min-width:0;height:28px;line-height:1;padding:0;border:1px solid transparent;border-radius:50%;}
 .calendar-grid button.current {border-color:var(--accent);color:var(--accent);font-weight:650;}
 .calendar-grid button.selected {background:var(--accent-fill);color:var(--accent-text);font-weight:650;}
 .date-options {display:flex;gap:4px;border-top:1px solid var(--line);padding-top:7px;margin-top:7px;}

@@ -36,6 +36,7 @@ fn main() {
             "save_shortcut",
             "hide_quick_entry",
             "quick_entry_submit",
+            "quick_entry_appearance",
             "quick_entry_revision",
         ]),
     ))

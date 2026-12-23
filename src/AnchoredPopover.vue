@@ -68,8 +68,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .anchored-popover {
   position: fixed; z-index: 40; overflow-y: auto; overscroll-behavior: contain;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 15px;
-  box-shadow: 0 12px 32px rgb(0 0 0 / .16), 0 2px 6px rgb(0 0 0 / .08);
+  background: var(--surface); border: 1px solid var(--line); border-radius:18px;
+  box-shadow:0 10px 30px rgb(0 0 0 / .15), 0 2px 5px rgb(0 0 0 / .05), inset 0 0 0 1px var(--edge);
   padding: 10px; outline: none; scrollbar-width: thin;
 }
 </style>

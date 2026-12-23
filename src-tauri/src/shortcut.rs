@@ -1,6 +1,7 @@
 //! Register only a user-approved fixed modifier combination on macOS/Windows.
 use crate::{
-    Database,
+    Database, appearance,
+    preferences::{self, DisplayPreferences, Surface, Theme},
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
     storage::{Mutation, Result},
 };
@@ -239,6 +240,53 @@ pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
             // Vue guards pending writes and preserves an uncertain receipt.
             let _ = window.emit_to(WINDOW, "quick-entry-close-requested", ());
         }
+    }
+}
+
+/// A narrow, non-sensitive presentation contract for the independent window.
+/// It exposes no task, AI, account, or arbitrary preference read access.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickAppearance {
+    material: appearance::WindowMaterial,
+    theme: Theme,
+    surface: Surface,
+}
+
+#[tauri::command]
+pub fn quick_entry_appearance(app: AppHandle, window: WebviewWindow) -> Result<QuickAppearance> {
+    only(&window, WINDOW)?;
+    let display: DisplayPreferences = app
+        .state::<Database>()
+        .with(|store| store.setting("display"))?;
+    let material = app
+        .try_state::<appearance::QuickMaterial>()
+        .map(|material| material.0)
+        .unwrap_or(appearance::WindowMaterial::Opaque);
+    Ok(QuickAppearance {
+        material,
+        theme: display.theme,
+        surface: display.surface,
+    })
+}
+
+/// Keep OS appearance in sync while the quick window is hidden or open.
+/// A failed OS theme update is reported but never blocks saving local tasks.
+/// The webview reads its own presentation contract again after every focus.
+pub fn refresh_appearance(app: &AppHandle) {
+    if let Some(quick) = app.get_webview_window(WINDOW) {
+        match app
+            .state::<Database>()
+            .with(|store| store.setting::<DisplayPreferences>("display"))
+        {
+            Ok(display) => {
+                if let Err(error) = preferences::apply_theme(&quick, display.theme) {
+                    eprintln!("快速输入窗口主题更新失败：{error}");
+                }
+            }
+            Err(error) => eprintln!("快速输入窗口主题读取失败：{error}"),
+        }
+        let _ = quick.emit_to(WINDOW, "quick-entry-appearance-changed", ());
     }
 }
 

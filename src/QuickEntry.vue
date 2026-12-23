@@ -1,15 +1,38 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEntryRequest } from "./shortcut";
 import { isCompositionKey, localDay, operationId } from "./tasks";
 
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
 const pending=shallowRef<QuickEntryRequest|null>(null);
+type QuickAppearance = {
+  material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
+  theme: "system" | "light" | "dark";
+  surface: "system" | "dense" | "opaque";
+};
+const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
+const appearance=ref<QuickAppearance>(fallbackAppearance);
+let appearanceRequest=0;
 let closed=false;
 const unlisteners:UnlistenFn[]=[];
 function focusInput(){void nextTick(()=>pending.value?submitButton.value?.focus():input.value?.focus());}
+async function refreshAppearance(){
+  const sequence=++appearanceRequest;
+  try{
+    const value=await invoke<QuickAppearance>("quick_entry_appearance");
+    if(closed||sequence!==appearanceRequest)return;
+    const valid=["opaque","liquidGlass","vibrancy","mica"].includes(value?.material)
+      && ["system","light","dark"].includes(value?.theme)
+      && ["system","dense","opaque"].includes(value?.surface);
+    appearance.value=valid?value:fallbackAppearance;
+  }catch{
+    if(!closed&&sequence===appearanceRequest)appearance.value={...appearance.value,material:"opaque",surface:"opaque"};
+  }
+}
+function focusEntry(){focusInput();void refreshAppearance();}
 async function close(){
   if(busy.value){notice.value="正在保存，请稍候。";return;}
   busy.value=true;
@@ -48,49 +71,120 @@ async function connect(event:string,handler:()=>void){
   catch{/* DOM focus and the on-page close button remain available. */}
 }
 onMounted(()=>{
-  window.addEventListener("focus",focusInput);
-  void connect("quick-entry-focus",focusInput);
+  window.addEventListener("focus",focusEntry);
+  void connect("quick-entry-focus",focusEntry);
+  void connect("quick-entry-appearance-changed",()=>void refreshAppearance());
   void connect("quick-entry-close-requested",()=>void close());
-  focusInput();
+  focusEntry();
 });
 onBeforeUnmount(()=>{
-  closed=true;window.removeEventListener("focus",focusInput);
+  closed=true;window.removeEventListener("focus",focusEntry);
   for(const stop of unlisteners)stop();
 });
 </script>
 <template>
-  <main class="quick" @keydown="keys">
-    <header><h1>快速添加待办</h1><button type="button" :disabled="busy" aria-label="关闭快速输入" @click="close">关闭 · Esc</button></header>
-    <form @submit.prevent="add">
-      <label for="quick-title">今天要做什么？</label>
-      <input id="quick-title" ref="input" v-model="draft" :readonly="busy||!!pending" autocomplete="off" placeholder="输入待办，按 Enter 添加" @compositionstart="composing=true" @compositionend="composing=false">
-      <button ref="submitButton" type="submit" :disabled="busy||(!pending&&!draft.trim())">{{busy?"保存中…":pending?"重试原待办":"添加 · Enter"}}</button>
+  <main class="quick" :data-material="appearance.material" :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys">
+    <form class="entry" @submit.prevent="add">
+      <svg class="entry-icon" aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2.9" y="2.9" width="14.2" height="14.2" rx="4.2"/><path d="m6 10 2.5 2.5L14 7"/>
+      </svg>
+      <label class="visually-hidden" for="quick-title">今天要做什么？</label>
+      <input id="quick-title" ref="input" v-model="draft" :readonly="busy||!!pending" autocomplete="off" placeholder="快速添加待办…" aria-describedby="quick-info" @compositionstart="composing=true" @compositionend="composing=false">
+      <button class="submit" ref="submitButton" type="submit" :disabled="busy||(!pending&&!draft.trim())" :aria-label="busy?'保存中…':pending?'重试原待办':'添加 · Enter'">
+        <span v-if="busy||pending" class="submit-state">{{busy?"保存中…":"重试原待办"}}</span>
+        <template v-else>
+          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 4.5v5H5m4-4-4 4 4 4"/></svg>
+          <span class="action-label" aria-hidden="true">添加</span>
+        </template>
+      </button>
+      <button class="close" type="button" :disabled="busy" aria-label="关闭快速输入" @click="close"><kbd>Esc</kbd><span class="action-label" aria-hidden="true">取消</span></button>
     </form>
-    <p v-if="issue" class="error" role="alert">{{issue}}</p>
-    <p v-else-if="notice" role="status">{{notice}}</p>
-    <p v-else class="hint">本机保存 · 默认今天 · 无需联网</p>
+    <p v-if="issue" id="quick-info" class="error" role="alert">{{issue}}</p>
+    <p v-else-if="notice" id="quick-info" role="status">{{notice}}</p>
+    <p v-else id="quick-info" class="hint"><span>默认今天</span><span><kbd>Enter</kbd> 添加 <i aria-hidden="true">·</i> <kbd>Esc</kbd> 取消</span></p>
   </main>
 </template>
 <style scoped>
-.quick{background:#f2f7f7;color:#152e32;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;box-sizing:border-box;min-height:100vh;padding:15px 18px;display:grid;gap:12px;align-content:start;}
-.quick header{display:flex;justify-content:space-between;align-items:center;gap:10px;}
-.quick h1{margin:0;font-size:18px;font-weight:650;}
-.quick form{display:grid;gap:7px;grid-template-columns:minmax(0,1fr) auto;}
-.quick label{grid-column:1/-1;font-size:13px;color:#45666a;}
-.quick input,.quick button{font:inherit;min-height:42px;border:1px solid #9cb8b8;border-radius:9px;box-sizing:border-box;}
-.quick input{width:100%;min-width:0;padding:0 12px;background:#fff;color:inherit;font-size:16px;}
-.quick button{padding:0 11px;background:#dbeeee;color:#173c3e;white-space:nowrap;}
-.quick button[type=submit]{background:#14777b;color:white;border-color:#14777b;}
-.quick button:disabled{opacity:.6}
-.quick button:focus-visible,.quick input:focus-visible{outline:2px solid #207b82;outline-offset:2px;}
-.quick p{margin:0;font-size:13px;overflow-wrap:anywhere;}
-.quick .hint{color:#45666a;}
-.quick .error{color:#9a2828;}
+.quick {
+  --foreground:#24282b;
+  --muted:#636a72;
+  --accent:#287c82;
+  --focus:#215e65;
+  --material-muted:#4c555b;
+  --base:#f8f8f5;
+  --glass:rgba(248,248,245,.82);
+  --vibrant:rgba(248,248,245,.86);
+  --mica:rgba(248,248,245,.92);
+  --soft:rgba(36,40,43,.056);
+  --line:rgba(36,40,43,.15);
+  --edge:rgba(36,40,43,.21);
+  --button-text:#fff;
+  --button-fill:#246e73;
+  --error:#8b2424;
+  --error-surface:#fcece8;
+  color:var(--foreground);
+  color-scheme:light;
+  background:var(--base);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
+  box-sizing:border-box;
+  height:100vh;min-width:0;
+  border:1px solid var(--edge);border-radius:14px;
+  display:flex;flex-direction:column;justify-content:center;gap:10px;padding:11px 12px 9px;
+}
+/* Native material is applied below the transparent WebView. The tint retains
+   readable controls over varied desktops rather than simulating the OS blur. */
+.quick[data-material="liquidGlass"][data-surface="system"] {background:var(--glass);--muted:var(--material-muted);}
+.quick[data-material="vibrancy"][data-surface="system"] {background:var(--vibrant);--muted:var(--material-muted);}
+.quick[data-material="mica"][data-surface="system"] {background:var(--mica);--muted:var(--material-muted);}
+.quick[data-material]:not([data-material="opaque"])[data-surface="dense"] {background:color-mix(in srgb,var(--base) 97%,transparent);}
+.quick .entry {display:flex;align-items:center;gap:9px;min-width:0;flex-shrink:0;}
+.quick .entry-icon {flex:0 0 20px;color:var(--accent);margin-left:3px;}
+.quick input,.quick button {box-sizing:border-box;font:inherit;min-height:34px;border-radius:8px;}
+.quick input {flex:1;min-width:0;width:100%;padding:4px 5px;background:transparent;border:1px solid transparent;color:var(--foreground);font-size:17px;line-height:1.25;}
+.quick input::placeholder{color:var(--muted);}
+.quick button {flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:0 10px;white-space:nowrap;border:1px solid transparent;background:transparent;color:var(--foreground);font-size:13px;}
+.quick .submit {background:var(--button-fill);color:var(--button-text);font-weight:600;}
+.quick .close:hover:not(:disabled) {background:var(--soft);}
+.quick .submit:hover:not(:disabled){filter:brightness(.94);}
+.quick button:disabled{opacity:.55;cursor:default;}
+.quick input:focus-visible,.quick button:focus-visible {outline:2px solid var(--focus);outline-offset:2px;}
+.quick p {margin:0;font-size:12px;line-height:1.45;overflow-wrap:anywhere;min-height:0;}
+.quick .hint{display:flex;justify-content:space-between;gap:6px;padding:0 3px;color:var(--muted);font-size:11px;}
+.quick kbd {font:inherit;font-weight:600;}
+.quick .hint i{font-style:normal;padding:0 2px;}
+.quick .error{color:var(--error);background:var(--error-surface);border:1px solid var(--line);border-radius:8px;padding:5px 8px;overflow:auto;min-height:23px;}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;}
+.quick[data-theme="dark"] {
+  color-scheme:dark;
+  --foreground:#edf0f1;--muted:#aebbc0;--accent:#9de5e5;--focus:#9de5e5;--material-muted:#aebbc0;--base:#18242a;
+  --glass:rgba(24,36,42,.84);--vibrant:rgba(24,36,42,.88);--mica:rgba(24,36,42,.92);
+  --soft:rgba(237,240,241,.08);--line:rgba(237,240,241,.16);--edge:rgba(237,240,241,.28);
+  --button-fill:#9de5e5;--button-text:#17282a;--error:#ffd3cd;--error-surface:#433036;
+}
 @media(prefers-color-scheme:dark){
- .quick{background:#1a282b;color:#e9f3f2;}
- .quick input{background:#273a3e;border-color:#68888a;}
- .quick button{background:#34494c;color:#e9f3f2;border-color:#68888a;}
- .quick label,.quick .hint{color:#b6cdcd;}
- .quick .error{color:#ffb4ab;}
+  .quick[data-theme="system"] {
+    color-scheme:dark;
+    --foreground:#edf0f1;--muted:#aebbc0;--accent:#9de5e5;--focus:#9de5e5;--material-muted:#aebbc0;--base:#18242a;
+    --glass:rgba(24,36,42,.84);--vibrant:rgba(24,36,42,.88);--mica:rgba(24,36,42,.92);
+    --soft:rgba(237,240,241,.08);--line:rgba(237,240,241,.16);--edge:rgba(237,240,241,.28);
+    --button-fill:#9de5e5;--button-text:#17282a;--error:#ffd3cd;--error-surface:#433036;
+  }
+}
+@media(max-width:400px){
+  .quick {gap:8px;padding:10px 9px 8px;}
+  .quick .entry{gap:7px;}
+  .quick input{font-size:16px;}
+  .quick button{padding:0 7px;}
+  .quick .action-label{display:none;}
+  .quick .submit-state{font-size:12px;}
+}
+@media(prefers-contrast:more),(prefers-reduced-transparency:reduce){
+  .quick[data-material][data-surface]{background:var(--base);}
+}
+@media(forced-colors:active){
+  .quick[data-material][data-surface]{background:Canvas;color:CanvasText;border-color:CanvasText;}
+  .quick input,.quick button,.quick .error{border-color:CanvasText}
+  .quick button:focus-visible,.quick input:focus-visible{outline-color:Highlight;}
 }
 </style>

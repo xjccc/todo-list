@@ -4,6 +4,7 @@ import type { Priority, Task } from "./tasks";
 import { isCompositionKey, priorityLabels } from "./tasks";
 import DateControl from "./DateControl.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
+import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{ task: Task; today: string; locked: boolean }>();
 const emit = defineEmits<{
@@ -104,7 +105,7 @@ function keydown(event: KeyboardEvent) {
       <DateControl :value="task.dueDate" :today="today" :completed="task.completed" :disabled="locked"
         :label="'调整日期 ' + task.title" @change="emit('reschedule', $event)" />
       <button ref="menuTrigger" class="more-row" type="button" :aria-label="'任务操作：' + task.title" aria-haspopup="dialog" :aria-expanded="menu"
-        :disabled="locked" @click="menu ? closeMenu() : menu = true">···</button>
+        :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="17" /></button>
     </div>
     <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="220" @dismiss="closeMenu">
       <template v-if="!deleting">
@@ -125,11 +126,11 @@ function keydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
-.task-row { border-bottom: 1px solid var(--line); padding: 9px 1px; }
-.task-main { display: grid; grid-template-columns: 21px minmax(0, 1fr) auto 22px; align-items: start; gap: 8px; }
+.task-row { border-bottom:1px solid var(--line); padding:10px 1px; }
+.task-main { display: grid; grid-template-columns:21px minmax(0, 1fr) auto 23px; align-items:start; gap:6px; }
 .task-check {
   appearance: none; display: grid; place-content: center; margin: 3px 0 0;
-  width: 19px; height: 19px; border: 1.6px solid var(--control-border);
+  width:19px; height:19px; border:1.5px solid var(--control-border);
   border-radius: 50%; background: transparent; cursor: pointer;
   accent-color: var(--accent-fill); flex-shrink: 0;
 }
@@ -139,11 +140,12 @@ function keydown(event: KeyboardEvent) {
   border-left: 2px solid var(--accent-text); border-bottom: 2px solid var(--accent-text);
 }
 .title-cell { min-width: 0; }
-.task-title { width: 100%; padding: 3px 1px; text-align: left; border-radius: 5px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; font-weight: 520; }
+.task-title { width: 100%; padding: 3px 1px; text-align: left; border-radius: 5px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; font-weight: 530; }
 .task-title:hover:not(:disabled) { color: var(--accent); background: var(--hover); }
 .completed .task-title { color: var(--muted); text-decoration: line-through; }
 textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-size: 14px; line-height: 1.45; background: var(--field); }
-.more-row { font-weight: 700; padding: 3px 0; color: var(--muted); }
+.more-row { display:grid; place-items:center; width:23px; height:28px; padding:0; color:var(--muted); border-radius:9px; opacity:.86; }
+.task-row:hover .more-row,.more-row:focus-visible,.more-row[aria-expanded="true"] { opacity:1; }
 .menu-label,.delete-copy {color:var(--muted);font-size:12px;margin:1px 0 6px;}
 .priority-options {display:flex;gap:3px;}
 .priority-options button {flex:1;padding:7px 3px;background:var(--soft);font-size:12px;}
@@ -153,7 +155,7 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-s
 .delete-actions {display:flex;justify-content:flex-end;gap:6px;}
 .delete-actions button {padding:7px 9px;background:var(--soft);font-size:12px;}
 .delete-actions .danger-button {color:var(--danger);font-weight:650;}
-.priority-tag { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.priority-tag { font-size:11px; color:var(--muted); white-space:nowrap; }
 .priority-tag.high { color: var(--accent); font-weight: 700; }
 @media (forced-colors: active) {
   .task-check { appearance: auto; display: inline-block; }

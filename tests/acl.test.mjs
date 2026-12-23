@@ -9,7 +9,7 @@ const registered = declaration.split(',').map(s => s.trim().split('::').at(-1)).
 const manifest = read('build.rs').match(/AppManifest::new\(\)\.commands\(&\[([\s\S]*?)\]\)/)[1]
 const declared = [...manifest.matchAll(/"([a-z_]+)"/g)].map(m => m[1])
 const allow = (command) => 'allow-' + command.replaceAll('_', '-')
-const quick = ['hide_quick_entry', 'quick_entry_submit']
+const quick = ['hide_quick_entry', 'quick_entry_submit', 'quick_entry_appearance']
 const mainCapability = json('capabilities/default.json')
 const quickCapability = json('capabilities/quick-entry.json')
 
@@ -33,7 +33,7 @@ test('only local main and quick-entry capabilities are selected', () => {
   }
 })
 
-test('main retains all non-quick commands; quick entry can only submit, hide and listen', () => {
+test('main retains all non-quick commands; quick entry can only submit, hide, read presentation and listen', () => {
   assert.deepEqual([...mainCapability.permissions].sort(), declared.filter(c => !quick.includes(c)).map(allow).sort())
   assert.deepEqual([...quickCapability.permissions].sort(),
     [...quick.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())

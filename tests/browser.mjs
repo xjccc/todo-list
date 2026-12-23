@@ -193,7 +193,20 @@ async function add(page, name) {
 
 function contrastCheck(page, behind) {
   return page.locator(".todo").evaluate((node, behind) => {
-    const rgba = (value) => value.match(/[\d.]+/g).map(Number);
+    // Resolve modern CSS color() as well as rgb/rgba, then composite sampled
+    // foreground alpha with the actual ancestor backgrounds. Non-solid native
+    // wallpaper itself is not simulated: behind is a deliberately worst-case
+    // black/white canvas, and real material fidelity needs OS verification.
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently:true });
+    const rgba = value => {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = value;
+      context.fillRect(0, 0, 1, 1);
+      const [r,g,b,a] = context.getImageData(0,0,1,1).data;
+      return [r,g,b,a/255];
+    };
     const mix = (foreground, background) => background.map((value, i) => value * (1 - (foreground[3] ?? 1)) + foreground[i] * (foreground[3] ?? 1));
     function background(element) {
       const layers = [];
@@ -204,7 +217,7 @@ function contrastCheck(page, behind) {
     }
     const luminance = (rgb) => rgb.slice(0, 3).map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4).reduce((total, value, index) => total + value * [0.2126, 0.7152, 0.0722][index], 0);
     const contrast = (fg, bg) => {
-      const a = luminance(fg), b = luminance(bg);
+      const a = luminance(mix(fg,bg)), b = luminance(bg);
       return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
     };
     const results = {};
@@ -215,6 +228,61 @@ function contrastCheck(page, behind) {
     const checkbox = node.querySelector(".task-check");
     return { text: results, checkbox: contrast(rgba(getComputedStyle(checkbox).borderTopColor), background(checkbox)) };
   }, behind);
+}
+
+async function testPolishedSurfaces() {
+  for (const [width, colorScheme] of [[360,"light"],[320,"dark"]]) {
+    const page=await browser.newPage({viewport:{width,height:460},colorScheme,timezoneId:"Asia/Shanghai"});
+    await page.addInitScript(installDesktopFixture,{material:"liquidGlass",tasks:[
+      {id:"polish-a",title:"整理设计评审材料",dueDate:"2026-12-22",completed:false,createdOrder:1,priority:"high"},
+      {id:"polish-b",title:"准备明天的会议与本周清单",dueDate:"2026-12-23",completed:false,createdOrder:2,priority:"normal"},
+      {id:"polish-c",title:"确认旧任务",dueDate:null,completed:true,createdOrder:3,priority:"normal"}
+    ]});
+    await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+    await page.goto(base);await settled(page);
+    await page.locator(".todo[data-material='liquidGlass']").waitFor();
+    const title=page.getByRole("button",{name:"修改：整理设计评审材料",exact:true});
+    const before=await title.evaluate(node=>({background:getComputedStyle(node).backgroundColor,color:getComputedStyle(node).color,width:node.getBoundingClientRect().width}));
+    await title.hover();
+    await page.waitForFunction(({background,color})=>{
+      const node=document.querySelector('[aria-label="修改：整理设计评审材料"]');
+      const style=getComputedStyle(node);
+      return style.backgroundColor!==background||style.color!==color;
+    },before);
+    assert.equal(await title.evaluate(node=>node.getBoundingClientRect().width),before.width);
+    await page.mouse.move(1,1);
+    const check=page.getByRole("checkbox",{name:"完成：整理设计评审材料",exact:true});
+    await check.focus(); await page.keyboard.press("Tab");
+    assert.equal(await title.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await title.evaluate(node=>{
+      const style=getComputedStyle(node);
+      return node.matches(":focus-visible")&&style.outlineStyle!=="none"&&parseFloat(style.outlineWidth)>=2;
+    }),true);
+    assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png",`-polished-focus-${colorScheme}.png`)});
+    await title.evaluate(node=>node.blur());
+    if(process.env.TODO_SCREENSHOT) {
+      await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png",`-polished-${colorScheme}.png`)});
+      await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png",`-polished-alpha-${colorScheme}.png`),omitBackground:true});
+    }
+    await page.getByRole("button",{name:"更多设置"}).click();
+    await page.getByRole("button",{name:"应用设置"}).click();
+    const settings=page.getByRole("region",{name:"应用设置"});
+    await settings.waitFor();
+    assert.ok(await settings.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png",`-polished-settings-${colorScheme}.png`)});
+    await page.getByRole("button",{name:"AI 助手",exact:true}).click();
+    await page.getByLabel("当前服务商").waitFor();
+    assert.equal(await page.getByLabel("当前服务商").inputValue(),"legacy");
+    assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png",`-polished-ai-${colorScheme}.png`)});
+    await page.getByRole("button",{name:"关闭",exact:true}).click();
+    assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+    await page.close();
+  }
+  console.log("PASS: polished 360/320 light/dark main/settings/AI, non-mutating hover and visible keyboard focus without horizontal overflow.");
 }
 
 async function testQuickEntryRefresh() {
@@ -655,6 +723,7 @@ async function testUpdater() {
 async function run() {
   await ready();
   browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
+  await testPolishedSurfaces();
   await testQuickEntryRefresh();
   await testRealWindowFeedback();
   await testSettingsAndAi();
@@ -671,7 +740,7 @@ async function run() {
   await page.getByRole("button", { name: "更多设置" }).click();
   await page.getByRole("button", { name: "不透明内容", exact: true }).click();
   await page.locator(".todo[data-material='opaque']").waitFor();
-  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(248, 248, 245)");
   await page.reload();
   await settled(page);
   await page.locator(".todo[data-material='opaque']").waitFor();
@@ -828,7 +897,7 @@ async function run() {
   assert.ok(Object.values(lightContrast.text).every(value => value >= 4.5) && lightContrast.checkbox >= 3, JSON.stringify(lightContrast));
   if (process.env.TODO_SCREENSHOT) await countsPage.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-counts.png") });
   await countsPage.emulateMedia({ contrast: "more" });
-  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(248, 248, 245)");
   await countsPage.close();
 
   const dark = await browser.newPage({ viewport: { width: 320, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "dark" });
@@ -848,18 +917,23 @@ async function run() {
     return title.height > 40 && check.right <= title.left && title.right <= date.left;
   }));
   if (process.env.TODO_SCREENSHOT) await dark.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-dark.png") });
+  await dark.emulateMedia({ contrast: "more" });
+  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(24, 36, 42)");
   await dark.emulateMedia({ forcedColors: "active" });
   assert.equal(await dark.locator(".task-check").first().evaluate(node => getComputedStyle(node).appearance), "auto");
   await dark.close();
 
-  for (const material of ["opaque", "unknown", "mica", "vibrancy"]) {
-    const fallback = await browser.newPage({ viewport: { width: 360, height: 460 }, colorScheme: "light" });
+  for (const colorScheme of ["light","dark"]) for (const material of ["opaque", "unknown", "mica", "vibrancy"]) {
+    const fallback = await browser.newPage({ viewport: { width: 360, height: 460 }, colorScheme });
     await fallback.addInitScript(installDesktopFixture, { tasks: [], material });
     await fallback.goto(base);
     await settled(fallback);
     const expected = material === "unknown" ? "opaque" : material;
     await fallback.locator(`.todo[data-material='${expected}']`).waitFor();
-    if (expected === "opaque") assert.equal(await fallback.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(244, 247, 250)");
+    if (expected === "opaque") {
+      const actual=await fallback.locator(".todo").evaluate(node=>({background:getComputedStyle(node).backgroundColor,opacity:getComputedStyle(node).opacity}));
+      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(24, 36, 42)":"rgb(248, 248, 245)",opacity:"1"});
+    }
     if (material === "unknown") {
       await fallback.evaluate(() => {
         window.todoFixture.material = "liquidGlass";

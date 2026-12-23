@@ -1,7 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="15" fill="#e3f5ef"/>
-  <g stroke="#087c66" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m16 23 4 4 8-9m7 5h13M35 41h13"/>
-    <rect x="17" y="36" width="10" height="10" rx="3"/>
-  </g>
+  <defs>
+    <linearGradient id="glass" x1="9" y1="5" x2="56" y2="62" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#669b9b"/>
+      <stop offset=".43" stop-color="#316e72"/>
+      <stop offset="1" stop-color="#162e47"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="12" y1="4" x2="55" y2="56" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e2ffff" stop-opacity=".88"/>
+      <stop offset=".55" stop-color="#b2ece5" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#89c3d6" stop-opacity=".54"/>
+    </linearGradient>
+    <linearGradient id="reflection" x1="13" y1="7" x2="37" y2="31" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="5" width="56" height="56" rx="15" fill="#142f3e" fill-opacity=".22"/>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#glass)"/>
+  <rect x="4.8" y="4.8" width="54.4" height="54.4" rx="14.2" stroke="url(#rim)" stroke-width="1.6"/>
+  <path d="M19 6h26a13 13 0 0 1 13 13v5c-13 8-38 10-52 4v-9A13 13 0 0 1 19 6Z" fill="url(#reflection)"/>
+  <path d="m20 33 8 8 17-18" stroke="#0e2e3f" stroke-opacity=".32" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 .8)"/>
+  <path d="m20 32 8 8 17-18" stroke="#f3ffff" stroke-width="5.1" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

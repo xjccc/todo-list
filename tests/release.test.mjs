@@ -1,12 +1,12 @@
 import { windowsBuildArguments } from "../scripts/build-windows.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt } from "../scripts/ci-release.mjs";
 
 const version = "0.1.0";
@@ -250,4 +250,123 @@ test("Chinese product retains its identity with a single matching WiX locale",as
  assert.equal(config.productName,"待办清单");
  assert.equal(config.identifier,"wang.xjccc.todolist");
  assert.equal(config.bundle.windows.wix.language,"zh-CN");
+});
+
+// No real credentials are inherited by these subprocesses; the EC key is an
+// ephemeral fixture and signing/notarization commands are never sent to Apple.
+const signingFixture = {
+  APPLE_CERTIFICATE:"synthetic-certificate",
+  APPLE_CERTIFICATE_PASSWORD:"synthetic-certificate-password",
+  APPLE_SIGNING_IDENTITY:"Developer ID Application: Synthetic Fixture (TEST)",
+};
+const appleIdFixture = {
+  APPLE_ID:"synthetic-id@example.invalid",
+  APPLE_PASSWORD:"synthetic-app-password",
+  APPLE_TEAM_ID:"synthetic-team",
+};
+function apiFixture(){
+  return {
+    APPLE_API_ISSUER:"synthetic-issuer",
+    APPLE_API_KEY:"synthetic-key-id",
+    APPLE_API_KEY_P8:generateKeyPairSync("ec",{
+      namedCurve:"prime256v1",privateKeyEncoding:{type:"pkcs8",format:"pem"},
+    }).privateKey,
+  };
+}
+function runMacShell(args, credentials){
+  const result=spawnSync("bash",args,{encoding:"utf8",env:{PATH:process.env.PATH,...signingFixture,...credentials}});
+  assert.ifError(result.error);
+  return result;
+}
+
+test("Mac auth precheck requires a complete credential family and keeps tracing free of values",()=>{
+  const api=apiFixture();
+  const check=credentials=>runMacShell(["-x","scripts/macos-notarization-auth.sh"],credentials);
+  for(const credentials of [api,appleIdFixture,{...appleIdFixture,...api}]){
+    const result=check(credentials);
+    assert.equal(result.status,0);
+    assert.equal(result.stdout,"");
+    for(const value of Object.values({...signingFixture,...credentials})){
+      assert(!result.stderr.includes(value),"Precheck trace contained a fixture credential");
+    }
+  }
+  for(const name of Object.keys(api)){
+    const result=check({...appleIdFixture,...api,[name]:""});
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,new RegExp(`Missing required macOS signing setting ${name}`));
+  }
+  assert.notEqual(check({}).status,0);
+  assert.notEqual(check({...appleIdFixture,APPLE_TEAM_ID:""}).status,0);
+  assert.match(check({...api,APPLE_SIGNING_IDENTITY:"Apple Distribution: Wrong"}).stderr,/Developer ID Application identity is required/);
+  assert.match(check({...api,APPLE_CERTIFICATE:""}).stderr,/Missing required macOS signing setting APPLE_CERTIFICATE/);
+});
+
+test("Mac auth prepares exclusive Tauri environments and explicit notarytool arguments without fallback",async t=>{
+  const root=await mkdtemp(join(tmpdir(),"todo-notary-test-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const api=apiFixture();
+  for(const [mode,credentials] of [["api",{...appleIdFixture,...api}],["apple-id",appleIdFixture]]){
+    const work=join(root,mode),capture=join(work,"args");
+    await mkdir(work);
+    const result=runMacShell(["-c",`
+      set -euo pipefail
+      source scripts/macos-notarization-auth.sh
+      mode=$(macos_notarization_mode)
+      test "$mode" = "$EXPECTED_MODE"
+      prepare_macos_notarization_auth "$mode" "$TEST_WORK"
+      if [ "$mode" = api ]; then
+        test -z "\${APPLE_ID+x}\${APPLE_PASSWORD+x}\${APPLE_TEAM_ID+x}\${APPLE_API_KEY_P8+x}"
+        test "$APPLE_API_KEY_PATH" = "$TEST_WORK/AuthKey.p8"
+      else
+        test -z "\${APPLE_API_ISSUER+x}\${APPLE_API_KEY+x}\${APPLE_API_KEY_P8+x}\${APPLE_API_KEY_PATH+x}"
+      fi
+      xcrun() { printf '%s\\0' "$@" >> "$TEST_CAPTURE"; return 42; }
+      submit_macos_notarization "$mode" /synthetic.dmg
+    `],{...credentials,EXPECTED_MODE:mode,TEST_WORK:work,TEST_CAPTURE:capture});
+    assert.equal(result.status,42,result.stderr);
+    const args=(await readFile(capture,"utf8")).split("\0").slice(0,-1);
+    const auth=mode==="api"?["--key",join(work,"AuthKey.p8"),"--key-id",api.APPLE_API_KEY,"--issuer",api.APPLE_API_ISSUER]:["--apple-id",appleIdFixture.APPLE_ID,"--password",appleIdFixture.APPLE_PASSWORD,"--team-id",appleIdFixture.APPLE_TEAM_ID];
+    assert.deepEqual(args,["notarytool","submit","/synthetic.dmg",...auth,"--wait","--timeout","30m","--output-format","json"]);
+    if(mode==="api"){
+      const file=join(work,"AuthKey.p8");
+      assert.equal(await readFile(file,"utf8"),api.APPLE_API_KEY_P8);
+      assert.equal((await stat(file)).mode&0o777,0o600);
+    }else assert.deepEqual(await readdir(work),["args"]);
+  }
+});
+
+test("Mac package removes temporary p8 after build failure and rejects malformed API keys before signing",async t=>{
+  const root=await mkdtemp(join(tmpdir(),"todo-notary-package-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const runner=join(root,"runner"),bin=join(root,"bin"),marker=join(root,"build-called");
+  await mkdir(runner); await mkdir(bin);
+  const stubs={
+    security:`if [ "$1" = find-identity ]; then printf '%s\\n' "$APPLE_SIGNING_IDENTITY"; fi`,
+    base64:"cat",
+    hdiutil:"exit 0",
+    node:"exit 0",
+    codesign:"exit 99",
+    xcrun:"exit 99",
+    pnpm:`
+      set -eu
+      test -z "\${APPLE_API_KEY_P8+x}\${APPLE_ID+x}\${APPLE_PASSWORD+x}\${APPLE_TEAM_ID+x}"
+      test -f "$APPLE_API_KEY_PATH"
+      "$FIXTURE_NODE" -e 'if ((require("fs").statSync(process.env.APPLE_API_KEY_PATH).mode & 0o777) !== 0o600) process.exit(2)'
+      printf '%s' reached > "$TEST_MARKER"
+      exit 57`,
+  };
+  for(const [name,body] of Object.entries(stubs)) await writeFile(join(bin,name),`#!/bin/bash\n${body}\n`,{mode:0o700});
+  const env={...appleIdFixture,...apiFixture(),PATH:`${bin}${delimiter}${process.env.PATH}`,RUNNER_TEMP:runner,FIXTURE_NODE:process.execPath,TEST_MARKER:marker};
+  const run=credentials=>runMacShell(["scripts/package-macos-release.sh"],credentials);
+  const failure=run(env);
+  assert.equal(failure.status,57,failure.stderr);
+  assert.equal(await readFile(marker,"utf8"),"reached");
+  assert.deepEqual(await readdir(runner),[],"Temporary signing work directory survived build failure");
+  await rm(marker);
+  const invalid=run({...env,APPLE_API_KEY_P8:"synthetic-invalid-key"});
+  assert.notEqual(invalid.status,0);
+  assert.match(invalid.stderr,/must contain a valid unencrypted private key/);
+  assert(!invalid.stderr.includes("synthetic-invalid-key"));
+  await assert.rejects(readFile(marker),/ENOENT/);
+  assert.deepEqual(await readdir(runner),[],"Temporary signing work directory survived malformed API key");
 });

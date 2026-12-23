@@ -197,7 +197,22 @@ try{
     await page.getByRole("option",{name:/复盘用户输入细节/}).click();
     await page.getByRole("textbox",{name:"标题"}).fill("修改待办");
     await page.locator('input[type="date"]').fill("2026-12-25");
-    await page.getByRole("checkbox",{name:"已完成"}).uncheck();
+    const completed=page.getByRole("checkbox",{name:"已完成"});
+    assert.equal(await completed.isChecked(),true,"编辑应保留原完成状态");
+    assert.equal(await completed.isVisible(),true,"完成控件必须真实可见");
+    const completedBounds=await completed.boundingBox();
+    assert(completedBounds && completedBounds.width>=24 && completedBounds.height>=24,
+      "完成控件不能被 flex 压缩为零尺寸");
+    await completed.uncheck(); // Native checkbox, real pointer action. No force.
+    assert.equal(await completed.isChecked(),false);
+    await completed.focus();
+    await page.keyboard.press("Space");
+    assert.equal(await completed.isChecked(),true,"键盘也可恢复完成状态");
+    // The surrounding label should provide a larger pointer target.
+    await page.locator("label.completion").click();
+    assert.equal(await completed.isChecked(),false);
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0,
+      "完成状态变更在明确保存前没有写入");
     await page.evaluate(()=>{window.quickFixture.failAfterCommit=true;});
     await page.getByRole("button",{name:"保存修改"}).click();
     await page.getByRole("alert").waitFor();

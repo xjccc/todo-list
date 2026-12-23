@@ -253,8 +253,13 @@ onBeforeUnmount(()=>{
 .quick .editor header{display:flex;align-items:center;justify-content:space-between;font-size:14px}
 .quick .editor label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);}
 .quick .editor input{border-color:var(--line);}
-.quick .editor .completion{flex-direction:row;align-items:center;}
-.quick .completion input{width:auto;flex:0;min-height:20px;}
+.quick .editor .completion{flex-direction:row;align-items:center;gap:8px;min-height:38px;cursor:pointer;}
+/* A checkbox is a fixed-size native control, not a shrinkable text field. */
+.quick .editor .completion input[type="checkbox"]{
+  appearance:auto;flex:0 0 24px;width:24px;min-width:24px;height:24px;min-height:24px;
+  padding:0;margin:0;accent-color:var(--accent);cursor:pointer;
+}
+.quick .editor .completion input[type="checkbox"]:disabled{cursor:default;}
 .quick .entry {display:flex;align-items:center;gap:9px;min-width:0;flex-shrink:0;}
 .quick .entry-icon {flex:0 0 20px;color:var(--accent);margin-left:3px;}
 .quick input,.quick button {box-sizing:border-box;font:inherit;min-height:34px;border-radius:8px;}

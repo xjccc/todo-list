@@ -273,8 +273,8 @@ function apiFixture(){
     }).privateKey,
   };
 }
-function runMacShell(args, credentials){
-  const result=spawnSync("bash",args,{encoding:"utf8",env:{PATH:process.env.PATH,...signingFixture,...credentials}});
+function runMacShell(args, credentials, cwd=process.cwd()){
+  const result=spawnSync("bash",args,{cwd,encoding:"utf8",env:{PATH:process.env.PATH,...signingFixture,...credentials}});
   assert.ifError(result.error);
   return result;
 }
@@ -369,4 +369,93 @@ test("Mac package removes temporary p8 after build failure and rejects malformed
   assert(!invalid.stderr.includes("synthetic-invalid-key"));
   await assert.rejects(readFile(marker),/ENOENT/);
   assert.deepEqual(await readdir(runner),[],"Temporary signing work directory survived malformed API key");
+});
+
+test("Mac signed packaging requests app and DMG and fails closed on incomplete Tauri outputs before notarizing the outer installer",async t=>{
+  const root=await mkdtemp(join(tmpdir(),"todo-mac-bundle-test-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const bin=join(root,"bin");
+  await mkdir(bin);
+  const sourceScripts=join(process.cwd(),"scripts");
+  const stubs={
+    security:`if [ "$1" = find-identity ]; then printf '%s\\n' "$APPLE_SIGNING_IDENTITY"; fi`,
+    base64:"cat",
+    hdiutil:"exit 0",
+    node:"exit 0",
+    codesign:`printf '%s\\0' "$@" > "$TEST_CODESIGN"; exit 61`,
+    xcrun:`printf '%s\\0' "$@" > "$TEST_XCRUN"; exit 99`,
+    pnpm:`
+      set -eu
+      printf '%s\\0' "$@" > "$TEST_ARGV"
+      bundle=src-tauri/target/universal-apple-darwin/release/bundle
+      app="$bundle/macos/Synthetic Fixture.app"
+      dmg="$bundle/dmg/Synthetic Fixture.dmg"
+      archive="$bundle/macos/Synthetic Fixture.app.tar.gz"
+      mkdir -p "$bundle/macos" "$bundle/dmg"
+      printf dmg > "$dmg"
+      # Reproduce the original dmg-only bundle outcome: Tauri removes
+      # the intermediary app and doesn't generate an updater archive.
+      if [ "$TEST_SCENARIO" = dmg-only ]; then exit 0; fi
+      mkdir "$app"
+      printf archive > "$archive"
+      printf signature > "$archive.sig"
+      case "$TEST_SCENARIO" in
+        missing-dmg) rm "$dmg" ;;
+        duplicate-app) mkdir "$bundle/macos/Second.app" ;;
+        duplicate-dmg) cp "$dmg" "$bundle/dmg/Second.dmg" ;;
+        missing-archive) rm "$archive" ;;
+        duplicate-archive) cp "$archive" "$bundle/macos/Second.app.tar.gz" ;;
+        missing-signature) rm "$archive.sig" ;;
+        empty-signature) : > "$archive.sig" ;;
+        empty-dmg) : > "$dmg" ;;
+        empty-archive) : > "$archive" ;;
+        wrong-app-type) rmdir "$app"; touch "$app" ;;
+      esac`,
+  };
+  for(const [name,body] of Object.entries(stubs)) await writeFile(join(bin,name),`#!/bin/bash\n${body}\n`,{mode:0o700});
+  const credentials={...appleIdFixture,...apiFixture(),PATH:`${bin}${delimiter}${process.env.PATH}`};
+  const scenarios=[
+    ["complete",null],
+    ["dmg-only",/Expected exactly one retained macOS \.app bundle; found 0/],
+    ["duplicate-app",/Expected exactly one retained macOS \.app bundle; found 2/],
+    ["missing-dmg",/Expected exactly one macOS \.dmg installer; found 0/],
+    ["duplicate-dmg",/Expected exactly one macOS \.dmg installer; found 2/],
+    ["missing-archive",/Expected exactly one macOS \.app\.tar\.gz updater archive; found 0/],
+    ["duplicate-archive",/Expected exactly one macOS \.app\.tar\.gz updater archive; found 2/],
+    ["missing-signature",/Expected nonempty macOS updater signature file/],
+    ["empty-signature",/Expected nonempty macOS updater signature file/],
+    ["empty-dmg",/Expected nonempty macOS \.dmg installer file/],
+    ["empty-archive",/Expected nonempty macOS updater archive file/],
+    ["wrong-app-type",/Expected macOS \.app bundle directory/],
+  ];
+  for(const [scenario,failure] of scenarios){
+    const cwd=join(root,scenario),runner=join(cwd,"runner"),argv=join(cwd,"argv"),codesign=join(cwd,"codesign-called"),xcrun=join(cwd,"xcrun-called");
+    await mkdir(join(cwd,"scripts"),{recursive:true});
+    await mkdir(runner);
+    for(const name of ["package-macos-release.sh","macos-notarization-auth.sh"]){
+      await copyFile(join(sourceScripts,name),join(cwd,"scripts",name));
+    }
+    const result=runMacShell(["scripts/package-macos-release.sh"],{
+      ...credentials,RUNNER_TEMP:runner,TEST_SCENARIO:scenario,TEST_ARGV:argv,TEST_CODESIGN:codesign,TEST_XCRUN:xcrun,
+    },cwd);
+    const args=(await readFile(argv,"utf8")).split("\0").slice(0,-1);
+    assert.deepEqual(args.slice(0,8),["tauri","build","--ci","--target","universal-apple-darwin","--bundles","app,dmg","--config"]);
+    assert(args[8].startsWith(runner));
+    assert.deepEqual(args.slice(9),["--","--locked"]);
+    assert.deepEqual(await readdir(runner),[],`${scenario}: temporary signing work survived failure`);
+    await assert.rejects(readFile(xcrun),/ENOENT/);
+    if(failure){
+      assert.equal(result.status,1,`${scenario}: ${result.stderr}`);
+      assert.match(result.stderr,failure,scenario);
+      assert(!result.stderr.includes("unbound variable"));
+      await assert.rejects(readFile(codesign),/ENOENT/);
+    }else{
+      // A complete fixture reaches the genuine first signature-verification
+      // command; this stub fails deliberately instead of invoking Apple tools.
+      assert.equal(result.status,61,result.stderr);
+      assert.deepEqual((await readFile(codesign,"utf8")).split("\0").slice(0,-1),[
+        "--verify","--deep","--strict","src-tauri/target/universal-apple-darwin/release/bundle/macos/Synthetic Fixture.app",
+      ]);
+    }
+  }
 });

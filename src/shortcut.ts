@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { Task } from "./tasks";
 export interface ShortcutConfig {
   enabled: boolean;
   key: string;
@@ -16,11 +17,23 @@ export interface QuickEntryRequest {
   day: string;
   title: string;
 }
+export interface QuickEditRequest {
+  operationId: string;
+  day: string;
+  query: string;
+  expected: Task;
+  title: string;
+  dueDate: string | null;
+  completed: boolean;
+}
 export const shortcutKeys = ["Space", ...Array.from("ABCDEFGHIJKLMNOPRSTUVWXYZ"), "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
 export const shortcutApi = {
   revision: () => invoke<number>("quick_entry_revision"),
   status: () => invoke<ShortcutStatus>("shortcut_status"),
   save: (enabled: boolean, key: string) => invoke<ShortcutStatus>("save_shortcut", { enabled, key }),
   submit: (request: QuickEntryRequest) => invoke<void>("quick_entry_submit", { ...request }),
+  search: (query: string) => invoke<Task[]>("quick_entry_search", { query }),
+  edit: (request: QuickEditRequest) => invoke<"saved"|"conflict"|"invalidDate"|"invalidTitle">("quick_entry_edit", { ...request }),
+  expand: (expanded: boolean) => invoke<void>("quick_entry_expand", { expanded }),
   hide: (pendingReceipt: boolean) => invoke<void>("hide_quick_entry",{pendingReceipt}),
 };

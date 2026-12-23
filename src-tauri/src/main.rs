@@ -315,6 +315,9 @@ fn main() {
             shortcut::save_shortcut,
             shortcut::hide_quick_entry,
             shortcut::quick_entry_submit,
+            shortcut::quick_entry_search,
+            shortcut::quick_entry_edit,
+            shortcut::quick_entry_expand,
             shortcut::quick_entry_appearance,
             shortcut::quick_entry_revision
         ])

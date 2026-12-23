@@ -11,9 +11,13 @@ pub const MANIFEST_URL: &str =
 const RELEASE_ROOT: &str = "https://github.com/xjccc/todo-list/releases/download";
 pub const MAX_MANIFEST: usize = 128 * 1024;
 pub const MAX_PACKAGE: usize = 256 * 1024 * 1024;
-const PLATFORMS: [(&str, &str); 4] = [
+const MAC_PLATFORMS: [(&str, &str); 2] = [
     ("darwin-aarch64", "macos-universal-notarized.app.tar.gz"),
     ("darwin-x86_64", "macos-universal-notarized.app.tar.gz"),
+];
+const PLATFORMS: [(&str, &str); 4] = [
+    MAC_PLATFORMS[0],
+    MAC_PLATFORMS[1],
     ("windows-x86_64-nsis", "windows-x64-signed-setup.exe"),
     ("windows-x86_64-msi", "windows-x64-signed.msi"),
 ];
@@ -89,8 +93,17 @@ pub struct Manifest {
     pub pub_date: String,
     pub platforms: BTreeMap<String, Platform>,
 }
+pub enum ManifestAvailability {
+    NoPlatform,
+    Current,
+    Available(Manifest),
+}
 impl Manifest {
-    pub fn read(bytes: &[u8], current: &str) -> ContractResult<Option<Self>> {
+    pub fn read(
+        bytes: &[u8],
+        current: &str,
+        platform: &str,
+    ) -> ContractResult<ManifestAvailability> {
         if bytes.len() > MAX_MANIFEST {
             return Err("更新清单过大".into());
         }
@@ -108,10 +121,14 @@ impl Manifest {
         {
             return Err("更新说明或发布日期无效".into());
         }
-        if manifest.platforms.len() != PLATFORMS.len() {
-            return Err("更新平台清单不完整".into());
-        }
-        for (name, _) in PLATFORMS {
+        // A stable release may contain either the Mac universal package alone
+        // or both signed Mac and Windows packages. No other subset is valid.
+        let required_platforms: &[(&str, &str)] = match manifest.platforms.len() {
+            count if count == MAC_PLATFORMS.len() => &MAC_PLATFORMS,
+            count if count == PLATFORMS.len() => &PLATFORMS,
+            _ => return Err("更新平台清单不完整".into()),
+        };
+        for &(name, _) in required_platforms {
             let entry = manifest.platforms.get(name).ok_or("更新平台清单不完整")?;
             if entry.url != expected_url(&manifest.version, name)? {
                 return Err("更新包地址、版本或平台不匹配".into());
@@ -127,10 +144,16 @@ impl Manifest {
         if announced < installed {
             return Err("发行清单版本低于当前版本，不允许降级".into());
         }
-        if announced == installed {
-            return Ok(None);
+        if !PLATFORMS.iter().any(|(name, _)| *name == platform) {
+            return Err("不支持当前安装包平台".into());
         }
-        Ok(Some(manifest))
+        if !manifest.platforms.contains_key(platform) {
+            return Ok(ManifestAvailability::NoPlatform);
+        }
+        if announced == installed {
+            return Ok(ManifestAvailability::Current);
+        }
+        Ok(ManifestAvailability::Available(manifest))
     }
 }
 // Independent release-time verification in addition to Tauri updater's own
@@ -167,19 +190,13 @@ mod tests {
     // Public upstream verifier test vector, never a runtime trust root.
     const TEST_PUBLIC: &str = "untrusted comment: minisign public key: A49EF4746FA6E6D7\nRWTX5qZvdPSepDGWg2bz8n6ArQnBMwgQK1geVosorcbLzcunD+KJ+cYe";
     const TEST_SIGNATURE: &str = "untrusted comment: signature from tauri secret key\nRUTX5qZvdPSepPF2zsjvP/L/TQtBLRnWRvaq+4omK1UEugtQp/USrGiI1v762sDy3id3aor7bRC9ETyeot6lMHHrWoZ5hjUM1Qc=\ntrusted comment: timestamp:1791649051\tfile:payload\tversion:2.0.0\nDDq2CLOEl5cQmC2eJRHlnZPVViOZsu1CjpPKQoei4A/XBfkDqGO0B+QMrcrHgEQ5qV3mne75tdFWhJpqUXh9AA==";
-    #[test]
-    fn authentic_signature_and_manifest_contract() {
-        let key = STANDARD.encode(TEST_PUBLIC);
+    fn fixture_manifest(platforms: &[(&str, &str)]) -> Manifest {
         let signature = STANDARD.encode(TEST_SIGNATURE);
-        assert!(valid_key(&key));
-        assert!(verify_package(&key, &signature, "2.0.0", b"test").is_ok());
-        assert!(verify_package(&key, &signature, "2.0.1", b"test").is_err());
-        assert!(verify_package(&key, &signature, "2.0.0", b"altered").is_err());
-        let mut manifest = Manifest {
+        Manifest {
             version: "2.0.0".into(),
             notes: "fixture".into(),
             pub_date: "2026-12-22T00:00:00Z".into(),
-            platforms: PLATFORMS
+            platforms: platforms
                 .iter()
                 .map(|(name, _)| {
                     (
@@ -191,13 +208,116 @@ mod tests {
                     )
                 })
                 .collect(),
-        };
-        let data = serde_json::to_vec(&manifest).unwrap();
-        assert!(Manifest::read(&data, "1.0.0").unwrap().is_some());
-        assert!(Manifest::read(&data, "2.0.0").unwrap().is_none());
-        assert!(Manifest::read(&data, "3.0.0").is_err());
+        }
+    }
+    fn read_for(
+        manifest: &Manifest,
+        current: &str,
+        platform: &str,
+    ) -> ContractResult<ManifestAvailability> {
+        Manifest::read(&serde_json::to_vec(manifest).unwrap(), current, platform)
+    }
+    #[test]
+    fn authentic_signature_and_manifest_contract() {
+        let key = STANDARD.encode(TEST_PUBLIC);
+        let signature = STANDARD.encode(TEST_SIGNATURE);
+        assert!(valid_key(&key));
+        assert!(verify_package(&key, &signature, "2.0.0", b"test").is_ok());
+        assert!(verify_package(&key, &signature, "2.0.1", b"test").is_err());
+        assert!(verify_package(&key, &signature, "2.0.0", b"altered").is_err());
+        let mut manifest = fixture_manifest(&PLATFORMS);
+        for (platform, _) in PLATFORMS {
+            assert!(matches!(
+                read_for(&manifest, "1.0.0", platform),
+                Ok(ManifestAvailability::Available(_))
+            ));
+            assert!(matches!(
+                read_for(&manifest, "2.0.0", platform),
+                Ok(ManifestAvailability::Current)
+            ));
+            assert!(read_for(&manifest, "3.0.0", platform).is_err());
+        }
         manifest.pub_date = "not-a-date".into();
-        assert!(Manifest::read(&serde_json::to_vec(&manifest).unwrap(), "1.0.0").is_err());
+        assert!(read_for(&manifest, "1.0.0", "darwin-x86_64").is_err());
+    }
+    #[test]
+    fn mac_only_manifest_offers_both_architectures_but_never_windows() {
+        let manifest = fixture_manifest(&MAC_PLATFORMS);
+        for (platform, _) in MAC_PLATFORMS {
+            match read_for(&manifest, "1.0.0", platform).unwrap() {
+                ManifestAvailability::Available(offer) => {
+                    assert_eq!(offer.version, "2.0.0");
+                    assert_eq!(
+                        offer.platforms[platform].url,
+                        expected_url("2.0.0", platform).unwrap()
+                    );
+                }
+                _ => panic!("Mac must receive its exact universal update"),
+            }
+            assert!(matches!(
+                read_for(&manifest, "2.0.0", platform),
+                Ok(ManifestAvailability::Current)
+            ));
+        }
+        for platform in ["windows-x86_64-nsis", "windows-x86_64-msi"] {
+            for installed in ["1.0.0", "2.0.0"] {
+                assert!(matches!(
+                    read_for(&manifest, installed, platform),
+                    Ok(ManifestAvailability::NoPlatform)
+                ));
+            }
+            assert!(read_for(&manifest, "3.0.0", platform).is_err());
+        }
+        assert!(read_for(&manifest, "1.0.0", "linux-x86_64").is_err());
+    }
+    #[test]
+    fn partial_mixed_and_unknown_platform_sets_fail_closed() {
+        // Neither a single Mac alias nor a Windows-only/mixed subset is a
+        // supported stable release.
+        for platforms in [
+            &PLATFORMS[..1],
+            &PLATFORMS[2..],
+            &PLATFORMS[1..3],
+            &PLATFORMS[..3],
+        ] {
+            let manifest = fixture_manifest(platforms);
+            assert!(read_for(&manifest, "1.0.0", "darwin-aarch64").is_err());
+            assert!(read_for(&manifest, "2.0.0", "windows-x86_64-nsis").is_err());
+        }
+        for platforms in [&MAC_PLATFORMS[..], &PLATFORMS[..]] {
+            let mut manifest = fixture_manifest(platforms);
+            manifest.platforms.insert(
+                "unknown".into(),
+                manifest.platforms.get("darwin-x86_64").unwrap().clone(),
+            );
+            assert!(read_for(&manifest, "1.0.0", "darwin-aarch64").is_err());
+            // A constant count must not disguise the missing required alias.
+            manifest.platforms.remove("darwin-x86_64");
+            assert!(read_for(&manifest, "1.0.0", "darwin-aarch64").is_err());
+        }
+    }
+    #[test]
+    fn mac_only_manifest_still_requires_matching_urls_and_signatures() {
+        let mut tampered = fixture_manifest(&MAC_PLATFORMS);
+        tampered.platforms.get_mut("darwin-aarch64").unwrap().url =
+            expected_url("2.0.1", "darwin-aarch64").unwrap();
+        assert!(read_for(&tampered, "1.0.0", "darwin-aarch64").is_err());
+        let mut tampered = fixture_manifest(&MAC_PLATFORMS);
+        tampered
+            .platforms
+            .get_mut("darwin-aarch64")
+            .unwrap()
+            .signature = "bad".into();
+        assert!(read_for(&tampered, "1.0.0", "windows-x86_64-msi").is_err());
+        let mut tampered = fixture_manifest(&MAC_PLATFORMS);
+        let alternate = STANDARD.encode(TEST_SIGNATURE.replace("version:2.0.0", "version:2.0.1"));
+        assert!(Signature::decode(&decode_text(&alternate).unwrap()).is_ok());
+        tampered
+            .platforms
+            .get_mut("darwin-aarch64")
+            .unwrap()
+            .signature = alternate;
+        assert!(read_for(&tampered, "2.0.0", "windows-x86_64-nsis").is_err());
     }
     #[test]
     fn versions_platforms_transport() {
@@ -239,7 +359,7 @@ mod tests {
         assert!(!valid_key(""));
         assert!(!valid_key("not-a-key"));
         assert!(verify_package("not-a-key", "bad", "0.2.0", b"fixture").is_err());
-        assert!(Manifest::read(b"{}", "0.1.0").is_err());
-        assert!(Manifest::read(br#"{"version":"0.2.0","platforms":{},"notes":"fixture","pub_date":"2026-12-22T00:00:00Z"}"#,"0.1.0").is_err());
+        assert!(Manifest::read(b"{}", "0.1.0", "darwin-x86_64").is_err());
+        assert!(Manifest::read(br#"{"version":"0.2.0","platforms":{},"notes":"fixture","pub_date":"2026-12-22T00:00:00Z"}"#,"0.1.0", "darwin-x86_64").is_err());
     }
 }

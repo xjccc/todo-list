@@ -4,7 +4,7 @@
 use crate::{
     Database,
     storage::Result,
-    update_contract::{self, Manifest},
+    update_contract::{self, Manifest, ManifestAvailability},
 };
 use reqwest::{Client, Url};
 use serde::Serialize;
@@ -278,6 +278,7 @@ async fn fetch(
 }
 enum Check {
     NoRelease,
+    NoPlatform,
     Current,
     Available(Update, Offer),
 }
@@ -316,8 +317,10 @@ pub async fn check_update(app: AppHandle, state: State<'_, Updates>) -> Result<S
             Fetch::NoRelease => return Ok(Check::NoRelease),
             Fetch::Bytes(body) => body,
         };
-        let Some(manifest) = Manifest::read(&body, &current)? else {
-            return Ok(Check::Current);
+        let manifest = match Manifest::read(&body, &current, platform)? {
+            ManifestAvailability::NoPlatform => return Ok(Check::NoPlatform),
+            ManifestAvailability::Current => return Ok(Check::Current),
+            ManifestAvailability::Available(manifest) => manifest,
         };
         let expected = manifest
             .platforms
@@ -362,6 +365,10 @@ pub async fn check_update(app: AppHandle, state: State<'_, Updates>) -> Result<S
                 Ok(Check::NoRelease) => {
                     s.status.phase = Phase::NoRelease;
                     s.status.message = Some("暂无包含更新清单的稳定公开版本。".into());
+                }
+                Ok(Check::NoPlatform) => {
+                    s.status.phase = Phase::NoRelease;
+                    s.status.message = Some("当前公开版本暂无适用于此系统和安装包的更新。".into());
                 }
                 Ok(Check::Current) => {
                     s.status.phase = Phase::Current;

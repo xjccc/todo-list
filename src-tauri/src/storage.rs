@@ -843,7 +843,10 @@ mod tests {
         }
         let found = store.quick_search("计划").unwrap();
         assert_eq!(
-            found.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(),
+            found
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["b", "a", "c"]
         );
         assert_eq!(store.quick_search("planreview").unwrap()[0].id, "d");
@@ -885,11 +888,7 @@ mod tests {
             vec![changed.clone()]
         );
         store
-            .apply(
-                "delete",
-                "2026-12-23",
-                &Mutation::Delete { id: "a".into() },
-            )
+            .apply("delete", "2026-12-23", &Mutation::Delete { id: "a".into() })
             .unwrap();
         assert_eq!(
             store.apply("deleted", "2026-12-23", &edit).unwrap_err(),

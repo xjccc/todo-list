@@ -399,7 +399,9 @@ pub fn quick_entry_edit(
     completed: bool,
 ) -> Result<QuickEditResult> {
     only(&window, WINDOW)?;
-    if query.chars().count() > 2000 || crate::storage::quick_match(&query, &expected.title).is_none() {
+    if query.chars().count() > 2000
+        || crate::storage::quick_match(&query, &expected.title).is_none()
+    {
         return Err("请先搜索并选择待办".into());
     }
     let runtime = app.state::<ShortcutRuntime>();

@@ -195,7 +195,7 @@ const snapshots = ref<Snapshot[]>([]);
 const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
 
-const installationBlocked=computed(()=>previewId.value!==null||hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
+const installationBlocked=computed(()=>updateStatus.value?.quickEntryBlocked!==false||previewId.value!==null||hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
 const locked = computed(() => modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const visible = computed(() => unfinished(tasks.value, today.value, view.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);

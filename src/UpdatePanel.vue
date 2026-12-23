@@ -59,7 +59,8 @@ function install(){
         <p v-if="status.message" :role="status.phase==='failed'?'alert':'status'" :class="status.phase==='failed'?'panel-error':'muted'">{{status.message}}</p>
         <p v-if="status.backupName" class="muted">升级备份：{{status.backupName}}</p>
         <p v-if="status.phase==='ready'" class="update-note">已验证可信签名与绑定版本。安装会退出并重启应用；本机完整 SQLite 数据先独立备份。请先保存当前编辑。</p>
-        <p v-if="status.phase==='ready' && installationBlocked" class="panel-error" role="alert">还有未提交的待办、设置或正在保存的内容，请先完成处理。</p>
+        <p v-if="status.phase==='ready' && status.quickEntryBlocked" class="panel-error" role="alert">请先处理快速录入窗，再安装更新</p>
+        <p v-else-if="status.phase==='ready' && installationBlocked" class="panel-error" role="alert">还有未提交的待办、设置或正在保存的内容，请先完成处理。</p>
         <div class="actions">
           <button v-if="canCancel" type="button" :disabled="cancelling" @click="cancel">取消更新</button>
           <button v-if="status.phase==='available'" class="primary" type="button" :disabled="busy" @click="download">确认下载</button>

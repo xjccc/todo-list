@@ -7,7 +7,7 @@ const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","1
 let browser;
 function fixture(){
   window.isTauri=true;
-  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,failAfterCommit:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
+  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],failAfterCommit:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
   window.__TAURI_INTERNALS__={
     metadata:{currentWindow:{label:"quick-entry"},currentWebview:{label:"quick-entry"}},
     transformCallback:(handler)=>{const id=++state.next;state.callbacks.set(id,handler);return id;},
@@ -20,7 +20,7 @@ function fixture(){
         if(fail)throw "模拟外观读取失败";
         return value;
       }
-      if(command==="hide_quick_entry"){state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
+      if(command==="hide_quick_entry"){state.hideCalls.push(structuredClone(args));state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
       if(command==="quick_entry_submit"){
         state.calls.push(structuredClone(args));
         if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
@@ -101,6 +101,7 @@ try{
     await input.press("Escape");
     await page.waitForFunction(()=>window.quickFixture.hidden===1);
     assert.equal(await input.inputValue(),"");
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls),[{pendingReceipt:false}]);
     assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),0);
     await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     await page.waitForFunction(()=>document.activeElement?.id==="quick-title");
@@ -124,11 +125,13 @@ try{
     await input.press("Escape");
     await page.waitForFunction(()=>window.quickFixture.hidden===2);
     assert.equal(await input.inputValue(),"复盘用户输入");
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls.at(-1)),{pendingReceipt:true});
     await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     await page.getByRole("button",{name:"重试原待办"}).click();
     await page.waitForFunction(()=>window.quickFixture.hidden===3);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),1);
     assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls[1]),request);
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls.at(-1)),{pendingReceipt:false});
     assert.equal(await input.inputValue(),"");
     await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     await input.fill("确认保存后关闭失败");

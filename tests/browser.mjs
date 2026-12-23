@@ -19,8 +19,8 @@ function installDesktopFixture(data = []) {
     prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,marqueeTitles:true},launchAtLogin:false},
     aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
     credential:false, aiCalls:[], menuRequested:false, delayAi:false,
-    updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,...(Array.isArray(data)?{}:data.update)},
-    updateCalls:[], updateResult:"available", updateCancel:false, signatureFail:false, backupFail:false, installs:0,
+    updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,quickEntryBlocked:false,...(Array.isArray(data)?{}:data.update)},
+    updateCalls:[], updateResult:"available", updateCancel:false, signatureFail:false, backupFail:false, installs:0, installAttempts:0,
 
     failAfterCommit: false, rejectAi: false, rejectBackup: false, nextBackup: null, nextOrder: seed.length + 1,
     quickRevision:0, taskReads:0, delayTaskRead:false, readingTasks:false,
@@ -63,6 +63,8 @@ function installDesktopFixture(data = []) {
         case "cancel_update":state.updateCalls.push("cancel");state.updateCancel=true;state.updateStatus.phase="cancelled";state.updateStatus.message="已取消更新";state.updateStatus.offer=null;return structuredClone(state.updateStatus);
         case "install_update":{
           if(!args.confirmed||state.updateStatus.phase!=="ready"||args.version!==state.updateStatus.offer?.version)throw Error("confirmation required");
+          state.installAttempts++;
+          if(state.updateStatus.quickEntryBlocked)throw Error("请先处理快速录入窗，再安装更新");
           state.updateCalls.push("backup");
           if(state.backupFail){state.updateStatus.phase="failed";state.updateStatus.message="升级备份失败，未安装";state.updateStatus.offer=null;}
           else{state.updateStatus.backupName="synthetic-before-upgrade.sqlite3";state.updateStatus.phase="installing";state.updateCalls.push("install");state.installs++;}
@@ -707,6 +709,27 @@ async function testUpdater() {
   await page.getByRole("button",{name:"检查更新",exact:true}).click();
   await page.getByRole("button",{name:"确认下载"}).click();
   await page.getByRole("button",{name:"确认备份、安装并重启"}).waitFor();
+  const installButton=page.getByRole("button",{name:"确认备份、安装并重启"});
+  // The main window has no drafts, but the independent quick-entry window
+  // may have typed or composing input, a write in flight, or a hidden retry.
+  await page.evaluate(()=>window.todoFixture.updateStatus.quickEntryBlocked=true);
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="确认备份、安装并重启")?.disabled===true);
+  assert.equal(await installButton.isEnabled(),false,"quick-entry blocks update installation");
+  await page.getByText("请先处理快速录入窗，再安装更新",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  await page.evaluate(()=>window.todoFixture.updateStatus.quickEntryBlocked=false);
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="确认备份、安装并重启")?.disabled===false);
+  // Poll results can go stale. The authoritative native install guard still
+  // rejects without consuming the downloaded update or creating a backup.
+  const beforeRace=await page.evaluate(()=>({attempts:window.todoFixture.installAttempts,calls:[...window.todoFixture.updateCalls]}));
+  await page.evaluate(()=>{window.todoFixture.updateStatus.quickEntryBlocked=true;document.querySelectorAll("button").forEach(b=>{if(b.textContent==="确认备份、安装并重启")b.click()});});
+  await page.waitForFunction(n=>window.todoFixture.installAttempts===n+1,beforeRace.attempts);
+  await page.getByText(/请先处理快速录入窗，再安装更新/).first().waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.installs),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.updateStatus.phase),"ready");
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.updateCalls),beforeRace.calls);
+  await page.evaluate(()=>window.todoFixture.updateStatus.quickEntryBlocked=false);
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="确认备份、安装并重启")?.disabled===false);
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-update.png")});
   await page.getByRole("button",{name:"确认备份、安装并重启"}).click();
   await page.waitForFunction(()=>window.todoFixture.installs===1);

@@ -2,12 +2,13 @@
 use crate::{
     Database, appearance,
     preferences::{self, DisplayPreferences, Surface, Theme},
+    quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
     storage::{Mutation, Result},
 };
 use serde::Serialize;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
@@ -18,6 +19,7 @@ const MAIN: &str = "main";
 
 #[derive(Default)]
 pub struct ShortcutRuntime {
+    pub(crate) gate: Arc<QuickEntryGate>,
     policy: Mutex<ShortcutPolicy>,
     available: AtomicBool,
     window_warning: Mutex<Option<String>>,
@@ -208,14 +210,25 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                 runtime.pressed.store(false, Ordering::Release);
                 return;
             }
-            if runtime.pressed.swap(true, Ordering::AcqRel) || app.state::<Database>().installing()
-            {
+            if runtime.pressed.swap(true, Ordering::AcqRel) {
                 return;
             }
             let Some(quick) = app.get_webview_window(WINDOW) else {
                 return;
             };
-            let result = quick.show().and_then(|_| quick.set_focus());
+            // The installer and quick-entry lifecycle reserve the same gate.
+            // Even an empty visible editor can receive new input immediately.
+            let Some(showing) = runtime.gate.begin_show() else {
+                return;
+            };
+            let shown = quick.show();
+            let visible = shown.is_ok() || !matches!(quick.is_visible(), Ok(false));
+            let result = shown.and_then(|_| quick.set_focus());
+            if visible {
+                showing.shown();
+            }
+            // A definite failed show restores the original reservation (which
+            // may represent a hidden uncertain receipt), not an unconditional idle.
             if let Ok(mut warning) = runtime.window_warning.lock() {
                 *warning = result
                     .as_ref()
@@ -291,9 +304,25 @@ pub fn refresh_appearance(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub fn hide_quick_entry(window: WebviewWindow) -> Result<()> {
+pub fn hide_quick_entry(
+    app: AppHandle,
+    window: WebviewWindow,
+    pending_receipt: bool,
+) -> Result<()> {
     only(&window, WINDOW)?;
-    window.hide().map_err(|_| "无法关闭快速输入窗".into())
+    let runtime = app.state::<ShortcutRuntime>();
+    let hiding = runtime
+        .gate
+        .begin_hide()
+        .ok_or("快速输入窗正在处理，请稍后重试")?;
+    window.hide().map_err(|_| "无法关闭快速输入窗")?;
+    // Wry can enqueue the window operation off the UI thread. The visibility
+    // read confirms it reached the native window before admitting installation.
+    if !matches!(window.is_visible(), Ok(false)) {
+        return Err("无法确认快速输入窗已关闭，请重试".into());
+    }
+    hiding.hidden(pending_receipt);
+    Ok(())
 }
 #[tauri::command]
 pub fn quick_entry_submit(
@@ -305,6 +334,11 @@ pub fn quick_entry_submit(
     title: String,
 ) -> Result<()> {
     only(&window, WINDOW)?;
+    let runtime = app.state::<ShortcutRuntime>();
+    let _submitting = runtime
+        .gate
+        .begin_submit()
+        .ok_or("快速输入窗正在处理，请重试原待办")?;
     app.state::<Database>().with(|store| {
         store
             .apply(

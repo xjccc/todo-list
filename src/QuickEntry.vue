@@ -37,7 +37,7 @@ async function close(){
   if(busy.value){notice.value="正在保存，请稍候。";return;}
   busy.value=true;
   try{
-    await shortcutApi.hide();
+    await shortcutApi.hide(pending.value!==null);
     // An uncertain write is not a fresh request. Closing may hide it but
     // reopening retains the same operation receipt for a safe retry.
     if(!pending.value){draft.value="";issue.value="";notice.value="";}

@@ -6,6 +6,7 @@ mod assistant_contract;
 mod database;
 mod geometry;
 mod preferences;
+mod quick_entry_gate;
 mod shortcut;
 mod shortcut_policy;
 mod storage;

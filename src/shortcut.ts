@@ -22,5 +22,5 @@ export const shortcutApi = {
   status: () => invoke<ShortcutStatus>("shortcut_status"),
   save: (enabled: boolean, key: string) => invoke<ShortcutStatus>("save_shortcut", { enabled, key }),
   submit: (request: QuickEntryRequest) => invoke<void>("quick_entry_submit", { ...request }),
-  hide: () => invoke<void>("hide_quick_entry"),
+  hide: (pendingReceipt: boolean) => invoke<void>("hide_quick_entry",{pendingReceipt}),
 };

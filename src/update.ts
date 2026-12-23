@@ -11,5 +11,6 @@ export interface UpdateStatus {
   total:number|null;
   message:string|null;
   backupName:string|null;
+  quickEntryBlocked:boolean;
 }
 export const updateBusy=(status:UpdateStatus|null)=>status?.phase==="checking"||status?.phase==="downloading"||status?.phase==="installing";

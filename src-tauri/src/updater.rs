@@ -3,8 +3,10 @@
 //! own the offer, cancellation, verification and database fence.
 use crate::{
     Database,
+    quick_entry_gate::QuickEntryGate,
+    shortcut::ShortcutRuntime,
     storage::Result,
-    update_contract::{self, Manifest},
+    update_contract::{self, Manifest, ManifestAvailability},
 };
 use reqwest::{Client, Url};
 use serde::Serialize;
@@ -58,6 +60,7 @@ pub struct Status {
     total: Option<u64>,
     message: Option<String>,
     backup_name: Option<String>,
+    quick_entry_blocked: bool,
 }
 #[derive(Default)]
 struct Cancel {
@@ -85,7 +88,10 @@ struct Session {
     payload: Option<Vec<u8>>,
     cancel: Option<Arc<Cancel>>,
 }
-pub struct Updates(Mutex<Session>);
+pub struct Updates {
+    session: Mutex<Session>,
+    quick_entry: Arc<QuickEntryGate>,
+}
 
 fn native_platform() -> Option<&'static str> {
     use tauri::utils::{config::BundleType, platform::bundle_type};
@@ -129,33 +135,42 @@ impl Updates {
             .state::<Database>()
             .with(|s| s.setting::<bool>("update-auto-check"))
             .unwrap_or(false);
-        Self(Mutex::new(Session {
-            status: Status {
-                current_version: current,
-                enabled: reason.is_none(),
-                reason,
-                auto_check: auto,
-                phase: Phase::Idle,
-                offer: None,
-                received: 0,
-                total: None,
-                message: None,
-                backup_name: None,
-            },
-            platform,
-            candidate: None,
-            payload: None,
-            cancel: None,
-        }))
+        Self {
+            session: Mutex::new(Session {
+                status: Status {
+                    current_version: current,
+                    enabled: reason.is_none(),
+                    reason,
+                    auto_check: auto,
+                    phase: Phase::Idle,
+                    offer: None,
+                    received: 0,
+                    total: None,
+                    message: None,
+                    backup_name: None,
+                    quick_entry_blocked: false,
+                },
+                platform,
+                candidate: None,
+                payload: None,
+                cancel: None,
+            }),
+            quick_entry: app.state::<ShortcutRuntime>().gate.clone(),
+        }
+    }
+    fn snapshot(&self, session: &Session) -> Status {
+        let mut status = session.status.clone();
+        status.quick_entry_blocked = self.quick_entry.blocks_installation();
+        status
     }
     fn with<T>(&self, op: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-        let mut s = self.0.lock().map_err(|_| "更新状态暂不可用")?;
+        let mut s = self.session.lock().map_err(|_| "更新状态暂不可用")?;
         op(&mut s)
     }
 }
 #[tauri::command]
 pub fn update_status(state: State<Updates>) -> Result<Status> {
-    state.with(|s| Ok(s.status.clone()))
+    state.with(|s| Ok(state.snapshot(s)))
 }
 #[tauri::command]
 pub fn set_auto_check(
@@ -172,7 +187,7 @@ pub fn set_auto_check(
         }
         database.with(|db| db.save_setting("update-auto-check", &enabled))?;
         s.status.auto_check = enabled;
-        Ok(s.status.clone())
+        Ok(state.snapshot(s))
     })
 }
 
@@ -278,6 +293,7 @@ async fn fetch(
 }
 enum Check {
     NoRelease,
+    NoPlatform,
     Current,
     Available(Update, Offer),
 }
@@ -316,8 +332,10 @@ pub async fn check_update(app: AppHandle, state: State<'_, Updates>) -> Result<S
             Fetch::NoRelease => return Ok(Check::NoRelease),
             Fetch::Bytes(body) => body,
         };
-        let Some(manifest) = Manifest::read(&body, &current)? else {
-            return Ok(Check::Current);
+        let manifest = match Manifest::read(&body, &current, platform)? {
+            ManifestAvailability::NoPlatform => return Ok(Check::NoPlatform),
+            ManifestAvailability::Current => return Ok(Check::Current),
+            ManifestAvailability::Available(manifest) => manifest,
         };
         let expected = manifest
             .platforms
@@ -363,6 +381,10 @@ pub async fn check_update(app: AppHandle, state: State<'_, Updates>) -> Result<S
                     s.status.phase = Phase::NoRelease;
                     s.status.message = Some("暂无包含更新清单的稳定公开版本。".into());
                 }
+                Ok(Check::NoPlatform) => {
+                    s.status.phase = Phase::NoRelease;
+                    s.status.message = Some("当前公开版本暂无适用于此系统和安装包的更新。".into());
+                }
                 Ok(Check::Current) => {
                     s.status.phase = Phase::Current;
                     s.status.message = Some("已是最新正式版本。".into());
@@ -375,7 +397,7 @@ pub async fn check_update(app: AppHandle, state: State<'_, Updates>) -> Result<S
                 Err(error) => fail(s, error),
             }
         }
-        Ok(s.status.clone())
+        Ok(state.snapshot(s))
     })
 }
 #[tauri::command]
@@ -436,7 +458,7 @@ pub async fn download_update(
                 Err(error) => fail(s, error),
             }
         }
-        Ok(s.status.clone())
+        Ok(state.snapshot(s))
     })
 }
 #[tauri::command]
@@ -450,7 +472,7 @@ pub fn cancel_update(state: State<Updates>) -> Result<Status> {
         } else {
             cancelled(s);
         }
-        Ok(s.status.clone())
+        Ok(state.snapshot(s))
     })
 }
 #[tauri::command]
@@ -464,6 +486,12 @@ pub async fn install_update(
     if !confirmed {
         return Err("请确认备份、安装并重启".into());
     }
+    // Claim before consuming the Ready candidate or starting the backup. An
+    // open, submitting or hidden-pending quick window is never discarded.
+    let quick_lease = state
+        .quick_entry
+        .begin_install()
+        .ok_or("请先处理快速录入窗，再安装更新")?;
     let (update, bytes, current) = state.with(|s| {
         if s.status.phase != Phase::Ready {
             return Err("没有通过校验的待安装更新".into());
@@ -499,11 +527,16 @@ pub async fn install_update(
     })();
     match result {
         Ok(()) => {
+            quick_lease.keep_until_restart();
             app.restart();
         }
-        Err(error) => state.with(|s| {
-            fail(s, error);
-            Ok(s.status.clone())
-        }),
+        Err(error) => {
+            // A failed installation must not keep quick entry fenced.
+            drop(quick_lease);
+            state.with(|s| {
+                fail(s, error);
+                Ok(state.snapshot(s))
+            })
+        }
     }
 }

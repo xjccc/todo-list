@@ -1,0 +1,150 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { chromium } from "playwright";
+const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
+const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
+let browser;
+function fixture(){
+  window.isTauri=true;
+  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],failAfterCommit:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
+  window.__TAURI_INTERNALS__={
+    metadata:{currentWindow:{label:"quick-entry"},currentWebview:{label:"quick-entry"}},
+    transformCallback:(handler)=>{const id=++state.next;state.callbacks.set(id,handler);return id;},
+    invoke:async(command,args)=>{
+      if(command==="plugin:event|listen"){state.events.set(args.event,args.handler);return args.handler;}
+      if(command==="plugin:event|unlisten"){state.events.delete(args.event);return null;}
+      if(command==="quick_entry_appearance"){
+        const value=structuredClone(state.appearance),fail=state.appearanceFail,delay=state.appearanceDelay;
+        if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+        if(fail)throw "模拟外观读取失败";
+        return value;
+      }
+      if(command==="hide_quick_entry"){state.hideCalls.push(structuredClone(args));state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
+      if(command==="quick_entry_submit"){
+        state.calls.push(structuredClone(args));
+        if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
+        if(!state.receipts.has(args.operationId)){
+          state.receipts.set(args.operationId,JSON.stringify(args));
+          state.tasks.push({id:args.id,title:args.title,dueDate:args.day});
+          if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟保存后响应丢失，请保留当前记录并重试原待办。".repeat(8);}
+        }else if(state.receipts.get(args.operationId)!==JSON.stringify(args))throw "重复请求不同";
+        return null;
+      }
+      throw Error("Unexpected IPC: "+command);
+    }
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
+  state.emit=(name)=>state.callbacks.get(state.events.get(name))?.({event:name,payload:null,id:state.events.get(name)});
+}
+try{
+  for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
+  browser=await chromium.launch({headless:true,...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
+  for(const scheme of ["light","dark"])for(const width of [540,320]){
+    const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
+    await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
+    await page.addInitScript(fixture);
+    await page.goto(base);
+    const input=page.getByRole("textbox",{name:"今天要做什么？"});
+    await input.waitFor();
+    await page.waitForFunction(()=>document.activeElement?.id==="quick-title");
+    assert.equal(await page.locator(".todo").count(),0);
+    const quick=page.locator(".quick");
+    await quick.getAttribute("data-material").then(()=>page.waitForFunction(()=>document.querySelector(".quick")?.dataset.material==="liquidGlass"));
+    assert.equal(await quick.evaluate(el=>getComputedStyle(el).colorScheme),scheme);
+    const contrast=await page.evaluate(()=>{
+      function srgb(color) {
+        return color.match(/[\d.]+/g).map(Number);
+      }
+      function lum(rgb){const [r,g,b]=rgb.map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);return 0.2126*r+0.7152*g+0.0722*b;}
+      const style=getComputedStyle(document.querySelector(".quick")),fg=srgb(style.color),muted=srgb(getComputedStyle(document.querySelector(".hint")).color),rgba=srgb(style.backgroundColor),alpha=rgba[3]??1;
+      const ratio=(a,b)=>(Math.max(lum(a),lum(b))+0.05)/(Math.min(lum(a),lum(b))+0.05);
+      const backgrounds=[0,255].map(channel=>rgba.slice(0,3).map(v=>v*alpha+channel*(1-alpha)));
+      return {alpha,foreground:Math.min(...backgrounds.map(bg=>ratio(fg,bg))),muted:Math.min(...backgrounds.map(bg=>ratio(muted,bg)))};
+    });
+    assert(contrast.alpha<1 && contrast.foreground>=4.5 && contrast.muted>=4.5,JSON.stringify(contrast));
+    await page.emulateMedia({contrast:"more"});
+    assert.equal(await quick.evaluate(el=>getComputedStyle(el).backgroundColor.startsWith("rgb(")),true);
+    await page.emulateMedia({contrast:"no-preference"});
+    // A manual theme and surface update can be received while the window is
+    // open. Focus also reads the current contract after a missed event.
+    const other=scheme==="dark"?"light":"dark";
+    await page.evaluate(theme=>{
+      window.quickFixture.appearance={material:"mica",theme,surface:"opaque"};
+      window.quickFixture.emit("quick-entry-appearance-changed");
+    },other);
+    await page.waitForFunction(theme=>document.querySelector(".quick")?.dataset.theme===theme,other);
+    assert.equal(await quick.evaluate(el=>getComputedStyle(el).colorScheme),other);
+    assert.equal(await quick.getAttribute("data-surface"),"opaque");
+    await page.evaluate(()=>{window.quickFixture.appearanceFail=true;window.quickFixture.emit("quick-entry-focus");});
+    await page.waitForFunction(()=>document.querySelector(".quick")?.dataset.material==="opaque");
+    assert.equal(await quick.getAttribute("data-surface"),"opaque");
+    // A late read must not restore stale settings over a newer focus read.
+    await page.evaluate(()=>{
+      window.quickFixture.appearanceFail=false;
+      window.quickFixture.appearance={material:"vibrancy",theme:"dark",surface:"dense"};
+      window.quickFixture.appearanceDelay=180;
+      window.quickFixture.emit("quick-entry-appearance-changed");
+      window.quickFixture.appearance={material:"liquidGlass",theme:"system",surface:"system"};
+      window.quickFixture.appearanceDelay=0;
+      window.quickFixture.emit("quick-entry-focus");
+    });
+    await page.waitForFunction(()=>document.querySelector(".quick")?.dataset.material==="liquidGlass");
+    await page.waitForTimeout(220);
+    assert.equal(await quick.getAttribute("data-theme"),"system");
+    assert.equal(await quick.getAttribute("data-surface"),"system");
+    await input.fill("写明天的计划");
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-"+scheme+"-"+width+".png")});
+    await input.evaluate(node=>{node.dispatchEvent(new CompositionEvent("compositionstart",{bubbles:true}));node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,isComposing:true}));});
+    assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),0);
+    await input.evaluate(node=>node.dispatchEvent(new CompositionEvent("compositionend",{bubbles:true})));
+    await input.press("Escape");
+    await page.waitForFunction(()=>window.quickFixture.hidden===1);
+    assert.equal(await input.inputValue(),"");
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls),[{pendingReceipt:false}]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),0);
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    await page.waitForFunction(()=>document.activeElement?.id==="quick-title");
+    await input.fill("复盘用户输入");
+    await page.evaluate(()=>{window.quickFixture.failAfterCommit=true;window.quickFixture.delay=true;});
+    await input.press("Enter");await input.press("Enter");
+    await page.getByRole("alert").waitFor();
+    const alert=page.getByRole("alert");
+    assert.equal(await alert.evaluate(el=>{
+      if(el.clientHeight<20 || el.scrollWidth>el.clientWidth || el.scrollHeight<=el.clientHeight)return false;
+      el.scrollTop=el.scrollHeight;
+      return el.scrollTop+el.clientHeight>=el.scrollHeight-1;
+    }),true);
+    assert(await page.getByRole("button",{name:"重试原待办"}).isVisible());
+    if(process.env.TODO_QUICK_SCREENSHOT && width===320)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-"+scheme+"-error-"+width+".png")});
+    assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),1);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),1);
+    const request=await page.evaluate(()=>window.quickFixture.calls[0]);
+    assert.equal(request.day,"2026-12-23");
+    assert(await input.evaluate(el=>el.readOnly));
+    await input.press("Escape");
+    await page.waitForFunction(()=>window.quickFixture.hidden===2);
+    assert.equal(await input.inputValue(),"复盘用户输入");
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls.at(-1)),{pendingReceipt:true});
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    await page.getByRole("button",{name:"重试原待办"}).click();
+    await page.waitForFunction(()=>window.quickFixture.hidden===3);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),1);
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls[1]),request);
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls.at(-1)),{pendingReceipt:false});
+    assert.equal(await input.inputValue(),"");
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    await input.fill("确认保存后关闭失败");
+    await page.evaluate(()=>{window.quickFixture.failHide=true;});
+    await input.press("Enter");await page.getByRole("alert").waitFor();
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),2);
+    assert.equal(await input.inputValue(),"");
+    assert.equal(await page.getByRole("button",{name:"添加 · Enter"}).isDisabled(),true);
+    await page.evaluate(()=>{window.quickFixture.failHide=false; window.quickFixture.emit("quick-entry-close-requested");});
+    await page.waitForFunction(()=>window.quickFixture.hidden===5);
+    assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),3);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    await page.close();
+    console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure.");
+  }
+}finally{await browser?.close();server.kill();}

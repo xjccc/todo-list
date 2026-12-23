@@ -9,7 +9,10 @@ import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
 import FocusTitle from "./FocusTitle.vue";
+import UiIcon from "./UiIcon.vue";
+import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
+import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, localDay, nextDay, operationId, unfinished, focusedTasks, dateLabel, priorityLabels } from "./tasks";
 import type { Backup, Mutation, Snapshot, Task } from "./tasks";
@@ -25,6 +28,7 @@ const tasks = ref<Task[]>([]);
 const today = ref(localDay());
 const view = ref<"all" | "today">("all");
 const showCompleted = ref(false);
+const showCompactCompleted = ref(false);
 const input = ref<HTMLInputElement>();
 const draft = ref("");
 const draftDate = ref<string | null>(today.value);
@@ -127,6 +131,28 @@ async function checkMenu(){
   try{const mode=await desktop.modeIntent();if(mode){await switchDisplay(mode);}else if(await desktop.menuIntent()){openSettings();}}catch{/* Current app remains available. */}
   finally{menuPoll=false;}
 }
+let quickEntryPolling = false;
+let lastQuickEntryRevision = 0;
+let mutationGeneration = 0;
+function canRefreshQuickEntry() {
+  return available && loaded.value && !locked.value && !hasRowEdits.value &&
+    !settingsPanel.value && !aiPanel.value && !previewId.value;
+}
+async function checkQuickEntry() {
+  if (quickEntryPolling || !canRefreshQuickEntry()) return;
+  quickEntryPolling = true;
+  const generation = mutationGeneration;
+  try {
+    const revision = await shortcutApi.revision();
+    if (revision === lastQuickEntryRevision || !canRefreshQuickEntry() || mutationGeneration !== generation) return;
+    const snapshot = await desktop.tasks();
+    if (!canRefreshQuickEntry() || mutationGeneration !== generation) return;
+    tasks.value = snapshot;
+    // Advance only after the corresponding task refresh succeeds.
+    lastQuickEntryRevision = revision;
+  } catch { /* Retain the previous snapshot; the next poll retries. */ }
+  finally { quickEntryPolling = false; }
+}
 function openSettings(tab:"display"|"about"="display"){if(updateStatus.value?.phase==="installing")return;if(hasRowEdits.value){notice.value="请先完成或取消正在编辑的事项";return;}settingsTab.value=tab;menu.value=false;aiPanel.value=false;settingsPanel.value=true;if(["compact","edge"].includes(prefs.value.display.mode))void desktop.settingsWindow(true).catch(()=>{});}
 function closeSettings(){if(updateStatus.value?.phase==="installing")return;settingsPanel.value=false;if(["compact","edge"].includes(prefs.value.display.mode))void desktop.settingsWindow(false).catch(()=>{});}
 function applyAi(expected: Task[], operations: AiAction[]) {
@@ -155,11 +181,21 @@ function toggleOpaqueContent() {
   menu.value = false;
 }
 const menu = ref(false);
+const menuTrigger = ref<HTMLButtonElement>();
+function dismissMenu(restoreFocus = false) {
+  menu.value = false;
+  if (restoreFocus) menuTrigger.value?.focus();
+}
+const dayHeading = computed(() => {
+  const [year, month, day] = today.value.split("-").map(Number);
+  const weekday = new Date(year, month - 1, day).getDay();
+  return `${month}月${day}日 · 周${"日一二三四五六"[weekday]}`;
+});
 const snapshots = ref<Snapshot[]>([]);
 const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
 
-const installationBlocked=computed(()=>previewId.value!==null||hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
+const installationBlocked=computed(()=>updateStatus.value?.quickEntryBlocked!==false||previewId.value!==null||hasRowEdits.value||draft.value.trim().length>0||composing.value||!loaded.value||loading.value||busy.value||pending.value!==null||restorePreview.value!==null);
 const locked = computed(() => modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const visible = computed(() => unfinished(tasks.value, today.value, view.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
@@ -189,6 +225,7 @@ async function load() {
     await readMaterial();
     try{ prefs.value=await desktop.preferences(); if(prefs.value.warning)issue.value=prefs.value.warning; }catch{/* Older local client or inaccessible preferences: default safely. */}
     void checkMenu();
+    void checkQuickEntry();
     void pollUpdate(true);
   } catch (error) {
     loaded.value = false;
@@ -215,12 +252,13 @@ function onFocus() {
   // A WebView may start before native setup completes; re-read on show/focus.
   void readMaterial();
   void checkMenu();
+  void checkQuickEntry();
   if (loaded.value && !locked.value && document.activeElement === document.body) focusInput();
 }
 
 onMounted(() => {
   document.addEventListener("keydown",previewEscape,true);
-  clock = window.setInterval(()=>{refreshDay();void checkMenu();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
+  clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -258,6 +296,7 @@ async function retry() {
 
 function mutate(operation: Mutation, done: () => void = () => {}) {
   if (locked.value) return;
+  mutationGeneration++;
   refreshDay();
   pending.value = {
     id: operationId(), operation, done: () => {
@@ -348,25 +387,36 @@ function confirmRestore() {
 
 <template>
   <main class="todo" :data-material="effectiveMaterial" :data-theme="prefs.display.theme" :data-surface="prefs.display.surface" :class="{compact,edge}">
-    <SettingsPanel v-if="settingsPanel" :preferences="prefs" :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked" @update="updateStatus=$event" @saved="savedPreferences" @close="closeSettings" />
+    <SettingsPanel v-if="settingsPanel" :preferences="prefs" :native-material="nativeMaterial" :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked" @update="updateStatus=$event" @saved="savedPreferences" @close="closeSettings" />
     <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :locked="locked" @close="aiPanel=false" @settings="openSettings" @apply="applyAi" @date="pickAiDate" />
     <template v-else-if="compact">
       <header class="header compact-header" :inert="previewId!==null" @pointerdown="dragHeader">
-        <div class="focus-heading"><button class="focus-filter" :aria-label="'切换悬浮排序：'+focusLabels[prefs.display.focus]" @click="cycleFocus" :disabled="locked||modeBusy">{{focusLabels[prefs.display.focus]}} <span aria-hidden="true">⌄</span></button><h1>{{edge?'单项贴条':'专注待办'}}</h1></div>
+        <div class="focus-heading"><h1 class="sr-only">{{edge?'单项贴条':'专注待办'}}</h1><button class="focus-filter" :aria-label="'切换悬浮排序：'+focusLabels[prefs.display.focus]" @click="cycleFocus" :disabled="locked||modeBusy">{{focusLabels[prefs.display.focus]}} <UiIcon name="chevron-down" :size="14" /></button></div>
         <div class="settings compact-controls">
-          <button class="window-control" :aria-label="edge?'展开悬浮窗':'缩为单项贴条'" :title="edge?'展开悬浮窗':'缩为单项贴条'" :disabled="locked||modeBusy" @click="switchDisplay(edge?'compact':'edge')">{{edge?'↗':'↘'}}</button>
-          <button class="window-control snap-control" aria-label="贴到最近边角" title="贴到最近边角" :disabled="locked||modeBusy" @click="snapWindow">贴边</button>
-          <button class="window-control" aria-label="恢复完整清单" title="恢复完整清单" :disabled="locked||modeBusy" @click="switchDisplay('full')">▣</button>
-          <button class="more" aria-label="悬浮窗设置" @click="openSettings()" :disabled="modeBusy">···</button>
+          <button class="window-control" :aria-label="edge?'展开悬浮窗':'缩为单项贴条'" :title="edge?'展开悬浮窗':'缩为单项贴条'" :disabled="locked||modeBusy" @click="switchDisplay(edge?'compact':'edge')"><UiIcon :name="edge ? 'expand' : 'compact'" /></button>
+          <button class="window-control snap-control" aria-label="贴到最近边角" title="贴到最近边角" :disabled="locked||modeBusy" @click="snapWindow"><UiIcon name="snap" /></button>
+          <button class="window-control" aria-label="恢复完整清单" title="恢复完整清单" :disabled="locked||modeBusy" @click="switchDisplay('full')"><UiIcon name="expand" /></button>
+          <button class="more" aria-label="悬浮窗设置" @click="openSettings()" :disabled="modeBusy"><UiIcon name="ellipsis" /></button>
         </div>
       </header>
-      <ul class="compact-list" :inert="previewId!==null">
+      <section class="compact-scroll" :inert="previewId!==null" aria-label="悬浮待办">
+      <ul class="compact-list">
         <li v-for="task in visibleFocusItems" :key="task.id">
           <input type="checkbox" :aria-label="'完成：'+task.title" :disabled="locked" :checked="task.completed" @change="($event.target as HTMLInputElement).checked=false;mutate({type:'complete',id:task.id,completed:true})" />
-          <span class="compact-title"><FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked" :preview-open="previewId!==null" @preview="openTitlePreview(task,$event)" /><small :class="{overdue:!task.completed&&task.dueDate&&task.dueDate<today}">{{dateLabel(task.dueDate,today)}} · {{priorityLabels[task.priority??'normal']}}优先级</small></span>
+          <span class="compact-title"><FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked" :preview-open="previewId!==null" @preview="openTitlePreview(task,$event)" /><small :class="{overdue:!task.completed&&task.dueDate&&task.dueDate<today}">{{dateLabel(task.dueDate,today)}}<template v-if="task.priority !== 'normal'"> · {{priorityLabels[task.priority]}}优先级</template></small></span>
         </li>
       </ul>
       <p v-if="loaded&&!visibleFocusItems.length" class="muted focus-empty">暂无符合条件的待办。<button @click="switchDisplay('full')">展开清单</button></p>
+      <button class="completed-toggle compact-completed" type="button" :aria-expanded="showCompactCompleted" :disabled="locked"
+        @click="showCompactCompleted = !showCompactCompleted"><UiIcon :name="showCompactCompleted ? 'chevron-down' : 'chevron-right'" :size="15" /> 已完成 {{completed.length}}</button>
+      <ul v-if="showCompactCompleted" class="compact-list compact-completed-list" aria-label="悬浮窗已完成任务">
+        <li v-for="task in completed" :key="task.id">
+          <input type="checkbox" :aria-label="'恢复：'+task.title" :disabled="locked" :checked="task.completed"
+            @change="($event.target as HTMLInputElement).checked=true;mutate({type:'complete',id:task.id,completed:false})" />
+          <span class="completed-title">{{task.title}}</span>
+        </li>
+      </ul>
+      </section>
       <p v-if="issue" role="alert" class="panel-error">{{issue}} <button v-if="pending" :disabled="busy" @click="retry">重试保存</button></p>
       <div v-if="previewTask" class="title-preview-backdrop" @click.self="closeTitlePreview()">
         <section class="title-preview-dialog" role="dialog" aria-modal="true" aria-label="待办全文" @keydown="trapPreview">
@@ -375,28 +425,30 @@ function confirmRestore() {
           <footer><small>{{dateLabel(previewTask.dueDate,today)}} · {{priorityLabels[previewTask.priority??'normal']}}优先级</small><button type="button" :disabled="locked" @click="openFullTask">在完整清单打开</button></footer>
         </section>
       </div>
-      <footer class="footer" :inert="previewId!==null">本机保存 · 悬浮置顶 <button v-if="updateStatus?.offer && updateStatus.phase==='available'" @click="openUpdateSettings">新版可用</button></footer>
+      <footer v-if="updateStatus?.offer && updateStatus.phase==='available'" class="footer" :inert="previewId!==null"><button @click="openUpdateSettings">新版可用</button></footer>
     </template>
     <template v-else>
     <header class="header" @pointerdown="dragHeader">
-      <h1>待办清单</h1>
+      <div class="heading"><h1>待办清单</h1><p class="day-heading">{{ dayHeading }}</p></div>
       <div class="settings">
-        <button class="window-control" aria-label="缩为悬浮窗" title="缩为悬浮窗" :disabled="locked||modeBusy" @click="switchDisplay('compact')">↘</button>
+        <button class="window-control" aria-label="缩为悬浮窗" title="缩为悬浮窗" :disabled="locked||modeBusy" @click="switchDisplay('compact')"><UiIcon name="compact" /></button>
         <button type="button" class="pin" :class="{ active: pinned }" :aria-pressed="pinned" :disabled="locked" @click="togglePin">
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 5 5-4 2-3 5-2 1-4-4 1-2 5-3zM10 14l-6 6"/></svg>
-          {{ pinned ? '已置顶' : '置顶' }}
+          <UiIcon name="pin" />
+          <span class="sr-only">{{ pinned ? '已置顶' : '置顶' }}</span>
         </button>
-        <button type="button" class="more" aria-label="更多设置" :aria-expanded="menu" :disabled="locked" @click="menu = !menu">···</button>
+        <button ref="menuTrigger" type="button" class="more" aria-label="更多设置" aria-haspopup="dialog" :aria-expanded="menu" :disabled="locked" @click="menu = !menu"><UiIcon name="ellipsis" /></button>
       </div>
     </header>
-    <div v-if="menu" class="settings-menu">
+    <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="190" @dismiss="dismissMenu">
+      <div class="settings-menu">
       <button type="button" :disabled="locked" @click="openSettings()">应用设置</button>
       <button type="button" :disabled="locked" @click="hasRowEdits ? notice='请先完成或取消正在编辑的事项' : (menu=false,aiPanel=true)">AI 助手</button>
       <button type="button" :disabled="locked" @click="backupAction('export')">导出备份</button>
       <button type="button" :disabled="locked" @click="backupAction('pick')">从文件恢复</button>
       <button type="button" :disabled="locked" @click="backupAction('snapshots')">本机快照</button>
       <button v-if="nativeMaterial !== 'opaque'" type="button" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">{{ opaqueContent ? '使用系统材质' : '不透明内容' }}</button>
-    </div>
+      </div>
+    </AnchoredPopover>
     <nav aria-label="清单视图" class="tabs">
       <button type="button" :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'">全部 <span>{{ allCount }}</span></button>
       <button type="button" :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'">今天 <span>{{ todayCount }}</span></button>
@@ -435,10 +487,10 @@ function confirmRestore() {
       </div>
     </div>
     <section class="new-task" aria-label="添加待办">
-      <span class="plus" aria-hidden="true">+</span>
-      <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办" maxlength="2000" :disabled="locked"
+      <span class="plus" aria-hidden="true"><UiIcon name="plus" :size="21" /></span>
+      <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
         @keydown.enter="create" @compositionstart="composing = true" @compositionend="composing = false" />
-      <DateControl :value="draftDate" :today="today" :disabled="locked" label="新任务日期"
+      <DateControl :value="draftDate" :today="today" :disabled="locked" label="新任务日期" icon
         @change="draftDate = $event; customDraftDate = true" />
     </section>
     <section class="list-area" aria-label="待办任务" :aria-busy="busy">
@@ -450,7 +502,7 @@ function confirmRestore() {
       </ul>
       <p v-if="loaded && visible.length === 0" class="empty">{{ view === 'today' ? '今天没有未完成的待办。' : '还没有未完成的待办。' }}</p>
       <button type="button" class="completed-toggle" :aria-expanded="showCompleted" :disabled="locked" @click="showCompleted = !showCompleted">
-        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path :d="showCompleted ? 'm5 7.5 5 5 5-5' : 'm7.5 5 5 5-5 5'"/></svg> 已完成 {{ completed.length }}
+        <UiIcon :name="showCompleted ? 'chevron-down' : 'chevron-right'" :size="16" /> 已完成 {{ completed.length }}
       </button>
       <ul v-if="showCompleted" class="task-list" aria-label="已完成任务">
         <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :locked="locked"
@@ -459,7 +511,7 @@ function confirmRestore() {
           @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove(task)" />
       </ul>
     </section>
-    <footer class="footer">{{ busy ? '正在处理…' : pending ? '等待重试' : loaded ? '本机保存 · 无需联网' : '桌面待办清单' }}</footer>
+    <footer :class="['footer', {'sr-only': loaded && !busy && !pending}]" role="status">{{ busy ? '正在处理…' : pending ? '等待重试' : loaded ? '本机保存 · 无需联网' : '桌面待办清单' }}</footer>
     </template>
   </main>
 </template>
@@ -471,26 +523,26 @@ function confirmRestore() {
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
   font-size: 14px;
-  --text: #202c39;
-  --muted: #394e60;
-  --accent: #005b61;
-  --accent-fill: #096f75;
+  --text: #24282b;
+  --muted: #424c52;
+  --accent: #1d626b;
+  --accent-fill: #287c82;
   --accent-text: #ffffff;
-  --base: #f4f7fa;
-  --glass: rgba(243, 248, 252, .84);
-  --vibrant: rgba(243, 248, 252, .88);
-  --mica: rgba(243, 248, 252, .9);
-  --surface: #f8fbfd;
-  --soft: rgba(55, 85, 110, .075);
-  --field: rgba(255, 255, 255, .38);
-  --segment: rgba(255, 255, 255, .86);
-  --line: rgba(63, 82, 103, .20);
-  --control-border: #536c7a;
-  --edge: rgba(255, 255, 255, .66);
-  --focus: #097c83;
-  --danger: #922f25;
-  --error-surface: #fceee9;
-  --hover: rgba(44, 90, 109, .08);
+  --base: #f8f8f5;
+  --glass: rgba(248, 248, 245, .78);
+  --vibrant: rgba(248, 248, 245, .88);
+  --mica: rgba(248, 248, 245, .91);
+  --surface: #f7f8f5;
+  --soft: rgba(45, 73, 79, .065);
+  --field: rgba(255, 255, 255, .28);
+  --segment: rgba(255, 255, 255, .72);
+  --line: rgba(44, 54, 60, .15);
+  --control-border: #55636b;
+  --edge: rgba(255, 255, 255, .8);
+  --focus: #287c82;
+  --danger: #862c2b;
+  --error-surface: #f9ece7;
+  --hover: rgba(44, 90, 95, .07);
   color: var(--text);
   background: transparent;
 }
@@ -504,8 +556,8 @@ button:not(:disabled):hover { background-color: var(--hover); }
 input, textarea { min-width: 0; border: 0; border-radius: 6px; background: transparent; }
 input::placeholder { color: var(--muted); }
 .todo {
-  display: flex; flex-direction: column; gap: 10px; height: 100vh; min-height: 0; min-width: 0;
-  color: var(--text); background: var(--base); padding: 15px 14px 9px;
+  display: flex; flex-direction: column; gap: 12px; height: 100vh; min-height: 0; min-width: 0;
+  color: var(--text); background: var(--base); padding: 16px 16px 10px;
 }
 /* A real desktop material sits behind the transparent WebView. No CSS wallpaper
    or backdrop blur is used to imitate macOS on unsupported platforms. */
@@ -514,46 +566,47 @@ input::placeholder { color: var(--muted); }
 .todo[data-material="mica"] { background: var(--mica); }
 .todo[data-material="mica"] .tabs,.todo[data-material="mica"] .new-task,.todo[data-material="mica"] .pin {border-radius:7px; box-shadow:none;}
 .todo[data-material="mica"] .tabs button {border-radius:5px;}
-.todo[data-material="liquidGlass"] .tabs,.todo[data-material="liquidGlass"] .pin {border-radius:16px;}
-.todo[data-material="liquidGlass"] .tabs button {border-radius:12px;}
-.header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-height: 33px; }
-h1 { margin: 0; font-size: 21px; font-weight: 680; letter-spacing: -.025em; line-height: 1.2; }
-.settings { display: flex; align-items: center; gap: 6px; }
-.pin {
-  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-  color: var(--text); padding: 7px 10px; background: var(--field);
-  border: 1px solid var(--edge); border-radius: 11px; font-size: 12px;
+
+.header { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; min-height:34px; flex-shrink:0; }
+.heading { min-width:0; }
+h1 { margin:0; font-size:22px; font-weight:680; letter-spacing:-.03em; line-height:1.2; }
+.day-heading { color:var(--muted); font-size:12px; font-weight:500; margin:5px 0 0; line-height:1.3; font-variant-numeric:tabular-nums; }
+.settings { display:flex; align-items:center; gap:4px; }
+.pin, .more, .window-control {
+  display:grid; place-items:center; width:30px; height:32px; color:var(--muted); border-radius:10px; padding:0; position:relative;
 }
-.pin.active, .primary { color: var(--accent-text); background: var(--accent-fill); border-color: transparent; }
-.pin.active:hover:not(:disabled), .primary:hover:not(:disabled) { background: var(--accent-fill); box-shadow: inset 0 0 0 1px var(--edge); }
-.more { width: 28px; height: 30px; color: var(--muted); padding: 1px 4px; font-size: 21px; font-weight: 700; line-height: 1; }
-.settings-menu { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
-.settings-menu button, .dialog button { background: var(--soft); border: 1px solid var(--line); padding: 7px; font-size: 12px; }
+.pin.active { background:var(--soft); color:var(--accent); }
+.primary { color:var(--accent-text); background:var(--accent-fill); border-color:transparent; }
+.primary:hover:not(:disabled) { background:var(--accent-fill); box-shadow:inset 0 0 0 1px var(--edge); }
+.settings-menu { display:flex; gap:3px; flex-direction:column; }
+.settings-menu button { padding:9px 10px; font-size:13px; text-align:left; }
+.dialog button { background:var(--soft); border:1px solid var(--line); padding:7px; font-size:12px; }
 .dialog .primary { color: var(--accent-text); background: var(--accent-fill); border-color: transparent; }
 .tabs {
   display: inline-flex; align-self: flex-start; align-items: center; gap: 2px; flex-shrink: 0;
-  border-radius: 13px; border: 1px solid var(--edge); padding: 3px;
+  border-radius: 17px; border: 1px solid var(--line); padding: 2px;
   background: var(--soft);
 }
-.tabs button { min-width: 80px; color: var(--muted); border: 1px solid transparent; border-radius: 10px; padding: 6px 9px; font-size: 14px; line-height: 1.15; white-space: nowrap; }
+.tabs button { min-width: 80px; color: var(--muted); border: 1px solid transparent; border-radius: 14px; padding: 6px 10px; font-size: 13px; line-height: 1.15; white-space: nowrap; }
 .tabs button.selected {
   color: var(--accent); font-weight: 670; background: var(--segment);
-  border-color: var(--edge); box-shadow: 0 1px 2px rgba(30, 45, 60, .10);
+  border-color: transparent; box-shadow: 0 1px 2px rgba(30, 45, 60, .07);
 }
 .tabs span { font-variant-numeric: tabular-nums; margin-left: 2px; }
 .new-task {
   display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 6px;
-  min-height: 42px; padding: 6px 9px; align-items: start;
-  border-radius: 12px; background: var(--field); border: 1px solid var(--edge);
+  min-height: 44px; padding: 6px 10px; align-items: center; flex-shrink:0;
+  border-radius: 16px; background: var(--field); border: 1px solid var(--edge);
   box-shadow: inset 0 0 0 1px var(--soft);
 }
-.plus { margin-left: 2px; font-size: 23px; line-height: 29px; font-weight: 500; color: var(--accent); }
+.plus { color:var(--accent); display:grid; place-items:center; }
 .new-task > input { height: 30px; width: 100%; padding: 5px 1px; }
-.new-task .date-button { padding-inline: 8px; border-radius: 8px; background: var(--soft); }
-.list-area { overflow-y: auto; min-height: 0; flex: 1; scrollbar-gutter: stable; }
+.new-task .date-button { padding-inline:8px; border-radius:12px; background:var(--soft); }
+.list-area { border-top:1px solid var(--line); overflow-y: auto; min-height: 0; flex: 1; scrollbar-gutter: stable; }
 .task-list { padding: 0; margin: 0; list-style: none; }
-.completed-toggle { display: flex; align-items: center; gap: 7px; width: 100%; padding: 10px 3px; text-align: left; color: var(--muted); font-size: 13px; font-weight: 550; }
+.completed-toggle { display: flex; align-items: center; gap: 7px; width: 100%; padding: 12px 2px; text-align: left; color: var(--muted); font-size: 13px; font-weight: 550; }
 .empty { color: var(--muted); padding: 14px 0; font-size: 13px; }
+.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; border:0; }
 .footer { color: var(--muted); font-size: 11px; font-weight: 500; flex-shrink: 0; text-align: center; margin-top: auto; }
 .banner { padding: 8px 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
 .banner.error { color: var(--danger); background: var(--error-surface); }
@@ -566,51 +619,58 @@ h1 { margin: 0; font-size: 21px; font-weight: 680; letter-spacing: -.025em; line
 .snapshot-row { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: 12px; padding: 4px 0; }
 @media (prefers-color-scheme: dark) {
   .todo[data-theme="system"] {
-    --text: #edf2f8;
-    --muted: #bac8d4;
-    --accent: #a1eef0;
-    --accent-fill: #237e84;
-    --accent-text: #ffffff;
-    --base: #202b35;
-    --glass: rgba(28, 40, 51, .88);
-    --vibrant: rgba(28, 40, 51, .89);
-    --mica: rgba(28, 40, 51, .93);
-    --surface: #273540;
-    --soft: rgba(199, 224, 242, .075);
-    --field: rgba(209, 230, 246, .065);
-    --segment: rgba(209, 230, 246, .09);
-    --line: rgba(213, 232, 247, .23);
-    --control-border: #b0c1cf;
-    --edge: rgba(222, 237, 249, .18);
-    --focus: #75d9de;
-    --danger: #ffc0ad;
+    --text: #edf0f1;
+    --muted: #aebbc0;
+    --accent: #9de5e5;
+    --accent-fill: #9de5e5;
+    --accent-text: #18242a;
+    --base: #18242a;
+    --glass: rgba(24, 36, 42, .82);
+    --vibrant: rgba(24, 36, 42, .90);
+    --mica: rgba(24, 36, 42, .94);
+    --surface: #26353c;
+    --soft: rgba(187, 219, 222, .075);
+    --field: rgba(223, 244, 245, .06);
+    --segment: rgba(157, 229, 229, .10);
+    --line: rgba(211, 232, 234, .18);
+    --control-border: #9aadb3;
+    --edge: rgba(233, 248, 249, .22);
+    --focus: #9de5e5;
+    --danger: #ffd6cf;
     --error-surface: #422c2f;
-    --hover: rgba(205, 225, 242, .07);
+    --hover: rgba(194, 231, 233, .08);
   }
 }
 .todo[data-theme="light"] { color-scheme:light; }
 .todo[data-theme="dark"] {
   color-scheme:dark;
-    --text: #edf2f8;
-    --muted: #bac8d4;
-    --accent: #a1eef0;
-    --accent-fill: #237e84;
-    --accent-text: #ffffff;
-    --base: #202b35;
-    --glass: rgba(28, 40, 51, .88);
-    --vibrant: rgba(28, 40, 51, .89);
-    --mica: rgba(28, 40, 51, .93);
-    --surface: #273540;
-    --soft: rgba(199, 224, 242, .075);
-    --field: rgba(209, 230, 246, .065);
-    --segment: rgba(209, 230, 246, .09);
-    --line: rgba(213, 232, 247, .23);
-    --control-border: #b0c1cf;
-    --edge: rgba(222, 237, 249, .18);
-    --focus: #75d9de;
-    --danger: #ffc0ad;
+    --text: #edf0f1;
+    --muted: #aebbc0;
+    --accent: #9de5e5;
+    --accent-fill: #9de5e5;
+    --accent-text: #18242a;
+    --base: #18242a;
+    --glass: rgba(24, 36, 42, .82);
+    --vibrant: rgba(24, 36, 42, .90);
+    --mica: rgba(24, 36, 42, .94);
+    --surface: #26353c;
+    --soft: rgba(187, 219, 222, .075);
+    --field: rgba(223, 244, 245, .06);
+    --segment: rgba(157, 229, 229, .10);
+    --line: rgba(211, 232, 234, .18);
+    --control-border: #9aadb3;
+    --edge: rgba(233, 248, 249, .22);
+    --focus: #9de5e5;
+    --danger: #ffd6cf;
     --error-surface: #422c2f;
-    --hover: rgba(205, 225, 242, .07);
+    --hover: rgba(194, 231, 233, .08);
+}
+/* The translucent Liquid Glass layer uses stronger foregrounds to keep the
+   text legible even over a high-contrast desktop behind the native material. */
+.todo[data-material="liquidGlass"] { --muted:#3b444b; --accent:#18535a; }
+.todo[data-material="liquidGlass"][data-theme="dark"] { --muted:#c5d1d4; --accent:#b7f2f2; }
+@media (prefers-color-scheme: dark) {
+  .todo[data-material="liquidGlass"][data-theme="system"] { --muted:#c5d1d4; --accent:#b7f2f2; }
 }
 select { min-width:0; font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:7px; padding:7px; }
 .overlay-panel { display:flex; flex-direction:column; min-height:0; flex:1; gap:9px; }
@@ -634,11 +694,19 @@ select { min-width:0; font:inherit; color:var(--text); background:var(--surface)
 .subtask { border-top:1px solid var(--line); display:flex; flex-direction:column; gap:5px; padding-top:8px; }
 .preview-list { margin:0; padding-left:18px; font-size:12px; overflow-wrap:anywhere; }
 .todo[data-surface="dense"]:not([data-material="opaque"]) { background:color-mix(in srgb,var(--base) 94%,transparent); }
-.todo.compact { position:relative; gap:7px; padding:10px 12px 8px; }
+.todo.compact { position:relative; gap:4px; padding:8px 12px 9px; }
+.compact-scroll {min-height:0;overflow:auto;flex:1;scrollbar-width:thin;}
 .compact-header h1 { font-size:17px; }
+.compact-header { min-height:30px; }
 .compact-label { margin:0 0 2px; font-weight:600; }
-.compact-list { list-style:none; padding:0; margin:0; overflow:auto; flex:1; }
+.compact-list { list-style:none; padding:0; margin:0; }
 .compact-list li { display:flex; gap:9px; align-items:flex-start; padding:7px 0; border-bottom:1px solid var(--line); }
+.compact-list li:last-child {border-bottom:0;}
+.compact-completed {border-top:1px solid var(--line);margin-top:2px;padding:7px 1px;font-size:12px;}
+
+.compact-completed-list .completed-title {min-width:0;overflow-wrap:anywhere;text-decoration:line-through;color:var(--muted);font-size:12px;}
+.compact-list input:checked {position:relative;}
+.compact-list input:checked::after {content:"";position:absolute;left:3px;top:3px;width:7px;height:4px;transform:rotate(-45deg);border-left:2px solid var(--accent-text);border-bottom:2px solid var(--accent-text);}
 .compact-list input { appearance:none; width:18px; height:18px; border:1.6px solid var(--control-border); border-radius:50%; margin:3px 0 0; flex-shrink:0; cursor:pointer; }
 .compact-list input:checked { background:var(--accent-fill); }
 .compact-title { display:block; min-width:0; overflow-wrap:anywhere; line-height:1.35; }
@@ -651,21 +719,19 @@ select { min-width:0; font:inherit; color:var(--text); background:var(--surface)
 .title-preview-dialog small{font-size:11px;color:var(--muted);}
 
 .focus-heading {min-width:0;}
-.focus-filter {color:var(--muted);font-size:11px;padding:3px 0;white-space:nowrap;}
-.window-control {font-size:16px;line-height:1;width:25px;height:28px;color:var(--muted);border:1px solid transparent;padding:2px;}
-.snap-control {width:37px;font-size:11px;font-weight:600;}
-.window-control:hover {border-color:var(--edge);}
+.focus-filter {display:flex;align-items:center;gap:4px;color:var(--text);font-size:13px;font-weight:640;padding:5px 0;white-space:nowrap;}
+.compact-controls .window-control,.compact-controls .more {width:27px;height:29px;}
 .compact-controls {gap:3px;}
 .compact-title {flex:1;}
 .compact-title small.overdue {color:var(--danger);font-weight:650;}
 .todo.edge {gap:6px;}
-.todo.edge .compact-list {flex:1;}
+
 .focus-empty {margin:3px 0;line-height:1.4;}
 .focus-empty button {text-decoration:underline;}
 .compact-title small { display:block; color:var(--muted); font-size:11px; margin-top:3px; }
 @media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
   .todo[data-material], .todo[data-material][data-surface="dense"] { background: var(--base); }
-  .tabs, .new-task, .pin { border-color: var(--control-border); }
+  .tabs, .new-task, .pin { border:1px solid var(--control-border); }
   button:disabled, input:disabled, textarea:disabled { opacity: .75; }
 }
 @media (forced-colors: active) {

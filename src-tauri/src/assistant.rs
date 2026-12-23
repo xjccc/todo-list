@@ -19,10 +19,15 @@ mod secret {
     pub fn supported() -> bool {
         true
     }
-    pub fn has(config: &Config) -> bool {
-        entry(config)
-            .and_then(|e| e.get_password().map_err(|_| "凭据未保存".into()))
-            .is_ok()
+    pub fn has(config: &Config) -> Result<bool> {
+        if config.base_url.trim().is_empty() {
+            return Ok(false);
+        }
+        match entry(config)?.get_password() {
+            Ok(_) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err("无法确认系统凭据状态，请先解锁或检查权限".into()),
+        }
     }
     pub fn get(config: &Config) -> Result<String> {
         entry(config)?
@@ -47,8 +52,12 @@ mod secret {
     pub fn supported() -> bool {
         false
     }
-    pub fn has(_: &Config) -> bool {
-        false
+    pub fn has(config: &Config) -> Result<bool> {
+        if config.base_url.trim().is_empty() {
+            Ok(false)
+        } else {
+            Err("当前系统无法检查系统凭据".into())
+        }
     }
     pub fn get(_: &Config) -> Result<String> {
         Err("当前系统没有配置可用的系统凭据库".into())
@@ -57,42 +66,116 @@ mod secret {
         Err("当前系统不支持安全保存 API Key".into())
     }
     pub fn clear(_: &Config) -> Result<()> {
-        Ok(())
+        Err("当前系统无法删除系统凭据".into())
     }
 }
-fn settings(config: Config) -> AiSettings {
-    let credential_saved = secret::has(&config);
-    AiSettings {
+fn settings(profiles: &Profiles) -> Result<AiSettings> {
+    let config = profiles.active()?;
+    let credential_saved = secret::has(&config).ok();
+    Ok(AiSettings {
         config,
+        profiles: profiles
+            .profiles
+            .iter()
+            .map(|p| ProfileSummary {
+                id: p.profile_id.clone(),
+                name: p.profile_name.clone(),
+                model: p.model.clone(),
+                enabled: p.enabled,
+            })
+            .collect(),
         credential_saved,
         credential_supported: secret::supported(),
-    }
+    })
 }
 #[tauri::command]
 pub fn read_ai_settings(database: tauri::State<Database>) -> Result<AiSettings> {
-    Ok(settings(database.with(|s| s.setting("ai-config"))?))
+    database.with(|store| settings(&read_profiles(store)?))
 }
 #[tauri::command]
 pub fn save_ai_settings(database: tauri::State<Database>, config: Config) -> Result<AiSettings> {
-    config.validate_settings()?;
-    database.with(|s| s.save_setting("ai-config", &config))?;
-    Ok(settings(config))
+    database.with(|store| {
+        let mut profiles = read_profiles(store)?;
+        let old = profiles.active()?;
+        profiles.adjust_active(config, &old)?;
+        let next = profiles.active()?;
+        ensure_endpoint_change_allowed(&old, &next, secret::has)?;
+        store.save_setting("ai-profiles-v1", &profiles)?;
+        settings(&profiles)
+    })
 }
 #[tauri::command]
-pub fn save_ai_key(database: tauri::State<Database>, key: String) -> Result<AiSettings> {
-    let config: Config = database.with(|s| s.setting("ai-config"))?;
-    config.endpoint()?;
-    if key.trim().is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace()) {
-        return Err("API Key 格式无效".into());
-    }
-    secret::save(&config, &key)?;
-    Ok(settings(config))
+pub fn add_ai_profile(
+    database: tauri::State<Database>,
+    config: Config,
+    revision: u64,
+) -> Result<AiSettings> {
+    database.with(|store| {
+        let mut profiles = read_profiles(store)?;
+        profiles.add(config, revision)?;
+        store.save_setting("ai-profiles-v1", &profiles)?;
+        settings(&profiles)
+    })
 }
 #[tauri::command]
-pub fn clear_ai_key(database: tauri::State<Database>) -> Result<AiSettings> {
-    let config: Config = database.with(|s| s.setting("ai-config"))?;
-    secret::clear(&config)?;
-    Ok(settings(config))
+pub fn switch_ai_profile(
+    database: tauri::State<Database>,
+    profile_id: String,
+    revision: u64,
+) -> Result<AiSettings> {
+    database.with(|store| {
+        let mut profiles = read_profiles(store)?;
+        profiles.switch(&profile_id, revision)?;
+        store.save_setting("ai-profiles-v1", &profiles)?;
+        settings(&profiles)
+    })
+}
+#[tauri::command]
+pub fn delete_ai_profile(database: tauri::State<Database>, revision: u64) -> Result<AiSettings> {
+    database.with(|store| {
+        let profiles = delete_profile_safely(
+            read_profiles(store)?,
+            revision,
+            |state| store.save_setting("ai-profiles-v1", state),
+            secret::has,
+            secret::clear,
+        )?;
+        settings(&profiles)
+    })
+}
+#[tauri::command]
+pub fn save_ai_key(
+    database: tauri::State<Database>,
+    revision: u64,
+    key: String,
+) -> Result<AiSettings> {
+    database.with(|store| {
+        let mut profiles = read_profiles(store)?;
+        profiles.check_revision(revision)?;
+        let config = profiles.active()?;
+        config.endpoint()?;
+        if key.trim().is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace()) {
+            return Err("API Key 格式无效".into());
+        }
+        // Persist revision before changing the credential so a failed storage
+        // mutation cannot let an already previewed request use another key.
+        profiles.bump()?;
+        store.save_setting("ai-profiles-v1", &profiles)?;
+        secret::save(&config, &key)?;
+        settings(&profiles)
+    })
+}
+#[tauri::command]
+pub fn clear_ai_key(database: tauri::State<Database>, revision: u64) -> Result<AiSettings> {
+    database.with(|store| {
+        let mut profiles = read_profiles(store)?;
+        profiles.check_revision(revision)?;
+        let config = profiles.active()?;
+        profiles.bump()?;
+        store.save_setting("ai-profiles-v1", &profiles)?;
+        secret::clear(&config)?;
+        settings(&profiles)
+    })
 }
 #[derive(Default)]
 pub struct Requests {
@@ -120,14 +203,6 @@ pub async fn generate_ai(
         return Err("请求标识无效".into());
     }
     validate_request(&request)?;
-    let config: Config = database.with(|s| s.setting("ai-config"))?;
-    if config != request.config {
-        return Err("AI 设置发生变化，请重新确认发送内容".into());
-    }
-    let tasks = database.with(|s| s.tasks())?;
-    if request.tasks.iter().any(|task| !tasks.contains(task)) {
-        return Err("待办内容发生变化，请重新确认发送".into());
-    }
     if requests.busy.swap(true, Ordering::AcqRel) {
         return Err("已有 AI 请求正在处理，请稍后再试".into());
     }
@@ -141,7 +216,20 @@ pub async fn generate_ai(
             return Err("该请求已经提交；不会自动重复收费".into());
         }
     }
-    let key = secret::get(&config)?;
+    // Resolve and validate the exact approved profile, current tasks and
+    // credential under one database lock. Never use a key from another revision.
+    let (config, key) = database.with(|store| {
+        let config = read_profiles(store)?.active()?;
+        if config != request.config {
+            return Err("AI 设置发生变化，请重新确认发送内容".into());
+        }
+        let tasks = store.tasks()?;
+        if request.tasks.iter().any(|task| !tasks.contains(task)) {
+            return Err("待办内容发生变化，请重新确认发送".into());
+        }
+        let key = secret::get(&config)?;
+        Ok((config, key))
+    })?;
     let client = Client::builder()
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
@@ -179,5 +267,10 @@ pub async fn generate_ai(
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .ok_or("AI 未返回有效内容")?;
+    // A setting/key change after an already confirmed request cannot cancel
+    // its supplier cost, but prevents adopting a now-stale response locally.
+    if database.with(|store| read_profiles(store)?.active())? != request.config {
+        return Err("AI 服务商或设置已变化，已放弃旧请求结果；已发送请求可能产生费用".into());
+    }
     parse_plan(text, &request, &request_id)
 }

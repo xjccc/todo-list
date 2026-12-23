@@ -1,10 +1,13 @@
 import { windowsBuildArguments } from "../scripts/build-windows.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt } from "../scripts/ci-release.mjs";
+import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt } from "../scripts/ci-release.mjs";
 
 const version = "0.1.0";
 const metadata = {
@@ -32,15 +35,20 @@ async function bundle(root,target,kind,name,bytes="synthetic-not-a-real-installe
   await writeFile(path,bytes);
   return path;
 }
-async function stageSigned(root){
+async function stageMacSigned(root){
   await bundle(root,"universal-apple-darwin","dmg","测试_0.1.0_universal.dmg");
   await bundle(root,"universal-apple-darwin","macos","测试.app.tar.gz");
   await bundle(root,"universal-apple-darwin","macos","测试.app.tar.gz.sig","synthetic-fixture-signature-not-a-real-key");
+  const output=join(root,"mac");
+  await stagePackages(root,"release","universal-apple-darwin",output);
+  return output;
+}
+async function stageSigned(root){
+  await stageMacSigned(root);
   await bundle(root,"x86_64-pc-windows-msvc","nsis","测试_0.1.0_x64-setup.exe");
   await bundle(root,"x86_64-pc-windows-msvc","nsis","测试_0.1.0_x64-setup.exe.sig","synthetic-fixture-signature-not-a-real-key");
   await bundle(root,"x86_64-pc-windows-msvc","msi","测试_0.1.0_x64.msi");
   await bundle(root,"x86_64-pc-windows-msvc","msi","测试_0.1.0_x64.msi.sig","synthetic-fixture-signature-not-a-real-key");
-  await stagePackages(root,"release","universal-apple-darwin",join(root,"mac"));
   await stagePackages(root,"release","x86_64-pc-windows-msvc",join(root,"win"));
   const merged=join(root,"combined");await mkdir(merged);
   for(const dir of ["mac","win"]){
@@ -134,6 +142,91 @@ test("remote draft receipt requires correct version, draft state, exact assets a
   await assert.rejects(verifyReleaseReceipt(root,"v0.1.0",merged,receipt),/incomplete/);
   await write({tagName:"v0.1.0",isDraft:true,assets:assets.map((a,i)=>i===0?{...a,size:a.size+1}:a)});
   await assert.rejects(verifyReleaseReceipt(root,"v0.1.0",merged,receipt),/size mismatch/);
+});
+
+const macDmg="todo-list-0.1.0-macos-universal-notarized.dmg";
+const macArchive="todo-list-0.1.0-macos-universal-notarized.app.tar.gz";
+const macAssets=[macDmg,macArchive,macArchive+".sig","latest.json","SHA256SUMS.txt"].sort();
+const cliPath=fileURLToPath(new URL("../scripts/ci-release.mjs",import.meta.url));
+const sha256=bytes=>createHash("sha256").update(bytes).digest("hex");
+
+test("Mac-only CLI creates exact signed universal update manifest and checksums without Windows",async t=>{
+  const root=await fixture(t);
+  const output=await stageMacSigned(root);
+  await assert.rejects(verifyPackages(root,"v0.1.0",output),/package list/);
+  execFileSync(process.execPath,[cliPath,"verify-macos","v0.1.0",output],{cwd:root});
+  const manifest=JSON.parse(await readFile(join(output,"latest.json"),"utf8"));
+  assert.equal(manifest.version,"0.1.0");
+  assert.deepEqual(Object.keys(manifest.platforms).sort(),["darwin-aarch64","darwin-x86_64"]);
+  assert.deepEqual(manifest.platforms["darwin-aarch64"],manifest.platforms["darwin-x86_64"]);
+  assert.deepEqual(manifest.platforms["darwin-aarch64"],{
+    url:`https://github.com/xjccc/todo-list/releases/download/v0.1.0/${macArchive}`,
+    signature:"synthetic-fixture-signature-not-a-real-key",
+  });
+  assert.deepEqual((await readdir(output)).filter(name=>!name.endsWith(".sha256")).sort(),macAssets);
+  const lines=await Promise.all(macAssets.filter(name=>name!=="SHA256SUMS.txt").map(async name=>`${sha256(await readFile(join(output,name)))}  ${name}`));
+  assert.deepEqual((await readFile(join(output,"SHA256SUMS.txt"),"utf8")).trim().split("\n").sort(),lines.sort());
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/package list/);
+});
+
+test("Mac-only verification rejects wrong tag, missing signature or digest, tampering, and mixed or extra packages",async t=>{
+  const root=await fixture(t);
+  const mixed=await stageSigned(root);
+  const output=join(root,"mac");
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",mixed),/package list/);
+  await assert.rejects(verifyMacPackages(root,"v0.1.1",output),/Tag/);
+  const signature=join(output,macArchive+".sig");
+  const bytes=await readFile(signature);
+  await rm(signature);
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/package list/);
+  await writeFile(signature,bytes);
+  const digestFile=join(output,macDmg+".sha256");
+  const digestBytes=await readFile(digestFile);
+  await rm(digestFile);
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/package list/);
+  await writeFile(digestFile,digestBytes);
+  const dmg=join(output,macDmg);
+  const dmgBytes=await readFile(dmg);
+  await writeFile(dmg,"tampered");
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/Digest mismatch/);
+  await writeFile(dmg,dmgBytes);
+  await writeFile(join(output,"unexpected.exe"),"unsigned");
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/package list/);
+  await rm(join(output,"unexpected.exe"));
+  await writeFile(signature," ");
+  await writeFile(signature+".sha256",`${sha256(Buffer.from(" "))}  ${macArchive}.sig\n`);
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/Missing updater signature/);
+  assert(!(await readdir(output)).includes("latest.json"));
+});
+
+test("Mac-only remote draft receipt requires exact five assets, correct sizes and SHA-256 digests",async t=>{
+  const root=await fixture(t);
+  const output=await stageMacSigned(root);
+  await verifyMacPackages(root,"v0.1.0",output);
+  const assets=await Promise.all(macAssets.map(async name=>({name,size:(await stat(join(output,name))).size,digest:`sha256:${sha256(await readFile(join(output,name)))}`})));
+  const receipt=join(root,"receipt.json");
+  const valid={tagName:"v0.1.0",isDraft:true,assets};
+  const write=async value=>writeFile(receipt,JSON.stringify(value));
+  const verify=()=>verifyMacReleaseReceipt(root,"v0.1.0",output,receipt);
+  await write(valid);
+  execFileSync(process.execPath,[cliPath,"receipt-macos","v0.1.0",output,receipt],{cwd:root});
+  await assert.rejects(verifyReleaseReceipt(root,"v0.1.0",output,receipt),/incomplete/);
+  await write({...valid,tagName:"v0.1.1"});
+  await assert.rejects(verify(),/remote tag/);
+  await write({...valid,isDraft:false});
+  await assert.rejects(verify(),/draft/);
+  await write({...valid,assets:assets.slice(1)});
+  await assert.rejects(verify(),/incomplete/);
+  await write({...valid,assets:[...assets,{name:"windows.exe",size:1}]});
+  await assert.rejects(verify(),/incomplete/);
+  await write({...valid,assets:[...assets,assets[0]]});
+  await assert.rejects(verify(),/incomplete/);
+  await write({...valid,assets:assets.map((a,i)=>i===0?{...a,size:a.size+1}:a)});
+  await assert.rejects(verify(),/size mismatch/);
+  await write({...valid,assets:assets.map((a,i)=>i===0?{...a,digest:"sha256:"+"0".repeat(64)}:a)});
+  await assert.rejects(verify(),/digest mismatch/);
+  await write({...valid,assets:assets.map((a,i)=>i===0?{name:a.name,size:a.size}:a)});
+  await assert.rejects(verify(),/digest mismatch/);
 });
 
 test("release stage rejects missing updater signature",async t=>{

@@ -42,8 +42,26 @@ function fileNames(version, mode, target) {
   const selected=mode==="release"&&target==="universal-apple-darwin"?[...bundles,["macos",".app.tar.gz"]]:bundles;
   return selected.map(([kind,ext]) => ({kind,ext,updater:mode==="release"&&ext!==".dmg",name:`todo-list-${version}-${slug}${label}${kind === "nsis" ? "-setup" : ""}${ext}` }));
 }
-function releaseNames(version){
-  return [...fileNames(version,"release","universal-apple-darwin"),...fileNames(version,"release","x86_64-pc-windows-msvc")].flatMap(f=>f.updater?[f.name,f.name+".sig"]:[f.name]).sort();
+function signedNames(version, target){
+  return fileNames(version,"release",target).flatMap(f=>f.updater?[f.name,f.name+".sig"]:[f.name]).sort();
+}
+function macReleaseContract(version){
+  const updateArchive=`todo-list-${version}-macos-universal-notarized.app.tar.gz`;
+  return {
+    names:signedNames(version,"universal-apple-darwin"),
+    platformFiles:{"darwin-aarch64":updateArchive,"darwin-x86_64":updateArchive},
+  };
+}
+function fullReleaseContract(version){
+  const mac=macReleaseContract(version);
+  return {
+    names:mac.names.concat(signedNames(version,"x86_64-pc-windows-msvc")).sort(),
+    platformFiles:{
+      ...mac.platformFiles,
+      "windows-x86_64-nsis":`todo-list-${version}-windows-x64-signed-setup.exe`,
+      "windows-x86_64-msi":`todo-list-${version}-windows-x64-signed.msi`,
+    },
+  };
 }
 export async function releaseNotes(root,tag){
   const version=await projectVersion(root,tag);
@@ -85,9 +103,9 @@ export async function stagePackages(root, mode, target, output) {
     await writeFile(outputPath+".sha256",`${await digest(outputPath)}  ${f.name}\n`,{flag:"wx"});
   }
 }
-export async function verifyPackages(root, tag, output) {
+async function verifyReleasePackages(root, tag, output, releaseContract) {
   const version = await projectVersion(root,tag);
-  const expected=releaseNames(version);
+  const {names:expected,platformFiles}=releaseContract(version);
   const entries = await readdir(output,{withFileTypes:true});
   assert(entries.every(f=>f.isFile()),"Package staging must contain regular files only");
   assert.deepEqual(entries.map(f=>f.name).sort(),expected.flatMap(name=>[name,name+".sha256"]).sort(),"Release package list must match signed installers, update archive, signatures, and digests");
@@ -99,12 +117,6 @@ export async function verifyPackages(root, tag, output) {
     assert.equal(await readFile(path+".sha256","utf8"),line,`Digest mismatch for ${name}`);
     sums += line;
   }
-  const platformFiles={
-    "darwin-aarch64":`todo-list-${version}-macos-universal-notarized.app.tar.gz`,
-    "darwin-x86_64":`todo-list-${version}-macos-universal-notarized.app.tar.gz`,
-    "windows-x86_64-nsis":`todo-list-${version}-windows-x64-signed-setup.exe`,
-    "windows-x86_64-msi":`todo-list-${version}-windows-x64-signed.msi`,
-  };
   const platforms={};
   for(const [platform,name] of Object.entries(platformFiles)){
     const signature=(await readFile(join(output,name+".sig"),"utf8")).trim();
@@ -117,9 +129,21 @@ export async function verifyPackages(root, tag, output) {
   sums+=`${await digest(manifestPath)}  latest.json\n`;
   await writeFile(join(output,"SHA256SUMS.txt"),sums,{flag:"wx"});
 }
-export async function verifyReleaseReceipt(root, tag, output, receiptPath) {
+export async function verifyPackages(root, tag, output) {
+  return verifyReleasePackages(root,tag,output,fullReleaseContract);
+}
+export async function verifyMacPackages(root, tag, output) {
+  return verifyReleasePackages(root,tag,output,macReleaseContract);
+}
+async function verifyRequiredAssetDigest(asset, path) {
+  assert.equal(asset.digest,`sha256:${await digest(path)}`,`Remote asset digest mismatch: ${asset.name}`);
+}
+async function verifyOptionalAssetDigest(asset, path) {
+  if(asset.digest)await verifyRequiredAssetDigest(asset,path);
+}
+async function verifyReceipt(root, tag, output, receiptPath, releaseContract, verifyAssetDigest) {
   const version = await projectVersion(root,tag);
-  const expected=releaseNames(version).concat("latest.json","SHA256SUMS.txt").sort();
+  const expected=releaseContract(version).names.concat("latest.json","SHA256SUMS.txt").sort();
   const receipt=JSON.parse(await readFile(receiptPath,"utf8"));
   assert.equal(receipt.tagName,tag,"Unexpected remote tag");
   assert.equal(receipt.isDraft,true,"Release must remain a draft");
@@ -128,8 +152,14 @@ export async function verifyReleaseReceipt(root, tag, output, receiptPath) {
   for(const asset of receipt.assets){
     const path=join(output,asset.name);
     assert.equal(asset.size,(await stat(path)).size,`Remote asset size mismatch: ${asset.name}`);
-    if(asset.digest)assert.equal(asset.digest,`sha256:${await digest(path)}`,`Remote asset digest mismatch: ${asset.name}`);
+    await verifyAssetDigest(asset,path);
   }
+}
+export async function verifyReleaseReceipt(root, tag, output, receiptPath) {
+  return verifyReceipt(root,tag,output,receiptPath,fullReleaseContract,verifyOptionalAssetDigest);
+}
+export async function verifyMacReleaseReceipt(root, tag, output, receiptPath) {
+  return verifyReceipt(root,tag,output,receiptPath,macReleaseContract,verifyRequiredAssetDigest);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [, , action, modeOrTag, targetOrOutput, output] = process.argv;
@@ -139,5 +169,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   else if (action === "stage") await stagePackages(root,modeOrTag,targetOrOutput,resolve(output));
   else if (action === "verify") await verifyPackages(root,modeOrTag,resolve(targetOrOutput));
   else if (action === "receipt") await verifyReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
-  else throw new Error("Usage: ci-release.mjs version [vX.Y.Z] | stage ci/release target output | verify vX.Y.Z output | receipt vX.Y.Z output receipt.json");
+  else if (action === "verify-macos") await verifyMacPackages(root,modeOrTag,resolve(targetOrOutput));
+  else if (action === "receipt-macos") await verifyMacReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
+  else throw new Error("Usage: ci-release.mjs version [vX.Y.Z] | notes vX.Y.Z | stage ci/release target output | verify/verify-macos vX.Y.Z output | receipt/receipt-macos vX.Y.Z output receipt.json");
 }

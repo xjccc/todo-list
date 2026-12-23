@@ -812,15 +812,22 @@ mod tests {
     use std::{
         fs,
         path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
     fn fresh_path() -> PathBuf {
+        // Parallel backup and migration tests can read the same clock tick.
+        static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_DB.fetch_add(1, Ordering::Relaxed);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("todo-store-{}-{now}.sqlite", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "todo-store-{}-{now}-{id}.sqlite",
+            std::process::id()
+        ))
     }
 
     fn create(id: &str, title: &str, due_date: Option<&str>) -> Mutation {

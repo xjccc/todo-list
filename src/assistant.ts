@@ -20,7 +20,15 @@ export interface AiConfig {
   prompts: Record<Scenario,string>;
 }
 export interface AiProfileSummary { id: string; name: string; model: string; enabled: boolean }
-export interface AiSettings { config: AiConfig; profiles: AiProfileSummary[]; credentialSaved: boolean | null; credentialSupported: boolean }
+export interface AiSettings {
+  config: AiConfig;
+  profiles: AiProfileSummary[];
+  credentialSaved: boolean | null;
+  credentialSupported: boolean;
+  endpoint: string | null;
+  systemPrompt: string;
+  scenarioPrompts: Record<Scenario, string>;
+}
 export interface AiRequest { scenario: Scenario; day: string; instruction: string; tasks: Task[]; config: AiConfig }
 export interface NewTask { id: string; title: string; dueDate: string | null; priority: Priority }
 export type AiAction =

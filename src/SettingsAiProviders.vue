@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed,onMounted,ref,watch} from "vue";
+import UiIcon from "./UiIcon.vue";
 import {desktop} from "./desktop";
 import {defaultAiConfig,providerPresets,scenarioDescriptions,scenarioLabels} from "./assistant";
 import type {AiConfig,AiSettings,Scenario} from "./assistant";
@@ -9,18 +10,31 @@ const ai=ref<AiSettings|null>(null);
 const config=ref<AiConfig>(structuredClone(defaultAiConfig));
 const key=ref("");
 const busy=ref(false);
+const readFailed=ref(false);
 const adding=ref(false);
-const confirmDelete=ref(false);
+const confirmDelete=ref<HTMLDialogElement>();
 const scenario=ref<Scenario>("plan");
 const notice=ref("");
 const issue=ref("");
 const dirtyConfig=computed(()=>adding.value || (ai.value!==null && JSON.stringify(config.value)!==JSON.stringify(ai.value.config)));
-const dirty=computed(()=>dirtyConfig.value||!!key.value);
+const editingKey=computed(()=>key.value.length>0);
+const dirty=computed(()=>dirtyConfig.value||editingKey.value);
+const keyUnavailable=computed(()=>!ai.value?.credentialSupported||ai.value.credentialSaved===null);
+const keyStatus=computed(()=>{
+  if(!ai.value?.credentialSupported)return "不支持";
+  if(ai.value.credentialSaved===null)return "状态未知";
+  return ai.value.credentialSaved?"已保存":"未保存";
+});
+const protocols = [
+  {id:"deepseek", label:"DeepSeek 官方"},
+  {id:"compatible", label:"OpenAI 兼容"},
+];
 watch([dirty,busy],()=>emit("state",{dirty:dirty.value,busy:busy.value}),{immediate:true});
 const clone=<T,>(v:T):T=>JSON.parse(JSON.stringify(v));
 function sync(next:AiSettings){
+  readFailed.value=false;
   ai.value=next;config.value=clone(next.config);adding.value=false;
-  key.value="";confirmDelete.value=false;
+  key.value="";confirmDelete.value?.close();
 }
 async function run(task:()=>Promise<void>){
   if(busy.value)return;
@@ -29,25 +43,32 @@ async function run(task:()=>Promise<void>){
   catch(error){issue.value=String(error);}
   finally{busy.value=false;}
 }
-function reload(){return run(async()=>sync(await desktop.aiSettings()));}
+function reconcile(next: AiSettings, preserveDraft: boolean) {
+  if (preserveDraft && ai.value?.config.profileId === next.config.profileId &&
+      ai.value.config.revision === next.config.revision) {
+    ai.value = next;
+    readFailed.value = false;
+  } else {
+    sync(next);
+  }
+}
+function reload() {
+  return run(async () => reconcile(await desktop.aiSettings(), readFailed.value && dirtyConfig.value));
+}
 onMounted(reload);
 async function refreshAfterError(preserveDraft=false){
   key.value="";
   try{
-    const next=await desktop.aiSettings();
-    if(preserveDraft && ai.value?.config.profileId===next.config.profileId &&
-       ai.value?.config.revision===next.config.revision){
-      // The rejected edit is still only a draft; update the observed credential state.
-      ai.value=next;
-    }else{sync(next);}
+    reconcile(await desktop.aiSettings(), preserveDraft);
   }catch{
-    // Do not leave a stale "saved" badge or an old revision actionable.
-    ai.value=null;confirmDelete.value=false;adding.value=false;
+    // Keep the draft and its revision for recovery, but hide stale credentials and actions.
+    readFailed.value=true;
+    confirmDelete.value?.close();
   }
 }
 function newProfile(){
   if(!ai.value||dirty.value||busy.value)return;
-  adding.value=true;confirmDelete.value=false;
+  adding.value=true;notice.value="";issue.value="";
   config.value={...clone(defaultAiConfig),profileId:operationId(),profileName:"新服务商",provider:"compatible",baseUrl:"",revision:ai.value.config.revision};
 }
 function selectPreset(event:Event){
@@ -55,14 +76,17 @@ function selectPreset(event:Event){
   const p=providerPresets[index];if(!p || !adding.value)return;
   Object.assign(config.value,{profileName:p.name,provider:p.provider,baseUrl:p.baseUrl,model:""});
 }
-function cancelEdit(){if(ai.value)sync(ai.value);}
+function cancelEdit(){if(ai.value)sync(ai.value);issue.value="";notice.value="";}
 function switchProfile(event:Event){
-  const id=(event.target as HTMLSelectElement).value;
-  if(!ai.value||dirty.value)return;
-  run(async()=>{sync(await desktop.switchAiProfile(id,ai.value!.config.revision));notice.value="已切换服务商，不会自动发送请求。";});
+  const select=event.target as HTMLSelectElement;
+  const saved=ai.value?.config;
+  if(!saved||dirty.value)return;
+  const id=select.value;
+  select.value=saved.profileId;
+  run(async()=>{sync(await desktop.switchAiProfile(id,saved.revision));notice.value="已切换服务商，不会自动发送请求。";});
 }
 function saveConfig(){return run(async()=>{
-  if(!ai.value)return;
+  if(!ai.value||editingKey.value)return;
   const value=clone(config.value);
   try{
     sync(adding.value?await desktop.addAiProfile(value,ai.value.config.revision):await desktop.saveAiSettings(value));
@@ -71,92 +95,217 @@ function saveConfig(){return run(async()=>{
 });}
 function saveKey(){return run(async()=>{
   if(!ai.value||dirtyConfig.value)throw "请先保存供应商、地址和模型。";
-  try{sync(await desktop.saveAiKey(key.value,ai.value.config.revision));notice.value="已保存至系统凭据库。";}
+  try{
+    const next=await desktop.saveAiKey(key.value,ai.value.config.revision);
+    sync(next);
+    if(next.credentialSaved===true)notice.value="已保存至系统凭据库。";
+  }
   catch(error){await refreshAfterError();throw error;}
   finally{key.value="";}
 });}
 function clearKey(){return run(async()=>{
   if(!ai.value||dirtyConfig.value)throw "请先保存供应商和地址。";
-  try{sync(await desktop.clearAiKey(ai.value.config.revision));notice.value="此配置的已保存凭据已移除。";}
+  try{
+    const next=await desktop.clearAiKey(ai.value.config.revision);
+    sync(next);
+    if(next.credentialSaved===false)notice.value="此配置的已保存凭据已移除。";
+  }
   catch(error){await refreshAfterError();throw error;}
 });}
 function deleteProfile(){return run(async()=>{
-  if(!ai.value||dirty.value||!confirmDelete.value)return;
+  if(!ai.value||dirty.value||!confirmDelete.value?.open)return;
   try{sync(await desktop.deleteAiProfile(ai.value.config.revision));notice.value="已删除此服务商及其本机凭据。";}
   catch(error){await refreshAfterError();throw error;}
 });}
 </script>
 <template>
-<div class="ai-providers">
-  <p class="muted intro-note">AI 可选，各服务商独立配置。切换不自动联网，每次发送前均需确认，可能产生费用。</p>
-  <template v-if="ai">
-    <section class="provider-section">
-    <label class="provider-current">当前服务商<select :value="ai.config.profileId" :disabled="busy||dirty" @change="switchProfile">
-      <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{item.name}} · {{item.model||'未设置模型'}}</option>
-    </select></label>
-    <div class="actions provider-actions"><button type="button" :disabled="busy||dirty||ai.profiles.length>=20" @click="newProfile">新增服务商</button><button class="danger-action" type="button" :disabled="busy||dirty||ai.profiles.length<=1||ai.credentialSaved===null" @click="confirmDelete=true">删除服务商</button></div>
-    <div v-if="confirmDelete" role="alert" class="delete-confirm">
-      <p>删除 {{ai.config.profileName}} 将移除此配置和当前地址的本机密钥，无法撤销；其他配置不受影响。</p><button @click="confirmDelete=false">取消</button><button :disabled="busy||dirty" @click="deleteProfile">确认删除服务商</button>
-    </div>
-    </section>
-    <section class="provider-section">
-    <h3>连接设置</h3>
-    <label v-if="adding">快速选用接口<select :disabled="busy" @change="selectPreset"><option value="-1">选择可选预设</option><option v-for="(item,index) in providerPresets" :key="item.name" :value="index">{{item.name}}</option></select></label>
-    <label>服务商名称<input v-model="config.profileName" maxlength="60" :disabled="busy"></label>
-    <label class="checklabel provider-switch">启用此服务商 <input type="checkbox" v-model="config.enabled" :disabled="busy||adding"></label>
-    <label>供应商<select v-model="config.provider" :disabled="busy"><option value="deepseek">DeepSeek 官方</option><option value="compatible">OpenAI Chat Completions 兼容接口</option></select></label>
-    <label>API 基础地址<input v-model="config.baseUrl" type="url" placeholder="https://服务商地址/v1" autocomplete="off" :disabled="busy"></label>
-    <label>模型名称<input v-model="config.model" placeholder="输入服务商实际模型名" autocomplete="off" :disabled="busy"></label>
-    <p class="muted">选择兼容地区、账号的 API 地址和支持 Chat Completions 的模型；不自动探测或发请求。修改地址前先清除该配置原密钥，新地址需另行保存。</p>
-    </section>
-    <section class="provider-section">
-    <h3>场景提示词</h3>
-    <label>场景<select v-model="scenario" :disabled="busy"><option v-for="(label,id) in scenarioLabels" :key="id" :value="id">{{label}}</option></select></label>
-    <p class="muted">{{scenarioDescriptions[scenario]}}</p>
-    <textarea v-model="config.prompts[scenario]" :maxlength="1000" rows="3" aria-label="自定义场景提示词" :disabled="busy"></textarea>
-    <button class="wide primary" :disabled="busy||!dirtyConfig" @click="saveConfig">{{adding?'保存新服务商（默认关闭）':'保存 AI 设置'}}</button>
-    <button v-if="dirty" :disabled="busy" @click="cancelEdit">取消未保存修改</button>
-    </section>
-    <template v-if="!adding">
-      <section class="provider-section credentials">
-      <h3>API Key · {{ ai.credentialSaved===null?'状态未知':ai.credentialSaved?'已保存':'未保存' }}</h3>
-      <p class="muted">只保存在操作系统凭据库，不展示原密钥，不进入清单备份。切换服务商和地址不复用其他配置密钥。</p>
-      <label>新 API Key<input v-model="key" type="password"  :disabled="busy||dirtyConfig||!ai.credentialSupported||ai.credentialSaved===null" autocomplete="new-password" spellcheck="false" placeholder="在此输入你的密钥"></label>
-      <div class="actions"><button  :disabled="busy||dirtyConfig||!ai.credentialSupported||ai.credentialSaved===null||!key" @click="saveKey">安全保存</button><button :disabled="busy||dirtyConfig||!ai.credentialSaved" @click="clearKey">删除此密钥</button></div>
-      <p v-if="ai.credentialSupported&&ai.credentialSaved===null" role="status">无法确认系统凭据状态，请解锁钥匙串或检查权限后重新读取；不会把未知当作未保存。</p>
-      <p v-if="!ai.credentialSupported" class="muted">当前环境未提供受支持的系统凭据库，无法调用付费模型。</p>
+  <div class="ai-providers" @input="notice=''">
+    <template v-if="ai && !readFailed">
+      <section class="provider-section">
+        <div class="section-heading">
+          <h3><UiIcon name="box" />服务商配置</h3>
+          <button :disabled="busy||dirty||ai.profiles.length>=20" aria-label="新增服务商" @click="newProfile">
+            <UiIcon name="plus" :size="16" />新增
+          </button>
+        </div>
+        <div class="profile-picker">
+          <select :value="ai.config.profileId" aria-label="当前服务商" :disabled="busy||dirty" @change="switchProfile">
+            <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{ item.name }} · {{ item.model||'未设置模型' }}</option>
+          </select>
+          <button class="delete-profile" type="button" aria-label="删除服务商" title="删除服务商"
+            :disabled="busy||dirty||ai.profiles.length<=1||ai.credentialSaved===null" @click="confirmDelete?.showModal()">
+            <UiIcon name="trash" />
+          </button>
+        </div>
+        <p class="note muted"><UiIcon name="info" :size="15" />切换不联网。发送需确认，可能产生费用。</p>
+        <dialog ref="confirmDelete" class="delete-confirm" aria-labelledby="delete-profile-title" aria-describedby="delete-profile-note"
+          @cancel="busy && $event.preventDefault()">
+          <div class="section-heading">
+            <h3 id="delete-profile-title"><UiIcon name="trash" :size="20" />删除服务商？</h3>
+            <button aria-label="关闭确认" :disabled="busy" @click="confirmDelete?.close()"><UiIcon name="x" :size="17" /></button>
+          </div>
+          <p id="delete-profile-note">将删除「{{ ai.config.profileName }}{{ ai.config.model ? ' · '+ai.config.model : '' }}」的配置和当前地址的本机密钥。此操作无法撤销，其他配置不受影响。</p>
+          <div class="provider-actions">
+            <button autofocus :disabled="busy" @click="confirmDelete?.close()">取消</button>
+            <button class="primary" aria-label="确认删除服务商" :disabled="busy||dirty" @click="deleteProfile">确认删除</button>
+          </div>
+        </dialog>
       </section>
+
+      <section class="provider-section">
+        <label v-if="adding" class="provider-row">
+          <span><UiIcon name="list" :size="16" />预设</span>
+          <select aria-label="快速选用接口" :disabled="busy" @change="selectPreset">
+            <option value="-1">选择可选预设</option>
+            <option v-for="(item,index) in providerPresets" :key="item.name" :value="index">{{ item.name }}</option>
+          </select>
+        </label>
+        <label class="provider-row provider-switch">
+          <span><UiIcon name="sparkles" />启用 AI</span>
+          <input class="switch" type="checkbox" v-model="config.enabled" aria-label="启用此服务商" :disabled="busy||adding||editingKey">
+        </label>
+        <div class="provider-row protocols" role="radiogroup" aria-label="供应商协议">
+          <span><UiIcon name="box" :size="16" />服务商</span>
+          <div class="provider-choices">
+            <label v-for="protocol in protocols" :key="protocol.id" :class="{chosen:config.provider===protocol.id}">
+              <input type="radio" v-model="config.provider" name="provider" :value="protocol.id" :disabled="busy||editingKey">
+              {{ protocol.label }}
+            </label>
+          </div>
+        </div>
+        <label class="provider-row">
+          <span><UiIcon name="link" :size="16" />服务地址</span>
+          <input v-model="config.baseUrl" type="url" aria-label="API 基础地址" placeholder="https://服务商地址/v1" autocomplete="off" :disabled="busy||editingKey">
+        </label>
+        <label class="provider-row">
+          <span><UiIcon name="layers" :size="16" />模型</span>
+          <input v-model="config.model" aria-label="模型名称" placeholder="输入服务商实际模型名" autocomplete="off" :disabled="busy||editingKey">
+        </label>
+        <label class="provider-row">
+          <span><UiIcon name="tag" :size="16" />名称</span>
+          <input v-model="config.profileName" aria-label="服务商名称" maxlength="60" :disabled="busy||editingKey">
+        </label>
+        <p class="muted">请使用支持 Chat Completions 的模型。更换地址或协议前，先删除原密钥，再为新配置保存密钥。</p>
+      </section>
+
+      <section v-if="!adding" class="provider-section credentials">
+        <h3><UiIcon name="key" />API Key <span class="key-status" :class="{unavailable:keyUnavailable}">
+          <UiIcon :name="ai.credentialSaved ? 'lock' : 'info'" :size="14" />· {{ keyStatus }}</span>
+        </h3>
+        <div class="key-entry">
+          <input v-model="key" aria-label="新 API Key" type="password" :disabled="busy||dirtyConfig||keyUnavailable"
+            autocomplete="new-password" spellcheck="false" :placeholder="ai.credentialSaved?'输入新密钥':'输入 API Key'">
+          <button :disabled="busy||dirtyConfig||keyUnavailable||!key" @click="saveKey">安全保存</button>
+          <button :disabled="busy||dirty||!ai.credentialSaved" @click="clearKey"><UiIcon name="trash" :size="15" />删除此密钥</button>
+        </div>
+        <p class="note muted"><UiIcon name="shield-check" :size="16" />密钥仅存入系统凭据库，不展示原密钥，也不进入清单备份。</p>
+        <p v-if="!ai.credentialSupported" class="note muted"><UiIcon name="alert" />当前系统不支持凭据库，无法保存密钥或调用 AI。</p>
+        <div v-else-if="ai.credentialSaved===null" class="key-unknown" role="status">
+          <h3><UiIcon name="alert" />密钥状态未知</h3>
+          <p>请解锁系统凭据库或检查权限，再重新读取设置。{{ dirtyConfig ? '重新读取将放弃未保存的配置。' : '' }}</p>
+          <button class="primary" :disabled="busy" @click="reload">重新读取 AI 设置</button>
+        </div>
+      </section>
+
+      <section class="provider-section">
+        <h3><UiIcon name="list" />场景提示词</h3>
+        <div class="segments prompts" role="group" aria-label="场景">
+          <button v-for="(label,id) in scenarioLabels" :key="id" :aria-pressed="scenario===id"
+            :disabled="busy||editingKey" @click="scenario=id">{{ label }}</button>
+        </div>
+        <textarea v-model="config.prompts[scenario]" maxlength="1000" rows="4" aria-label="自定义场景提示词"
+          :placeholder="scenarioDescriptions[scenario]" :disabled="busy||editingKey"></textarea>
+      </section>
+      <div class="provider-section provider-actions" :class="{adding}">
+        <button class="primary" :disabled="busy||!dirtyConfig||editingKey" @click="saveConfig">
+          {{ adding?'保存新服务商（默认关闭）':'保存 AI 设置' }}
+        </button>
+        <button :disabled="busy||!dirty" @click="cancelEdit">取消未保存修改</button>
+      </div>
     </template>
-  </template>
-  <button v-if="!ai||ai.credentialSaved===null" :disabled="busy" @click="reload">重新读取 AI 设置</button>
-  <p v-if="issue" role="alert" class="panel-error">{{issue}}</p>
-  <p v-if="notice" role="status" class="muted">{{notice}}</p>
-</div>
+    <p v-else-if="busy" role="status" class="muted">正在读取 AI 设置…</p>
+    <template v-else>
+      <p v-if="dirtyConfig" class="muted">已保留配置草稿。若服务商或版本已变更，重新读取将载入最新配置。</p>
+      <button @click="reload">重新读取 AI 设置</button>
+    </template>
+    <div v-if="issue||notice" class="feedback" :class="{'panel-error':issue}">
+      <p :role="issue?'alert':'status'">{{ issue||notice }}</p>
+      <button aria-label="关闭提示" @click="issue='';notice=''"><UiIcon name="x" :size="15" /></button>
+    </div>
+  </div>
 </template>
 <style scoped>
-.ai-providers {display:grid;gap:10px;min-width:0;padding:1px 0 8px;}
-.intro-note {font-size:12px;line-height:1.55;}
-.provider-section {display:grid;gap:9px;min-width:0;padding-top:10px;border-top:1px solid var(--line);}
-.provider-section h3 {font-size:12px;font-weight:650;letter-spacing:.04em;color:var(--muted);}
-.provider-section label {gap:6px;}
-.provider-section .provider-current {font-size:13px;}
-.provider-section select,.provider-section input:not([type=checkbox]),.provider-section textarea {border-radius:10px;padding:9px 10px;min-width:0;border-color:var(--line);font-weight:450;}
-.provider-current select {font-weight:600;color:var(--text);}
-.provider-section .actions {gap:6px;}
-.provider-section .actions button,.provider-section > button {padding:9px 12px;border-radius:10px;}
-.provider-actions {justify-content:space-between;}
-.provider-actions .danger-action {background:transparent!important;border-color:transparent!important;color:var(--danger);}
-.provider-actions .danger-action:disabled {color:var(--muted);}
-.provider-section .provider-switch {justify-content:space-between;align-items:center;padding:7px 0;font-weight:600;}
-.provider-switch input {appearance:none;width:34px;height:20px;position:relative;background:var(--soft);border:1px solid var(--control-border);border-radius:12px;flex-shrink:0;margin:0;cursor:pointer;}
-.provider-switch input::before {content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--muted);}
-.provider-switch input:checked {background:var(--accent-fill);border-color:var(--accent-fill);}
-.provider-switch input:checked::before {left:16px;background:var(--accent-text);}
-.provider-switch input:focus-visible {outline:2px solid var(--focus);outline-offset:2px;}
-.credentials h3 {color:var(--text);font-size:13px;letter-spacing:0;}
-.credentials .actions {justify-content:flex-start;}
-.delete-confirm {border-radius:12px;padding:10px;background:var(--error-surface);}
-.delete-confirm p {margin-bottom:8px;font-size:12px;}
-.delete-confirm button {margin:0 6px 0 0;}
-@media (forced-colors:active) {.provider-switch input {appearance:auto;} .provider-switch input::before {content:none;}}
+.ai-providers {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 13px; padding: 3px 4px 6px;
+  flex: none; min-width: 0; font-size: 13px;
+}
+.provider-section { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0,1fr); }
+.provider-section + .provider-section { border-top: 1px solid var(--line); padding-top: 13px; }
+.section-heading, .profile-picker, .provider-section h3, .provider-row > span, .note, .key-status, .key-entry {
+  display: flex; align-items: center; gap: 8px;
+}
+.provider-section h3 { font-size: 15px; font-weight: 650; }
+.section-heading { justify-content: space-between; }
+.provider-section button:not(.primary,[aria-pressed]) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  border: 1px solid var(--outline); background: var(--subtle); min-height: 30px; border-radius: 10px;
+  padding: 5px 9px; font-size: 13px;
+}
+.provider-section button:enabled:hover:not(.primary) { background-color: var(--hover); }
+.provider-section .delete-profile:not(:disabled):hover { background: var(--error-surface); color: var(--danger); }
+.provider-section select, .provider-section input:not([type=checkbox],[type=radio]), .provider-section textarea, .provider-choices label {
+  min-width: 0; width: 100%; font-size: 13px; font-weight: 450; min-height: 33px; border: 1px solid var(--line);
+  background: var(--field); border-radius: 10px; padding: 6px 9px;
+}
+.provider-section textarea { padding: 10px; line-height: 1.55; resize: vertical; }
+.provider-section :is(textarea,input)::placeholder { color: var(--muted); opacity: 1; }
+.provider-section option { color: var(--text); background: var(--surface); }
+.profile-picker select { min-height: 36px; font-weight: 550; font-size: 14px; text-overflow: ellipsis; }
+.profile-picker button { height: 36px; }
+.provider-section .note { align-items: flex-start; font-size: 12px; line-height: 1.5; }
+.note svg { margin-top: 1px; }
+.provider-section .provider-row {
+  display: grid; grid-template-columns: 30% minmax(0,1fr); align-items: center;
+  gap: 8px; font-size: 13px; font-weight: 550;
+}
+.provider-section .provider-switch { grid-template-columns: 1fr auto; border-bottom: 1px solid var(--line); padding-bottom: 12px; font-size: 14px; }
+.provider-section .protocols { align-items: start; }
+.protocols > span { min-height: 33px; }
+.provider-choices { display: grid; gap: 6px; }
+.provider-choices label { display: flex; flex-direction: row; align-items: center; gap: 9px; cursor: pointer; }
+.provider-choices label.chosen { background: var(--tint); border-color: var(--tint-line); font-weight: 600; }
+.provider-choices input { width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
+.key-status { margin-left: auto; border-radius: 15px; padding: 3px 9px; font-size: 12px; gap: 3px; color: var(--accent); background: var(--tint); }
+.key-status.unavailable { color: var(--muted); background: var(--subtle); }
+.key-entry { gap: 6px; }
+.key-entry button:not(.primary,[aria-pressed]) { flex: none; font-size: 12px; min-height: 33px; padding-inline: 6px; }
+.key-unknown { padding: 12px; background: var(--subtle); border: 1px solid var(--outline); border-radius: 13px; }
+.key-unknown p, .delete-confirm p { margin: 9px 0 16px; }
+.key-unknown svg { color: var(--warning); }
+.key-unknown button { display: block; margin-left: auto; padding: 8px 14px; }
+.prompts button[aria-pressed] { padding-inline: 1px; font-size: 12px; }
+.prompts button:last-child { flex-grow: 1.24; }
+.provider-actions { display: grid; grid-template-columns: 1.15fr 1fr; gap: 9px; }
+.provider-actions.adding { grid-template-columns: 1fr; }
+.provider-actions button { min-height: 36px; border-radius: 10px; font-weight: 550; }
+.feedback {
+  position: sticky; bottom: 2px; display: flex; gap: 5px; align-items: center; justify-content: space-between;
+  border-radius: 10px; border: 1px solid var(--outline); padding: 5px 8px 5px 10px; box-shadow: var(--control-shadow);
+}
+.feedback:not(.panel-error) { background: var(--surface); color: var(--accent); }
+.feedback p { max-height: 20vh; overflow: auto; }
+.feedback button { flex: none; padding: 5px; background: transparent; border: 0; }
+.delete-confirm {
+  width: min(310px,92%); color: var(--text); background: var(--surface);
+  border-radius: 17px; border: 1px solid var(--outline); padding: 17px; box-shadow: var(--shadow);
+}
+.delete-confirm::backdrop { background: rgb(10 22 35 / .28); }
+.delete-confirm h3 { font-size: 17px; }
+.delete-confirm h3 svg { color: var(--danger); }
+.delete-confirm .section-heading button { padding: 4px; background: transparent; border-color: transparent; }
+.delete-confirm .provider-actions { grid-template-columns: 1fr 1fr; }
+@media (max-width: 345px) {
+  .provider-row > span { gap: 5px; font-size: 12px; }
+  .prompts button[aria-pressed] { font-size: 11px; }
+}
 </style>

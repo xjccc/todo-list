@@ -319,6 +319,9 @@ pub struct ProfileSummary {
 pub struct AiSettings {
     pub config: Config,
     pub profiles: Vec<ProfileSummary>,
+    pub endpoint: Option<String>,
+    pub system_prompt: &'static str,
+    pub scenario_prompts: CustomPrompts,
     // None means keyring access failed; never report unknown as absent.
     pub credential_saved: Option<bool>,
     pub credential_supported: bool,
@@ -355,6 +358,15 @@ pub(crate) fn scenario_prompt(s: Scenario) -> &'static str {
         Scenario::Priority => {
             "依据用户提供的任务和日期建议优先级。只输出 setPriority，理由放入 summary。"
         }
+    }
+}
+
+pub(crate) fn preview_prompts() -> CustomPrompts {
+    CustomPrompts {
+        plan: scenario_prompt(Scenario::Plan).into(),
+        dates: scenario_prompt(Scenario::Dates).into(),
+        split: scenario_prompt(Scenario::Split).into(),
+        priority: scenario_prompt(Scenario::Priority).into(),
     }
 }
 #[derive(Serialize)]
@@ -771,6 +783,23 @@ mod tests {
             former_slot
         );
     }
+    #[test]
+    fn preview_matches_outbound_prompts_for_each_scenario() {
+        let prompts = preview_prompts();
+        for scenario in [
+            Scenario::Plan,
+            Scenario::Dates,
+            Scenario::Split,
+            Scenario::Priority,
+        ] {
+            let value = payload(&request(scenario)).unwrap();
+            assert_eq!(
+                value["messages"][0]["content"],
+                format!("{SYSTEM}\n{}", prompts.for_scenario(scenario))
+            );
+        }
+    }
+
     #[test]
     fn strict_model_response_and_target() {
         let mut r = request(Scenario::Plan);

@@ -28,7 +28,7 @@ function fixture(){
         return value;
       }
       if(command==="hide_quick_entry"){state.hideCalls.push(structuredClone(args));state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
-      if(command==="quick_entry_expand"){state.expands.push(args.expanded);return null;}
+      if(command==="quick_entry_expand"){state.expands.push(structuredClone(args));return null;}
       if(command==="quick_entry_search"){
         state.searchCalls.push(args.query);
         const normalized=v=>v.toLowerCase().replace(/\s/g,"");
@@ -189,12 +189,24 @@ try{
     assert.equal(await page.getByRole("option",{name:/复盘用户输入细节/}).count(),0);
     await input.fill("复盘");
     await page.getByRole("option",{name:/复盘用户输入细节/}).waitFor();
-    await page.setViewportSize({width,height:366});
+    const fitQuickWindow = async () => {
+      const request=await page.evaluate(()=>window.quickFixture.expands.at(-1));
+      assert.equal(request.expanded,true);
+      assert.ok(request.contentHeight>112 && request.contentHeight<366);
+      await page.setViewportSize({width,height:request.contentHeight});
+      assert.ok(await quick.evaluate(node=>node.clientHeight>=node.scrollHeight && node.clientWidth>=node.scrollWidth));
+      return request.contentHeight;
+    };
+    const resultsHeight=await fitQuickWindow();
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-results-"+scheme+"-"+width+".png")});
     const before=await page.evaluate(()=>window.quickFixture.tasks.length);
     assert((await page.getByRole("option",{name:/已完成.*无日期/}).count())>=1);
     await input.press("ArrowDown");
     await input.press("Enter");
     await page.getByRole("button",{name:"保存修改"}).waitFor();
+    const editorHeight=await fitQuickWindow();
+    assert.ok(editorHeight<resultsHeight);
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-edit-"+scheme+"-"+width+".png")});
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
     assert.equal(await page.getByRole("textbox",{name:"标题"}).evaluate(node=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",repeat:true,bubbles:true,cancelable:true}))),false);
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
@@ -213,6 +225,7 @@ try{
     assert.equal(await editDate.evaluate(el=>el.validity.rangeOverflow),true);
     await page.getByRole("button",{name:"保存修改"}).click();
     assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
+    assert.ok(await fitQuickWindow()>editorHeight);
     assert.equal(await editDate.getAttribute("aria-invalid"),"true");
     assert.equal(await editDate.isEnabled(),true);
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);

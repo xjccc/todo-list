@@ -71,6 +71,12 @@ export function dateLabel(day: string | null, today: string, completed = false):
   return day;
 }
 
+export function shortDateLabel(day: string | null, today: string, completed = false): string {
+  const label = dateLabel(day, today, completed);
+  if (!day || label !== day || day.slice(0, 4) !== today.slice(0, 4)) return label;
+  return `${Number(day.slice(5, 7))}月${Number(day.slice(8))}日`;
+}
+
 export function unfinished(tasks: readonly Task[], today: string, view: "all" | "today"): Task[] {
   return tasks.filter((task) => !task.completed && (view === "all" || (task.dueDate !== null && task.dueDate <= today)))
     .sort((a, b) => {

@@ -3,10 +3,18 @@ import { nextTick, onBeforeUnmount, ref, watch } from "vue";
 import type { Priority, Task } from "./tasks";
 import { isCompositionKey, priorityLabels } from "./tasks";
 import DateControl from "./DateControl.vue";
+import FocusTitle from "./FocusTitle.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import UiIcon from "./UiIcon.vue";
 
-const props = defineProps<{ task: Task; today: string; locked: boolean }>();
+const props = defineProps<{
+  task: Task;
+  today: string;
+  locked: boolean;
+  compact?: boolean;
+  marqueeTitles?: boolean;
+  previewOpen?: boolean;
+}>();
 const emit = defineEmits<{
   editing: [active: boolean];
   rename: [title: string, done: () => void];
@@ -14,6 +22,7 @@ const emit = defineEmits<{
   complete: [completed: boolean];
   remove: [];
   priority: [priority: Priority];
+  preview: [trigger: HTMLElement];
 }>();
 
 const editing = ref(false);
@@ -25,6 +34,38 @@ const composing = ref(false);
 const menu = ref(false);
 const deleting = ref(false);
 const menuTrigger = ref<HTMLButtonElement>();
+const cancelDelete = ref<HTMLButtonElement>();
+const priorities: Priority[] = ["high", "normal", "low"];
+
+// Reordering the list after a save can detach the focused button briefly.
+// Restore it only if the write succeeded and focus has not moved elsewhere.
+let pendingFocus: { trigger: HTMLButtonElement; saved: () => boolean } | undefined;
+function clearPendingFocus() {
+  pendingFocus = undefined;
+  document.removeEventListener("focusin", clearPendingFocus);
+}
+function rememberTrigger(saved: () => boolean) {
+  if (!(document.activeElement instanceof HTMLButtonElement)) return;
+  pendingFocus = { trigger: document.activeElement, saved };
+  document.addEventListener("focusin", clearPendingFocus, { once: true });
+}
+function reschedule(value: string | null) {
+  rememberTrigger(() => props.task.dueDate === value);
+  emit("reschedule", value);
+}
+function navigateMenu(event: KeyboardEvent) {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  event.preventDefault();
+  const buttons = Array.from((event.currentTarget as HTMLElement).querySelectorAll("button"));
+  const current = buttons.findIndex(button => button === document.activeElement);
+  const step = event.key === "ArrowDown" ? 1 : -1;
+  buttons[(current + step + buttons.length) % buttons.length].focus();
+}
+async function askDelete() {
+  deleting.value = true;
+  await nextTick();
+  cancelDelete.value?.focus({ preventScroll: true });
+}
 function closeMenu(focus = false) {
   menu.value = false;
   deleting.value = false;
@@ -32,13 +73,22 @@ function closeMenu(focus = false) {
 }
 function changePriority(priority: Priority) {
   closeMenu(true);
-  if (!props.locked && priority !== props.task.priority) emit("priority", priority);
+  if (props.locked || priority === props.task.priority) return;
+  rememberTrigger(() => props.task.priority === priority);
+  emit("priority", priority);
 }
 function confirmDelete() {
   closeMenu(true);
   if (!props.locked) emit("remove");
 }
-watch(() => props.locked, locked => { if (locked) closeMenu(); });
+watch(() => props.locked, locked => {
+  if (locked) closeMenu();
+  else if (pendingFocus) {
+    const { trigger, saved } = pendingFocus;
+    clearPendingFocus();
+    if (saved() && trigger.isConnected && document.activeElement === document.body) trigger.focus();
+  }
+}, { flush: "post" });
 
 async function startEditing() {
   draft.value = props.task.title;
@@ -57,7 +107,10 @@ function finishEditing(focusTitle = false) {
   if (focusTitle) nextTick(() => titleButton.value?.focus());
 }
 
-onBeforeUnmount(() => { if (editing.value) emit("editing", false); });
+onBeforeUnmount(() => {
+  if (pendingFocus) clearPendingFocus();
+  if (editing.value) emit("editing", false);
+});
 
 function save(focusTitle = false) {
   if (!editing.value || saving.value || composing.value || props.locked) return;
@@ -90,75 +143,104 @@ function keydown(event: KeyboardEvent) {
 </script>
 
 <template>
-  <li class="task-row" :class="{ completed: task.completed }" :data-task-id="task.id">
+  <li class="task-row" :class="{ completed: task.completed, 'focus-row': compact }" :data-task-id="task.id">
     <div class="task-main">
       <input type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
         :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
         @change="complete" />
-      <div class="title-cell">
-        <textarea v-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
+      <div class="title-cell" :class="{ 'compact-title': compact }">
+        <FocusTitle v-if="compact" :title="task.title" :enabled="!!marqueeTitles" :locked="locked"
+          :preview-open="!!previewOpen" @preview="emit('preview', $event)" />
+        <textarea v-else-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
           @compositionend="composing = false" @blur="save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
-          :aria-label="'修改：' + task.title" @click="startEditing">{{ task.title }}<span v-if="task.priority === 'high' || task.priority === 'low'" class="priority-tag" :class="task.priority"> · {{ priorityLabels[task.priority] }}</span></button>
+          :aria-label="'修改：' + task.title" @click="startEditing">{{ task.title }}<UiIcon
+            v-if="task.priority === 'high' || task.priority === 'low'" class="priority-flag"
+            :class="task.priority" name="flag" :size="14" /></button>
       </div>
       <DateControl :value="task.dueDate" :today="today" :completed="task.completed" :disabled="locked"
-        :label="'调整日期 ' + task.title" @change="emit('reschedule', $event)" />
+        :label="'调整日期 ' + task.title" @change="reschedule" />
       <button ref="menuTrigger" class="more-row" type="button" :aria-label="'任务操作：' + task.title" aria-haspopup="dialog" :aria-expanded="menu"
-        :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="17" /></button>
+        :title="(priorityLabels[task.priority] ?? priorityLabels.normal) + '优先级 · 任务操作'"
+        :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="20" /></button>
     </div>
-    <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="220" @dismiss="closeMenu">
-      <template v-if="!deleting">
-        <p class="menu-label">优先级</p>
+    <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="deleting ? 246 : 174" @dismiss="closeMenu">
+      <div v-if="!deleting" class="task-menu" @keydown="navigateMenu">
         <div class="priority-options" role="group" aria-label="优先级">
-          <button v-for="priority in (['high','normal','low'] as const)" :key="priority" type="button"
-            :aria-label="'优先级：' + priorityLabels[priority]" :aria-pressed="task.priority === priority" @click="changePriority(priority)">{{ priorityLabels[priority] }}</button>
+          <button v-for="priority in priorities" :key="priority" type="button"
+            :data-initial-focus="task.priority === priority ? '' : undefined"
+            :aria-label="'优先级：' + priorityLabels[priority]" :aria-pressed="task.priority === priority" @click="changePriority(priority)">
+            <UiIcon name="flag" class="priority-flag" :class="priority" />
+            {{ priority === 'normal' ? '普通' : priorityLabels[priority] + '优先级' }}
+            <UiIcon v-if="task.priority === priority" class="selected-mark" name="check" />
+          </button>
         </div>
-        <button class="delete-option" type="button" @click="deleting = true">删除任务…</button>
-      </template>
-      <template v-else>
+        <button class="delete-option" type="button" @click="askDelete"><UiIcon name="trash" />删除任务…</button>
+      </div>
+      <div v-else class="delete-confirm">
         <strong class="delete-question">删除这条待办？</strong>
-        <p class="delete-copy">删除后仍可立即撤销。</p>
-        <div class="delete-actions"><button type="button" @click="closeMenu(true)">取消</button><button type="button" class="danger-button" @click="confirmDelete">确认删除</button></div>
-      </template>
+        <div class="delete-actions">
+          <button ref="cancelDelete" type="button" @click="closeMenu(true)">取消</button>
+          <button type="button" class="danger-button" @click="confirmDelete">确认删除</button>
+        </div>
+      </div>
     </AnchoredPopover>
   </li>
 </template>
 
 <style scoped>
-.task-row { border-bottom:1px solid var(--line); padding:10px 1px; }
-.task-main { display: grid; grid-template-columns:21px minmax(0, 1fr) auto 23px; align-items:start; gap:6px; }
-.task-check {
-  appearance: none; display: grid; place-content: center; margin: 3px 0 0;
-  width:19px; height:19px; border:1.5px solid var(--control-border);
-  border-radius: 50%; background: transparent; cursor: pointer;
-  accent-color: var(--accent-fill); flex-shrink: 0;
+.task-row { position: relative; padding: 8px 0; }
+.task-row::after {
+  content: ""; position: absolute; inset: auto 0 0 37px; height: 1px; background: var(--line);
 }
-.task-check:checked { border-color: var(--accent-fill); background: var(--accent-fill); }
-.task-check:checked::after {
-  content: ""; width: 8px; height: 4px; transform: translateY(-1px) rotate(-45deg);
-  border-left: 2px solid var(--accent-text); border-bottom: 2px solid var(--accent-text);
+.task-row:last-child::after { left: 0; }
+.task-main {
+  display: grid; grid-template-columns: 27px minmax(0, 1fr) auto 26px;
+  gap: 7px; align-items: start;
 }
-.title-cell { min-width: 0; }
-.task-title { width: 100%; padding: 3px 1px; text-align: left; border-radius: 5px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; font-weight: 530; }
-.task-title:hover:not(:disabled) { color: var(--accent); background: var(--hover); }
+.task-main .task-check { justify-self: center; margin: 5px 0 0; }
+.title-cell { min-width: 0; font-size: 15px; font-weight: 510; line-height: 1.45; }
+.task-title {
+  width: 100%; min-height: 30px; padding: 4px 2px; text-align: left;
+  border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.task-title:hover:not(:disabled) { color: var(--accent); }
 .completed .task-title { color: var(--muted); text-decoration: line-through; }
-textarea { resize: vertical; min-height: 42px; width: 100%; padding: 3px; font-size: 14px; line-height: 1.45; background: var(--field); }
-.more-row { display:grid; place-items:center; width:23px; height:28px; padding:0; color:var(--muted); border-radius:9px; opacity:.86; }
-.task-row:hover .more-row,.more-row:focus-visible,.more-row[aria-expanded="true"] { opacity:1; }
-.menu-label,.delete-copy {color:var(--muted);font-size:12px;margin:1px 0 6px;}
-.priority-options {display:flex;gap:3px;}
-.priority-options button {flex:1;padding:7px 3px;background:var(--soft);font-size:12px;}
-.priority-options button[aria-pressed="true"] {background:var(--accent-fill);color:var(--accent-text);}
-.delete-option {display:block;width:100%;text-align:left;margin-top:7px;padding:8px;color:var(--danger);border-top:1px solid var(--line);border-radius:5px;font-size:13px;}
-.delete-question {display:block;font-size:14px;margin-bottom:5px;}
-.delete-actions {display:flex;justify-content:flex-end;gap:6px;}
-.delete-actions button {padding:7px 9px;background:var(--soft);font-size:12px;}
-.delete-actions .danger-button {color:var(--danger);font-weight:650;}
-.priority-tag { font-size:11px; color:var(--muted); white-space:nowrap; }
-.priority-tag.high { color: var(--accent); font-weight: 700; }
-@media (forced-colors: active) {
-  .task-check { appearance: auto; display: inline-block; }
-  .task-check:checked::after { content: none; }
+textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; background: var(--field); }
+.more-row {
+  display: grid; place-items: center; height: 30px; padding: 0; color: var(--muted);
+  border-radius: 10px;
+}
+.more-row[aria-expanded="true"] { background: var(--soft); color: var(--text); }
+.focus-row { padding-block: 6px; }
+.focus-row .title-cell { align-self: center; font-size: 14px; padding-inline: 2px; }
+.priority-flag.high { color: light-dark(#c83c24, #ff9a8b); }
+.priority-flag.normal { color: light-dark(#2458bd, #83b4ff); }
+.priority-flag.low { color: var(--muted); }
+.task-title .priority-flag { margin-left: 4px; vertical-align: -2px; }
+.task-menu button {
+  display: flex; align-items: center; gap: 11px; width: 100%; min-height: 33px;
+  padding: 6px 9px; font-size: 14px; text-align: left; border-radius: 9px;
+}
+.priority-options { padding-bottom: 5px; margin-bottom: 5px; border-bottom: 1px solid var(--line); }
+.priority-options button[aria-pressed="true"] { background: var(--tint); font-weight: 550; }
+.selected-mark { margin-left: auto; color: var(--accent); }
+.delete-option { color: var(--danger); }
+.delete-confirm { padding: 9px 5px 5px; }
+.delete-question { display: block; font-size: 16px; text-align: center; margin-bottom: 16px; }
+.delete-actions { display: flex; gap: 9px; }
+.delete-actions button {
+  flex: 1; padding: 8px; border-radius: 10px; background: var(--soft);
+  border: 1px solid var(--line); font-weight: 540;
+}
+.delete-actions .danger-button {
+  color: var(--danger); background: var(--error-surface);
+  border-color: color-mix(in srgb, var(--danger) 16%, transparent);
+}
+.delete-actions button:not(:disabled):hover { border-color: currentColor; }
+@media (max-width: 339px) {
+  .task-main { gap: 5px; grid-template-columns: 24px minmax(0, 1fr) auto 24px; }
+  .task-row:not(:last-child)::after { left: 31px; }
 }
 </style>

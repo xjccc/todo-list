@@ -6,15 +6,15 @@ const props = withDefaults(defineProps<{
 
 const paths: Record<typeof props.name, string> = {
   plus: "M12 5v14M5 12h14",
-  calendar: "M7 3v4m10-4v4M4 10h16M5 5h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 14h2m4 0h2m-8 3h2",
+  calendar: "M7 3v4m10-4v4M4 10h16M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM8 14h.01m4 0h.01m4 0h.01M8 17h.01m4 0h.01m4 0h.01",
   "chevron-down": "m6 9 6 6 6-6",
   "chevron-left": "m15 6-6 6 6 6",
   "chevron-right": "m9 6 6 6-6 6",
   ellipsis: "M5 12h.01m7 0h.01m7 0h.01",
   pin: "m16 3 5 5-4 2-3 5-2 1-4-4 1-2 5-3zM10 14l-6 6",
   snap: "M4 4h16v16H4zM12 12l5 5m-5 0h5v-5",
-  compact: "M8 4H4v4m12 12h4v-4M4 4l6 6m10 10-6-6",
-  expand: "M9 4H4v5m11 11h5v-5M4 4l7 7m9 9-7-7",
+  compact: "M4 4l6 6M5 10h5V5m10 15-6-6m0 5v-5h5",
+  expand: "M10 10 4 4m0 5V4h5m5 10 6 6m-5 0h5v-5",
   check: "m5 12 4 4L19 6",
   x: "m6 6 12 12M18 6 6 18",
   settings: "M4 7h16M4 17h16M8 4v6m8 4v6",

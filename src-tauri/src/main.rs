@@ -6,6 +6,8 @@ mod assistant_contract;
 mod database;
 mod geometry;
 mod preferences;
+mod shortcut;
+mod shortcut_policy;
 mod storage;
 mod update_contract;
 mod updater;
@@ -152,6 +154,8 @@ fn main() {
         .setup(|app| {
             let data_directory = app.path().app_data_dir()?;
             app.manage(Database::new(data_directory.join("tasks.sqlite3")));
+            app.manage(shortcut::ShortcutRuntime::default());
+            shortcut::initialize(app.handle());
             app.manage(updater::Updates::new(app.handle()));
             app.manage(preferences::MenuIntent::default());
             app.manage(preferences::ModeIntent::default());
@@ -230,6 +234,9 @@ fn main() {
                     .state::<Database>()
                     .with(|s| s.setting("display"))
                     .unwrap_or_default();
+                if let Err(error) = preferences::apply_theme(&main, display.theme) {
+                    eprintln!("恢复窗口主题失败：{error}");
+                }
                 if display.mode != preferences::ViewMode::Full {
                     if let Err(error) = preferences::apply_mode(&main, display.mode) {
                         let text = format!("系统窗口模式暂不可用，已恢复完整清单：{error}");
@@ -250,9 +257,13 @@ fn main() {
                     main.set_focus()?;
                 }
             }
+            shortcut::restore_on_startup(app.handle().clone());
             Ok(())
         })
-        .on_window_event(window::handle_event)
+        .on_window_event(|window, event| {
+            window::handle_event(window, event);
+            shortcut::handle_event(window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             window_material,
             list_tasks,
@@ -273,6 +284,9 @@ fn main() {
             preferences::settings_window,
             assistant::read_ai_settings,
             assistant::save_ai_settings,
+            assistant::add_ai_profile,
+            assistant::switch_ai_profile,
+            assistant::delete_ai_profile,
             assistant::save_ai_key,
             assistant::clear_ai_key,
             assistant::generate_ai,
@@ -281,7 +295,12 @@ fn main() {
             updater::check_update,
             updater::download_update,
             updater::cancel_update,
-            updater::install_update
+            updater::install_update,
+            shortcut::shortcut_status,
+            shortcut::save_shortcut,
+            shortcut::hide_quick_entry,
+            shortcut::quick_entry_submit,
+            shortcut::quick_entry_revision
         ])
         .build(tauri::generate_context!())
         .expect("无法启动待办清单")

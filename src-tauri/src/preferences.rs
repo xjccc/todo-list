@@ -146,6 +146,9 @@ pub fn save_preferences(
         Ok(())
     };
     let result = applied.and_then(|_| {
+        if display.theme != prior.theme {
+            apply_theme(&window, display.theme)?;
+        }
         if display.mode == ViewMode::Menu {
             window.hide().map_err(|_| "无法隐藏窗口".into())
         } else {
@@ -155,6 +158,7 @@ pub fn save_preferences(
     if let Err(error) = result {
         let _ = database.with(|s| s.save_setting("display", &prior));
         let _ = apply_mode(&window, prior.mode);
+        let _ = apply_theme(&window, prior.theme);
         if expanded {
             let _ = settings_window(window.clone(), true);
         }
@@ -191,6 +195,17 @@ fn change_launch(app: &AppHandle, enabled: bool) -> Result<()> {
     };
     result.map_err(|_| "系统无法修改开机启动，请在系统设置中检查权限".into())
 }
+pub fn apply_theme(window: &WebviewWindow, theme: Theme) -> Result<()> {
+    let native = match theme {
+        Theme::System => None,
+        Theme::Light => Some(tauri::Theme::Light),
+        Theme::Dark => Some(tauri::Theme::Dark),
+    };
+    window
+        .set_theme(native)
+        .map_err(|_| "无法应用窗口主题".into())
+}
+
 // The compact view is a real smaller native window, not merely hidden rows.
 // Full dimensions remain in SQLite; compact resize events don't overwrite them.
 pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
@@ -210,14 +225,16 @@ pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
         .set_always_on_top(floating || saved.always_on_top)
         .map_err(|_| "无法恢复置顶设置")?;
     window.set_resizable(true).map_err(|_| "无法恢复窗口调整")?;
+    let min_height = match mode {
+        ViewMode::Edge => 148.0,
+        ViewMode::Compact => 180.0,
+        _ => 340.0,
+    };
     window
-        .set_min_size(Some(LogicalSize::new(
-            320.0,
-            if floating { 180.0 } else { 340.0 },
-        )))
+        .set_min_size(Some(LogicalSize::new(320.0, min_height)))
         .map_err(|_| "无法设置窗口尺寸")?;
     if floating {
-        let height = if mode == ViewMode::Edge { 180.0 } else { 240.0 };
+        let height = if mode == ViewMode::Edge { 148.0 } else { 240.0 };
         window
             .set_size(LogicalSize::new(320.0, height))
             .map_err(|_| "无法调整悬浮窗尺寸")?;

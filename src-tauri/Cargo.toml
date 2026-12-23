@@ -1,6 +1,6 @@
 [package]
 name = "todo-list"
-version = "0.1.0"
+version = "0.2.0"
 description = "桌面待办清单"
 edition = "2024"
 publish = false
@@ -28,6 +28,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 window-vibrancy = "=0.8.1"
+tauri-plugin-global-shortcut = "=2.4.1"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies.keyring]
 version = "=3.6.3"

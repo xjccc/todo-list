@@ -10,12 +10,17 @@ export const scenarioDescriptions: Record<Scenario,string> = {
 };
 export interface AiConfig {
   enabled: boolean;
+  profileId: string;
+  profileName: string;
+  revision: number;
+  slotVersion: number;
   provider: "deepseek" | "compatible";
   baseUrl: string;
   model: string;
   prompts: Record<Scenario,string>;
 }
-export interface AiSettings { config: AiConfig; credentialSaved: boolean; credentialSupported: boolean }
+export interface AiProfileSummary { id: string; name: string; model: string; enabled: boolean }
+export interface AiSettings { config: AiConfig; profiles: AiProfileSummary[]; credentialSaved: boolean; credentialSupported: boolean }
 export interface AiRequest { scenario: Scenario; day: string; instruction: string; tasks: Task[]; config: AiConfig }
 export interface NewTask { id: string; title: string; dueDate: string | null; priority: Priority }
 export type AiAction =
@@ -24,4 +29,13 @@ export type AiAction =
   | { type: "setPriority"; id: string; priority: Priority }
   | { type: "split"; id: string; subtasks: NewTask[] };
 export interface AiProposal { summary: string; actions: AiAction[]; date: string | null }
-export const defaultAiConfig: AiConfig = { enabled:false,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""} };
+export const defaultAiConfig: AiConfig = { enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""} };
+
+export const providerPresets = [
+  {name:"DeepSeek",provider:"deepseek",baseUrl:"https://api.deepseek.com"},
+  {name:"OpenAI",provider:"compatible",baseUrl:"https://api.openai.com/v1"},
+  {name:"通义千问（阿里云）",provider:"compatible",baseUrl:"https://dashscope.aliyuncs.com/compatible-mode/v1"},
+  {name:"MiniMax（国际）",provider:"compatible",baseUrl:"https://api-us.minimax.io/v1"},
+  {name:"硅基流动",provider:"compatible",baseUrl:"https://api.siliconflow.cn/v1"},
+  {name:"自定义兼容接口",provider:"compatible",baseUrl:""},
+] as const;

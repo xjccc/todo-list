@@ -1,6 +1,6 @@
 # 桌面 CI 与发版流程
 
-目前四处版本统一为 **0.1.0**；本次只增加流程，不创建 tag、不触发签名或发布。
+当前开发候选四处版本统一为 **0.2.0**；以实际 `node scripts/ci-release.mjs version` 输出为准，PR 不代表发布。
 
 ## 日常 CI
 - 普通 Draft PR 的打开/同步事件只形成跳过的检查；转 Ready、非草稿同步/重开、合并到 main 后运行正式检查。转回 Draft 会取消同 PR 在途检查。不用 `pull_request_target`，不接触发布凭据、没有 repo 写权限。
@@ -15,7 +15,7 @@
    - Windows：`WINDOWS_CERTIFICATE`（受信任可导出的代码签名 .pfx base64）、`WINDOWS_CERTIFICATE_PASSWORD`；设置 environment variable `WINDOWS_TIMESTAMP_URL` 为该证书供应商支持的 RFC3161 时间戳地址。NSIS 和 MSI、以及各自实际内含主 exe 的 Authenticode 签名均须可信且带时间戳（用 7-Zip 和 MSI 管理提取验证，不安装/启动应用）。采用硬件安全密钥/云签名的 Windows 证书无法导出 PFX 时，请先另行接入其批准的签名服务；不可当作已签名。
    - Tauri 更新验签：repo Variables 设置 `DESKTOP_UPDATER_PUBLIC_KEY`（真实公钥内容），受保护的 desktop-release environment secrets 配置与其匹配的 `TAURI_SIGNING_PRIVATE_KEY`；如有密码配 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。密钥由管理员按官方 Tauri signer 在自己的可信设备生成和保管，私钥不要进入 git、日志或聊天。缺少公钥或密钥即停止正式构建。不受保护的 PR 不读取任何私钥。
    - 在 repo Variables 配置 `DESKTOP_RELEASE_ENABLED=true`，只有签名材料和审批保护就绪时才开启。没有签名设置时，tag 流程会失败，**不会产生正式 Release**。可继续用日常 CI 内部包做验收。
-3. 新版本同步修改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的 package.version，并由 Cargo 更新锁文件里的本项目版本；同时更新必要 release notes。不接受不一致或 prerelease/带前导零的 tag。执行 `node scripts/ci-release.mjs version vX.Y.Z` 和 CI。经代码审查合并，确认 main 的正式检查全部通过后，**手动在 main 当前提交创建并推送唯一稳定 tag**（当前版本示例 `v0.1.0`，这不是本次指令）。
+3. 新版本同步修改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的 package.version，并由 Cargo 更新锁文件里的本项目版本；同时更新必要 release notes。不接受不一致或 prerelease/带前导零的 tag。执行 `node scripts/ci-release.mjs version vX.Y.Z` 和 CI。经代码审查合并，确认 main 的正式检查全部通过后，**手动在 main 当前提交创建并推送唯一稳定 tag**（版本示例 `v0.2.0`，这不是本次指令）。
 4. 手动推送版本 tag 才启动 **Prepare signed desktop release**。再次核对 tag 指向当时 main HEAD、四处版本、无既有 release，运行前端和双平台原生检查，再用受保护环境的凭据构建 Mac universal 安装包及 Windows x64 EXE/MSI；签名/公证有失败直接停止，无 unsigned fallback。只有通过精确安装包、更新包、签名、清单及 SHA-256 校验的后置 job 拥有 release 写权限，创建 **GitHub Release 草稿**，不会自动公开、不会覆盖已有 tag/release，也不发布到商店。创建后回读确认 tag、草稿状态和资产名/大小（可用时校验远端 SHA-256）；若上传中断，可能存在未完成的私有草稿，不得将失败当作发布成功。
 5. 管理员在 Mac Intel/Apple Silicon 和 Windows x64 实机安装、验证升级及存量数据、自启动、菜单栏/托盘/钥匙串、离线清单及可选 AI 后，自行按 **Publish release** 公开。重跑需选择 **Re-run all jobs**（同一 workflow attempt 的签名包，不混用失败前的历史文件）；已出现 release 草稿时不重复覆盖，检查现有草稿，确需修订应使用新版本/tag。更换签名证书前亦需梳理升级验证。
 

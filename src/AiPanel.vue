@@ -78,7 +78,7 @@ function dateChange(event:Event){return (event.target as HTMLInputElement).value
     </template>
     <template v-else-if="outgoing">
       <h3>确认发送</h3>
-      <p class="muted">发送至 {{outgoing.config.provider==='deepseek'?'DeepSeek':'自定义接口'}}：{{outgoing.config.baseUrl}}，模型：{{outgoing.config.model}}。可能产生费用。</p>
+      <p class="muted">发送至 {{outgoing.config.profileName}}：{{outgoing.config.baseUrl}}，模型：{{outgoing.config.model}}。可能产生费用。</p>
       <p>{{scenarioLabels[outgoing.scenario]}} · 本地日期 {{outgoing.day}}</p>
       <p v-if="outgoing.instruction">说明：{{outgoing.instruction}}</p>
       <p v-if="outgoing.config.prompts[outgoing.scenario]">自定义提示词：{{outgoing.config.prompts[outgoing.scenario]}}</p>

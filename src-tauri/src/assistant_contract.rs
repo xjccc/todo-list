@@ -33,6 +33,10 @@ impl CustomPrompts {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Config {
     pub enabled: bool,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub revision: u64,
+    pub slot_version: u64,
     pub provider: String,
     pub base_url: String,
     pub model: String,
@@ -42,6 +46,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
+            profile_id: "legacy".into(),
+            profile_name: "原有服务商".into(),
+            revision: 0,
+            slot_version: 0,
             provider: "deepseek".into(),
             base_url: "https://api.deepseek.com".into(),
             model: String::new(),
@@ -89,7 +97,12 @@ impl Config {
         Ok(url)
     }
     pub(crate) fn validate_settings(&self) -> Result<()> {
-        if !matches!(self.provider.as_str(), "deepseek" | "compatible")
+        if !valid_profile_id(&self.profile_id)
+            || self.profile_name.trim().is_empty()
+            || self.profile_name.chars().count() > 60
+            || self.revision > MAX_REVISION
+            || self.slot_version > MAX_REVISION
+            || !matches!(self.provider.as_str(), "deepseek" | "compatible")
             || self.model.len() > 120
             || self.base_url.len() > 500
             || [
@@ -114,14 +127,156 @@ impl Config {
         let url = self.base_endpoint()?;
         // Bind a credential to the exact provider and URL; changing the API
         // target never transmits the previous provider's key.
-        let bytes = Sha256::digest(format!("{}:{}", self.provider, url).as_bytes());
+        let namespace = if self.profile_id == "legacy" && self.slot_version == 0 {
+            // Preserve the original installation's exact slot; no key export.
+            format!("{}:{}", self.provider, url)
+        } else {
+            format!(
+                "profile:{}:{}:{}:{}",
+                self.profile_id, self.slot_version, self.provider, url
+            )
+        };
+        let bytes = Sha256::digest(namespace.as_bytes());
         Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
+}
+const MAX_REVISION: u64 = 9_007_199_254_740_991;
+fn valid_profile_id(id: &str) -> bool {
+    id == "legacy" || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Profiles {
+    pub profiles: Vec<Config>,
+    pub active_id: String,
+    pub revision: u64,
+}
+impl Profiles {
+    pub(crate) fn migrate(mut old: Config) -> Self {
+        old.profile_name = if old.provider == "deepseek" {
+            "DeepSeek".into()
+        } else {
+            "原有自定义服务商".into()
+        };
+        Self {
+            active_id: old.profile_id.clone(),
+            revision: old.revision,
+            profiles: vec![old],
+        }
+    }
+    pub(crate) fn active(&self) -> Result<Config> {
+        let mut config = self
+            .profiles
+            .iter()
+            .find(|p| p.profile_id == self.active_id)
+            .cloned()
+            .ok_or("当前服务商不存在")?;
+        config.revision = self.revision;
+        Ok(config)
+    }
+    pub(crate) fn check_revision(&self, revision: u64) -> Result<()> {
+        if self.revision != revision {
+            return Err("AI 设置发生变化，请重新读取设置".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn bump(&mut self) -> Result<()> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .filter(|&n| n <= MAX_REVISION)
+            .ok_or("AI 设置版本超出范围")?;
+        Ok(())
+    }
+    pub(crate) fn switch(&mut self, id: &str, revision: u64) -> Result<()> {
+        self.check_revision(revision)?;
+        if !self.profiles.iter().any(|p| p.profile_id == id) {
+            return Err("服务商不存在".into());
+        }
+        self.bump()?;
+        self.active_id = id.into();
+        Ok(())
+    }
+    pub(crate) fn add(&mut self, mut config: Config, revision: u64) -> Result<()> {
+        self.check_revision(revision)?;
+        if config.profile_id == "legacy"
+            || self.profiles.len() >= 20
+            || self
+                .profiles
+                .iter()
+                .any(|p| p.profile_id == config.profile_id)
+        {
+            return Err("服务商标识重复或数量已达上限".into());
+        }
+        config.enabled = false;
+        config.slot_version = 0;
+        config.revision = 0;
+        config.validate_settings()?;
+        self.bump()?;
+        // Use a new database revision even when a deleted ID is reused.
+        config.slot_version = self.revision;
+        self.active_id = config.profile_id.clone();
+        self.profiles.push(config);
+        Ok(())
+    }
+    pub(crate) fn adjust_active(&mut self, mut config: Config, old: &Config) -> Result<()> {
+        self.check_revision(config.revision)?;
+        if config.profile_id != self.active_id || config.slot_version != old.slot_version {
+            return Err("AI 服务商发生变化，请重新读取设置".into());
+        }
+        config.validate_settings()?;
+        // A changed endpoint retires its credential namespace forever; returning
+        // to a former URL cannot silently revive an old key.
+        let endpoint_changed = config.credential_slot().ok() != old.credential_slot().ok()
+            || config.provider != old.provider;
+        self.bump()?;
+        if endpoint_changed {
+            config.slot_version = self.revision;
+        }
+        config.revision = 0;
+        let current = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.profile_id == config.profile_id)
+            .ok_or("当前服务商不存在")?;
+        *current = config;
+        Ok(())
+    }
+    pub(crate) fn remove_active(&mut self, revision: u64) -> Result<()> {
+        self.check_revision(revision)?;
+        if self.profiles.len() <= 1 {
+            return Err("至少保留一个服务商配置".into());
+        }
+        let index = self
+            .profiles
+            .iter()
+            .position(|p| p.profile_id == self.active_id)
+            .ok_or("当前服务商不存在")?;
+        self.bump()?;
+        self.profiles.remove(index);
+        self.active_id = self.profiles[0].profile_id.clone();
+        Ok(())
+    }
+}
+pub(crate) fn read_profiles(store: &crate::storage::Store) -> Result<Profiles> {
+    if let Some(profiles) = store.setting::<Option<Profiles>>("ai-profiles-v1")? {
+        return Ok(profiles);
+    }
+    Ok(Profiles::migrate(store.setting("ai-config")?))
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub enabled: bool,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
     pub config: Config,
+    pub profiles: Vec<ProfileSummary>,
     pub credential_saved: bool,
     pub credential_supported: bool,
 }
@@ -350,6 +505,136 @@ mod tests {
                 ..Config::default()
             },
         }
+    }
+    #[test]
+    fn legacy_profile_and_new_profiles_persist_in_sqlite() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "todo-provider-fixture-{}-{nonce}.sqlite",
+            std::process::id()
+        ));
+        let old_slot;
+        let old_tasks;
+        {
+            let mut store = crate::storage::Store::open(&path).unwrap();
+            let old = request(Scenario::Plan).config;
+            let legacy_namespace = format!("{}:{}", old.provider, old.base_endpoint().unwrap());
+            old_slot = Sha256::digest(legacy_namespace.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            // Persist the actual 0.1 configuration shape, not a new Config with
+            // defaulted profile fields. Its system credential must not move.
+            let mut legacy = serde_json::to_value(&old).unwrap();
+            for field in ["profileId", "profileName", "revision", "slotVersion"] {
+                legacy.as_object_mut().unwrap().remove(field);
+            }
+            store.save_setting("ai-config", &legacy).unwrap();
+            old_tasks = store
+                .apply(
+                    "legacy-task-receipt",
+                    "2026-12-22",
+                    &crate::storage::Mutation::Create {
+                        id: "legacy-task".into(),
+                        title: "升级前待办".into(),
+                        due_date: Some("2026-12-23".into()),
+                    },
+                )
+                .unwrap();
+            let mut profiles = read_profiles(&store).unwrap();
+            assert_eq!(
+                profiles.active().unwrap().credential_slot().unwrap(),
+                old_slot
+            );
+            let mut second = profiles.active().unwrap();
+            second.profile_id = "22222222222222222222222222222222".into();
+            second.profile_name = "fixture second".into();
+            second.provider = "compatible".into();
+            second.base_url = "https://example.org/v1".into();
+            profiles.add(second, 0).unwrap();
+            store.save_setting("ai-profiles-v1", &profiles).unwrap();
+        }
+        {
+            let store = crate::storage::Store::open(&path).unwrap();
+            let mut profiles = read_profiles(&store).unwrap();
+            assert_eq!(profiles.active().unwrap().profile_name, "fixture second");
+            assert!(!profiles.active().unwrap().enabled);
+            profiles.switch("legacy", 1).unwrap();
+            assert_eq!(
+                profiles.active().unwrap().credential_slot().unwrap(),
+                old_slot
+            );
+            assert_eq!(profiles.active().unwrap().model, "mock");
+            assert_eq!(store.tasks().unwrap(), old_tasks);
+            store.save_setting("ai-profiles-v1", &profiles).unwrap();
+        }
+        {
+            let store = crate::storage::Store::open(&path).unwrap();
+            let active = read_profiles(&store).unwrap().active().unwrap();
+            assert_eq!(active.profile_id, "legacy");
+            assert_eq!(active.credential_slot().unwrap(), old_slot);
+            assert_eq!(store.tasks().unwrap(), old_tasks);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn profile_migration_and_namespace_isolation() {
+        let old: Config = serde_json::from_str(r#"{"enabled":true,"provider":"deepseek","baseUrl":"https://api.deepseek.com","model":"test","prompts":{"plan":"old","dates":"","split":"","priority":""}}"#).unwrap();
+        let original_slot = old.credential_slot().unwrap();
+        let mut profiles = Profiles::migrate(old);
+        assert_eq!(
+            profiles.active().unwrap().credential_slot().unwrap(),
+            original_slot
+        );
+        assert_eq!(profiles.active().unwrap().prompts.plan, "old");
+        let mut added = profiles.active().unwrap();
+        added.profile_id = "11111111111111111111111111111111".into();
+        added.profile_name = "second".into();
+        profiles.add(added, 0).unwrap();
+        let current = profiles.active().unwrap();
+        assert!(!current.enabled);
+        assert_ne!(current.credential_slot().unwrap(), original_slot);
+        let duplicate = current.clone();
+        assert!(profiles.add(duplicate, profiles.revision).is_err());
+        assert!(profiles.switch("legacy", 0).is_err());
+        profiles.switch("legacy", 1).unwrap();
+        let current = profiles.active().unwrap();
+        assert_eq!(current.credential_slot().unwrap(), original_slot);
+        assert_eq!(current.revision, 2);
+        let mut changed = current.clone();
+        changed.provider = "compatible".into();
+        changed.base_url = "https://example.org/v1".into();
+        profiles.adjust_active(changed, &current).unwrap();
+        let new = profiles.active().unwrap();
+        let mut back = new.clone();
+        back.provider = "deepseek".into();
+        back.base_url = "https://api.deepseek.com".into();
+        profiles.adjust_active(back, &new).unwrap();
+        assert_ne!(
+            profiles.active().unwrap().credential_slot().unwrap(),
+            original_slot
+        );
+        assert!(profiles.adjust_active(current.clone(), &current).is_err());
+        profiles.remove_active(4).unwrap();
+        assert_eq!(
+            profiles.active().unwrap().profile_id,
+            "11111111111111111111111111111111"
+        );
+        assert!(profiles.remove_active(5).is_err());
+        let mut third = profiles.active().unwrap();
+        third.profile_id = "33333333333333333333333333333333".into();
+        profiles.add(third.clone(), 5).unwrap();
+        let former_slot = profiles.active().unwrap().credential_slot().unwrap();
+        profiles.remove_active(6).unwrap();
+        profiles.add(third, 7).unwrap();
+        assert_ne!(
+            profiles.active().unwrap().credential_slot().unwrap(),
+            former_slot
+        );
     }
     #[test]
     fn strict_model_response_and_target() {

@@ -1,7 +1,7 @@
 {
   "name": "todo-list",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "packageManager": "pnpm@12.18.0",
   "scripts": {
@@ -10,7 +10,7 @@
     "build": "pnpm typecheck && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:ui": "node tests/browser.mjs"
+    "test:ui": "node tests/browser.mjs && node tests/quick-entry.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

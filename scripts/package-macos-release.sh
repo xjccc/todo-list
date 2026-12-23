@@ -6,6 +6,27 @@ set +x
 source scripts/macos-notarization-auth.sh
 validate_macos_signing_configuration
 notary_mode=$(macos_notarization_mode)
+require_single_bundle() {
+  local label="$1"
+  shift
+  if [ "$#" -ne 1 ]; then
+    echo "::error::Expected exactly one $label; found $#" >&2
+    return 1
+  fi
+  printf '%s\n' "$1"
+}
+require_bundle_directory() {
+  if [ ! -d "$2" ]; then
+    echo "::error::Expected $1 directory" >&2
+    return 1
+  fi
+}
+require_nonempty_bundle_file() {
+  if [ ! -f "$2" ] || [ ! -s "$2" ]; then
+    echo "::error::Expected nonempty $1 file" >&2
+    return 1
+  fi
+}
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:?}/todo-mac-sign.XXXXXX")
 keychain="$work/build.keychain-db"
@@ -36,15 +57,19 @@ security find-identity -v -p codesigning "$keychain" | grep -Fq "$APPLE_SIGNING_
 # Remove the certificate material from the later child process environment.
 unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
 node scripts/update-release-config.mjs "$work/updater.json"
-pnpm tauri build --ci --target universal-apple-darwin --bundles dmg --config "$work/updater.json" -- --locked
+# Tauri only archives and retains the macOS .app for the updater when the app
+# bundle is an explicit target. The DMG alone removes the intermediary app.
+pnpm tauri build --ci --target universal-apple-darwin --bundles app,dmg --config "$work/updater.json" -- --locked
 unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 bundle=src-tauri/target/universal-apple-darwin/release/bundle
 shopt -s nullglob
-apps=("$bundle/macos/"*.app)
-dmgs=("$bundle/dmg/"*.dmg)
-test "${#apps[@]}" = 1 && test "${#dmgs[@]}" = 1
-app="${apps[0]}"
-dmg="${dmgs[0]}"
+app=$(require_single_bundle 'retained macOS .app bundle' "$bundle/macos/"*.app)
+dmg=$(require_single_bundle 'macOS .dmg installer' "$bundle/dmg/"*.dmg)
+archive=$(require_single_bundle 'macOS .app.tar.gz updater archive' "$bundle/macos/"*.app.tar.gz)
+require_bundle_directory 'macOS .app bundle' "$app"
+require_nonempty_bundle_file 'macOS .dmg installer' "$dmg"
+require_nonempty_bundle_file 'macOS updater archive' "$archive"
+require_nonempty_bundle_file 'macOS updater signature' "$archive.sig"
 codesign --verify --deep --strict "$app"
 codesign -dv --verbose=4 "$app" 2>&1 | grep -Fq 'Authority=Developer ID Application:'
 xcrun stapler validate "$app"
@@ -57,25 +82,23 @@ xcrun stapler validate "$dmg"
 codesign --verify --strict "$dmg"
 # Inspect the app the installer actually contains, not only the build folder.
 hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount" >/dev/null
-mounted=("$mount/"*.app)
-test "${#mounted[@]}" = 1
-codesign --verify --deep --strict "${mounted[0]}"
-xcrun stapler validate "${mounted[0]}"
-exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${mounted[0]}/Contents/Info.plist")
-arches=$(lipo -archs "${mounted[0]}/Contents/MacOS/$exec_name")
+mounted=$(require_single_bundle 'mounted macOS .app bundle' "$mount/"*.app)
+require_bundle_directory 'mounted macOS .app bundle' "$mounted"
+codesign --verify --deep --strict "$mounted"
+xcrun stapler validate "$mounted"
+exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$mounted/Contents/Info.plist")
+arches=$(lipo -archs "$mounted/Contents/MacOS/$exec_name")
 grep -qw arm64 <<< "$arches"
 grep -qw x86_64 <<< "$arches"
 
 # Verify the actual signed updater payload also contains the notarized universal app.
-archives=("$bundle/macos/"*.app.tar.gz)
-test "${#archives[@]}" = 1 && test -s "${archives[0]}.sig"
 mkdir "$work/updater-extracted"
-tar -xzf "${archives[0]}" -C "$work/updater-extracted"
-updates=("$work/updater-extracted/"*.app)
-test "${#updates[@]}" = 1
-codesign --verify --deep --strict "${updates[0]}"
-xcrun stapler validate "${updates[0]}"
-exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${updates[0]}/Contents/Info.plist")
-arches=$(lipo -archs "${updates[0]}/Contents/MacOS/$exec_name")
+tar -xzf "$archive" -C "$work/updater-extracted"
+update=$(require_single_bundle 'extracted updater .app bundle' "$work/updater-extracted/"*.app)
+require_bundle_directory 'extracted updater .app bundle' "$update"
+codesign --verify --deep --strict "$update"
+xcrun stapler validate "$update"
+exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$update/Contents/Info.plist")
+arches=$(lipo -archs "$update/Contents/MacOS/$exec_name")
 grep -qw arm64 <<< "$arches"
 grep -qw x86_64 <<< "$arches"

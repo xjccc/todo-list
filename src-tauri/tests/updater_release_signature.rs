@@ -2,10 +2,10 @@
 mod update_contract;
 use std::{fs, path::PathBuf};
 
-// Runs only after explicit release sign/stage, with public key (not private).
+// Runs only after explicit release package verification/stage, with public key (not private).
 // Normal CI uses no key and never calls this test.
 #[test]
-#[ignore = "requires explicitly signed release artifacts and pinned public key"]
+#[ignore = "requires updater-signed release artifacts and pinned public key"]
 fn verified_release_artifacts() {
     let key = std::env::var("DESKTOP_UPDATER_PUBLIC_KEY").expect("public verification key missing");
     assert!(
@@ -18,8 +18,12 @@ fn verified_release_artifacts() {
     let v = env!("CARGO_PKG_VERSION");
     let suffixes = match std::env::consts::OS {
         "macos" => vec!["macos-universal-notarized.app.tar.gz"],
-        "windows" => vec!["windows-x64-signed-setup.exe", "windows-x64-signed.msi"],
-        _ => panic!("No signed package platform"),
+        "windows" => match std::env::var("WINDOWS_SIGNING_MODE").as_deref() {
+            Ok("signed") => vec!["windows-x64-signed-setup.exe", "windows-x64-signed.msi"],
+            Ok("unsigned") => vec!["windows-x64-unsigned-setup.exe", "windows-x64-unsigned.msi"],
+            _ => panic!("Expected explicit Windows Authenticode release mode"),
+        },
+        _ => panic!("No release package platform"),
     };
     for suffix in suffixes {
         let name = format!("todo-list-{v}-{suffix}");

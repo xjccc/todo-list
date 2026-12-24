@@ -1,4 +1,4 @@
-// Official build override for explicit signed release only. Public key is
+// Official build override for explicit updater-signed release only. Public key is
 // configured by the maintainer; never generate keys or accept a fake fallback.
 import { writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";

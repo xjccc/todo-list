@@ -1,4 +1,4 @@
-name: Prepare signed desktop release
+name: Prepare desktop release
 
 on:
   push:
@@ -22,6 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
+      windows_signing_mode: ${{ steps.version.outputs.windows_signing_mode }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -33,7 +34,7 @@ jobs:
           PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
         run: |
           if [ "$ENABLED" != true ]; then
-            echo "::error::Set up desktop-release environment, signing certificates, protection and DESKTOP_RELEASE_ENABLED=true before a release. No release was created."
+            echo "::error::Set up desktop-release environment, required signing material, protection and DESKTOP_RELEASE_ENABLED=true before a release. No release was created."
             exit 1
           fi
           if [ -z "$PUBLIC_KEY" ]; then
@@ -46,8 +47,12 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
+          WINDOWS_SIGNING_MODE: ${{ vars.DESKTOP_WINDOWS_SIGNING_MODE || 'unsigned' }}
         run: |
           set -euo pipefail
+          signing=$(node scripts/ci-release.mjs windows-signing-mode "$WINDOWS_SIGNING_MODE")
+          echo "Windows Authenticode release policy: $signing"
+          echo "windows_signing_mode=$signing" >> "$GITHUB_OUTPUT"
           version=$(node scripts/ci-release.mjs version "$TAG")
           commit=$(git rev-parse HEAD)
           git cat-file -e "$commit:docs/release-notes/$TAG.md"
@@ -93,7 +98,7 @@ jobs:
             test_target: x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
             slug: windows-x64
-    name: Signed ${{ matrix.slug }}
+    name: Verified ${{ matrix.slug }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
     steps:
@@ -116,7 +121,7 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: bash scripts/macos-notarization-auth.sh
       - name: Check Windows signing configuration
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.preflight.outputs.windows_signing_mode == 'signed'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
@@ -176,7 +181,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bash scripts/package-macos-release.sh
       - name: Authenticode-sign Windows installers
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.preflight.outputs.windows_signing_mode == 'signed'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
@@ -185,26 +190,44 @@ jobs:
           DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: ./scripts/package-windows-release.ps1
+        run: ./scripts/package-windows-release.ps1 -SigningMode signed
+      - name: Package unsigned Windows installers with Tauri updater signatures
+        if: runner.os == 'Windows' && needs.preflight.outputs.windows_signing_mode == 'unsigned'
+        shell: pwsh
+        env:
+          DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./scripts/package-windows-release.ps1 -SigningMode unsigned
       - name: Ensure lockfiles unchanged
         shell: bash
         run: git diff --exit-code -- pnpm-lock.yaml src-tauri/Cargo.lock
-      - name: Stage only verified signed packages
+      - name: Stage only verified release packages
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: node scripts/ci-release.mjs stage release "$TARGET" packages
+          WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
+        run: |
+          set -euo pipefail
+          case "$WINDOWS_SIGNING_MODE" in
+            signed|unsigned) ;;
+            *) exit 1 ;;
+          esac
+          mode=release
+          if [ "$TARGET" = x86_64-pc-windows-msvc ] && [ "$WINDOWS_SIGNING_MODE" = unsigned ]; then mode=release-unsigned; fi
+          node scripts/ci-release.mjs stage "$mode" "$TARGET" packages
       - name: Verify updater bytes and bound version using public key
         shell: bash
         env:
           TEST_TARGET: ${{ matrix.test_target }}
+          WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
           DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           TODO_SIGNED_PACKAGE_DIR="$GITHUB_WORKSPACE/packages" cargo test --manifest-path src-tauri/Cargo.toml --locked --release --target "$TEST_TARGET" --test updater_release_signature verified_release_artifacts -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: signed-product-${{ matrix.slug }}-${{ github.run_attempt }}
+          name: release-product-${{ matrix.slug }}-${{ needs.preflight.outputs.windows_signing_mode }}-${{ github.run_attempt }}
           path: packages/*
           if-no-files-found: error
           retention-days: 14
@@ -230,21 +253,29 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          # Same workflow run only, never take unsigned PR artifacts.
-          pattern: signed-product-*-${{ github.run_attempt }}
+          # Same workflow run/attempt and release policy only; never take PR test artifacts.
+          pattern: release-product-*-${{ needs.preflight.outputs.windows_signing_mode }}-${{ github.run_attempt }}
           path: packages
           merge-multiple: true
-      - name: Verify exact signed files and digests
+      - name: Verify exact release files and digests
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
-        run: node scripts/ci-release.mjs verify "$TAG" packages
+          WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
+        run: |
+          set -euo pipefail
+          case "$WINDOWS_SIGNING_MODE" in
+            signed) node scripts/ci-release.mjs verify "$TAG" packages ;;
+            unsigned) node scripts/ci-release.mjs verify-unsigned "$TAG" packages ;;
+            *) exit 1 ;;
+          esac
       - name: Create immutable-by-policy release draft
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ needs.preflight.outputs.commit }}
+          WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
         run: |
           set -euo pipefail
           # Recheck remote tag at write boundary; never retarget or create another tag.
@@ -256,9 +287,27 @@ jobs:
           test "$(git rev-parse HEAD)" = "$COMMIT"
           git cat-file -e "$COMMIT:docs/release-notes/$TAG.md"
           git diff --exit-code "$COMMIT" -- "docs/release-notes/$TAG.md"
-          node scripts/ci-release.mjs body "$TAG" desktop "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md"
+          case "$WINDOWS_SIGNING_MODE" in
+            signed) node scripts/ci-release.mjs body "$TAG" desktop "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md" ;;
+            unsigned) node scripts/ci-release.mjs body "$TAG" desktop-unsigned "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md" ;;
+            *) exit 1 ;;
+          esac
           gh release create "$TAG" packages/*.dmg packages/*.exe packages/*.msi packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \
             --verify-tag --draft --title "桌面待办清单 $TAG" \
             --notes-file "$RUNNER_TEMP/desktop-release-notes.md"
-          gh release view "$TAG" --json tagName,isDraft,assets > "$RUNNER_TEMP/desktop-release-receipt.json"
-          node scripts/ci-release.mjs receipt "$TAG" packages "$RUNNER_TEMP/desktop-release-receipt.json"
+          # Resolve the unique authenticated REST release for an exact asset receipt.
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --slurp |
+            jq -er --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+              if length == 1 then .[0].id else error("Expected a unique release") end')
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/desktop-release.json"
+          jq -e --arg tag "$TAG" '
+            .tag_name == $tag and .draft == true and .prerelease == false and
+            (.assets | all(.state == "uploaded"))
+          ' "$RUNNER_TEMP/desktop-release.json" >/dev/null
+          jq '{tagName: .tag_name, isDraft: .draft, assets: [.assets[] | {name, size, digest}]}' \
+            "$RUNNER_TEMP/desktop-release.json" > "$RUNNER_TEMP/desktop-release-receipt.json"
+          case "$WINDOWS_SIGNING_MODE" in
+            signed) node scripts/ci-release.mjs receipt "$TAG" packages "$RUNNER_TEMP/desktop-release-receipt.json" ;;
+            unsigned) node scripts/ci-release.mjs receipt-unsigned "$TAG" packages "$RUNNER_TEMP/desktop-release-receipt.json" ;;
+            *) exit 1 ;;
+          esac

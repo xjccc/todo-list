@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, copyFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt, releaseNotes, releaseBody } from "../scripts/ci-release.mjs";
+import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt, verifyUnsignedPackages, verifyUnsignedReleaseReceipt, windowsSigningMode, releaseNotes, releaseBody } from "../scripts/ci-release.mjs";
 
 const version = "0.1.0";
 const metadata = {
@@ -43,13 +43,13 @@ async function stageMacSigned(root){
   await stagePackages(root,"release","universal-apple-darwin",output);
   return output;
 }
-async function stageSigned(root){
+async function stageFullRelease(root, mode="release"){
   await stageMacSigned(root);
   await bundle(root,"x86_64-pc-windows-msvc","nsis","测试_0.1.0_x64-setup.exe");
   await bundle(root,"x86_64-pc-windows-msvc","nsis","测试_0.1.0_x64-setup.exe.sig","synthetic-fixture-signature-not-a-real-key");
   await bundle(root,"x86_64-pc-windows-msvc","msi","测试_0.1.0_x64.msi");
   await bundle(root,"x86_64-pc-windows-msvc","msi","测试_0.1.0_x64.msi.sig","synthetic-fixture-signature-not-a-real-key");
-  await stagePackages(root,"release","x86_64-pc-windows-msvc",join(root,"win"));
+  await stagePackages(root,mode,"x86_64-pc-windows-msvc",join(root,"win"));
   const merged=join(root,"combined");await mkdir(merged);
   for(const dir of ["mac","win"]){
     for(const name of await readdir(join(root,dir))) await copyFile(join(root,dir,name),join(merged,name));
@@ -160,7 +160,7 @@ test("missing, duplicate and empty installers fail closed",async t=>{
 });
 test("signed-type installer/archive/signature fixtures and manifest have exact checksums",async t=>{
   const root=await fixture(t);
-  const merged=await stageSigned(root);
+  const merged=await stageFullRelease(root);
   await verifyPackages(root,"v0.1.0",merged);
   const sums=await readFile(join(merged,"SHA256SUMS.txt"),"utf8");
   assert.equal(sums.trim().split("\n").length,8);
@@ -178,7 +178,7 @@ test("signed-type installer/archive/signature fixtures and manifest have exact c
 });
 test("release rejects changed package, extra unsigned artifact and missing digest",async t=>{
   const root=await fixture(t);
-  const merged=await stageSigned(root);
+  const merged=await stageFullRelease(root);
   const win="todo-list-0.1.0-windows-x64-signed.msi";
   await writeFile(join(merged,win),"changed");
   await assert.rejects(verifyPackages(root,"v0.1.0",merged),/Digest mismatch/);
@@ -192,7 +192,7 @@ test("release rejects changed package, extra unsigned artifact and missing diges
 
 test("remote draft receipt requires correct version, draft state, exact assets and byte size",async t=>{
   const root=await fixture(t);
-  const merged=await stageSigned(root);
+  const merged=await stageFullRelease(root);
   await verifyPackages(root,"v0.1.0",merged);
   const names=(await readdir(merged)).filter(name=>!name.endsWith(".sha256"));
   const assets=await Promise.all(names.map(async name=>({name,size:(await stat(join(merged,name))).size})));
@@ -235,7 +235,7 @@ test("Mac-only CLI creates exact signed universal update manifest and checksums 
 
 test("Mac-only verification rejects wrong tag, missing signature or digest, tampering, and mixed or extra packages",async t=>{
   const root=await fixture(t);
-  const mixed=await stageSigned(root);
+  const mixed=await stageFullRelease(root);
   const output=join(root,"mac");
   await assert.rejects(verifyMacPackages(root,"v0.1.0",mixed),/package list/);
   await assert.rejects(verifyMacPackages(root,"v0.1.1",output),/Tag/);
@@ -307,6 +307,122 @@ test("Windows direct argv keeps bundle types and cargo delimiter, release never 
  assert.deepEqual(windowsBuildArguments("release",paths),[...base,"--config",paths[0],"--config",paths[1],"--","--locked"]);
  assert.throws(()=>windowsBuildArguments("release",[]));
  assert.throws(()=>windowsBuildArguments("ci",["config.json"]));
+});
+
+test("unsigned Windows release keeps updater signing, and requires exactly one updater config",()=>{
+  const base=["build","--ci","--target","x86_64-pc-windows-msvc","--bundles","nsis","msi"];
+  assert.deepEqual(windowsBuildArguments("release-unsigned",["C:/temp/updater.json"]),[...base,"--config","C:/temp/updater.json","--","--locked"]);
+  for(const configs of [[],["signing.json","updater.json"],["--no-sign"]]){
+    assert.throws(()=>windowsBuildArguments("release-unsigned",configs));
+  }
+  for(const valid of ["signed","unsigned"]) assert.equal(windowsSigningMode(valid),valid);
+  for(const invalid of [undefined,"","signed ","Signed","unknown"]) assert.throws(()=>windowsSigningMode(invalid),/signed or unsigned/);
+});
+
+test("unsigned release has exact Windows signature assets and a strict four-platform manifest",async t=>{
+  const root=await fixture(t),output=await stageFullRelease(root,"release-unsigned");
+  const nsis="todo-list-0.1.0-windows-x64-unsigned-setup.exe";
+  const msi="todo-list-0.1.0-windows-x64-unsigned.msi";
+  await assert.rejects(verifyPackages(root,"v0.1.0",output),/package list/);
+  await assert.rejects(verifyMacPackages(root,"v0.1.0",output),/package list/);
+  execFileSync(process.execPath,[cliPath,"verify-unsigned","v0.1.0",output],{cwd:root});
+  const manifest=JSON.parse(await readFile(join(output,"latest.json"),"utf8"));
+  assert.deepEqual(Object.keys(manifest.platforms).sort(),["darwin-aarch64","darwin-x86_64","windows-x86_64-msi","windows-x86_64-nsis"]);
+  assert.deepEqual(manifest.platforms["darwin-aarch64"],manifest.platforms["darwin-x86_64"]);
+  for(const [key,name] of [["windows-x86_64-nsis",nsis],["windows-x86_64-msi",msi]]){
+    assert.deepEqual(manifest.platforms[key],{url:`https://github.com/xjccc/todo-list/releases/download/v0.1.0/${name}`,signature:"synthetic-fixture-signature-not-a-real-key"});
+  }
+  const names=[...macAssets,nsis,nsis+".sig",msi,msi+".sig"].sort();
+  assert.deepEqual((await readdir(output)).filter(name=>!name.endsWith(".sha256")).sort(),names);
+  const sums=await Promise.all(names.filter(name=>name!=="SHA256SUMS.txt").map(async name=>`${sha256(await readFile(join(output,name)))}  ${name}`));
+  assert.deepEqual((await readFile(join(output,"SHA256SUMS.txt"),"utf8")).trim().split("\n").sort(),sums.sort());
+  const receipt=join(root,"release-receipt.json");
+  const assets=await Promise.all(names.map(async name=>({name,size:(await stat(join(output,name))).size,digest:`sha256:${sha256(await readFile(join(output,name)))}`})));
+  const valid={tagName:"v0.1.0",isDraft:true,assets};
+  const write=async value=>writeFile(receipt,JSON.stringify(value));
+  const verify=()=>verifyUnsignedReleaseReceipt(root,"v0.1.0",output,receipt);
+  await write(valid);
+  execFileSync(process.execPath,[cliPath,"receipt-unsigned","v0.1.0",output,receipt],{cwd:root});
+  await assert.rejects(verifyReleaseReceipt(root,"v0.1.0",output,receipt),/incomplete/);
+  await assert.rejects(verifyMacReleaseReceipt(root,"v0.1.0",output,receipt),/incomplete/);
+  await write({...valid,isDraft:false}); await assert.rejects(verify(),/draft/);
+  await write({...valid,tagName:"v0.1.1"}); await assert.rejects(verify(),/remote tag/);
+  await write({...valid,assets:assets.slice(1)}); await assert.rejects(verify(),/incomplete/);
+  await write({...valid,assets:assets.map((asset,i)=>i===0?{...asset,size:asset.size+1}:asset)}); await assert.rejects(verify(),/size mismatch/);
+  await write({...valid,assets:assets.map((asset,i)=>i===0?{...asset,digest:"sha256:"+"0".repeat(64)}:asset)}); await assert.rejects(verify(),/digest mismatch/);
+  await write({...valid,assets:assets.map((asset,i)=>i===0?{name:asset.name,size:asset.size}:asset)}); await assert.rejects(verify(),/digest mismatch/);
+});
+
+test("unsigned release rejects signed/CI artifacts, wrong platforms, missing/empty signatures, and altered bytes",async t=>{
+  const root=await fixture(t),target="x86_64-pc-windows-msvc",output=await stageFullRelease(root,"release-unsigned");
+  const msi="todo-list-0.1.0-windows-x64-unsigned.msi",signature=msi+".sig";
+  const verify=()=>verifyUnsignedPackages(root,"v0.1.0",output);
+  const original=await readFile(join(output,msi));
+  await writeFile(join(output,msi),"changed"); await assert.rejects(verify(),/Digest mismatch/);
+  await writeFile(join(output,msi),original);
+  const sig=await readFile(join(output,signature));
+  await rm(join(output,signature)); await assert.rejects(verify(),/package list/);
+  await writeFile(join(output,signature)," ");
+  const digestFile=join(output,signature+".sha256"),digest=await readFile(digestFile);
+  await writeFile(digestFile,`${sha256(Buffer.from(" "))}  ${signature}\n`); await assert.rejects(verify(),/Missing updater signature/);
+  await writeFile(join(output,signature),sig); await writeFile(digestFile,digest);
+  await writeFile(join(output,"todo-list-0.1.0-windows-x64-UNSIGNED.msi"),"ci artifact"); await assert.rejects(verify(),/package list/);
+  await rm(join(output,"todo-list-0.1.0-windows-x64-UNSIGNED.msi"));
+  await writeFile(join(output,"todo-list-0.1.0-windows-x64-signed.msi"),"signed artifact"); await assert.rejects(verify(),/package list/);
+  await rm(join(output,"todo-list-0.1.0-windows-x64-signed.msi"));
+  await assert.rejects(verifyUnsignedPackages(root,"v0.1.1",output),/Tag/);
+  await assert.rejects(stagePackages(root,"release-unsigned","universal-apple-darwin",join(root,"not-windows")),/mode\/target/);
+  const sigPath=join(root,"src-tauri","target",target,"release","bundle","msi","测试_0.1.0_x64.msi.sig");
+  await rm(sigPath); await assert.rejects(stagePackages(root,"release-unsigned",target,join(root,"missing-source-sig")));
+  await writeFile(sigPath," "); await assert.rejects(stagePackages(root,"release-unsigned",target,join(root,"empty-source-sig")),/Missing or invalid updater signature/);
+  assert(!(await readdir(output)).includes("latest.json"));
+});
+
+test("unsigned release notes disclose Windows Authenticode status without changing previous release notes",async t=>{
+  const root=await fixture(t),body=await releaseBody(root,"v0.1.0","desktop-unsigned","a".repeat(40));
+  assert.match(body,/windows-x64-unsigned-setup\.exe/);
+  assert.match(body,/windows-x64-unsigned\.msi/);
+  assert.doesNotMatch(body,/windows-x64-signed/);
+  assert.match(body,/未做 Authenticode 代码签名/);
+  assert.match(body,/可能阻止安装/);
+  assert.match(body,/Mac 已签名、公证/);
+  assert.match(body,/双端更新包均通过 Tauri 签名\/版本校验/);
+  assert.match(body,/手动下载本次对应安装包升级一次/);
+});
+
+test("tagged release freezes selected Windows signing policy and never supplies Authenticode secrets to unsigned packaging",async()=>{
+  const workflow=await readFile(".github/workflows/release.yml","utf8");
+  assert.match(workflow,/tags: \['v\*'\]/);
+  assert.match(workflow,/environment: desktop-release/);
+  assert.match(workflow,/WINDOWS_SIGNING_MODE: \${{ vars\.DESKTOP_WINDOWS_SIGNING_MODE \|\| 'unsigned' }}/);
+  assert.match(workflow,/windows_signing_mode: \${{ steps\.version\.outputs\.windows_signing_mode }}/);
+  assert.match(workflow,/windows-signing-mode "\$WINDOWS_SIGNING_MODE"/);
+  assert.equal((workflow.match(/vars\.DESKTOP_WINDOWS_SIGNING_MODE/g)||[]).length,1);
+  for(const name of ["Check Windows signing configuration","Authenticode-sign Windows installers"]){
+    const step=workflow.split(`- name: ${name}\n`)[1].split("\n      - ")[0];
+    assert.match(step,/runner\.os == 'Windows' && needs\.preflight\.outputs\.windows_signing_mode == 'signed'/);
+  }
+  const unsigned=workflow.split("- name: Package unsigned Windows installers with Tauri updater signatures\n")[1].split("\n      - ")[0];
+  assert.match(unsigned,/windows_signing_mode == 'unsigned'/);
+  assert.doesNotMatch(unsigned,/WINDOWS_CERTIFICATE|WINDOWS_TIMESTAMP_URL/);
+  assert.match(unsigned,/TAURI_SIGNING_PRIVATE_KEY/);
+  assert.match(unsigned,/-SigningMode unsigned/);
+  assert.match(workflow,/stage "\$mode" "\$TARGET" packages/);
+  assert.match(workflow,/--test updater_release_signature verified_release_artifacts -- --ignored/);
+  assert.match(workflow,/pattern: release-product-\*-\${{ needs\.preflight\.outputs\.windows_signing_mode }}-\${{ github\.run_attempt }}/);
+  assert.match(workflow,/verify-unsigned "\$TAG" packages/);
+  assert.match(workflow,/receipt-unsigned "\$TAG" packages/);
+  assert.match(workflow,/assets: \[\.assets\[\] \| \{name, size, digest}\]/);
+  const script=await readFile("scripts/package-windows-release.ps1","utf8");
+  assert.match(script,/ValidateSet\('signed', 'unsigned'\)/);
+  assert.match(script,/node scripts\/build-windows\.mjs release-unsigned \$updaterConfig/);
+  assert.match(script,/\$signature\.Status -ne 'NotSigned'/);
+  assert.match(script,/Assert-ReleaseSignature \$embedded\[0\]\.FullName/);
+  assert.match(script,/Assert-ReleaseSignature \$nsis\[0\]\.FullName/);
+  assert.match(script,/Assert-ReleaseSignature \$msi\[0\]\.FullName/);
+  assert.match(script,/\$signature\.Status -ne 'Valid'/);
+  assert.match(script,/\$signature\.SignerCertificate\.Thumbprint -ne \$thumbprint/);
+  assert.match(script,/!\$signature\.TimeStamperCertificate/);
 });
 
 test("Chinese product retains its identity with a single matching WiX locale",async()=>{

@@ -6,11 +6,11 @@
 
 ## 下载与版本
 
-当前源码版本为 **0.4.0**，参见 [v0.4.0 发行说明](docs/release-notes/v0.4.0.md)。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
+当前源码版本为 **0.4.1**，参见 [v0.4.1 发行说明](docs/release-notes/v0.4.1.md)。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
 
 **注意：** 下文描述本分支源码，包含快捷搜索、直接修改和可选截止时间。已签名的 0.2.0 草稿基于此前的 [4233810](https://github.com/xjccc/todo-list/commit/423381043fff5d379aba4d23b0fbfe3f1e63717d)，只包含快捷录入，尚无搜索、直接编辑和截止时分。
 
-- [GitHub Releases](https://github.com/xjccc/todo-list/releases)：公开分发入口。正式 Mac 版使用经过 Developer ID 签名、公证的通用 DMG（Apple Silicon / Intel）；正式 Windows 版须使用签名后的 x64 安装包，目前不纳入本次 Mac 发布候选。以实际公开的 Release 资产为准，不要把 CI 成功或 Release 草稿当作已发布。
+- [GitHub Releases](https://github.com/xjccc/todo-list/releases)：公开分发入口。正式 Mac 版使用经过 Developer ID 签名、公证的通用 DMG（Apple Silicon / Intel）；正式 Windows x64 安装包可按明确的未签名发行策略提供，可能出现 Windows 安全警告或被系统/组织策略阻止；当前 v0.4.0 公开版仅 Mac。以实际公开的 Release 资产为准，不要把 CI 成功或 Release 草稿当作已发布。
 - [Desktop CI · Actions](https://github.com/xjccc/todo-list/actions/workflows/ci.yml)：通过 CI 后生成内部试用包（Mac Apple Silicon 为 ad-hoc 签名、未公证 DMG；Windows x64 为未签名 EXE/MSI）。它们不是正式分发版，默认不启用应用内更新。
 - [Mac 签名验收 · Actions](https://github.com/xjccc/todo-list/actions/workflows/mac-signing-verification.yml)：管理员可生成 Mac 正式签名、公证的验收候选包，或准备仅 Mac 的 Release 草稿；实机验证通过后才公开。
 
@@ -91,7 +91,7 @@
 
 ### 应用内更新
 
-「设置 → 关于」支持手动检查更新、可选的启动检查。只读取公开稳定 Release 的版本及匹配平台的更新包地址；明确确认下载后校验可信签名与版本，通过校验才允许再次确认安装。安装前进行完整本机数据库备份；未配置可信更新公钥的内部试用包不启用更新。详见 [更新与恢复流程](docs/desktop-release.md#应用内更新)。
+「设置 → 关于」支持手动检查更新、可选的启动检查。只读取公开稳定 Release 的版本及匹配平台的更新包地址；明确确认下载后校验可信 Tauri 更新签名与版本（独立于 Windows Authenticode），通过校验才允许再次确认安装。旧 v0.4.0 客户端首次遇到未签名 Windows 双平台清单，需要备份并手动下载对应正式安装包升级一次。安装前进行完整本机数据库备份；未配置可信更新公钥的内部试用包不启用更新。详见 [更新与恢复流程](docs/desktop-release.md#应用内更新)。
 
 ## 本地开发
 

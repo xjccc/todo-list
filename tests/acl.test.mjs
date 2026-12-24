@@ -10,6 +10,10 @@ const manifest = read('build.rs').match(/AppManifest::new\(\)\.commands\(&\[([\s
 const declared = [...manifest.matchAll(/"([a-z_]+)"/g)].map(m => m[1])
 const allow = (command) => 'allow-' + command.replaceAll('_', '-')
 const quick = ['hide_quick_entry', 'quick_entry_submit', 'quick_entry_appearance', 'quick_entry_search', 'quick_entry_edit', 'quick_entry_expand']
+const reminder = ['reminder_current', 'reminder_dismiss', 'play_due_effect']
+const effect = ['effect_current', 'effect_finished', 'effect_cue']
+const effectCapability = json('capabilities/effect.json')
+const reminderCapability = json('capabilities/reminder.json')
 const mainCapability = json('capabilities/default.json')
 const quickCapability = json('capabilities/quick-entry.json')
 
@@ -20,12 +24,12 @@ test('build declares every registered command as an application ACL permission',
   assert.ok(read('build.rs').includes('tauri_build::try_build('))
 })
 
-test('only local main and quick-entry capabilities are selected', () => {
+test('only the four local desktop windows have capabilities', () => {
   const config = json('tauri.conf.json')
-  assert.deepEqual(config.app.security.capabilities, ['default', 'quick-entry'])
-  assert.deepEqual(config.app.windows.map(w => w.label).sort(), ['main','quick-entry'])
-  assert.deepEqual(readdirSync(new URL('../src-tauri/capabilities/', import.meta.url)).sort(), ['default.json','quick-entry.json'])
-  for (const [cap, label] of [[mainCapability, 'main'], [quickCapability, 'quick-entry']]) {
+  assert.deepEqual(config.app.security.capabilities, ['default', 'quick-entry', 'reminder', 'effect'])
+  assert.deepEqual(config.app.windows.map(w => w.label).sort(), ['effect','main','quick-entry','reminder'])
+  assert.deepEqual(readdirSync(new URL('../src-tauri/capabilities/', import.meta.url)).sort(), ['default.json','effect.json','quick-entry.json','reminder.json'])
+  for (const [cap, label] of [[mainCapability, 'main'], [quickCapability, 'quick-entry'], [reminderCapability, 'reminder'], [effectCapability,'effect']]) {
     assert.deepEqual(cap.windows, [label])
     assert.equal(cap.webviews, undefined)
     assert.equal(cap.remote, undefined)
@@ -33,11 +37,17 @@ test('only local main and quick-entry capabilities are selected', () => {
   }
 })
 
-test('main retains all non-quick commands; quick entry can only search, edit, submit, resize itself, hide, read presentation and listen', () => {
-  assert.deepEqual([...mainCapability.permissions].sort(), declared.filter(c => !quick.includes(c)).map(allow).sort())
+test('each secondary window has only its own commands and event subscriptions', () => {
+  assert.deepEqual([...mainCapability.permissions].sort(), declared.filter(c => !quick.includes(c) && !reminder.includes(c) && !effect.includes(c)).map(allow).sort())
   assert.deepEqual([...quickCapability.permissions].sort(),
     [...quick.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())
+  assert.deepEqual([...reminderCapability.permissions].sort(),
+    [...reminder.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())
+  assert.deepEqual([...effectCapability.permissions].sort(),
+    [...effect.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())
   for (const command of declared) {
+    assert.equal(effectCapability.permissions.includes(allow(command)), effect.includes(command), command)
+    assert.equal(reminderCapability.permissions.includes(allow(command)), reminder.includes(command), command)
     assert.equal(quickCapability.permissions.includes(allow(command)), quick.includes(command), command)
   }
 })

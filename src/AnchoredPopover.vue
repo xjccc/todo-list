@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, onUpdated, ref } from "vue";
 
-const props = defineProps<{ anchor: HTMLElement; label: string; width?: number }>();
+const props = defineProps<{ anchor: HTMLElement; label: string; width?: number; centered?: boolean }>();
 const emit = defineEmits<{ dismiss: [restoreFocus: boolean] }>();
 const panel = ref<HTMLElement>();
 let resizeObserver: ResizeObserver | undefined;
@@ -10,6 +10,12 @@ let visibilityObserver: IntersectionObserver | undefined;
 function position() {
   const el = panel.value;
   if (!el || !props.anchor.isConnected) return;
+  if (props.centered) {
+    el.style.left = (window.innerWidth - el.offsetWidth) / 2 + "px";
+    el.style.top = (window.innerHeight - el.offsetHeight) / 2 + "px";
+    el.dataset.arrow = "";
+    return;
+  }
   const anchor = props.anchor.getBoundingClientRect();
   const margin = 8;
   const topMargin = margin + (parseFloat(getComputedStyle(el).getPropertyValue("--title-inset")) || 0);
@@ -82,8 +88,33 @@ onBeforeUnmount(() => {
 <style scoped>
 .anchored-popover {
   position: fixed; z-index: 40; max-width: calc(100vw - 16px); background: var(--surface);
-  border: 1px solid var(--outline); border-radius: 16px;
+  border: 1px solid var(--outline); border-radius: 18px;
   box-shadow: var(--shadow);
+}
+@supports (backdrop-filter: blur(1px)) {
+  :where(.todo[data-surface="system"]:not([data-material="opaque"])) .anchored-popover {
+    /* Preserve legibility when the WebView compositor omits backdrop blur. */
+    background:
+      linear-gradient(155deg, light-dark(#ffffff60, #ffffff0e), transparent 40%, transparent 75%, light-dark(#dedede4d, #ffffff08)),
+      light-dark(rgb(246 246 246 / .995), rgb(34 34 34 / .995));
+    border-color: light-dark(#ffffffdf, #ffffff42);
+    backdrop-filter: blur(22px) saturate(145%);
+    box-shadow: inset 0 1px 1px rgb(255 255 255 / .18), 0 9px 24px rgb(0 0 0 / .22), 0 2px 5px rgb(0 0 0 / .1);
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .anchored-popover { background: var(--surface); backdrop-filter: none; box-shadow: var(--shadow); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .anchored-popover {
+    transform-origin: var(--arrow-x, 50%) center;
+    transition: transform 140ms cubic-bezier(.2,.8,.25,1), opacity 100ms ease-out;
+  }
+  .anchored-popover[data-arrow="top"] { transform-origin: var(--arrow-x) top; }
+  .anchored-popover[data-arrow="bottom"] { transform-origin: var(--arrow-x) bottom; }
+  @starting-style {
+    .anchored-popover { transform: scale(.975); opacity: .65; }
+  }
 }
 .anchored-popover:focus { outline: none; }
 .anchored-popover:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -93,9 +124,9 @@ onBeforeUnmount(() => {
 }
 .anchored-popover[data-arrow="top"]::before,
 .anchored-popover[data-arrow="bottom"]::before {
-  content: ""; position: absolute; left: var(--arrow-x); width: 11px; height: 11px;
-  background: inherit; border-left: inherit; border-top: inherit;
-  border-top-left-radius: 2px; pointer-events: none;
+  content: ""; position: absolute; left: var(--arrow-x); width: 13px; height: 13px;
+  background: var(--surface); border-left: inherit; border-top: inherit;
+  border-top-left-radius: 3px; clip-path: polygon(0 0, 100% 0, 100% 12%, 12% 100%, 0 100%); pointer-events: none;
 }
 .anchored-popover[data-arrow="top"]::before { top: -1px; transform: translate(-50%, -50%) rotate(45deg); }
 .anchored-popover[data-arrow="bottom"]::before { bottom: -1px; transform: translate(-50%, 50%) rotate(225deg); }

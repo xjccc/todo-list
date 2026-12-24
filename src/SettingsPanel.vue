@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useScrollActivity } from "./useScrollActivity";
+import ReminderSettings from "./ReminderSettings.vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import SettingsAiProviders from "./SettingsAiProviders.vue";
 import SettingsShortcut from "./SettingsShortcut.vue";
@@ -27,10 +29,11 @@ const emit = defineEmits<{
 }>();
 const display = ref({ ...props.preferences.display });
 const launch = ref(props.preferences.launchAtLogin);
-const tab = ref<"display" | "ai" | "about">(props.initialTab ?? "display");
+const tab = ref<"display" | "ai" | "reminder" | "about">(props.initialTab ?? "display");
 const scroll = ref<HTMLElement>();
 const shortcutCard = ref<HTMLElement>();
 const atShortcut = ref(false);
+const { scrolling, onScroll } = useScrollActivity();
 
 function updateFooter() {
   const area = scroll.value;
@@ -50,14 +53,16 @@ const busy = ref(false);
 const installPending = ref(false);
 const issue = ref("");
 const aiState = ref({ dirty: false, busy: false });
+const reminderOpened = ref(false);
+const reminderState = ref({ dirty: false, busy: false });
 const shortcutState = ref({ dirty: false, busy: false });
 const displayDirty = computed(() => JSON.stringify(display.value) !== JSON.stringify(props.preferences.display)
   || launch.value !== props.preferences.launchAtLogin);
-const otherDirty = computed(() => aiState.value.dirty || shortcutState.value.dirty);
+const otherDirty = computed(() => aiState.value.dirty || reminderState.value.dirty || shortcutState.value.dirty);
 const dirtySettings = computed(() => displayDirty.value || otherDirty.value);
 const modeBlocked = computed(() => props.hasDraft && display.value.mode !== "full"
   && display.value.mode !== props.preferences.display.mode);
-const navigationBlocked = computed(() => busy.value || aiState.value.busy || shortcutState.value.busy
+const navigationBlocked = computed(() => busy.value || aiState.value.busy || reminderState.value.busy || shortcutState.value.busy
   || installPending.value || props.updateStatus?.phase === "installing");
 
 const modes = computed(() => [
@@ -113,9 +118,10 @@ async function saveDisplay() {
     <nav class="panel-tabs segments" aria-label="设置类别">
       <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'">外观与窗口</button>
       <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="tab='ai'">AI 助手</button>
+      <button :aria-pressed="tab==='reminder'" :disabled="navigationBlocked" @click="reminderOpened=true; tab='reminder'">提醒</button>
       <button :aria-pressed="tab==='about'" :disabled="navigationBlocked" @click="tab='about'">关于</button>
     </nav>
-    <div ref="scroll" class="panel-scroll" tabindex="0" @scroll="updateFooter" :class="{ 'display-scroll': tab==='display' }">
+    <div ref="scroll" class="panel-scroll inset-scroll" tabindex="0" @scroll="updateFooter(); onScroll()" :class="{ 'display-scroll': tab==='display', scrolling }">
       <div v-show="tab==='display'" class="display-sections" :inert="busy">
         <div class="window-group">
           <section class="setting-card">
@@ -178,6 +184,7 @@ async function saveDisplay() {
         </section>
       </div>
       <SettingsAiProviders v-show="tab==='ai'" @state="aiState=$event" />
+      <ReminderSettings v-if="reminderOpened" v-show="tab==='reminder'" @state="reminderState=$event" />
       <UpdatePanel v-if="tab==='about'" :status="updateStatus" :backup-busy="backupBusy"
         :installation-blocked="installationBlocked||dirtySettings||navigationBlocked"
         @changed="emit('update',$event)" @install-pending="installPending=$event"
@@ -190,7 +197,7 @@ async function saveDisplay() {
         <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
         <button class="primary" type="button" aria-label="保存窗口设置" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
           :disabled="navigationBlocked||otherDirty||modeBlocked" @click="saveDisplay">
-          <span v-if="otherDirty" id="window-save-blocked">请先保存或还原{{ aiState.dirty ? ' AI 设置' : '快捷键设置' }}</span>
+          <span v-if="otherDirty" id="window-save-blocked">请先保存或还原{{ aiState.dirty ? ' AI 设置' : reminderState.dirty ? '提醒动效' : '快捷键设置' }}</span>
           <template v-else>{{ busy ? '正在保存…' : '保存窗口设置' }}</template>
         </button>
       </div>
@@ -212,9 +219,16 @@ async function saveDisplay() {
 .settings-heading { flex: none; }
 .settings-heading h2 { font-size: 17px; font-weight: 650; }
 .settings-heading button { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; }
-.settings-panel .panel-tabs button:first-child, .themes button:first-child { flex-grow: 1.25; }
+.settings-panel .panel-tabs button:first-child { flex-grow: 1.5; }
+.themes button:first-child { flex-grow: 1.25; }
 .settings-panel .panel-scroll { flex: 1; }
 .settings-panel .panel-scroll:focus-visible { outline-offset: 1px; }
+@media (forced-colors: none) and (prefers-contrast: no-preference) {
+  .settings-panel {
+    margin-inline-end: calc(-1 * var(--scroll-gutter));
+    padding-inline-end: var(--scroll-gutter);
+  }
+}
 .settings-panel .display-scroll {
   padding: 0 4px; scroll-padding-block: 0; scroll-snap-type: y mandatory;
   overscroll-behavior: contain;

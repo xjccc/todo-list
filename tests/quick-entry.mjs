@@ -69,7 +69,7 @@ function fixture(){
 }
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
-  browser=await chromium.launch({headless:true,...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
+  browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
     await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
@@ -201,6 +201,15 @@ try{
       return request.contentHeight;
     };
     const resultsHeight=await fitQuickWindow();
+    const results=page.getByRole("listbox");
+    const firstOption=results.getByRole("option").first();
+    assert.ok(await results.evaluate(el=>el.scrollHeight===el.clientHeight && el.scrollWidth===el.clientWidth));
+    const row=await firstOption.boundingBox();
+    await page.setViewportSize({width,height:resultsHeight-32});
+    assert.ok(await results.evaluate(el=>el.scrollHeight>el.clientHeight &&
+      el.getBoundingClientRect().right-el.firstElementChild.getBoundingClientRect().right>=12));
+    assert.equal((await firstOption.boundingBox()).width,row.width);
+    await page.setViewportSize({width,height:resultsHeight});
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-results-"+scheme+"-"+width+".png")});
     const before=await page.evaluate(()=>window.quickFixture.tasks.length);
     assert((await page.getByRole("option",{name:/已完成.*无日期/}).count())>=1);

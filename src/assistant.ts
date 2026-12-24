@@ -27,6 +27,7 @@ export interface AiSettings {
   credentialSupported: boolean;
   endpoint: string | null;
   systemPrompt: string;
+  effectSystemPrompt: string;
   scenarioPrompts: Record<Scenario, string>;
 }
 export interface AiRequest { scenario: Scenario; day: string; localTime: string; instruction: string; tasks: Task[]; config: AiConfig }

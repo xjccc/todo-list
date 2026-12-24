@@ -207,7 +207,7 @@ details p { padding: 0 7px 10px; }
 .update-icon.round { border-radius: 50%; }
 .verified-icon { color: var(--accent); }
 .update-note { padding: 11px 12px; background: var(--subtle); border: 1px solid var(--outline); border-radius: 12px; }
-.update-notes { margin-top: 6px; white-space: pre-wrap; max-height: 22vh; overflow-y: auto; scrollbar-width: thin; }
+.update-notes { padding-inline-end: 10px; margin-top: 6px; white-space: pre-wrap; max-height: 22vh; overflow-y: auto; scrollbar-width: thin; }
 .update-hint { display: flex; align-items: center; gap: 9px; }
 .update-hint button { flex: none; margin-left: auto; }
 .percentage { margin-left: .35em; font-variant-numeric: tabular-nums; }
@@ -217,9 +217,9 @@ details p { padding: 0 7px 10px; }
 @media (forced-colors: none) {
   .update-progress progress { appearance: none; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
   progress::-webkit-progress-bar { background: transparent; }
-  progress::-webkit-progress-value { border-radius: 20px; background: linear-gradient(90deg, #248f90, #56bfba); }
+  progress::-webkit-progress-value { border-radius: 20px; background: linear-gradient(90deg, light-dark(#303030, #bcbcbc), light-dark(#666666, #f2f2f2)); }
   .update-progress progress:indeterminate {
-    background-image: linear-gradient(90deg, transparent 25%, #369f9d 50%, transparent 75%);
+    background-image: linear-gradient(90deg, transparent 25%, light-dark(#505050, #ededed) 50%, transparent 75%);
     background-position: 50% 0;
   }
 }

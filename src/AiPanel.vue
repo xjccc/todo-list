@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue";
+import { useScrollActivity } from "./useScrollActivity";
 import { desktop } from "./desktop";
 import { localDay, localTime, operationId, priorityLabels, shortDateLabel, validDeadline, type Task } from "./tasks";
 import { scenarioLabels, scenarioDescriptions } from "./assistant";
 import type { AiAction, AiSettings, AiProposal, AiRequest, Scenario } from "./assistant";
 import UiIcon from "./UiIcon.vue";
 
+const { scrolling, onScroll } = useScrollActivity();
 const props = defineProps<{ tasks: Task[]; today: string; now?: string; locked: boolean }>();
 const emit = defineEmits<{ drag: [event: PointerEvent]; close: []; settings: []; apply: [expected: Task[], actions: AiAction[]]; date: [date: string, time: string | null] }>();
 const scenarioIcons = { plan: "calendar", dates: "calendar", split: "layers", priority: "flag" } as const;
@@ -153,7 +155,7 @@ function useDate() {
     </div>
 
     <template v-else-if="outgoing && settings">
-      <div class="panel-scroll send-preview">
+      <div class="panel-scroll inset-scroll send-preview" :class="{ scrolling }" @scroll="onScroll">
         <dl>
           <dt><UiIcon name="box" :size="16" />服务商</dt><dd>{{ outgoing.config.profileName }}</dd>
           <dt><UiIcon name="layers" :size="16" />模型</dt><dd>{{ outgoing.config.model }}</dd>
@@ -188,7 +190,7 @@ function useDate() {
     </template>
 
     <template v-else-if="proposal">
-      <form ref="editor" class="panel-scroll proposal" @submit.prevent>
+      <form ref="editor" class="panel-scroll inset-scroll proposal" :class="{ scrolling }" @scroll="onScroll" @submit.prevent>
         <p v-if="proposal.summary">{{ proposal.summary }}</p>
         <template v-if="scenario==='dates'">
           <h3>{{ proposal.date ? '核对日期和截止时间' : '未识别到明确日期，可手动选择' }}</h3>
@@ -202,7 +204,7 @@ function useDate() {
               @click="proposal.dueTime=null"><UiIcon name="x" :size="15" /></button>
           </div>
           <p v-if="!validDeadline(proposal.date,proposal.dueTime)" class="panel-error" role="alert">请检查日期和时间。</p>
-          <p class="muted">请确认日期和上下午。时间可留空，设置后不会发送提醒。</p>
+          <p class="muted">请确认日期和上下午。时间可留空。到期提醒可在设置中开启。</p>
         </template>
         <p v-else-if="!proposal.actions.length" class="muted">没有待写入的操作。</p>
         <template v-else>
@@ -249,7 +251,7 @@ function useDate() {
     </template>
 
     <template v-else>
-      <div class="panel-scroll compose">
+      <div class="panel-scroll inset-scroll compose" :class="{ scrolling }" @scroll="onScroll">
         <div class="scenario-grid" role="group" aria-label="智能操作">
           <button v-for="(label,id) in scenarioLabels" :key="id" :aria-pressed="scenario===id" @click="changeScenario(id)">
             <UiIcon :name="scenarioIcons[id]" :size="19" />{{ label }}

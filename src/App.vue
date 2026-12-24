@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { useScrollActivity } from "./useScrollActivity";
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
 import { defaultDisplay } from "./preferences";
@@ -14,6 +15,7 @@ import BackupDialog from "./BackupDialog.vue";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
+import { focusReminder } from "./reminders";
 import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
@@ -32,6 +34,7 @@ const now = ref(localTime());
 const view = ref<"all" | "today">("all");
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
+const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
 const customDeadline = ref<Deadline | null>(null);
@@ -134,7 +137,13 @@ async function switchDisplay(mode:ViewMode,focus:FocusMode=prefs.value.display.f
   catch(error){issue.value=String(error);}
   finally{modeBusy.value=false;}
 }
-function dragHeader(event:PointerEvent){if(event.button!==0||locked.value||(event.target as HTMLElement).closest("button,input,select,textarea"))return;void desktop.dragWindow().catch(()=>{});}
+function dragHeader(event: PointerEvent) {
+  if (event.button !== 0 || !(event.target instanceof Element)) return;
+  if (event.target.closest("button, input, select, textarea")) return;
+  // Keep native focus changes so clicking the header still saves an inline edit on blur.
+  if (updateStatus.value?.phase === "installing") return;
+  void desktop.dragWindow().catch(() => { if (!issue.value) issue.value = "无法移动窗口"; });
+}
 async function snapWindow(){try{await desktop.snapWindow();}catch(error){issue.value=String(error);}}
 
 const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display));
@@ -292,6 +301,16 @@ async function readMaterial() {
   }
 }
 
+function visitReminder(event: KeyboardEvent) {
+  if (event.key !== "F6" || event.defaultPrevented || event.repeat || isCompositionKey(event, composing.value)
+    || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !available) return;
+  event.preventDefault();
+  void focusReminder().then(focused => {
+    if (!focused && !notice.value) notice.value = "当前没有到期提醒";
+    else if (focused && notice.value === "当前没有到期提醒") notice.value = "";
+  }).catch(error => { if (!issue.value) issue.value = String(error); });
+}
+
 function onFocus() {
   refreshDay();
   // A WebView may start before native setup completes; re-read on show/focus.
@@ -304,6 +323,7 @@ function onFocus() {
 onMounted(() => {
   document.addEventListener("keydown",previewEscape,true);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
+  window.addEventListener("keydown", visitReminder);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -311,6 +331,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
+  window.removeEventListener("keydown", visitReminder);
   window.removeEventListener("focus", onFocus);
   document.removeEventListener("visibilitychange", refreshDay);
 });
@@ -477,7 +498,8 @@ function confirmRestore() {
         <FocusControls :edge="false" :focus="prefs.display.focus" :locked="locked"
           @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
       </header>
-      <section class="compact-scroll" :class="{ 'show-completed': showCompactCompleted && completed.length }"
+      <section class="compact-scroll inset-scroll" :class="{ scrolling, 'show-completed': showCompactCompleted && completed.length }"
+        @scroll="onScroll"
         :inert="previewId !== null" aria-label="悬浮待办">
         <div v-if="edge" class="edge-row" @pointerdown="dragHeader">
           <template v-for="task in visibleFocusItems" :key="task.id">
@@ -540,13 +562,12 @@ function confirmRestore() {
     <template v-else>
       <header class="header" @pointerdown="dragHeader">
         <div class="controls">
-          <button aria-label="缩为悬浮窗" title="缩为悬浮窗" :disabled="locked" @click="switchDisplay('compact')"><UiIcon name="compact" :size="19" /></button>
           <button class="pin" :class="{ active: pinned }" :aria-pressed="pinned" :disabled="locked"
             :title="pinned ? '取消置顶' : '置顶'" @click="togglePin">
-            <UiIcon name="pin" :size="20" /><span class="sr-only">{{ pinned ? '已置顶' : '置顶' }}</span>
+            <UiIcon name="pin" :size="18" /><span class="sr-only">{{ pinned ? '已置顶' : '置顶' }}</span>
           </button>
           <button ref="menuTrigger" aria-label="更多设置" title="更多设置" aria-haspopup="dialog"
-            :aria-expanded="menu" :disabled="locked" @click="menu = !menu"><UiIcon name="ellipsis" :size="22" /></button>
+            :aria-expanded="menu" :disabled="locked" @click="menu = !menu"><UiIcon name="ellipsis" :size="20" /></button>
         </div>
         <div class="heading" :class="{ 'sr-only': windows }"><h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time></div>
         <nav aria-label="清单视图" class="tabs segments">
@@ -557,6 +578,7 @@ function confirmRestore() {
       <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="180" @dismiss="dismissMenu">
         <div class="settings-menu">
           <button data-initial-focus :disabled="locked" @click="openSettings()"><UiIcon name="settings" />应用设置</button>
+          <button :disabled="locked" @click="dismissMenu(); switchDisplay('compact')"><UiIcon name="compact" />缩为悬浮窗</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
           <button :disabled="locked" @click="backupAction('export')"><UiIcon name="download" />导出备份</button>
           <button :disabled="locked" @click="backupAction('pick')"><UiIcon name="upload" />从文件恢复</button>
@@ -574,7 +596,7 @@ function confirmRestore() {
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
           :disabled="locked" label="新任务日期" draft @change="customDeadline = $event" />
       </section>
-      <section class="list-area" aria-label="待办任务" :aria-busy="busy || loading">
+      <section class="list-area inset-scroll" :class="{ scrolling }" @scroll="onScroll" aria-label="待办任务" :aria-busy="busy || loading">
         <div v-if="loading" role="status" class="loading">
           正在读取本机清单…
           <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
@@ -637,7 +659,9 @@ function confirmRestore() {
 <style>
 .todo {
   display: flex; flex-direction: column; gap: 15px; height: 100vh; min-height: 0; min-width: 0;
-  padding: 10px clamp(16px, 5.6vw, 26px) 14px;
+  --inset: clamp(16px, 5.6vw, 26px);
+  --top-inset: 10px;
+  padding: var(--top-inset) var(--inset) 14px;
   background: var(--base); color: var(--text); overflow: auto;
 }
 .todo[data-material="liquidGlass"] { background: var(--glass); }
@@ -646,20 +670,22 @@ function confirmRestore() {
 .todo[data-surface="dense"]:not([data-material="opaque"]) { background: color-mix(in srgb, var(--base) 96%, transparent); }
 .todo.panel { gap: 8px; padding: 12px 16px 14px; }
 .todo.panel[data-platform="mac"] { padding-top: 5px; }
-.todo.panel[data-platform="mac"] .panel-heading { padding-left: 64px; min-height: 30px; user-select: none; }
+.todo.panel[data-platform="mac"] .panel-heading {
+  margin-top: -5px; padding: 5px 0 0 64px; min-height: 35px;
+}
+.header, .compact-header, .panel-heading, .edge-row {
+  -webkit-user-select: none; user-select: none; cursor: default;
+}
+/* Include the blank area above the controls in the draggable header. */
+.todo[data-platform="mac"] .header {
+  margin-top: calc(-1 * var(--top-inset)); padding-top: var(--top-inset);
+}
 .todo[data-platform="mac"]:not(.compact) { --title-inset: 32px; }
 .todo[data-platform="mac"]:not(.compact) .banner.update { order: 0; }
-.todo:has(.settings-panel) {
-  --glass: light-dark(rgb(238 242 254 / .76), rgb(14 35 49 / .78));
-  --tint: light-dark(rgb(50 180 181 / .2), rgb(99 220 215 / .19));
-}
-.settings-panel button.primary {
-  background-image: linear-gradient(#148286, #087276);
-  border-color: light-dark(rgb(0 100 103 / .34), rgb(136 246 243 / .62));
-  box-shadow: inset 0 1px rgb(255 255 255 / .18), 0 2px 5px rgb(12 55 61 / .1);
-}
 .header { flex: none; display: grid; gap: 14px; }
-.controls { display: flex; align-items: center; gap: 4px; justify-self: end; margin-right: -4px; }
+.controls { display: flex; align-items: center; gap: 4px; justify-self: end; margin-right: calc(11px - var(--inset)); }
+/* Align the 30px controls with the native title bar, including short windows. */
+.todo[data-platform="mac"] .header .controls { position: relative; top: calc(1px - var(--top-inset)); }
 .controls button {
   display: grid; place-items: center; width: 30px; height: 30px; color: var(--muted); padding: 0;
 }
@@ -691,8 +717,12 @@ function confirmRestore() {
   .new-task input:focus-visible { outline: none; }
 }
 .list-area, .compact-scroll {
-  border-top: 1px solid var(--line); overflow-y: auto; flex: 1; min-height: 54px;
-  padding: 2px 3px 5px; scrollbar-width: thin; scroll-padding-block: 6px;
+  flex: 1; min-height: 54px;
+  padding: 2px 3px 3px; scroll-padding-block: 6px;
+}
+.list-area {
+  border-top: 1px solid var(--line);
+  border-image: linear-gradient(to right, var(--line) calc(100% - var(--scroll-gutter)), transparent 0) 1;
 }
 .task-list { padding: 0; margin: 0; list-style: none; }
 .completed-toggle {
@@ -728,17 +758,31 @@ function confirmRestore() {
 .todo[data-platform="windows"] .tabs button { min-width: 68px; }
 .todo[data-platform="windows"] .new-task { border-radius: 12px; }
 .group-heading { margin: 10px 0 4px; font-size: 16px; }
-.todo.compact { position: relative; padding: 12px 17px 7px; gap: 10px; }
+.todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
+.todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
+.compact:not(.edge) .compact-header { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
 .compact-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.compact-header .controls { gap: 2px; }
-.compact-scroll { padding-block: 0; }
+.compact-header .controls { margin-right: -6px; }
+.controls button:focus-visible, .compact-header button:focus-visible { outline-offset: -2px; }
+.compact-scroll { padding-block: 0; border-top: 0; }
+@media (forced-colors: active), (prefers-contrast: more) {
+  .list-area, .compact:not(.edge) .compact-scroll {
+    padding-inline-end: calc(3px + var(--scroll-gutter));
+    margin-inline-end: calc(-1 * var(--scroll-gutter));
+  }
+  .list-area { border-top-color: var(--control-border); border-image: none; }
+}
 .compact .completed-toggle { min-height: 38px; font-size: 13px; }
 .compact .empty { padding-block: 10px; gap: 5px; font-size: 13px; }
 .empty button, .edge-empty button { font-size: 13px; font-weight: 600; padding: 6px; color: var(--accent); }
 .finished label { display: flex; align-items: center; gap: 11px; padding: 10px 3px; border-top: 1px solid var(--line); cursor: pointer; }
 .finished span { flex: 1; min-width: 0; color: var(--muted); font-size: 13px; text-decoration: line-through; overflow-wrap: anywhere; }
 .todo.edge { gap: 4px; padding: 6px 0; }
-.edge .compact-scroll { border: 0; padding: 0; }
+.todo.edge .compact-scroll { margin-inline-end: 0; padding: 0; }
+@media (forced-colors: none) and (prefers-contrast: no-preference) {
+  .todo.edge .edge-row { padding-inline-end: 0; }
+  .todo.edge .finished { margin-inline-end: 3px; }
+}
 .edge-row { display: flex; gap: 10px; align-items: center; padding: 10px 12px 10px 19px; min-height: 74px; border-bottom: 1px solid var(--line); }
 .edge-row .compact-title { min-width: 0; flex: 1; line-height: 1.45; font-size: 15px; font-weight: 550; }
 .edge-row small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-weight: 450; }
@@ -762,7 +806,7 @@ function confirmRestore() {
 .title-preview-dialog button { padding: 7px 10px; flex: 1; font-size: 13px; }
 .title-preview-dialog button:not(.primary) { background: var(--subtle); flex: .65; }
 @media (max-height: 380px) {
-  .todo:not(.panel, .compact) { gap: 9px; padding-block: 6px; }
+  .todo:not(.panel, .compact) { --top-inset: 6px; gap: 9px; padding-bottom: 6px; }
   .header { gap: 8px; }
   .heading:not(.sr-only) { margin-top: -6px; }
   .heading h1 { font-size: 21px; }

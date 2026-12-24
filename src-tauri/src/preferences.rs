@@ -119,6 +119,7 @@ pub fn save_preferences(
         return Err("悬浮窗可显示 1–3 项任务".into());
     }
     let prior: DisplayPreferences = database.with(|s| s.setting("display"))?;
+    let origin = crate::window::floating_origin(&window, prior.mode, display.mode)?;
     if display.mode != prior.mode {
         crate::window::persist_geometry(&window);
     }
@@ -141,7 +142,7 @@ pub fn save_preferences(
     let expanded = crate::window::settings_expanded(&window);
     crate::window::set_settings_expanded(&window, false);
     let applied = if display.mode != prior.mode || expanded {
-        apply_mode(&window, display.mode)
+        apply_mode_at(&window, display.mode, origin)
     } else {
         Ok(())
     };
@@ -204,14 +205,43 @@ pub fn apply_theme(window: &WebviewWindow, theme: Theme) -> Result<()> {
         Theme::Light => Some(tauri::Theme::Light),
         Theme::Dark => Some(tauri::Theme::Dark),
     };
+    if window.label() == "main"
+        && let Some(reminder) = window.app_handle().get_webview_window("reminder")
+        && let Err(error) = reminder.set_theme(native)
+    {
+        eprintln!("提醒窗口主题更新失败：{error}");
+    }
     window
         .set_theme(native)
         .map_err(|_| "无法应用窗口主题".into())
 }
 
+#[cfg(target_os = "macos")]
+fn set_window_chrome(window: &WebviewWindow, floating: bool) -> Result<()> {
+    // Transparent title bars still reserve a row above the webview. Restore
+    // Overlay after decorations, which resets the native style mask.
+    window
+        .set_decorations(!floating)
+        .map_err(|_| "无法切换窗口边框")?;
+    if !floating {
+        window
+            .set_title_bar_style(tauri::TitleBarStyle::Overlay)
+            .map_err(|_| "无法恢复窗口标题栏")?;
+    }
+    Ok(())
+}
+
 // The compact view is a real smaller native window, not merely hidden rows.
 // Full dimensions remain in SQLite; compact resize events don't overwrite them.
 pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
+    apply_mode_at(window, mode, None)
+}
+
+fn apply_mode_at(
+    window: &WebviewWindow,
+    mode: ViewMode,
+    origin: Option<tauri::PhysicalPosition<i32>>,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     window
         .app_handle()
@@ -227,15 +257,8 @@ pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
     window
         .set_always_on_top(floating || saved.always_on_top)
         .map_err(|_| "无法恢复置顶设置")?;
-    // Only full-size views reserve room for the native traffic lights.
     #[cfg(target_os = "macos")]
-    window
-        .set_title_bar_style(if floating {
-            tauri::TitleBarStyle::Transparent
-        } else {
-            tauri::TitleBarStyle::Overlay
-        })
-        .map_err(|_| "无法调整窗口标题栏")?;
+    set_window_chrome(window, floating)?;
     window.set_resizable(true).map_err(|_| "无法恢复窗口调整")?;
     let min_height = match mode {
         ViewMode::Edge => 148.0,
@@ -246,11 +269,8 @@ pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
         .set_min_size(Some(LogicalSize::new(320.0, min_height)))
         .map_err(|_| "无法设置窗口尺寸")?;
     if floating {
-        let height = if mode == ViewMode::Edge { 148.0 } else { 240.0 };
-        window
-            .set_size(LogicalSize::new(320.0, height))
-            .map_err(|_| "无法调整悬浮窗尺寸")?;
-        crate::window::restore_floating(window, mode).map_err(|_| "无法恢复悬浮位置")?;
+        crate::window::restore_floating(window, mode, origin)
+            .map_err(|_| "无法恢复悬浮位置或尺寸")?;
         if mode == ViewMode::Edge {
             window
                 .set_resizable(false)
@@ -276,16 +296,18 @@ pub fn request_settings(app: &AppHandle) {
 #[tauri::command]
 pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
     let pref: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
-    if !matches!(pref.mode, ViewMode::Compact | ViewMode::Edge) {
+    // Saving preferences already restores the target mode. A subsequent
+    // close event must not reapply the target's old position.
+    if !matches!(pref.mode, ViewMode::Compact | ViewMode::Edge)
+        || expanded == crate::window::settings_expanded(&window)
+    {
         return Ok(());
     }
     if expanded {
         crate::window::persist_geometry(&window);
         crate::window::set_settings_expanded(&window, true);
         #[cfg(target_os = "macos")]
-        window
-            .set_title_bar_style(tauri::TitleBarStyle::Overlay)
-            .map_err(|_| "无法显示设置标题栏")?;
+        set_window_chrome(&window, false)?;
         window.set_resizable(true).map_err(|_| "无法显示完整设置")?;
         window
             .set_min_size(Some(LogicalSize::new(320.0, 340.0)))

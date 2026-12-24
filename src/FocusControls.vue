@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import UiIcon from "./UiIcon.vue";
 import { focusLabels, type FocusMode } from "./preferences";
@@ -11,12 +11,14 @@ const emit = defineEmits<{
   settings: [];
 }>();
 const trigger = ref<HTMLButtonElement>();
-const open = ref(false);
+const more = ref<HTMLButtonElement>();
+const open = ref<"filters" | "actions" | null>(null);
+const anchor = computed(() => open.value === "actions" ? more.value : trigger.value);
 const filters = ["priority", "deadline", "today"] as const;
 
 function close(restoreFocus: boolean) {
-  open.value = false;
-  if (restoreFocus) trigger.value?.focus();
+  if (restoreFocus) anchor.value?.focus();
+  open.value = null;
 }
 
 function selectFocus(filter: FocusMode) {
@@ -26,53 +28,59 @@ function selectFocus(filter: FocusMode) {
 </script>
 
 <template>
-  <button ref="trigger" class="filter" :class="{ chip: !edge }" :disabled="locked"
+  <button ref="trigger" class="filter" :class="{ 'compact-label': !edge }" :disabled="locked"
     :aria-label="edge ? '贴条选项' : '切换悬浮排序：' + focusLabels[focus]" :title="edge ? '贴条选项' : '切换悬浮排序'"
-    :aria-expanded="open" aria-haspopup="dialog" @click="open = !open">
-    <template v-if="!edge">{{ focusLabels[focus] }}</template><UiIcon name="chevron-down" :size="16" />
+    :aria-expanded="open==='filters'" aria-haspopup="dialog" @click="open = open==='filters' ? null : 'filters'">
+    <UiIcon v-if="edge" name="chevron-down" :size="16" />
+    <template v-else><strong>待办</strong> · {{ focus==='today' ? '今天' : focusLabels[focus] }}</template>
   </button>
-  <AnchoredPopover v-if="open && trigger" :anchor="trigger" :label="edge ? '贴条选项' : '切换悬浮排序'"
-    :width="edge ? 296 : 148" @dismiss="close">
+  <div v-if="!edge" class="controls">
+    <button ref="more" aria-label="悬浮窗选项" title="悬浮窗选项" :disabled="locked" aria-haspopup="dialog"
+      :aria-expanded="open==='actions'" @click="open = open==='actions' ? null : 'actions'">
+      <UiIcon name="ellipsis" :size="20" />
+    </button>
+  </div>
+  <AnchoredPopover v-if="open && anchor" :anchor="anchor"
+    :label="edge ? '贴条选项' : open==='actions' ? '悬浮窗选项' : '切换悬浮排序'"
+    :centered="edge" :width="edge ? 296 : open==='actions' ? 170 : 148" @dismiss="close">
     <div class="options" :class="{ 'edge-options': edge }">
-      <div role="group" aria-label="悬浮排序">
+      <div v-if="open==='filters'" role="group" aria-label="悬浮排序">
         <button v-for="filter in filters" :key="filter" :aria-pressed="focus===filter" :disabled="locked"
           :data-initial-focus="focus===filter ? '' : undefined"
           @click="selectFocus(filter)">
-          {{ focusLabels[filter] }}<UiIcon v-if="focus===filter" name="check" :size="16" />
+          {{ focusLabels[filter] }}<UiIcon v-if="focus===filter" name="check" :size="edge ? 14 : 16" />
         </button>
       </div>
-      <div v-if="edge" class="options-actions">
-        <button :disabled="locked" @click="close(false); emit('switch','compact')"><UiIcon name="expand" />展开悬浮窗</button>
+      <div v-if="edge || open==='actions'" class="options-actions">
+        <button v-if="!edge" data-initial-focus :disabled="locked" @click="close(false); emit('switch','edge')"><UiIcon name="compact" />缩为单项贴条</button>
+        <button v-else :disabled="locked" @click="close(false); emit('switch','compact')"><UiIcon name="expand" />展开悬浮窗</button>
         <button :disabled="locked" @click="close(false); emit('switch','full')"><UiIcon name="list" />恢复完整清单</button>
         <button :disabled="locked" @click="close(true); emit('snap')"><UiIcon name="snap" />贴到最近边角</button>
         <button :disabled="locked" @click="close(false); emit('settings')"><UiIcon name="settings" />悬浮窗设置</button>
       </div>
     </div>
   </AnchoredPopover>
-  <div v-if="!edge" class="controls">
-    <button aria-label="缩为单项贴条" title="缩为单项贴条" :disabled="locked" @click="emit('switch','edge')"><UiIcon name="compact" /></button>
-    <button aria-label="贴到最近边角" title="贴到最近边角" :disabled="locked" @click="emit('snap')"><UiIcon name="snap" /></button>
-    <button aria-label="恢复完整清单" title="恢复完整清单" :disabled="locked" @click="emit('switch','full')"><UiIcon name="expand" /></button>
-    <button aria-label="悬浮窗设置" title="悬浮窗设置" :disabled="locked" @click="emit('settings')"><UiIcon name="ellipsis" :size="21" /></button>
-  </div>
 </template>
 
 <style scoped>
 .filter { display: flex; align-items: center; justify-content: center; padding: 0 5px; height: 30px; }
-.chip {
-  gap: 5px; padding: 0 13px; color: var(--accent); background: var(--tint); border: 1px solid var(--outline);
-  font-size: 13.5px; font-weight: 600; border-radius: 18px;
+.filter.compact-label {
+  gap: 5px; margin-left: -5px; font-size: 14px; font-weight: 500; color: var(--muted);
 }
+.filter strong { color: var(--text); font-weight: 650; }
 .options button {
   display: flex; width: 100%; align-items: center; gap: 8px;
   font-size: 13px; min-height: 31px; padding: 6px 10px;
 }
 .options button[aria-pressed="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
-.options button[aria-pressed] svg { margin-left: auto; }
-.options-actions { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
-.edge-options [role="group"], .edge-options .options-actions { display: grid; grid-template-columns: 1fr 1fr; }
-.edge-options [role="group"] { grid-template-columns: .9fr 1fr 1.12fr; }
-.edge-options [aria-pressed] { justify-content: center; padding-inline: 2px; gap: 2px; }
-.edge-options [aria-pressed] svg { margin-left: 0; }
-.edge-options button { font-size: 12px; padding-block: 4px; }
+.options:not(.edge-options) button[aria-pressed] svg { margin-left: auto; }
+.edge-options [role="group"] {
+  display: grid; grid-template-columns: .88fr 1fr 1.12fr; gap: 4px;
+}
+.edge-options [aria-pressed] { justify-content: center; gap: 4px; padding: 4px 6px; }
+.edge-options .options-actions {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 2px 4px;
+  margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line);
+}
+.edge-options .options-actions button { padding: 4px 10px 4px 15px; }
 </style>

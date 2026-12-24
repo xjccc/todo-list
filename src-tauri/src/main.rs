@@ -4,9 +4,11 @@ mod appearance;
 mod assistant;
 mod assistant_contract;
 mod database;
+mod effect;
 mod geometry;
 mod preferences;
 mod quick_entry_gate;
+mod reminders;
 mod shortcut;
 mod shortcut_policy;
 mod storage;
@@ -235,6 +237,12 @@ fn main() {
                 .map(appearance::apply)
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(appearance::QuickMaterial(quick_material));
+            let reminder_material = app
+                .get_webview_window("reminder")
+                .as_ref()
+                .map(appearance::apply)
+                .unwrap_or(appearance::WindowMaterial::Opaque);
+            app.manage(appearance::ReminderMaterial(reminder_material));
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -272,6 +280,8 @@ fn main() {
                 }
             }
             shortcut::refresh_appearance(app.handle());
+            app.manage(effect::Playback::default());
+            reminders::start(app.handle());
             shortcut::restore_on_startup(app.handle().clone());
             Ok(())
         })
@@ -305,6 +315,17 @@ fn main() {
             assistant::save_ai_key,
             assistant::clear_ai_key,
             assistant::generate_ai,
+            assistant::generate_reminder_effect,
+            effect::preview_effect,
+            effect::play_due_effect,
+            effect::effect_current,
+            effect::effect_finished,
+            effect::effect_cue,
+            reminders::focus_reminder,
+            reminders::read_reminders,
+            reminders::set_reminders,
+            reminders::reminder_current,
+            reminders::reminder_dismiss,
             updater::update_status,
             updater::set_auto_check,
             updater::check_update,

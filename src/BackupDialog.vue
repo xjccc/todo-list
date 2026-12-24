@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
+import { useScrollActivity } from "./useScrollActivity";
 import type { Backup, Snapshot } from "./tasks";
 import UiIcon from "./UiIcon.vue";
 
+const { scrolling, onScroll } = useScrollActivity();
 const props = defineProps<{
   preview: Backup | null;
   snapshots: Snapshot[];
@@ -29,7 +31,7 @@ watch(() => props.preview, () => cancel.value?.focus(), { flush: "post" });
     <template v-else>
       <h2 id="backup-title">本机快照</h2>
       <p v-if="!snapshots.length">还没有快照。</p>
-      <div v-else class="snapshots" role="radiogroup" aria-label="最近 7 份快照">
+      <div v-else class="snapshots inset-scroll" :class="{ scrolling }" @scroll="onScroll" role="radiogroup" aria-label="最近 7 份快照">
         <label v-for="snapshot in snapshots" :key="snapshot.id">
           <input type="radio" name="snapshot" :value="snapshot.id" v-model="selected" :disabled="busy">
           {{ snapshot.day }}<small>{{ snapshot.kind === 'daily' ? '每日' : '恢复前' }}</small>
@@ -56,7 +58,7 @@ h2 { font-size: 17px; margin: 0 0 12px; }
 p { margin: 0; line-height: 1.55; }
 .warning { color: var(--warning); margin: 0 0 12px; }
 .caution { text-align: left; padding: 10px 12px; margin-top: 14px; border-radius: 10px; color: var(--warning); background: var(--warning-surface); }
-.snapshots { max-height: 48vh; overflow: auto; }
+.snapshots { max-height: 48vh; }
 label { display: flex; align-items: center; gap: 10px; padding: 10px 6px; border-top: 1px solid var(--line); cursor: pointer; }
 label:hover { background: var(--hover); }
 input { margin: 0; width: 16px; height: 16px; }

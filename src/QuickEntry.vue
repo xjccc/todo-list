@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { useScrollActivity } from "./useScrollActivity";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
 import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type Task } from "./tasks";
 import UiIcon from "./UiIcon.vue";
 
+const { scrolling, onScroll } = useScrollActivity();
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
 type EntryReceipt = { kind:"create"; request:QuickEntryRequest } | { kind:"edit"; request:QuickEditRequest };
@@ -276,7 +278,7 @@ onBeforeUnmount(()=>{
         </button>
       </div>
     </form>
-    <div v-if="showingResults" id="quick-results" class="results" role="listbox" aria-label="匹配的待办">
+    <div v-if="showingResults" id="quick-results" class="results inset-scroll" :class="{ scrolling }" @scroll="onScroll" role="listbox" aria-label="匹配的待办">
       <button :id="'quick-option-'+matches.length" class="new-result" type="button" role="option"
         aria-label="新建待办" :aria-description="draft.trim()" :aria-selected="selected===matches.length"
         :disabled="busy" @click="add">
@@ -426,9 +428,7 @@ onBeforeUnmount(()=>{
   display:flex;
   flex-direction:column;
   gap:3px;
-  overflow:auto;
-  min-height:98px;
-  scrollbar-width:thin;
+  min-height:99px;
 }
 .results button {
   display:flex;
@@ -445,7 +445,7 @@ onBeforeUnmount(()=>{
 .results button:focus-visible { outline-offset:-2px; }
 .result-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .result { position:relative; }
-.result::after {
+.result:not(:last-child)::after {
   content:"";
   position:absolute;
   inset:auto 12px -2px 49px;
@@ -521,7 +521,7 @@ onBeforeUnmount(()=>{
   .hint .retry { padding:6px 5px; }
   .close span,.directions span { display:none; }
   .results button { gap:8px; font-size:14px; padding-inline:6px; }
-  .result::after { left:35px; }
+  .result:not(:last-child)::after { left:35px; }
   .result-state { font-size:11px; padding-inline:5px; }
   .result-date { min-width:0; font-size:12px; }
   .deadline { gap:6px; }

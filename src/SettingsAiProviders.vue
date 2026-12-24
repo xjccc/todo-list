@@ -20,18 +20,32 @@ const dirtyConfig=computed(()=>adding.value || (ai.value!==null && JSON.stringif
 const editingKey=computed(()=>key.value.length>0);
 const dirty=computed(()=>dirtyConfig.value||editingKey.value);
 const keyUnavailable=computed(()=>!ai.value?.credentialSupported||ai.value.credentialSaved===null);
+const targetChanged=computed(()=>!adding.value && ai.value!==null && (
+  config.value.provider!==ai.value.config.provider || config.value.baseUrl!==ai.value.config.baseUrl
+));
 const keyStatus=computed(()=>{
   if(!ai.value?.credentialSupported)return "不支持";
   if(ai.value.credentialSaved===null)return "状态未知";
+  if(targetChanged.value && ai.value.credentialSaved)return "仅原配置已保存";
   return ai.value.credentialSaved?"已保存":"未保存";
 });
 const protocols = [
   {id:"deepseek", label:"DeepSeek 官方"},
   {id:"compatible", label:"OpenAI 兼容"},
-];
+] as const;
+type Protocol=AiConfig["provider"];
+type Preset=typeof providerPresets[number];
+const presetIndex=computed(()=>{
+  const {provider,baseUrl}=config.value;
+  const exact=providerPresets.findIndex(p=>p.provider===provider && p.baseUrl===baseUrl);
+  return exact>=0 ? exact : providerPresets.findIndex(p=>p.provider===provider && !p.baseUrl);
+});
+// Only keep drafts for the profile being edited. API keys never enter AiConfig.
+const drafts=new Map<Protocol|Preset,AiConfig>();
 watch([dirty,busy],()=>emit("state",{dirty:dirty.value,busy:busy.value}),{immediate:true});
 const clone=<T,>(v:T):T=>JSON.parse(JSON.stringify(v));
 function sync(next:AiSettings){
+  drafts.clear();
   readFailed.value=false;
   ai.value=next;config.value=clone(next.config);adding.value=false;
   key.value="";confirmDelete.value?.close();
@@ -68,13 +82,33 @@ async function refreshAfterError(preserveDraft=false){
 }
 function newProfile(){
   if(!ai.value||dirty.value||busy.value)return;
+  drafts.clear();
   adding.value=true;notice.value="";issue.value="";
   config.value={...clone(defaultAiConfig),profileId:operationId(),profileName:"新服务商",provider:"compatible",baseUrl:"",revision:ai.value.config.revision};
+}
+function switchProvider(selection:Protocol|Preset){
+  const current=config.value;
+  const currentPreset=providerPresets[presetIndex.value];
+  // Radios restore the last draft for a protocol, presets restore a specific service.
+  drafts.set(current.provider,current);
+  if(currentPreset)drafts.set(currentPreset,current);
+  const previous=drafts.get(selection);
+  issue.value="";
+  if(previous){
+    config.value=clone(previous);
+    return;
+  }
+  const target=typeof selection==="string" ? providerPresets.find(p=>p.provider===selection) : selection;
+  if(!target)return;
+  config.value={
+    ...clone(defaultAiConfig), profileId:current.profileId, revision:current.revision,
+    slotVersion:current.slotVersion, provider:target.provider, profileName:target.name, baseUrl:target.baseUrl,
+  };
 }
 function selectPreset(event:Event){
   const index=Number((event.target as HTMLSelectElement).value);
   const p=providerPresets[index];if(!p || !adding.value)return;
-  Object.assign(config.value,{profileName:p.name,provider:p.provider,baseUrl:p.baseUrl,model:""});
+  switchProvider(p);
 }
 function cancelEdit(){if(ai.value)sync(ai.value);issue.value="";notice.value="";}
 function switchProfile(event:Event){
@@ -129,15 +163,23 @@ function deleteProfile(){return run(async()=>{
           </button>
         </div>
         <div class="profile-picker">
-          <select :value="ai.config.profileId" aria-label="当前服务商" :disabled="busy||dirty" @change="switchProfile">
-            <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{ item.name }} · {{ item.model||'未设置模型' }}</option>
+          <select :value="config.profileId" aria-label="当前服务商" :disabled="busy||dirty" @change="switchProfile">
+            <option v-if="dirtyConfig" :value="config.profileId">{{ adding?'新增':'编辑' }} · {{ config.profileName||'未命名' }} · {{ config.model||'未设置模型' }}</option>
+            <template v-else>
+              <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{ item.name }} · {{ item.model||'未设置模型' }}</option>
+            </template>
           </select>
           <button class="delete-profile" type="button" aria-label="删除服务商" title="删除服务商"
             :disabled="busy||dirty||ai.profiles.length<=1||ai.credentialSaved===null" @click="confirmDelete?.showModal()">
             <UiIcon name="trash" />
           </button>
         </div>
-        <p class="note muted"><UiIcon name="info" :size="15" />切换不联网。发送需确认，可能产生费用。</p>
+        <p class="note muted">
+          <UiIcon name="info" :size="15" />
+          <span v-if="adding">新配置默认关闭，保存后可单独设置密钥。</span>
+          <span v-else-if="dirtyConfig">保存将更新「{{ ai.config.profileName }}」这套配置。</span>
+          <span v-else>切换整套配置不联网。发送需确认，可能产生费用。</span>
+        </p>
         <dialog ref="confirmDelete" class="delete-confirm" aria-labelledby="delete-profile-title" aria-describedby="delete-profile-note"
           @cancel="busy && $event.preventDefault()">
           <div class="section-heading">
@@ -155,8 +197,8 @@ function deleteProfile(){return run(async()=>{
       <section class="provider-section">
         <label v-if="adding" class="provider-row">
           <span><UiIcon name="list" :size="16" />预设</span>
-          <select aria-label="快速选用接口" :disabled="busy" @change="selectPreset">
-            <option value="-1">选择可选预设</option>
+          <select aria-label="快速选用接口" :value="presetIndex" :disabled="busy" @change="selectPreset">
+            <option value="-1" disabled>自定义地址</option>
             <option v-for="(item,index) in providerPresets" :key="item.name" :value="index">{{ item.name }}</option>
           </select>
         </label>
@@ -164,11 +206,12 @@ function deleteProfile(){return run(async()=>{
           <span><UiIcon name="sparkles" />启用 AI</span>
           <input class="switch" type="checkbox" v-model="config.enabled" aria-label="启用此服务商" :disabled="busy||adding||editingKey">
         </label>
-        <div class="provider-row protocols" role="radiogroup" aria-label="供应商协议">
-          <span><UiIcon name="box" :size="16" />服务商</span>
+        <div class="provider-row protocols" role="radiogroup" aria-label="接口协议">
+          <span><UiIcon name="box" :size="16" />接口协议</span>
           <div class="provider-choices">
             <label v-for="protocol in protocols" :key="protocol.id" :class="{chosen:config.provider===protocol.id}">
-              <input type="radio" v-model="config.provider" name="provider" :value="protocol.id" :disabled="busy||editingKey">
+              <input type="radio" :checked="config.provider===protocol.id" name="provider" :value="protocol.id"
+                :disabled="busy||editingKey" @change="switchProvider(protocol.id)">
               {{ protocol.label }}
             </label>
           </div>
@@ -185,7 +228,8 @@ function deleteProfile(){return run(async()=>{
           <span><UiIcon name="tag" :size="16" />名称</span>
           <input v-model="config.profileName" aria-label="服务商名称" maxlength="60" :disabled="busy||editingKey">
         </label>
-        <p class="muted">请使用支持 Chat Completions 的模型。更换地址或协议前，先删除原密钥，再为新配置保存密钥。</p>
+        <p v-if="targetChanged && ai.credentialSaved" class="muted">原密钥仅用于原配置。要保留它，请取消修改后新增服务商。要更改原配置，请先取消修改并删除原密钥。</p>
+        <p v-else class="muted">请使用支持 Chat Completions 的模型。更换地址或协议不会沿用原密钥。</p>
       </section>
 
       <section v-if="!adding" class="provider-section credentials">
@@ -194,7 +238,7 @@ function deleteProfile(){return run(async()=>{
         </h3>
         <div class="key-entry">
           <input v-model="key" aria-label="新 API Key" type="password" :disabled="busy||dirtyConfig||keyUnavailable"
-            autocomplete="new-password" spellcheck="false" :placeholder="ai.credentialSaved?'输入新密钥':'输入 API Key'">
+            autocomplete="new-password" spellcheck="false" :placeholder="ai.credentialSaved&&!targetChanged?'输入新密钥':'输入 API Key'">
           <button :disabled="busy||dirtyConfig||keyUnavailable||!key" @click="saveKey">安全保存</button>
           <button :disabled="busy||dirty||!ai.credentialSaved" @click="clearKey"><UiIcon name="trash" :size="15" />删除此密钥</button>
         </div>
@@ -263,6 +307,7 @@ function deleteProfile(){return run(async()=>{
 .profile-picker select { min-height: 36px; font-weight: 550; font-size: 14px; text-overflow: ellipsis; }
 .profile-picker button { height: 36px; }
 .provider-section .note { align-items: flex-start; font-size: 12px; line-height: 1.5; }
+.note span { overflow-wrap: anywhere; }
 .note svg { margin-top: 1px; }
 .provider-section .provider-row {
   display: grid; grid-template-columns: 30% minmax(0,1fr); align-items: center;
@@ -293,7 +338,7 @@ function deleteProfile(){return run(async()=>{
   border-radius: 10px; border: 1px solid var(--outline); padding: 5px 8px 5px 10px; box-shadow: var(--control-shadow);
 }
 .feedback:not(.panel-error) { background: var(--surface); color: var(--accent); }
-.feedback p { max-height: 20vh; overflow: auto; }
+.feedback p { max-height: 20vh; overflow: auto; padding-inline-end: 8px; }
 .feedback button { flex: none; padding: 5px; background: transparent; border: 0; }
 .delete-confirm {
   width: min(310px,92%); color: var(--text); background: var(--surface);

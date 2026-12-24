@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "reminder",
+  "description": "到期窗口仅可接收变更、读取、播放及确认当前提醒",
+  "windows": ["reminder"],
+  "permissions": [
+    "allow-play-due-effect",
+    "allow-reminder-current",
+    "allow-reminder-dismiss",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

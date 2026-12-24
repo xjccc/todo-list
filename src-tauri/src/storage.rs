@@ -370,6 +370,18 @@ impl Store {
                 PRAGMA user_version=3;",
             ))?;
         }
+        // Additive structures only. Task backups and older clients keep the
+        // existing task schema, with no reminder state in a JSON export.
+        db(tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS timed_tasks
+                ON tasks(due_date || ' ' || due_time, created_order)
+                WHERE completed=0 AND due_time IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS reminder_dismissals (
+                deadline TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                PRIMARY KEY (deadline, task_id)
+             ) WITHOUT ROWID;",
+        ))?;
         db(tx.commit())
     }
 
@@ -393,6 +405,42 @@ impl Store {
 
     pub fn tasks(&self) -> Result<Vec<Task>> {
         read_tasks(&self.connection)
+    }
+
+    pub fn local_minute(&self) -> Result<String> {
+        db(self.connection.query_row(
+            "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime')",
+            [],
+            |row| row.get(0),
+        ))
+    }
+
+    pub fn next_reminder(&self, enabled_at: &str, now: &str) -> Result<Option<Task>> {
+        // A bounded range of the partial index also covers wake from sleep.
+        // Query live rows, so edits, completions and restores need no queue sync.
+        let mut lookup = db(self.connection.prepare_cached(
+            "SELECT id,title,due_date,due_time,completed,created_order,priority
+             FROM tasks WHERE completed=0 AND due_time IS NOT NULL
+               AND due_date || ' ' || due_time BETWEEN
+                   max(?1, strftime('%Y-%m-%d %H:%M', ?2, '-1 day')) AND ?2
+               AND NOT EXISTS (SELECT 1 FROM reminder_dismissals
+                   WHERE deadline=tasks.due_date || ' ' || tasks.due_time AND task_id=tasks.id)
+             ORDER BY due_date || ' ' || due_time, created_order LIMIT 1",
+        ))?;
+        db(lookup.query_row([enabled_at, now], read_task).optional())
+    }
+
+    pub fn dismiss_reminder(&mut self, id: &str, deadline: &str, now: &str) -> Result<()> {
+        let tx = db(self.connection.transaction())?;
+        db(tx.execute(
+            "DELETE FROM reminder_dismissals WHERE deadline < strftime('%Y-%m-%d %H:%M', ?1, '-1 day')",
+            [now],
+        ))?;
+        db(tx.execute(
+            "INSERT INTO reminder_dismissals(deadline,task_id) VALUES(?1,?2)",
+            [deadline, id],
+        ))?;
+        db(tx.commit())
     }
 
     /// Full SQLite copy (not the existing task-only JSON export), including
@@ -433,7 +481,13 @@ impl Store {
             if version(&copy)? != version(&self.connection)? {
                 return Err("升级备份数据库版本不匹配".into());
             }
-            for table in ["receipts", "daily_backup_days", "snapshots", "settings"] {
+            for table in [
+                "receipts",
+                "daily_backup_days",
+                "snapshots",
+                "settings",
+                "reminder_dismissals",
+            ] {
                 let query = format!("SELECT COUNT(*) FROM {table}");
                 let count = |c: &Connection| db(c.query_row(&query, [], |r| r.get::<_, i64>(0)));
                 if count(&copy)? != count(&self.connection)? {
@@ -644,21 +698,23 @@ fn task_matches(tx: &Transaction<'_>, task: &Task) -> Result<bool> {
     ))
 }
 
+fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        due_date: row.get(2)?,
+        due_time: row.get(3)?,
+        completed: row.get(4)?,
+        created_order: row.get(5)?,
+        priority: Priority::from_number(row.get(6)?),
+    })
+}
+
 fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
     let mut statement = db(connection.prepare(
         "SELECT id,title,due_date,due_time,completed,created_order,priority FROM tasks ORDER BY created_order",
     ))?;
-    let rows = db(statement.query_map([], |row| {
-        Ok(Task {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            due_date: row.get(2)?,
-            due_time: row.get(3)?,
-            completed: row.get(4)?,
-            created_order: row.get(5)?,
-            priority: Priority::from_number(row.get(6)?),
-        })
-    }))?;
+    let rows = db(statement.query_map([], read_task))?;
     db(rows.collect())
 }
 

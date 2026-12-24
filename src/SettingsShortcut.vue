@@ -71,7 +71,7 @@ function startRecording() {
   clearFeedback();
   recording.value = true;
   recorder.value?.focus();
-  section.value?.scrollIntoView({ block: "start" });
+  section.value?.closest("section")?.scrollIntoView({ block: "start" });
 }
 
 function cancelRecording() {
@@ -173,9 +173,11 @@ async function save() {
       <UiIcon name="circle-alert" :size="17" />{{ issue || warning }}
     </p>
     <p v-else-if="notice" ref="feedback" role="status" class="muted">{{ notice }}</p>
-    <button v-if="status&&!readFailed" class="primary" type="button" :disabled="!canSave" @click="save">
-      {{ busy ? '正在保存…' : '保存快捷键设置' }}
-    </button>
+    <Teleport defer to="#shortcut-actions">
+      <button class="primary save-shortcut" type="button" :disabled="!canSave" @click="save">
+        {{ busy ? '正在保存…' : '保存快捷键设置' }}
+      </button>
+    </Teleport>
   </div>
 </template>
 
@@ -211,7 +213,7 @@ async function save() {
 .recording { gap: 8px; }
 .recording .shortcut-alert { order: 1; }
 .recording .shortcut-links, .recording p.muted, .recording .primary { order: 2; }
-.shortcut-settings .primary { min-height: 37px; margin: auto 4px 0; font-size: 14px; border-radius: 11px; }
+.save-shortcut { min-height: 38px; width: 100%; font-size: 15px; border-radius: 11px; }
 @media (max-width: 340px) {
   .example { gap: 5px; }
   .example kbd { padding-inline: 4px; font-size: 12px; }

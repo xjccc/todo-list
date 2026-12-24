@@ -27,7 +27,7 @@
           0,
           0
         ],
-        "titleBarStyle": "Transparent",
+        "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "visible": false
       },

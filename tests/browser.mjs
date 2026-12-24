@@ -329,6 +329,65 @@ async function testPolishedSurfaces() {
   console.log("PASS: polished 360/320 light/dark main/settings/AI, non-mutating hover and visible keyboard focus without horizontal overflow.");
 }
 
+async function testAppearanceLayout() {
+  for (const [width, height, material] of [[360,460,"liquidGlass"], [320,460,"mica"], [320,340,"opaque"]]) {
+    const page = await browser.newPage({ viewport: { width, height }, colorScheme: "dark" });
+    page.setDefaultTimeout(5000);
+    const button = name => page.getByRole("button", {name, exact:true});
+    await page.addInitScript(installDesktopFixture, {material, tasks:[]});
+    await page.goto(base);
+    await settled(page);
+    await button("更多设置").click();
+    await button("应用设置").click();
+    const area = page.locator(".display-scroll");
+    const theme = () => page.locator(".todo").evaluate(el=>getComputedStyle(el).colorScheme);
+    const heading = await page.getByRole("heading",{name:"设置",exact:true}).boundingBox();
+    assert.ok(material === "mica" ? heading.x < 45 : heading.x >= 76, "native title bar inset");
+    const footer = await page.locator(".settings-footer").boundingBox();
+    const viewport = await area.boundingBox();
+    assert.ok(viewport.y + viewport.height <= footer.y && footer.y + footer.height <= height);
+    await area.evaluate(el => { el.scrollTop = 268; });
+    if (height === 460) {
+      await page.waitForFunction(() => {
+        const rect = selector => document.querySelector(selector).getBoundingClientRect();
+        const view = rect(".display-scroll");
+        return Math.abs(rect(".appearance-card").top - view.top) < 1
+          && rect(".material-note").bottom <= view.bottom + 1
+          && rect(".window-group").bottom <= view.top + 1;
+      });
+    } else {
+      await page.locator(".material-note").scrollIntoViewIfNeeded();
+      await page.waitForFunction(() => {
+        const note = document.querySelector(".material-note").getBoundingClientRect();
+        const view = document.querySelector(".display-scroll").getBoundingClientRect();
+        return note.top >= view.top - 1 && note.bottom <= view.bottom + 1;
+      });
+    }
+    assert.equal(await theme(),"dark");
+    if (height === 460) {
+      assert.equal(await page.locator(".appearance-card").evaluate(el=>getComputedStyle(el).scrollSnapStop),"always");
+      await area.press("PageDown");
+      await button("保存快捷键设置").waitFor();
+      await area.press("PageUp");
+      await button("保存窗口设置").waitFor();
+    }
+    await button("浅色").click();
+    assert.equal(await theme(),"light");
+    await button("不透明").click();
+    assert.equal(await page.locator(".todo").getAttribute("data-material"),"opaque");
+    assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.theme),"system");
+    await button("关闭").click();
+    await button("继续编辑").click();
+    assert.equal(await theme(),"light");
+    await button("关闭").click();
+    await button("放弃并关闭").click();
+    assert.equal(await theme(),"dark");
+    assert.equal(await page.locator(".todo").getAttribute("data-material"),material);
+    await page.close();
+  }
+  console.log("PASS: settings scrolling, footer clearance, native title inset, preview and discard.");
+}
+
 async function testQuickEntryRefresh() {
   const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,[]);
@@ -608,7 +667,9 @@ async function testShortcutRecorder() {
     await recorder.click();
     await recorder.press(chord+"k");
     assert.deepEqual(await recorder.locator("kbd").allTextContents(),modifier.startsWith("Ctrl")?["Ctrl","Shift","K"]:["⌘","⇧","K"]);
-    assert.ok(await button("保存窗口设置").isDisabled());
+    assert.ok(await page.locator('button[aria-label="保存窗口设置"]').isDisabled());
+    assert.ok(await button("保存窗口设置").isHidden());
+    await button("保存快捷键设置").waitFor();
     await button("关闭").click();
     await button("继续编辑").click();
     assert.deepEqual(await page.evaluate(()=>window.todoFixture.shortcutSaves),[]);
@@ -1126,6 +1187,7 @@ async function run() {
   await ready();
   browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
   await testPolishedSurfaces();
+  await testAppearanceLayout();
   await testQuickEntryRefresh();
   await testRealWindowFeedback();
   await testDeadlines();

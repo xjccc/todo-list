@@ -227,6 +227,15 @@ pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
     window
         .set_always_on_top(floating || saved.always_on_top)
         .map_err(|_| "无法恢复置顶设置")?;
+    // Only full-size views reserve room for the native traffic lights.
+    #[cfg(target_os = "macos")]
+    window
+        .set_title_bar_style(if floating {
+            tauri::TitleBarStyle::Transparent
+        } else {
+            tauri::TitleBarStyle::Overlay
+        })
+        .map_err(|_| "无法调整窗口标题栏")?;
     window.set_resizable(true).map_err(|_| "无法恢复窗口调整")?;
     let min_height = match mode {
         ViewMode::Edge => 148.0,
@@ -273,6 +282,10 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
     if expanded {
         crate::window::persist_geometry(&window);
         crate::window::set_settings_expanded(&window, true);
+        #[cfg(target_os = "macos")]
+        window
+            .set_title_bar_style(tauri::TitleBarStyle::Overlay)
+            .map_err(|_| "无法显示设置标题栏")?;
         window.set_resizable(true).map_err(|_| "无法显示完整设置")?;
         window
             .set_min_size(Some(LogicalSize::new(320.0, 340.0)))

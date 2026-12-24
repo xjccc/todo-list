@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
 import { defaultDisplay } from "./preferences";
-import type { PreferencesState, ViewMode, FocusMode } from "./preferences";
+import type { PreferencesState, ViewMode, FocusMode, Theme, Surface } from "./preferences";
 import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
@@ -48,6 +48,11 @@ const undo = shallowRef<Mutation | null>(null);
 const pinned = ref(false);
 const prefs = ref<PreferencesState>({display:{...defaultDisplay},launchAtLogin:null});
 const settingsPanel=ref(false);
+const appearancePreview = ref<{ theme: Theme; surface: Surface } | null>(null);
+const appearance = computed(() => appearancePreview.value ?? prefs.value.display);
+function previewAppearance(theme: Theme, surface: Surface) {
+  appearancePreview.value = { theme, surface };
+}
 type SettingsTab = "display" | "ai" | "about";
 const settingsTab = ref<SettingsTab>("display");
 const updateStatus=ref<UpdateStatus|null>(null);
@@ -73,7 +78,10 @@ async function pollUpdate(startup=false){
 function openUpdateSettings(){openSettings("about");}
 
 const aiPanel = ref(false);
-const compact = computed(()=>["compact","edge"].includes(prefs.value.display.mode) && !settingsPanel.value && !aiPanel.value);
+function compactMode() {
+  return ["compact", "edge"].includes(prefs.value.display.mode);
+}
+const compact = computed(() => compactMode() && !settingsPanel.value && !aiPanel.value);
 const edge = computed(()=>compact.value && prefs.value.display.mode==="edge");
 const modeBusy = ref(false);
 const visibleFocusItems = computed(()=>edge.value?focusItems.value.slice(0,1):focusItems.value);
@@ -169,7 +177,7 @@ function openSettings(tab: SettingsTab = "display") {
   settingsTab.value = tab;
   aiPanel.value = false;
   settingsPanel.value = true;
-  if (["compact", "edge"].includes(prefs.value.display.mode)) void desktop.settingsWindow(true).catch(() => {});
+  if (compactMode()) void desktop.settingsWindow(true).catch(error => { issue.value = String(error); });
 }
 
 function openAssistant() {
@@ -177,7 +185,12 @@ function openAssistant() {
   if (hasRowEdits.value) editWarning.value = "请先完成或取消正在编辑的事项";
   else aiPanel.value = true;
 }
-function closeSettings(){if(updateStatus.value?.phase==="installing")return;settingsPanel.value=false;if(["compact","edge"].includes(prefs.value.display.mode))void desktop.settingsWindow(false).catch(()=>{});}
+function closeSettings() {
+  if (updateStatus.value?.phase === "installing") return;
+  settingsPanel.value = false;
+  appearancePreview.value = null;
+  if (compactMode()) void desktop.settingsWindow(false).catch(error => { issue.value = String(error); });
+}
 function applyAi(expected: Task[], operations: AiAction[]) {
   mutate({type:"applyAi",expected,operations},()=>{notice.value="已确认写入 AI 建议";});
 }
@@ -200,7 +213,11 @@ const preferenceKey = "todo-window-opaque-content-v1";
 const opaqueContent = ref(false);
 try { opaqueContent.value = localStorage.getItem(preferenceKey) === "yes"; }
 catch { /* A blocked preference store must not block the checklist. */ }
-const effectiveMaterial = computed(() => opaqueContent.value || prefs.value.display.surface==="opaque" ? "opaque" : nativeMaterial.value);
+const effectiveMaterial = computed(() => {
+  const surface = appearance.value.surface;
+  const keepOpaque = opaqueContent.value && surface === prefs.value.display.surface;
+  return surface === "opaque" || keepOpaque ? "opaque" : nativeMaterial.value;
+});
 
 function toggleOpaqueContent() {
   opaqueContent.value = !opaqueContent.value;
@@ -444,15 +461,15 @@ function confirmRestore() {
 </script>
 
 <template>
-  <main class="todo" :data-material="effectiveMaterial" :data-theme="prefs.display.theme"
-    :data-surface="prefs.display.surface" :data-platform="windows ? 'windows' : 'mac'"
+  <main class="todo" :data-material="effectiveMaterial" :data-theme="appearance.theme"
+    :data-surface="appearance.surface" :data-platform="windows ? 'windows' : 'mac'"
     :class="{ compact, edge, panel: settingsPanel || aiPanel }">
     <SettingsPanel v-if="settingsPanel" :preferences="prefs" :native-material="nativeMaterial" :has-draft="hasDraft"
       :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked"
       :backup-busy="locked || showSnapshots" @backup="backupAction" @update="updateStatus = $event"
-      @saved="savedPreferences" @close="closeSettings" />
+      @saved="savedPreferences" @preview="previewAppearance" @drag="dragHeader" @close="closeSettings" />
     <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :now="now" :locked="locked"
-      @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" />
+      @drag="dragHeader" @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" />
 
     <template v-else-if="compact">
       <h1 class="sr-only">{{ edge ? '单项贴条' : '专注待办' }}</h1>
@@ -628,6 +645,19 @@ function confirmRestore() {
 .todo[data-material="mica"] { background: var(--mica); }
 .todo[data-surface="dense"]:not([data-material="opaque"]) { background: color-mix(in srgb, var(--base) 96%, transparent); }
 .todo.panel { gap: 8px; padding: 12px 16px 14px; }
+.todo.panel[data-platform="mac"] { padding-top: 5px; }
+.todo.panel[data-platform="mac"] .panel-heading { padding-left: 64px; min-height: 30px; user-select: none; }
+.todo[data-platform="mac"]:not(.compact) { --title-inset: 32px; }
+.todo[data-platform="mac"]:not(.compact) .banner.update { order: 0; }
+.todo:has(.settings-panel) {
+  --glass: light-dark(rgb(238 242 254 / .76), rgb(14 35 49 / .78));
+  --tint: light-dark(rgb(50 180 181 / .2), rgb(99 220 215 / .19));
+}
+.settings-panel button.primary {
+  background-image: linear-gradient(#148286, #087276);
+  border-color: light-dark(rgb(0 100 103 / .34), rgb(136 246 243 / .62));
+  box-shadow: inset 0 1px rgb(255 255 255 / .18), 0 2px 5px rgb(12 55 61 / .1);
+}
 .header { flex: none; display: grid; gap: 14px; }
 .controls { display: flex; align-items: center; gap: 4px; justify-self: end; margin-right: -4px; }
 .controls button {

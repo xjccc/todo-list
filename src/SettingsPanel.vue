@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import SettingsAiProviders from "./SettingsAiProviders.vue";
 import SettingsShortcut from "./SettingsShortcut.vue";
 import UiIcon from "./UiIcon.vue";
 import type { UpdateStatus } from "./update";
 import { desktop, type WindowMaterial } from "./desktop";
-import { focusLabels, type PreferencesState } from "./preferences";
+import { focusLabels, type PreferencesState, type Theme, type Surface } from "./preferences";
 
 const props = defineProps<{
   preferences: PreferencesState;
@@ -20,6 +20,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: [];
   saved: [preferences: PreferencesState];
+  preview: [theme: Theme, surface: Surface];
+  drag: [event: PointerEvent];
   update: [status: UpdateStatus];
   backup: [kind: "export" | "pick" | "snapshots", trigger: HTMLElement];
 }>();
@@ -27,6 +29,22 @@ const display = ref({ ...props.preferences.display });
 const launch = ref(props.preferences.launchAtLogin);
 const tab = ref<"display" | "ai" | "about">(props.initialTab ?? "display");
 const scroll = ref<HTMLElement>();
+const shortcutCard = ref<HTMLElement>();
+const atShortcut = ref(false);
+
+function updateFooter() {
+  const area = scroll.value;
+  const card = shortcutCard.value;
+  if (!area || !card || tab.value !== "display") return;
+  const bounds = area.getBoundingClientRect();
+  const top = card.getBoundingClientRect().top;
+  atShortcut.value = top < bounds.top + bounds.height / 2;
+}
+// The active save action follows the visible group even when the native window resizes.
+const resize = new ResizeObserver(updateFooter);
+onMounted(() => { if (scroll.value) resize.observe(scroll.value); });
+onBeforeUnmount(() => resize.disconnect());
+
 const confirmClose = ref<HTMLDialogElement>();
 const busy = ref(false);
 const installPending = ref(false);
@@ -59,7 +77,11 @@ const materialName = computed(() => ({
   liquidGlass: "macOS Liquid Glass", vibrancy: "macOS 毛玻璃", mica: "Windows Mica", opaque: "系统不透明回退",
 }[props.nativeMaterial]));
 
-watch(tab, () => scroll.value?.scrollTo(0, 0));
+watch(tab, () => {
+  atShortcut.value = false;
+  scroll.value?.scrollTo(0, 0);
+}, { flush: "post" });
+watch([() => display.value.theme, () => display.value.surface], ([theme, surface]) => emit("preview", theme, surface));
 
 function requestClose() {
   if (navigationBlocked.value) return;
@@ -84,7 +106,7 @@ async function saveDisplay() {
 
 <template>
   <section class="overlay-panel settings-panel" aria-label="应用设置">
-    <div class="panel-heading settings-heading">
+    <div class="panel-heading settings-heading" @pointerdown="emit('drag', $event)">
       <h2>设置</h2>
       <button type="button" aria-label="关闭" :disabled="navigationBlocked" @click="requestClose"><UiIcon name="x" /></button>
     </div>
@@ -93,9 +115,9 @@ async function saveDisplay() {
       <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="tab='ai'">AI 助手</button>
       <button :aria-pressed="tab==='about'" :disabled="navigationBlocked" @click="tab='about'">关于</button>
     </nav>
-    <div ref="scroll" class="panel-scroll" :class="{ 'display-scroll': tab==='display' }">
+    <div ref="scroll" class="panel-scroll" tabindex="0" @scroll="updateFooter" :class="{ 'display-scroll': tab==='display' }">
       <div v-show="tab==='display'" class="display-sections" :inert="busy">
-        <div>
+        <div class="window-group">
           <section class="setting-card">
             <h3>窗口模式</h3>
             <div class="mode-grid" role="group" aria-label="显示方式">
@@ -127,39 +149,30 @@ async function saveDisplay() {
               <input class="switch" type="checkbox" v-model="display.marqueeTitles" aria-label="悬浮窗长标题自动缓慢滚动">
             </label>
           </section>
-          <section class="setting-card">
-            <h3>外观</h3>
-            <h4><UiIcon name="monitor" />主题</h4>
-            <div class="segments themes" role="group" aria-label="主题">
-              <button v-for="theme in themes" :key="theme.id" :aria-pressed="display.theme===theme.id"
-                @click="display.theme=theme.id"><UiIcon :name="theme.icon" :size="16" />{{ theme.label }}</button>
-            </div>
-            <h4><UiIcon name="layers" />窗口材质</h4>
-            <div class="segments" role="group" aria-label="窗口材质">
-              <button v-for="(label, surface) in surfaces" :key="surface" :aria-pressed="display.surface===surface"
-                @click="display.surface=surface">{{ label }}</button>
-            </div>
-            <label class="setting-row checklabel">
-              <UiIcon name="power" /><span>开机自动启动<small v-if="launch===null">当前系统无法读取开机启动状态</small></span>
-              <input class="switch" type="checkbox" aria-label="开机自动启动" :checked="launch===true" :disabled="launch===null"
-                @change="launch=($event.target as HTMLInputElement).checked">
-            </label>
-            <div class="material-note">
-              <UiIcon name="sparkles" :size="20" />
-              <div><strong>系统材质能力</strong><p class="muted">{{ materialName }}。开启系统减少透明度时使用实色。</p></div>
-            </div>
-          </section>
-          <div class="settings-footer">
-            <p v-if="modeBlocked" role="alert" class="panel-error">请先返回清单保存或取消待办草稿，再切换窗口。</p>
-            <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
-            <button class="primary" type="button" aria-label="保存窗口设置" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
-              :disabled="navigationBlocked||otherDirty||modeBlocked" @click="saveDisplay">
-              <span v-if="otherDirty" id="window-save-blocked">请先保存或还原{{ aiState.dirty ? ' AI 设置' : '快捷键设置' }}</span>
-              <template v-else>{{ busy ? '正在保存…' : '保存窗口设置' }}</template>
-            </button>
-          </div>
         </div>
-        <section class="setting-card shortcut-card">
+        <section class="setting-card appearance-card">
+          <h3>外观</h3>
+          <h4><UiIcon name="monitor" />主题</h4>
+          <div class="segments themes" role="group" aria-label="主题">
+            <button v-for="theme in themes" :key="theme.id" :aria-pressed="display.theme===theme.id"
+              @click="display.theme=theme.id"><UiIcon :name="theme.icon" :size="16" />{{ theme.label }}</button>
+          </div>
+          <h4><UiIcon name="layers" />窗口材质</h4>
+          <div class="segments" role="group" aria-label="窗口材质">
+            <button v-for="(label, surface) in surfaces" :key="surface" :aria-pressed="display.surface===surface"
+              @click="display.surface=surface">{{ label }}</button>
+          </div>
+          <label class="setting-row checklabel">
+            <UiIcon name="power" /><span>开机自动启动<small v-if="launch===null">当前系统无法读取开机启动状态</small></span>
+            <input class="switch" type="checkbox" aria-label="开机自动启动" :checked="launch===true" :disabled="launch===null"
+              @change="launch=($event.target as HTMLInputElement).checked">
+          </label>
+          <div class="material-note">
+            <UiIcon name="sparkles" :size="20" />
+            <div><strong>系统材质能力</strong><p class="muted">{{ materialName }}。开启系统减少透明度时使用实色。</p></div>
+          </div>
+        </section>
+        <section ref="shortcutCard" class="setting-card shortcut-card">
           <h3>快捷录入</h3>
           <SettingsShortcut @state="shortcutState=$event" />
         </section>
@@ -169,6 +182,18 @@ async function saveDisplay() {
         :installation-blocked="installationBlocked||dirtySettings||navigationBlocked"
         @changed="emit('update',$event)" @install-pending="installPending=$event"
         @backup="(kind, trigger) => emit('backup', kind, trigger)" />
+    </div>
+    <div v-show="tab==='display'" class="settings-footer">
+      <div id="shortcut-actions" v-show="atShortcut"></div>
+      <div v-show="!atShortcut" class="window-actions">
+        <p v-if="modeBlocked" role="alert" class="panel-error">请先返回清单保存或取消待办草稿，再切换窗口。</p>
+        <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
+        <button class="primary" type="button" aria-label="保存窗口设置" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
+          :disabled="navigationBlocked||otherDirty||modeBlocked" @click="saveDisplay">
+          <span v-if="otherDirty" id="window-save-blocked">请先保存或还原{{ aiState.dirty ? ' AI 设置' : '快捷键设置' }}</span>
+          <template v-else>{{ busy ? '正在保存…' : '保存窗口设置' }}</template>
+        </button>
+      </div>
     </div>
     <dialog ref="confirmClose" class="settings-close" aria-labelledby="discard-title" aria-describedby="discard-note">
       <UiIcon name="alert" :size="34" />
@@ -183,45 +208,59 @@ async function saveDisplay() {
 </template>
 
 <style scoped>
-.settings-panel { gap: 10px; }
+.settings-panel { gap: 8px; }
+.settings-heading { flex: none; }
 .settings-heading h2 { font-size: 17px; font-weight: 650; }
 .settings-heading button { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; }
 .settings-panel .panel-tabs button:first-child, .themes button:first-child { flex-grow: 1.25; }
 .settings-panel .panel-scroll { flex: 1; }
-.settings-panel .display-scroll { scroll-padding-block: 4px 60px; }
-.display-sections { flex: none; height: 100%; padding: 3px 4px 0; }
+.settings-panel .panel-scroll:focus-visible { outline-offset: 1px; }
+.settings-panel .display-scroll {
+  padding: 0 4px; scroll-padding-block: 0; scroll-snap-type: y mandatory;
+  overscroll-behavior: contain;
+}
+.display-sections { flex: none; height: 100%; }
+.window-group, .appearance-card, .shortcut-card {
+  min-height: 100%; scroll-snap-align: start; scroll-snap-stop: always; padding-block: 5px 4px;
+}
+.appearance-card { display: flex; flex-direction: column; justify-content: space-between; }
+.appearance-card h4 { font-weight: 550; }
+.appearance-card .material-note { margin-top: 8px; }
+.appearance-card .themes + h4 { margin-top: 11px; }
 .setting-card { min-width: 0; }
-.setting-card + .setting-card { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 12px; }
-.setting-card h3 { font-size: 15px; font-weight: 650; margin: 0 0 8px; }
-.setting-card h4 { display: flex; align-items: center; gap: 9px; font-size: 13px; margin: 11px 0 7px; }
+.window-group .setting-card + .setting-card { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 12px; }
+.setting-card h3 { font-size: 16px; line-height: 1.3; font-weight: 650; margin: 0 0 8px; }
+.setting-card h4 { display: flex; align-items: center; gap: 9px; font-size: 14px; margin: 11px 0 7px; }
 .mode-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
 .setting-card .mode-grid button {
   display: grid; justify-items: center; align-content: center; gap: 7px;
   min-height: 64px; padding: 6px 1px; white-space: nowrap; border-radius: 11px; border: 1px solid var(--outline);
-  background: var(--field); box-shadow: var(--control-shadow); font-size: 12px; font-weight: 550;
+  background: var(--field); box-shadow: var(--control-shadow); font-size: 13px; font-weight: 550;
 }
 .mode-grid button[aria-pressed="true"] { border-color: var(--tint-line); color: var(--accent); background: var(--tint); font-weight: 650; }
 .mode-grid button:hover:enabled { box-shadow: inset 0 0 0 1px var(--tint-line); }
 .setting-card .setting-row {
   display: flex; align-items: center; gap: 10px; min-height: 44px;
-  padding: 5px 3px; font-size: 13px; font-weight: 550; border-top: 1px solid var(--line);
+  padding: 5px 3px; font-size: 14px; font-weight: 550; border-top: 1px solid var(--line);
 }
 .setting-row span { flex: 1; }
 .setting-row small { display: block; color: var(--muted); font-weight: 400; }
 .setting-card .segments + .setting-row { margin-top: 8px; }
 .setting-card .count { width: 48%; }
+.settings-panel .segments button { font-size: 13.5px; }
+.material-note > svg { flex: none; }
 .material-note {
   display: flex; align-items: start; gap: 10px; padding: 11px;
   background: var(--field); border: 1px solid var(--outline); border-radius: 12px; font-size: 13px;
 }
 .material-note .muted { margin-top: 4px; }
 .settings-footer {
-  position: sticky; bottom: 0; z-index: 1; display: grid; gap: 6px;
-  margin-top: 12px; padding: 10px 4px 3px; border-top: 1px solid var(--line); background: var(--surface);
+  flex: none; padding: 8px 8px 0; border-top: 1px solid var(--line);
 }
-.settings-footer p { max-height: 22vh; overflow: auto; font-size: 12px; }
-.settings-footer button { min-height: 37px; border-radius: 11px; font-size: 14px; }
-.shortcut-card { display: flex; flex-direction: column; min-height: min(calc(100% + 10px), 365px); padding: 10px 0 6px; }
+.window-actions { display: grid; gap: 6px; }
+.settings-footer p { margin: 0; max-height: 22vh; overflow: auto; font-size: 12px; line-height: 1.5; }
+.settings-footer button { min-height: 38px; border-radius: 11px; font-size: 15px; }
+.shortcut-card { display: flex; flex-direction: column; }
 .settings-close {
   width: min(276px,90%); padding: 21px 16px 16px; border: 1px solid var(--outline); border-radius: 18px;
   color: var(--text); background: var(--surface); box-shadow: var(--shadow); text-align: center;
@@ -235,11 +274,23 @@ async function saveDisplay() {
 .settings-close button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 .settings-close button:not(.primary):enabled:hover { background: var(--hover); }
 @media (max-height: 500px) {
-  .setting-card + .setting-card { margin-top: 10px; padding-top: 9px; }
-  .setting-card h3 { margin-bottom: 6px; }
-  .setting-card .mode-grid button { min-height: 58px; }
-  .setting-card .setting-row { min-height: 38px; }
-  .setting-card .segments + .setting-row { margin-top: 6px; }
+  .window-group .setting-card + .setting-card { margin-top: 10px; padding-top: 9px; }
+  .setting-card h3 { margin-bottom: 5px; }
+  .appearance-card h4 { margin: 4px 0; }
+  .appearance-card .material-note { margin-top: 5px; padding: 9px 11px; }
+  .setting-card .mode-grid button { min-height: 57px; }
+  .setting-card .setting-row { min-height: 37px; }
+  .setting-card .segments + .setting-row { margin-top: 5px; }
+}
+@media (max-height: 439px), (min-height: 640px) {
+  .settings-panel .display-scroll { scroll-snap-type: y proximity; }
+  .setting-card, .window-group { scroll-snap-stop: normal; }
+  .window-group, .appearance-card { min-height: auto; padding-bottom: 16px; }
+  .appearance-card, .shortcut-card { border-top: 1px solid var(--line); padding-top: 12px; }
+}
+@media (max-width: 340px) {
+  .setting-card .mode-grid button { font-size: 12px; }
+  .settings-panel .segments button { font-size: 12.5px; gap: 3px; }
 }
 @media (forced-colors: active) {
   .mode-grid button[aria-pressed="true"] { border-color: Highlight; }

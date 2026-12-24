@@ -12,15 +12,16 @@ function position() {
   if (!el || !props.anchor.isConnected) return;
   const anchor = props.anchor.getBoundingClientRect();
   const margin = 8;
+  const topMargin = margin + (parseFloat(getComputedStyle(el).getPropertyValue("--title-inset")) || 0);
   const gap = 10;
   const width = el.offsetWidth;
   const below = window.innerHeight - anchor.bottom - gap - margin;
-  const above = anchor.top - gap - margin;
+  const above = anchor.top - gap - topMargin;
   // On small windows the calendar can only fit by overlapping the anchor.
   const height = el.offsetHeight;
   const placeBelow = below >= height || below >= above;
   const preferredTop = placeBelow ? anchor.bottom + gap : anchor.top - gap - height;
-  const top = Math.max(margin, Math.min(preferredTop, window.innerHeight - margin - height));
+  const top = Math.max(topMargin, Math.min(preferredTop, window.innerHeight - margin - height));
   const left = Math.max(margin, Math.min(anchor.right + 10 - width, window.innerWidth - width - margin));
   const arrowX = Math.max(22, Math.min(anchor.left + anchor.width / 2 - left, width - 22));
   el.style.left = left + "px";
@@ -87,7 +88,7 @@ onBeforeUnmount(() => {
 .anchored-popover:focus { outline: none; }
 .anchored-popover:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .popover-body {
-  max-height: calc(100vh - 18px); overflow-y: auto; overscroll-behavior: contain;
+  max-height: calc(100vh - 18px - var(--title-inset, 0px)); overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; padding: 9px; border-radius: inherit;
 }
 .anchored-popover[data-arrow="top"]::before,

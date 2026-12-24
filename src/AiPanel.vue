@@ -7,7 +7,7 @@ import type { AiAction, AiSettings, AiProposal, AiRequest, Scenario } from "./as
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{ tasks: Task[]; today: string; now?: string; locked: boolean }>();
-const emit = defineEmits<{ close: []; settings: []; apply: [expected: Task[], actions: AiAction[]]; date: [date: string, time: string | null] }>();
+const emit = defineEmits<{ drag: [event: PointerEvent]; close: []; settings: []; apply: [expected: Task[], actions: AiAction[]]; date: [date: string, time: string | null] }>();
 const scenarioIcons = { plan: "calendar", dates: "calendar", split: "layers", priority: "flag" } as const;
 const actionLabels = { create: "新增待办", reschedule: "调整截止时间", setPriority: "调整优先级", split: "拆分任务（保留原任务）" };
 const settings = shallowRef<AiSettings | null>(null);
@@ -130,7 +130,7 @@ function useDate() {
 
 <template>
   <section class="overlay-panel assistant-panel" aria-label="AI 助手">
-    <div class="panel-heading assistant-heading">
+    <div class="panel-heading assistant-heading" @pointerdown="emit('drag', $event)">
       <h2 aria-live="polite">{{ heading }}</h2>
       <button aria-label="关闭" @click="discarded=true;emit('close')"><UiIcon name="x" /></button>
     </div>

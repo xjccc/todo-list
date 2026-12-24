@@ -35,34 +35,42 @@ export async function projectVersion(root, tag) {
 }
 function fileNames(version, mode, target) {
   assert(Object.hasOwn(targets,target),"Unexpected target");
-  assert(["ci","release"].includes(mode),"Unexpected package mode");
-  assert(mode === "ci" ? target !== "universal-apple-darwin" : target !== "aarch64-apple-darwin","Unexpected package mode/target pair");
+  assert(["ci","release","release-unsigned"].includes(mode),"Unexpected package mode");
+  assert(mode === "ci" ? target !== "universal-apple-darwin" : mode === "release-unsigned" ? target === "x86_64-pc-windows-msvc" : target !== "aarch64-apple-darwin","Unexpected package mode/target pair");
   const { slug,bundles } = targets[target];
-  const label = mode === "release" ? (slug.startsWith("macos") ? "-notarized" : "-signed") : (slug.startsWith("macos") ? "-ADHOC-UNNOTARIZED" : "-UNSIGNED");
+  const label = mode === "release-unsigned" ? "-unsigned" : mode === "release" ? (slug.startsWith("macos") ? "-notarized" : "-signed") : (slug.startsWith("macos") ? "-ADHOC-UNNOTARIZED" : "-UNSIGNED");
   const selected=mode==="release"&&target==="universal-apple-darwin"?[...bundles,["macos",".app.tar.gz"]]:bundles;
-  return selected.map(([kind,ext]) => ({kind,ext,updater:mode==="release"&&ext!==".dmg",name:`todo-list-${version}-${slug}${label}${kind === "nsis" ? "-setup" : ""}${ext}` }));
+  return selected.map(([kind,ext]) => ({kind,ext,updater:mode!=="ci"&&ext!==".dmg",name:`todo-list-${version}-${slug}${label}${kind === "nsis" ? "-setup" : ""}${ext}` }));
 }
-function signedNames(version, target){
-  return fileNames(version,"release",target).flatMap(f=>f.updater?[f.name,f.name+".sig"]:[f.name]).sort();
+function releaseNames(version, target, mode="release"){
+  return fileNames(version,mode,target).flatMap(f=>f.updater?[f.name,f.name+".sig"]:[f.name]).sort();
 }
 function macReleaseContract(version){
   const updateArchive=`todo-list-${version}-macos-universal-notarized.app.tar.gz`;
   return {
-    names:signedNames(version,"universal-apple-darwin"),
+    names:releaseNames(version,"universal-apple-darwin"),
     platformFiles:{"darwin-aarch64":updateArchive,"darwin-x86_64":updateArchive},
   };
 }
-function fullReleaseContract(version){
+export function windowsSigningMode(mode){
+  assert(["signed","unsigned"].includes(mode),"Windows release signing mode must be signed or unsigned");
+  return mode;
+}
+function fullReleaseContract(version,signing="signed"){
+  windowsSigningMode(signing);
   const mac=macReleaseContract(version);
+  const mode=signing==="unsigned"?"release-unsigned":"release";
+  const files=fileNames(version,mode,"x86_64-pc-windows-msvc");
   return {
-    names:mac.names.concat(signedNames(version,"x86_64-pc-windows-msvc")).sort(),
+    names:mac.names.concat(releaseNames(version,"x86_64-pc-windows-msvc",mode)).sort(),
     platformFiles:{
       ...mac.platformFiles,
-      "windows-x86_64-nsis":`todo-list-${version}-windows-x64-signed-setup.exe`,
-      "windows-x86_64-msi":`todo-list-${version}-windows-x64-signed.msi`,
+      "windows-x86_64-nsis":files.find(file=>file.kind==="nsis").name,
+      "windows-x86_64-msi":files.find(file=>file.kind==="msi").name,
     },
   };
 }
+const unsignedReleaseContract = version => fullReleaseContract(version,"unsigned");
 export async function releaseNotes(root,tag){
   assert(typeof tag==="string","An explicit stable release tag is required");
   const version=await projectVersion(root,tag);
@@ -82,9 +90,9 @@ export async function releaseNotes(root,tag){
 }
 
 /** The version file describes features; installation instructions reflect only
- * the signed asset contract selected by this workflow, not inferred platforms. */
+ * the release asset contract selected by this workflow, not inferred platforms. */
 export async function releaseBody(root,tag,mode,commit){
-  assert(["macos","desktop"].includes(mode),"Unexpected release notes platform");
+  assert(["macos","desktop","desktop-unsigned"].includes(mode),"Unexpected release notes platform");
   assert(typeof commit==="string"&&/^[0-9a-f]{40}$/.test(commit),"Release notes require the verified commit SHA");
   const version=await projectVersion(root,tag);
   const notes=await releaseNotes(root,tag);
@@ -93,15 +101,18 @@ export async function releaseBody(root,tag,mode,commit){
     "## 下载与安装",
     "- **macOS（Apple Silicon / Intel）**：在下方 Assets 下载 `"+dmg+"`，打开 DMG 后将待办清单拖入应用程序。",
   ];
-  if(mode==="desktop"){
-    const windows=fileNames(version,"release","x86_64-pc-windows-msvc");
+  if(mode!=="macos"){
+    const windows=fileNames(version,mode==="desktop-unsigned"?"release-unsigned":"release","x86_64-pc-windows-msvc");
     install.push("- **Windows（x64）**：下载 `"+windows.find(file=>file.ext===".exe").name+"`（NSIS 安装程序）或 `"+windows.find(file=>file.ext===".msi").name+"`（MSI 安装包）。");
   }else{
     install.push("- 本次仅提供 Mac 正式安装包，Windows 安装包不在本发行资产中。");
   }
   install.push("- `.app.tar.gz`、`.sig` 与 `latest.json` 用于可信应用内更新；普通用户下载对应的安装包即可。");
   return [notes,"",...install,"","## 校验与兼容性",
-    "- 安装包已通过对应平台的正式签名校验；Mac 安装包已通过公证及更新包签名版本校验。",
+    mode==="desktop-unsigned"
+      ? "- Windows 安装包和内含程序未做 Authenticode 代码签名；Windows 可能显示未知发布者警告，系统或组织策略也可能阻止安装。Mac 已签名、公证；双端更新包均通过 Tauri 签名/版本校验。"
+      : "- 安装包已通过对应平台的正式签名校验；Mac 安装包已通过公证及更新包签名版本校验。",
+    ...(mode==="desktop-unsigned"?["- v0.4.0 及不识别 unsigned 更新地址的旧客户端需先备份并手动下载本次对应安装包升级一次；新版支持两种 Windows 发行模式。"]:[]),
     "- `SHA256SUMS.txt` 可用于校验下载文件完整性；不同平台的更新包不可混用。",
     "- 公开前须由管理员完成实际安装与升级验收；通过 CI、签名、公证并不替代真机体验。",
     `- 构建提交：[${commit.slice(0,7)}](https://github.com/xjccc/todo-list/commit/${commit})`,
@@ -142,7 +153,7 @@ async function verifyReleasePackages(root, tag, output, releaseContract) {
   const {names:expected,platformFiles}=releaseContract(version);
   const entries = await readdir(output,{withFileTypes:true});
   assert(entries.every(f=>f.isFile()),"Package staging must contain regular files only");
-  assert.deepEqual(entries.map(f=>f.name).sort(),expected.flatMap(name=>[name,name+".sha256"]).sort(),"Release package list must match signed installers, update archive, signatures, and digests");
+  assert.deepEqual(entries.map(f=>f.name).sort(),expected.flatMap(name=>[name,name+".sha256"]).sort(),"Release package list must match selected installers, update archive, signatures, and digests");
   let sums="";
   for (const name of expected) {
     const path = join(output,name);
@@ -165,6 +176,9 @@ async function verifyReleasePackages(root, tag, output, releaseContract) {
 }
 export async function verifyPackages(root, tag, output) {
   return verifyReleasePackages(root,tag,output,fullReleaseContract);
+}
+export async function verifyUnsignedPackages(root, tag, output) {
+  return verifyReleasePackages(root,tag,output,unsignedReleaseContract);
 }
 export async function verifyMacPackages(root, tag, output) {
   return verifyReleasePackages(root,tag,output,macReleaseContract);
@@ -192,6 +206,9 @@ async function verifyReceipt(root, tag, output, receiptPath, releaseContract, ve
 export async function verifyReleaseReceipt(root, tag, output, receiptPath) {
   return verifyReceipt(root,tag,output,receiptPath,fullReleaseContract,verifyOptionalAssetDigest);
 }
+export async function verifyUnsignedReleaseReceipt(root, tag, output, receiptPath) {
+  return verifyReceipt(root,tag,output,receiptPath,unsignedReleaseContract,verifyRequiredAssetDigest);
+}
 export async function verifyMacReleaseReceipt(root, tag, output, receiptPath) {
   return verifyReceipt(root,tag,output,receiptPath,macReleaseContract,verifyRequiredAssetDigest);
 }
@@ -199,12 +216,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [, , action, modeOrTag, targetOrOutput, output] = process.argv;
   const root = process.cwd();
   if (action === "version") console.log(await projectVersion(root,modeOrTag));
+  else if(action==="windows-signing-mode") console.log(windowsSigningMode(modeOrTag));
   else if(action==="notes") console.log(await releaseNotes(root,modeOrTag));
   else if(action==="body") console.log(await releaseBody(root,modeOrTag,targetOrOutput,output));
   else if (action === "stage") await stagePackages(root,modeOrTag,targetOrOutput,resolve(output));
   else if (action === "verify") await verifyPackages(root,modeOrTag,resolve(targetOrOutput));
+  else if (action === "verify-unsigned") await verifyUnsignedPackages(root,modeOrTag,resolve(targetOrOutput));
+  else if (action === "receipt-unsigned") await verifyUnsignedReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
   else if (action === "receipt") await verifyReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
   else if (action === "verify-macos") await verifyMacPackages(root,modeOrTag,resolve(targetOrOutput));
   else if (action === "receipt-macos") await verifyMacReleaseReceipt(root,modeOrTag,resolve(targetOrOutput),resolve(output));
-  else throw new Error("Usage: ci-release.mjs version [vX.Y.Z] | notes vX.Y.Z | body vX.Y.Z macos/desktop commit | stage ci/release target output | verify/verify-macos vX.Y.Z output | receipt/receipt-macos vX.Y.Z output receipt.json");
+  else throw new Error("Usage: ci-release.mjs version [vX.Y.Z] | notes vX.Y.Z | windows-signing-mode signed/unsigned | body vX.Y.Z macos/desktop/desktop-unsigned commit | stage ci/release/release-unsigned target output | verify/verify-unsigned/verify-macos vX.Y.Z output | receipt/receipt-unsigned/receipt-macos vX.Y.Z output receipt.json");
 }

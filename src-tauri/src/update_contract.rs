@@ -21,6 +21,12 @@ const PLATFORMS: [(&str, &str); 4] = [
     ("windows-x86_64-nsis", "windows-x64-signed-setup.exe"),
     ("windows-x86_64-msi", "windows-x64-signed.msi"),
 ];
+const UNSIGNED_PLATFORMS: [(&str, &str); 4] = [
+    MAC_PLATFORMS[0],
+    MAC_PLATFORMS[1],
+    ("windows-x86_64-nsis", "windows-x64-unsigned-setup.exe"),
+    ("windows-x86_64-msi", "windows-x64-unsigned.msi"),
+];
 
 pub type ContractResult<T> = Result<T, String>;
 fn decode_text(value: &str) -> ContractResult<String> {
@@ -54,16 +60,18 @@ pub fn supported_platform(os: &str, arch: &str, bundle: &str) -> Option<&'static
         _ => None,
     }
 }
-pub fn expected_url(version: &str, platform: &str) -> ContractResult<String> {
+#[cfg(test)]
+fn expected_url(version: &str, platform: &str) -> ContractResult<String> {
     stable_version(version)?;
     let suffix = PLATFORMS
         .iter()
         .find(|(name, _)| *name == platform)
         .ok_or("不支持当前安装包平台")?
         .1;
-    Ok(format!(
-        "{RELEASE_ROOT}/v{version}/todo-list-{version}-{suffix}"
-    ))
+    Ok(release_url(version, suffix))
+}
+fn release_url(version: &str, suffix: &str) -> String {
+    format!("{RELEASE_ROOT}/v{version}/todo-list-{version}-{suffix}")
 }
 pub fn trusted_transport(url: &Url) -> bool {
     url.scheme() == "https"
@@ -121,18 +129,36 @@ impl Manifest {
         {
             return Err("更新说明或发布日期无效".into());
         }
-        // A stable release may contain either the Mac universal package alone
-        // or both signed Mac and Windows packages. No other subset is valid.
+        // A stable release may contain the Mac universal package alone, or
+        // both platforms with one consistent Windows Authenticode policy.
+        // Both full layouts still require cryptographic updater signatures.
         let required_platforms: &[(&str, &str)] = match manifest.platforms.len() {
             count if count == MAC_PLATFORMS.len() => &MAC_PLATFORMS,
             count if count == PLATFORMS.len() => &PLATFORMS,
             _ => return Err("更新平台清单不完整".into()),
         };
+        if required_platforms
+            .iter()
+            .any(|(name, _)| !manifest.platforms.contains_key(*name))
+        {
+            return Err("更新平台清单不完整".into());
+        }
+        let layout_matches = |layout: &[(&str, &str)]| {
+            layout.iter().all(|&(name, suffix)| {
+                manifest
+                    .platforms
+                    .get(name)
+                    .is_some_and(|entry| entry.url == release_url(&manifest.version, suffix))
+            })
+        };
+        if !layout_matches(required_platforms)
+            && (required_platforms.len() != UNSIGNED_PLATFORMS.len()
+                || !layout_matches(&UNSIGNED_PLATFORMS))
+        {
+            return Err("更新包地址、版本或平台不匹配".into());
+        }
         for &(name, _) in required_platforms {
             let entry = manifest.platforms.get(name).ok_or("更新平台清单不完整")?;
-            if entry.url != expected_url(&manifest.version, name)? {
-                return Err("更新包地址、版本或平台不匹配".into());
-            }
             let decoded = decode_text(&entry.signature)?;
             Signature::decode(&decoded).map_err(|_| "更新签名格式无效")?;
         }
@@ -198,11 +224,11 @@ mod tests {
             pub_date: "2026-12-22T00:00:00Z".into(),
             platforms: platforms
                 .iter()
-                .map(|(name, _)| {
+                .map(|(name, suffix)| {
                     (
                         name.to_string(),
                         Platform {
-                            url: expected_url("2.0.0", name).unwrap(),
+                            url: release_url("2.0.0", suffix),
                             signature: signature.clone(),
                         },
                     )
@@ -239,6 +265,67 @@ mod tests {
         }
         manifest.pub_date = "not-a-date".into();
         assert!(read_for(&manifest, "1.0.0", "darwin-x86_64").is_err());
+    }
+    #[test]
+    fn full_unsigned_manifest_retains_updater_signature_requirements() {
+        let manifest = fixture_manifest(&UNSIGNED_PLATFORMS);
+        for (platform, suffix) in UNSIGNED_PLATFORMS {
+            match read_for(&manifest, "1.0.0", platform).unwrap() {
+                ManifestAvailability::Available(offer) => {
+                    assert_eq!(offer.platforms[platform].url, release_url("2.0.0", suffix))
+                }
+                _ => panic!("platform must receive its exact update"),
+            }
+            assert!(matches!(
+                read_for(&manifest, "2.0.0", platform),
+                Ok(ManifestAvailability::Current)
+            ));
+            assert!(read_for(&manifest, "3.0.0", platform).is_err());
+        }
+        let mut tampered = manifest.clone();
+        tampered
+            .platforms
+            .get_mut("windows-x86_64-msi")
+            .unwrap()
+            .signature = "bad".into();
+        assert!(read_for(&tampered, "1.0.0", "windows-x86_64-msi").is_err());
+        assert!(read_for(&tampered, "1.0.0", "darwin-aarch64").is_err());
+    }
+    #[test]
+    fn full_manifest_cannot_mix_windows_authenticode_modes() {
+        for (base, alternate) in [
+            (&PLATFORMS, &UNSIGNED_PLATFORMS),
+            (&UNSIGNED_PLATFORMS, &PLATFORMS),
+        ] {
+            for &(platform, suffix) in &alternate[2..] {
+                let mut manifest = fixture_manifest(base);
+                manifest.platforms.get_mut(platform).unwrap().url = release_url("2.0.0", suffix);
+                for target in ["darwin-aarch64", "windows-x86_64-msi"] {
+                    assert!(read_for(&manifest, "1.0.0", target).is_err());
+                    assert!(read_for(&manifest, "2.0.0", target).is_err());
+                }
+            }
+        }
+    }
+    #[test]
+    fn full_unsigned_manifest_rejects_unapproved_urls_and_aliases() {
+        let valid_url = release_url("2.0.0", "windows-x64-unsigned.msi");
+        for invalid in [
+            release_url("2.0.1", "windows-x64-unsigned.msi"),
+            release_url("2.0.0", "windows-x64-unsigned-setup.exe"),
+            valid_url.replace("github.com", "other.example"),
+            format!("{valid_url}?download=1"),
+            release_url("2.0.0", "windows-x64-unverified.msi"),
+        ] {
+            let mut manifest = fixture_manifest(&UNSIGNED_PLATFORMS);
+            manifest.platforms.get_mut("windows-x86_64-msi").unwrap().url = invalid;
+            assert!(read_for(&manifest, "1.0.0", "windows-x86_64-msi").is_err());
+        }
+        let mut manifest = fixture_manifest(&UNSIGNED_PLATFORMS);
+        let removed = manifest.platforms.remove("windows-x86_64-msi").unwrap();
+        assert!(read_for(&manifest, "1.0.0", "darwin-aarch64").is_err());
+        manifest.platforms.insert("unknown".into(), removed);
+        assert!(read_for(&manifest, "1.0.0", "darwin-aarch64").is_err());
     }
     #[test]
     fn mac_only_manifest_offers_both_architectures_but_never_windows() {

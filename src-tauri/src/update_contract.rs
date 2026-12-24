@@ -318,7 +318,11 @@ mod tests {
             release_url("2.0.0", "windows-x64-unverified.msi"),
         ] {
             let mut manifest = fixture_manifest(&UNSIGNED_PLATFORMS);
-            manifest.platforms.get_mut("windows-x86_64-msi").unwrap().url = invalid;
+            manifest
+                .platforms
+                .get_mut("windows-x86_64-msi")
+                .unwrap()
+                .url = invalid;
             assert!(read_for(&manifest, "1.0.0", "windows-x86_64-msi").is_err());
         }
         let mut manifest = fixture_manifest(&UNSIGNED_PLATFORMS);

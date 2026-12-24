@@ -6,9 +6,9 @@
 
 ## 下载与版本
 
-当前源码版本为 **0.2.0**，尚未正式公开发布。已有 Mac 通用 0.2.0 签名、公证的 Release 草稿，仍未公开、未完成真机验收。
+当前源码版本为 **0.3.0**，参见 [v0.3.0 发行说明](docs/release-notes/v0.3.0.md)。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
 
-**注意：** 下文描述本分支源码，包含快捷搜索、直接修改和可选截止时间。已签名的 0.2.0 草稿基于此前的 [4233810](https://github.com/xjccc/todo-list/commit/423381043fff5d379aba4d23b0fbfe3f1e63717d)，只包含快捷录入，尚无搜索、直接编辑和截止时分。新功能须随之后正式构建、更新版本号的发行包分发，不能从旧草稿版本号推断。
+**注意：** 下文描述本分支源码，包含快捷搜索、直接修改和可选截止时间。已签名的 0.2.0 草稿基于此前的 [4233810](https://github.com/xjccc/todo-list/commit/423381043fff5d379aba4d23b0fbfe3f1e63717d)，只包含快捷录入，尚无搜索、直接编辑和截止时分。
 
 - [GitHub Releases](https://github.com/xjccc/todo-list/releases)：公开分发入口。正式 Mac 版使用经过 Developer ID 签名、公证的通用 DMG（Apple Silicon / Intel）；正式 Windows 版须使用签名后的 x64 安装包，目前不纳入本次 Mac 发布候选。以实际公开的 Release 资产为准，不要把 CI 成功或 Release 草稿当作已发布。
 - [Desktop CI · Actions](https://github.com/xjccc/todo-list/actions/workflows/ci.yml)：通过 CI 后生成内部试用包（Mac Apple Silicon 为 ad-hoc 签名、未公证 DMG；Windows x64 为未签名 EXE/MSI）。它们不是正式分发版，默认不启用应用内更新。

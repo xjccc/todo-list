@@ -321,6 +321,7 @@ fn main() {
             effect::effect_current,
             effect::effect_finished,
             effect::effect_cue,
+            reminders::focus_reminder,
             reminders::read_reminders,
             reminders::set_reminders,
             reminders::reminder_current,

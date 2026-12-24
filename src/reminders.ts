@@ -5,6 +5,10 @@ import { operationId, type Task } from "./tasks";
 
 const effectKey = "todo-reminder-effect-v1";
 
+export function focusReminder(): Promise<boolean> {
+  return invoke("focus_reminder");
+}
+
 export function readReminders(): Promise<boolean> {
   return invoke("read_reminders");
 }

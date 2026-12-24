@@ -33,6 +33,7 @@
     "allow-generate-ai",
     "allow-generate-reminder-effect",
     "allow-preview-effect",
+    "allow-focus-reminder",
     "allow-read-reminders",
     "allow-set-reminders",
     "allow-update-status",

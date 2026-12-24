@@ -32,6 +32,7 @@ fn main() {
             "effect_current",
             "effect_finished",
             "effect_cue",
+            "focus_reminder",
             "read_reminders",
             "set_reminders",
             "reminder_current",

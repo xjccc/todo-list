@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, shallowRef, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, shallowRef, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { WindowMaterial } from "./desktop";
@@ -21,7 +21,11 @@ const effect = shallowRef(loadEffect());
 const replay = ref(0);
 const still = ref(false);
 const played = new Set<string>();
+const acknowledge = ref<HTMLButtonElement>();
 const dismissing = ref(false);
+function focusAction() {
+  acknowledge.value?.focus({ preventScroll: true });
+}
 const error = ref("");
 const readFailed = ref(false);
 let timer: number | undefined;
@@ -84,10 +88,12 @@ async function dismiss(event: MouseEvent) {
   } finally {
     if (!closed) await refresh();
     dismissing.value = false;
+    if (!closed && document.hasFocus()) await nextTick(focusAction);
   }
 }
 
 onMounted(async () => {
+  window.addEventListener("focus", focusAction);
   try {
     unlisten = await listen("reminder-changed", refresh);
   } catch {
@@ -97,6 +103,7 @@ onMounted(async () => {
   else await refresh();
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("focus", focusAction);
   closed = true;
   unlisten?.();
   window.clearTimeout(timer);
@@ -111,7 +118,7 @@ onBeforeUnmount(() => {
       <div class="caption">到期提醒 <time>{{ task.dueDate === localDay() ? '今天' : task.dueDate }} {{ task.dueTime }}</time></div>
       <div class="effect"><ReminderEffect :key="replay" :effect="effect" :still="still" /></div>
       <h1 :title="task.title">{{ task.title }}</h1>
-      <button class="primary" :disabled="dismissing" @click="dismiss">知道了</button>
+      <button ref="acknowledge" class="primary" :disabled="dismissing" @keydown.enter="$event.repeat && $event.preventDefault()" @click="dismiss">知道了</button>
     </template>
     <p v-if="readFailed || error" role="alert" class="panel-error">{{ readFailed ? "暂时无法读取提醒，正在重试…" : error }}</p>
   </main>

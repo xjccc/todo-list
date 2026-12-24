@@ -81,6 +81,19 @@ pub fn set_reminders(window: WebviewWindow, enabled: bool) -> Result<()> {
 }
 
 #[tauri::command]
+pub fn focus_reminder(window: WebviewWindow) -> Result<bool> {
+    only(&window, "main")?;
+    let card = window.get_webview_window(WINDOW).ok_or("提醒窗口不可用")?;
+    if !card.is_visible().map_err(|_| "无法读取提醒窗口状态")? {
+        return Ok(false);
+    }
+    card.set_focusable(true)
+        .and_then(|_| card.set_focus())
+        .map_err(|_| "无法切换到提醒窗口")?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub fn reminder_current(window: WebviewWindow) -> Result<Option<Reminder>> {
     only(&window, WINDOW)?;
     let material = window
@@ -137,6 +150,8 @@ fn update_window(
                     eprintln!("{error}");
                     let _ = window.center();
                 }
+                // A previous keyboard visit must not let the next popup take focus.
+                window.set_focusable(false)?;
                 window.show()?;
             }
             (true, false) => window.hide()?,

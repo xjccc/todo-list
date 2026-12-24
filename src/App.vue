@@ -15,6 +15,7 @@ import BackupDialog from "./BackupDialog.vue";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
+import { focusReminder } from "./reminders";
 import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
@@ -300,6 +301,16 @@ async function readMaterial() {
   }
 }
 
+function visitReminder(event: KeyboardEvent) {
+  if (event.key !== "F6" || event.defaultPrevented || event.repeat || isCompositionKey(event, composing.value)
+    || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !available) return;
+  event.preventDefault();
+  void focusReminder().then(focused => {
+    if (!focused && !notice.value) notice.value = "当前没有到期提醒";
+    else if (focused && notice.value === "当前没有到期提醒") notice.value = "";
+  }).catch(error => { if (!issue.value) issue.value = String(error); });
+}
+
 function onFocus() {
   refreshDay();
   // A WebView may start before native setup completes; re-read on show/focus.
@@ -312,6 +323,7 @@ function onFocus() {
 onMounted(() => {
   document.addEventListener("keydown",previewEscape,true);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
+  window.addEventListener("keydown", visitReminder);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -319,6 +331,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
+  window.removeEventListener("keydown", visitReminder);
   window.removeEventListener("focus", onFocus);
   document.removeEventListener("visibilitychange", refreshDay);
 });

@@ -197,7 +197,7 @@ async function send() {
         <input class="switch" type="checkbox" aria-label="到期提醒" :checked="enabled === true"
           :disabled="enabled === null || busy" @change="updateSwitch(($event.target as HTMLInputElement).checked)">
       </label>
-      <p class="muted">内置动效到期时全屏播放，结束后保留提醒卡片。</p>
+      <p class="muted">内置动效到期时全屏播放。在主窗按 F6 可切到提醒卡片，按回车确认。</p>
       <p v-if="switchError" role="alert" class="panel-error">
         {{ switchError }} <button v-if="enabled === null" :disabled="busy" @click="updateSwitch()">重新读取</button>
       </p>

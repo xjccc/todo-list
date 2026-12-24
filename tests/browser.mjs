@@ -44,6 +44,7 @@ function installDesktopFixture(data = []) {
     invoke: async (command, args) => {
       switch (command) {
         case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
+        case "focus_reminder": state.visits=(state.visits??0)+1;return true;
         case "read_reminders": return state.reminders;
         case "set_reminders": state.reminders=args.enabled; return;
         case "generate_reminder_effect":
@@ -1526,6 +1527,9 @@ async function testReminders() {
   await button("更多设置").click();
   await button("应用设置").click();
   await button("提醒").click();
+  await page.keyboard.press("Shift+F6");
+  await page.keyboard.press("F6");
+  assert.equal(await page.evaluate(() => window.todoFixture.visits),1);
   const toggle = page.getByRole("checkbox", {name:"到期提醒"});
   assert.equal(await toggle.isChecked(), false);
   await toggle.check();
@@ -1662,7 +1666,10 @@ async function testReminders() {
     await popup.getByRole("heading",{name:title}).waitFor();
   }
   assert.deepEqual(await popup.evaluate(()=>window.reminderFixture.plays.map(entry=>entry.deadline.id)),["two","earlier"]);
-  await dismiss.press("Enter");
+  await dismiss.evaluate(button=>button.blur());
+  await popup.evaluate(()=>window.dispatchEvent(new Event("focus")));
+  assert.ok(await dismiss.evaluate(button=>document.activeElement===button));
+  await popup.keyboard.press("Enter");
   await popup.getByRole("heading").waitFor({state:"detached"});
   assert.deepEqual(await popup.evaluate(() => window.reminderFixture.dismissed),[deadline,{...deadline,id:"two"}]);
   await popup.close();

@@ -73,6 +73,9 @@ fn settings(profiles: &Profiles) -> Result<AiSettings> {
     let config = profiles.active()?;
     let credential_saved = secret::has(&config).ok();
     Ok(AiSettings {
+        endpoint: config.endpoint().ok().map(|url| url.to_string()),
+        system_prompt: SYSTEM,
+        scenario_prompts: preview_prompts(),
         config,
         profiles: profiles
             .profiles

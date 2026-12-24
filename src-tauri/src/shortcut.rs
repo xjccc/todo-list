@@ -5,8 +5,8 @@ use crate::{
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
     storage::{
-        Mutation, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TITLE, Result,
-        Task,
+        Mutation, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TIME,
+        QUICK_EDIT_INVALID_TITLE, Result, Task,
     },
 };
 use serde::Serialize;
@@ -351,6 +351,7 @@ pub fn quick_entry_submit(
                     id,
                     title,
                     due_date: Some(day.clone()),
+                    due_time: None,
                 },
             )
             .map(|_| ())
@@ -388,6 +389,7 @@ pub enum QuickEditResult {
     Saved,
     Conflict,
     InvalidDate,
+    InvalidTime,
     InvalidTitle,
 }
 
@@ -401,6 +403,7 @@ pub fn quick_entry_edit(
     expected: Task,
     title: String,
     due_date: Option<String>,
+    due_time: Option<String>,
     completed: bool,
 ) -> Result<QuickEditResult> {
     only(&window, WINDOW)?;
@@ -423,6 +426,7 @@ pub fn quick_entry_edit(
                     expected,
                     title,
                     due_date,
+                    due_time,
                     completed,
                 },
             )
@@ -435,13 +439,26 @@ pub fn quick_entry_edit(
         }
         Err(error) if error == QUICK_EDIT_CONFLICT => Ok(QuickEditResult::Conflict),
         Err(error) if error == QUICK_EDIT_INVALID_DATE => Ok(QuickEditResult::InvalidDate),
+        Err(error) if error == QUICK_EDIT_INVALID_TIME => Ok(QuickEditResult::InvalidTime),
         Err(error) if error == QUICK_EDIT_INVALID_TITLE => Ok(QuickEditResult::InvalidTitle),
         Err(error) => Err(error),
     }
 }
 
+fn quick_entry_height(expanded: bool, content_height: Option<u32>) -> u32 {
+    if expanded {
+        content_height.unwrap_or(366).clamp(112, 366)
+    } else {
+        112
+    }
+}
+
 #[tauri::command]
-pub fn quick_entry_expand(window: WebviewWindow, expanded: bool) -> Result<()> {
+pub fn quick_entry_expand(
+    window: WebviewWindow,
+    expanded: bool,
+    content_height: Option<u32>,
+) -> Result<()> {
     only(&window, WINDOW)?;
     let position = window.outer_position().map_err(|_| "无法读取窗口位置")?;
     let size = window.inner_size().map_err(|_| "无法读取窗口尺寸")?;
@@ -449,7 +466,7 @@ pub fn quick_entry_expand(window: WebviewWindow, expanded: bool) -> Result<()> {
         return Err("无法读取屏幕".into());
     };
     let area = monitor.work_area();
-    let height = if expanded { 366.0 } else { 112.0 };
+    let height = f64::from(quick_entry_height(expanded, content_height));
     let target = crate::geometry::clamp_window(
         crate::geometry::Bounds {
             x: position.x,
@@ -470,4 +487,18 @@ pub fn quick_entry_expand(window: WebviewWindow, expanded: bool) -> Result<()> {
     window
         .set_position(tauri::PhysicalPosition::new(target.x, target.y))
         .map_err(|_| "无法调整快速输入窗位置".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quick_entry_height;
+
+    #[test]
+    fn quick_entry_layout_stays_within_window_limits() {
+        assert_eq!(quick_entry_height(false, Some(240)), 112);
+        assert_eq!(quick_entry_height(true, None), 366);
+        assert_eq!(quick_entry_height(true, Some(168)), 168);
+        assert_eq!(quick_entry_height(true, Some(0)), 112);
+        assert_eq!(quick_entry_height(true, Some(u32::MAX)), 366);
+    }
 }

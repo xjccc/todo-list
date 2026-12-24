@@ -1,55 +1,221 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { shortcutApi, shortcutKeys, type ShortcutStatus } from "./shortcut";
+import { isCompositionKey } from "./tasks";
+import UiIcon from "./UiIcon.vue";
 
-const emit=defineEmits<{state:[state:{dirty:boolean;busy:boolean}]}>();
-const status=ref<ShortcutStatus|null>(null);
-const enabled=ref(false),key=ref("Space"),busy=ref(false),issue=ref(""),notice=ref("");
-const dirty=computed(()=>!!status.value&&(enabled.value!==status.value.config.enabled||key.value!==status.value.config.key));
-watch([dirty,busy],()=>emit("state",{dirty:dirty.value,busy:busy.value}),{immediate:true});
-async function load(sync=true){
-  try{status.value=await shortcutApi.status();if(sync){enabled.value=status.value.config.enabled;key.value=status.value.config.key;}}
-  catch{issue.value="暂时无法读取快捷键设置。";}
+const emit = defineEmits<{ state: [state: { dirty: boolean; busy: boolean }] }>();
+const status = shallowRef<ShortcutStatus | null>(null);
+const enabled = ref(false);
+const key = ref("Space");
+const recording = ref(false);
+const recorder = ref<HTMLButtonElement>();
+const busy = ref(false);
+const reading = ref(false);
+const readFailed = ref(false);
+const issue = ref("");
+const notice = ref("");
+const lastSaveError = ref("");
+const feedback = ref<HTMLElement>();
+const section = ref<HTMLElement>();
+const dirty = computed(() => !!status.value && (enabled.value !== status.value.config.enabled || key.value !== status.value.config.key));
+const warning = computed(() => {
+  const message = status.value?.warning;
+  // A failed replacement may leave the previous binding active. Keep independent rollback warnings.
+  if (status.value?.active && !dirty.value && message === lastSaveError.value) return "";
+  return message;
+});
+const command = computed(() => status.value?.modifier === "⌘ + Shift");
+const keycaps = computed(() => command.value ? ["⌘", "⇧", key.value] : ["Ctrl", "Shift", key.value]);
+const canSave = computed(() => status.value && !busy.value && !recording.value && !readFailed.value
+  && (!enabled.value || status.value.supported) && (dirty.value || (enabled.value && !status.value.active)));
+
+watch([issue, notice], () => feedback.value?.scrollIntoView({ block: "nearest" }), { flush: "post" });
+watch([dirty, busy], () => emit("state", { dirty: dirty.value, busy: busy.value }), { immediate: true });
+
+function clearFeedback() {
+  issue.value = "";
+  notice.value = "";
 }
-onMounted(()=>void load());
-async function save(){
-  if(busy.value||!status.value||(enabled.value&&!status.value.supported))return;
-  busy.value=true;issue.value="";notice.value="";
-  try{
-    status.value=await shortcutApi.save(enabled.value,key.value);enabled.value=status.value.config.enabled;key.value=status.value.config.key;
-    notice.value=status.value.active?"已向系统登记快捷键；请在其他应用中试按一次。":"快捷键已禁用。";
-  }catch(error){issue.value=String(error);await load(false);}
-  finally{busy.value=false;}
+
+function restoreSaved() {
+  if (!status.value) return;
+  enabled.value = status.value.config.enabled;
+  key.value = status.value.config.key;
+  clearFeedback();
+}
+
+async function readStatus() {
+  if (reading.value) return;
+  reading.value = true;
+  const initial = !status.value;
+  try {
+    status.value = await shortcutApi.status();
+    readFailed.value = false;
+    if (initial) restoreSaved();
+  } catch {
+    readFailed.value = true;
+  } finally {
+    reading.value = false;
+  }
+}
+onMounted(readStatus);
+
+function resetDefault() {
+  recording.value = false;
+  key.value = "Space";
+  clearFeedback();
+}
+
+function startRecording() {
+  clearFeedback();
+  recording.value = true;
+  recorder.value?.focus();
+  section.value?.closest("section")?.scrollIntoView({ block: "start" });
+}
+
+function cancelRecording() {
+  if (!recording.value) return;
+  recording.value = false;
+  clearFeedback();
+}
+
+function capture(event: KeyboardEvent) {
+  if (!recording.value) return;
+  if (event.key === "Tab") {
+    cancelRecording();
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.repeat || isCompositionKey(event, false)) return;
+  if (event.key === "Escape") {
+    cancelRecording();
+    return;
+  }
+  if (["Control", "Meta", "Shift", "Alt"].includes(event.key)) return;
+
+  // Match the physical key registered by the desktop shortcut API.
+  const trigger = /^Key[A-Z]$/.test(event.code) ? event.code.slice(3) : event.code;
+  const primary = command.value ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!primary || !event.shiftKey || event.altKey || !shortcutKeys.includes(trigger)) {
+    issue.value = "请按 " + status.value?.modifier + " 加空格、字母（Q 除外）或 F6–F12。";
+    return;
+  }
+  key.value = trigger;
+  cancelRecording();
+}
+
+async function save() {
+  if (!canSave.value) return;
+  busy.value = true;
+  clearFeedback();
+  try {
+    status.value = await shortcutApi.save(enabled.value, key.value);
+    lastSaveError.value = "";
+    restoreSaved();
+    notice.value = status.value.active ? "已向系统登记快捷键，可在其他应用中试按。" : "快捷键已禁用。";
+  } catch (error) {
+    issue.value = String(error);
+    lastSaveError.value = issue.value;
+    await readStatus();
+  } finally {
+    busy.value = false;
+  }
 }
 </script>
+
 <template>
-  <div class="shortcut-settings">
-    <label class="checklabel shortcut-switch">启用全局快捷输入 <input type="checkbox" v-model="enabled" :disabled="busy||!status||(!status.supported&&!enabled)"></label>
-    <label>触发快捷键
-      <select v-model="key" :disabled="busy||!status?.supported">
-        <option v-for="choice in shortcutKeys" :key="choice" :value="choice">{{status?.modifier??"Ctrl / ⌘ + Shift"}} + {{choice==="Space"?"空格":choice}}</option>
-      </select>
-    </label>
-    <p class="muted">默认不注册；保留 Spotlight / 系统热键。只在启用并保存后向系统登记，输入不发送给 AI。冲突时保留原设置。应用退出后快捷键失效，可按需开启开机启动。</p>
-    <p class="muted" v-if="status?.supported">当前：{{status.active?"已登记":"未登记"}}</p>
-    <p v-if="status && !status.supported" class="muted">此环境暂不支持全局快捷键。</p>
-    <p v-if="status?.warning&&!issue" role="alert" class="panel-error">{{status.warning}}</p>
-    <button type="button" :disabled="busy||!status||(enabled&&!status.supported)||(!dirty&&(!enabled||status.active))" @click="save">保存快捷键设置</button>
-    <p v-if="issue" role="alert" class="panel-error">{{issue}}</p>
-    <p v-if="notice" role="status" class="muted">{{notice}}</p>
+  <div ref="section" class="shortcut-settings" :class="{ recording }">
+    <template v-if="readFailed">
+      <p class="panel-error" role="alert">暂时无法读取快捷键设置。</p>
+      <button :disabled="busy||reading" @click="readStatus">重新读取快捷键设置</button>
+    </template>
+    <p v-else-if="!status" role="status" class="muted">正在读取快捷键设置…</p>
+    <template v-else>
+      <label class="checklabel shortcut-switch">
+        <UiIcon name="keyboard" /><span>启用全局快捷输入</span>
+        <input class="switch" type="checkbox" v-model="enabled"
+          :disabled="busy||(!status.supported&&!status.config.enabled)" @change="clearFeedback">
+      </label>
+      <template v-if="status.supported">
+        <button ref="recorder" class="recorder" type="button" aria-label="录制快捷键"
+          aria-describedby="shortcut-hint shortcut-status" :aria-pressed="recording" :disabled="busy"
+          @click="startRecording" @keydown="capture" @blur="cancelRecording">
+          <template v-if="recording">请按组合键</template>
+          <template v-else>
+            <span class="keycaps"><kbd v-for="cap in keycaps" :key="cap">{{ cap }}</kbd></span>
+            <span class="edit-label">点击修改快捷键</span>
+          </template>
+        </button>
+        <div v-if="recording" class="keycaps example">
+          <span class="keycaps"><kbd>{{ keycaps[0] }}</kbd><kbd>{{ keycaps[1] }}</kbd><kbd>Space</kbd></span>
+          或
+          <span class="keycaps"><kbd>{{ keycaps[0] }}</kbd><kbd>{{ keycaps[1] }}</kbd><kbd>K</kbd></span>
+        </div>
+        <div class="shortcut-links">
+          <button type="button" title="恢复默认快捷键，保留启用状态" :disabled="busy||key==='Space'" @click="resetDefault">
+            <UiIcon name="undo" :size="15" />恢复默认
+          </button>
+          <button v-if="recording" type="button" aria-label="取消录制" @pointerdown.prevent @click="cancelRecording"><kbd>Esc</kbd> 取消录制</button>
+          <button v-else type="button" :disabled="busy||!dirty" @click="restoreSaved">还原已保存</button>
+        </div>
+        <p v-show="!recording || !issue" id="shortcut-hint" class="muted">
+          {{ recording ? "支持空格、字母（Q 除外）或 F6–F12。" : "启用并保存后登记，退出应用后失效。快捷录入不使用 AI。" }}
+        </p>
+        <p id="shortcut-status" class="muted" role="status">
+          {{ status.active ? '已登记 ' + status.modifier + ' + ' + status.config.key : '未登记' }}<span v-if="dirty"> · 尚未保存</span>
+        </p>
+      </template>
+      <p v-else class="muted">此环境暂不支持全局快捷键。</p>
+    </template>
+    <p v-if="issue || (!recording && !readFailed && warning)" ref="feedback" role="alert" class="shortcut-alert">
+      <UiIcon name="circle-alert" :size="17" />{{ issue || warning }}
+    </p>
+    <p v-else-if="notice" ref="feedback" role="status" class="muted">{{ notice }}</p>
+    <Teleport defer to="#shortcut-actions">
+      <button class="primary save-shortcut" type="button" :disabled="!canSave" @click="save">
+        {{ busy ? '正在保存…' : '保存快捷键设置' }}
+      </button>
+    </Teleport>
   </div>
 </template>
+
 <style scoped>
-.shortcut-settings {display:grid;gap:10px;min-width:0;}
-.shortcut-settings label {display:grid;gap:6px;}
-.shortcut-settings .checklabel {display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;}
-.shortcut-settings select {border-radius:10px;padding:9px 10px;min-width:0;background:var(--soft);}
-.shortcut-settings p {margin:0;overflow-wrap:anywhere;line-height:1.55;}
-.shortcut-switch input {appearance:none;width:34px;height:20px;position:relative;background:var(--soft);border:1px solid var(--control-border);border-radius:12px;flex-shrink:0;margin:0;cursor:pointer;}
-.shortcut-switch input::before {content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--muted);}
-.shortcut-switch input:checked {background:var(--accent-fill);border-color:var(--accent-fill);}
-.shortcut-switch input:checked::before {left:16px;background:var(--accent-text);}
-.shortcut-switch input:focus-visible {outline:2px solid var(--focus);outline-offset:2px;}
-.shortcut-settings button {justify-self:start;border-radius:10px;padding:8px 12px;}
-@media (forced-colors:active) {.shortcut-switch input {appearance:auto;} .shortcut-switch input::before {content:none;}}
+.shortcut-settings { display: flex; flex-direction: column; flex: 1; gap: 9px; min-width: 0; }
+.shortcut-settings .shortcut-switch { gap: 10px; align-items: center; padding: 6px 3px; font-size: 13px; font-weight: 550; }
+.shortcut-switch span { flex: 1; }
+.shortcut-settings .recorder {
+  display: flex; align-items: center; justify-content: space-around; flex-wrap: wrap; gap: 9px;
+  padding: 10px 8px; min-height: 52px; border-radius: 13px;
+  border: 1px solid var(--outline); background: var(--field);
+}
+.shortcut-settings .recorder:hover:enabled, .shortcut-links button:hover:enabled { background: var(--hover); }
+.shortcut-settings .recorder[aria-pressed="true"] {
+  color: var(--accent); border-color: var(--focus); background: var(--tint);
+  box-shadow: inset 0 0 0 1px var(--focus); font-size: 16px; font-weight: 550;
+}
+.keycaps { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; }
+.example { gap: 9px; font-size: 12px; }
+.example .keycaps { flex-wrap: nowrap; }
+.shortcut-settings kbd {
+  display: inline-block; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--subtle); box-shadow: 0 1px 1px rgb(10 28 37 / .12); font-family: inherit; font-size: 13px; line-height: 1.15; font-weight: 550;
+}
+.edit-label { padding-left: 12px; border-left: 1px solid var(--line); color: var(--accent); font-size: 12px; }
+.shortcut-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.shortcut-links button { display: flex; align-items: center; gap: 5px; padding: 3px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
+.shortcut-settings p { margin: 0; overflow-wrap: anywhere; line-height: 1.55; }
+.shortcut-settings .shortcut-alert {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; font-size: 12px;
+  border-radius: 10px; color: var(--warning); background: var(--warning-surface);
+}
+.recording { gap: 8px; }
+.recording .shortcut-alert { order: 1; }
+.recording .shortcut-links, .recording p.muted, .recording .primary { order: 2; }
+.save-shortcut { min-height: 38px; width: 100%; font-size: 15px; border-radius: 11px; }
+@media (max-width: 340px) {
+  .example { gap: 5px; }
+  .example kbd { padding-inline: 4px; font-size: 12px; }
+}
 </style>

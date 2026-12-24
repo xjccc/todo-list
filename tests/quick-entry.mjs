@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
-import { validCalendarDate } from "../src/tasks.ts";
+import { validCalendarDate, validClockTime } from "../src/tasks.ts";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
   assert.equal(validCalendarDate(valid),true,valid);
 }
 for(const invalid of ["","0000-01-01","10000-01-01","1900-02-29","2026-02-29","2026-02-31","2026-04-31","2026-00-01","2026-01-00","2026-01-32","2026-1-01","2026-01-01\n","💥26-12-22"]) {
   assert.equal(validCalendarDate(invalid),false,invalid);
 }
+for(const valid of ["00:00","09:30","23:59"])assert.ok(validClockTime(valid),valid);
+for(const invalid of ["","0:00","24:00","12:60","10:00:00","09:30\n"])assert.equal(validClockTime(invalid),false,invalid);
 const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
 const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
 let browser;
@@ -28,7 +30,7 @@ function fixture(){
         return value;
       }
       if(command==="hide_quick_entry"){state.hideCalls.push(structuredClone(args));state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
-      if(command==="quick_entry_expand"){state.expands.push(args.expanded);return null;}
+      if(command==="quick_entry_expand"){state.expands.push(structuredClone(args));return null;}
       if(command==="quick_entry_search"){
         state.searchCalls.push(args.query);
         const normalized=v=>v.toLowerCase().replace(/\s/g,"");
@@ -41,9 +43,10 @@ function fixture(){
         const prior=state.receipts.get(args.operationId);
         if(prior){if(prior!==JSON.stringify(args))throw "重复请求不同";return "saved";}
         if(state.rejectNextEditDate){state.rejectNextEditDate=false;return "invalidDate";}
+        if(state.rejectNextEditTime){state.rejectNextEditTime=false;return "invalidTime";}
         const index=state.tasks.findIndex(task=>task.id===args.expected.id);
         if(index<0||JSON.stringify(state.tasks[index])!==JSON.stringify(args.expected))return "conflict";
-        state.tasks[index]={...state.tasks[index],title:args.title,dueDate:args.dueDate,completed:args.completed};
+        state.tasks[index]={...state.tasks[index],title:args.title,dueDate:args.dueDate,dueTime:args.dueTime,completed:args.completed};
         state.receipts.set(args.operationId,JSON.stringify(args));
         if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟编辑响应丢失";}
         return "saved";
@@ -189,12 +192,24 @@ try{
     assert.equal(await page.getByRole("option",{name:/复盘用户输入细节/}).count(),0);
     await input.fill("复盘");
     await page.getByRole("option",{name:/复盘用户输入细节/}).waitFor();
-    await page.setViewportSize({width,height:366});
+    const fitQuickWindow = async () => {
+      const request=await page.evaluate(()=>window.quickFixture.expands.at(-1));
+      assert.equal(request.expanded,true);
+      assert.ok(request.contentHeight>112 && request.contentHeight<366);
+      await page.setViewportSize({width,height:request.contentHeight});
+      assert.ok(await quick.evaluate(node=>node.clientHeight>=node.scrollHeight && node.clientWidth>=node.scrollWidth));
+      return request.contentHeight;
+    };
+    const resultsHeight=await fitQuickWindow();
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-results-"+scheme+"-"+width+".png")});
     const before=await page.evaluate(()=>window.quickFixture.tasks.length);
     assert((await page.getByRole("option",{name:/已完成.*无日期/}).count())>=1);
     await input.press("ArrowDown");
     await input.press("Enter");
     await page.getByRole("button",{name:"保存修改"}).waitFor();
+    const editorHeight=await fitQuickWindow();
+    assert.ok(editorHeight<resultsHeight);
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-edit-"+scheme+"-"+width+".png")});
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
     assert.equal(await page.getByRole("textbox",{name:"标题"}).evaluate(node=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",repeat:true,bubbles:true,cancelable:true}))),false);
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
@@ -204,6 +219,8 @@ try{
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
     await page.getByRole("option",{name:/复盘用户输入细节/}).click();
     const editDate=page.locator('input[type="date"]');
+    const editTime=page.getByLabel("截止时间",{exact:true});
+    assert.ok(await editTime.isDisabled(),"无日期不能设置时间");
     assert.equal(await editDate.getAttribute("min"),"0001-01-01");
     assert.equal(await editDate.getAttribute("max"),"9999-12-31");
     // Chromium date controls accept five-digit years even with rangeOverflow.
@@ -213,6 +230,7 @@ try{
     assert.equal(await editDate.evaluate(el=>el.validity.rangeOverflow),true);
     await page.getByRole("button",{name:"保存修改"}).click();
     assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
+    assert.ok(await fitQuickWindow()>editorHeight);
     assert.equal(await editDate.getAttribute("aria-invalid"),"true");
     assert.equal(await editDate.isEnabled(),true);
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
@@ -228,6 +246,23 @@ try{
     await page.getByRole("textbox",{name:"标题"}).fill("修改待办");
     await editDate.fill("2026-12-25");
     assert.equal(await editDate.evaluate(el=>el.validity.valid),true);
+    const saveEdit=page.getByRole("button",{name:"保存修改"});
+    await editTime.press("ArrowUp");
+    assert.ok(await editTime.evaluate(el=>el.validity.badInput && !el.value));
+    await saveEdit.click();
+    assert.match(await alert.innerText(),/截止时间无效/);
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
+    assert.ok(await editTime.isEditable());
+    await page.getByRole("button",{name:"清除截止时间"}).click();
+    assert.ok(await editTime.evaluate(el=>el.validity.valid && !el.value));
+    await editTime.fill("09:30:05");
+    assert.ok(await editTime.evaluate(el=>el.validity.stepMismatch));
+    await saveEdit.click();
+    assert.match(await alert.innerText(),/截止时间无效/);
+    assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
+    await editTime.fill("10:00");
+    await fitQuickWindow();
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-time-"+scheme+"-"+width+".png")});
     const completed=page.getByRole("checkbox",{name:"已完成"});
     assert.equal(await completed.isChecked(),true,"编辑应保留原完成状态");
     assert.equal(await completed.isVisible(),true,"完成控件必须真实可见");
@@ -248,6 +283,9 @@ try{
     await page.getByRole("button",{name:"保存修改"}).click();
     await page.getByRole("alert").waitFor();
     const editRequest=await page.evaluate(()=>window.quickFixture.editCalls[0]);
+    assert.equal(editRequest.dueTime,"10:00");
+    assert.ok(await editTime.isDisabled());
+    assert.ok(await page.getByRole("button",{name:"清除截止时间"}).isDisabled());
     await page.keyboard.press("Escape");
     await page.waitForFunction(()=>window.quickFixture.hideCalls.at(-1)?.pendingReceipt===true);
     await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
@@ -255,9 +293,13 @@ try{
     await page.waitForFunction(()=>window.quickFixture.hideCalls.at(-1)?.pendingReceipt===false);
     assert.deepEqual(await page.evaluate(()=>window.quickFixture.editCalls[1]),editRequest);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),before);
-    assert.deepEqual(await page.evaluate(()=>{const t=window.quickFixture.tasks.find(t=>t.id==="similar");return [t.title,t.dueDate,t.completed,t.priority];}),["修改待办","2026-12-25",false,"high"]);
+    assert.deepEqual(await page.evaluate(()=>{const t=window.quickFixture.tasks.find(t=>t.id==="similar");return [t.title,t.dueDate,t.dueTime,t.completed,t.priority];}),["修改待办","2026-12-25","10:00",false,"high"]);
     await input.fill("修改待办");
-    await page.getByRole("option",{name:/修改待办/}).first().click();
+    const timedMatch=page.getByRole("option",{name:/修改待办.*10:00/});
+    await timedMatch.waitFor();
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-timed-match-"+scheme+"-"+width+".png")});
+    await timedMatch.click();
+    assert.equal(await editTime.inputValue(),"10:00");
     await page.getByRole("textbox",{name:"标题"}).fill("会冲突");
     await page.evaluate(()=>{window.quickFixture.tasks.find(t=>t.id==="similar").title="修改待办－主窗变更";});
     await page.getByRole("button",{name:"保存修改"}).click();
@@ -271,11 +313,12 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
     // All inclusive limits and clearing the optional date really save.
     await page.evaluate(()=>{window.quickFixture.tasks.push({id:"date-edge",title:"日期边界验证",dueDate:null,completed:false,createdOrder:10,priority:"normal"});});
-    for(const boundary of ["0001-01-01","9999-12-31",""]){
+    for(const [boundary,expectedTime] of [["0001-01-01","00:00"],["9999-12-31","23:59"],["",null]]){
       await input.fill("日期边界验证");
       await page.getByRole("option",{name:/日期边界验证/}).first().click();
       await editDate.fill(boundary);
       if(boundary==="0001-01-01"){
+        await editTime.fill("00:00");
         await page.evaluate(()=>{window.quickFixture.rejectNextEditDate=true;});
         await page.getByRole("button",{name:"保存修改"}).click();
         assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
@@ -283,14 +326,48 @@ try{
         assert.equal(await page.getByRole("button",{name:"重试原操作"}).count(),0);
         const rejected=await page.evaluate(()=>window.quickFixture.editCalls.at(-1));
         assert.equal(await page.evaluate(id=>window.quickFixture.receipts.has(id),rejected.operationId),false);
+      }else if(boundary==="9999-12-31"){
+        assert.equal(await editTime.inputValue(),"00:00");
+        await page.getByRole("button",{name:"清除截止时间"}).click();
+        assert.equal(await editDate.inputValue(),boundary);
+        assert.equal(await editTime.inputValue(),"");
+        await editTime.fill("23:58");
+        await page.evaluate(()=>{window.quickFixture.rejectNextEditTime=true;});
+        await saveEdit.click();
+        assert.match(await alert.innerText(),/截止时间无效/);
+        assert.ok(await editTime.isEditable());
+        assert.ok(await page.getByRole("button",{name:"返回搜索"}).isEnabled());
+        assert.equal(await page.getByRole("button",{name:"重试原操作"}).count(),0);
+        assert.equal(await page.evaluate(()=>window.quickFixture.tasks.find(t=>t.id==="date-edge").dueTime),"00:00");
+        await editTime.fill("23:59");
+      }else{
+        assert.equal(await editTime.inputValue(),"");
+        assert.ok(await editTime.isDisabled());
       }
       assert.equal(await editDate.inputValue(),boundary);
       assert.equal(await editDate.evaluate(el=>el.validity.valid),true);
       await page.getByRole("button",{name:"保存修改"}).click();
       await input.waitFor();
       assert.equal(await page.evaluate(()=>window.quickFixture.tasks.find(t=>t.id==="date-edge").dueDate),boundary||null);
+      assert.equal(await page.evaluate(()=>window.quickFixture.tasks.find(t=>t.id==="date-edge").dueTime),expectedTime);
     }
+    // A concurrent change to the time alone invalidates the full expected snapshot.
+    await input.fill("修改待办");
+    await page.getByRole("option",{name:/修改待办－主窗变更.*10:00/}).click();
+    await page.getByRole("button",{name:"清除截止时间"}).click();
+    await page.evaluate(()=>{window.quickFixture.tasks.find(t=>t.id==="similar").dueTime="10:15";});
+    await saveEdit.click();
+    assert.match(await alert.innerText(),/其他窗口修改/);
+    await page.getByRole("button",{name:"返回搜索"}).click();
+    await page.getByRole("option",{name:/修改待办－主窗变更.*10:15/}).click();
+    await page.getByRole("button",{name:"清除截止时间"}).click();
+    await saveEdit.click();
+    await input.waitFor();
+    assert.deepEqual(await page.evaluate(()=>{
+      const task=window.quickFixture.tasks.find(t=>t.id==="similar");
+      return [task.dueDate,task.dueTime];
+    }),["2026-12-25",null]);
     await page.close();
-    console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure.");
+    console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure, date/time validation and recovery.");
   }
 }finally{await browser?.close();server.kill();}

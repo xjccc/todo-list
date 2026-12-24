@@ -98,7 +98,10 @@ function installDesktopFixture(data = []) {
         case "save_ai_settings":
           if(state.aiOffline)throw Error("暂时无法保存配置");
           assertRevision(args.config.revision);
-          if(state.credentialUnknown && (args.config.baseUrl!==state.aiConfig.baseUrl || args.config.provider!==state.aiConfig.provider))throw Error("无法确认系统凭据状态");
+          if(args.config.baseUrl!==state.aiConfig.baseUrl || args.config.provider!==state.aiConfig.provider){
+            if(state.credentialUnknown)throw Error("无法确认系统凭据状态");
+            if(state.credential)throw Error("请先删除原地址的 API Key，再修改服务商地址");
+          }
           state.aiConfig=structuredClone(args.config);state.aiConfig.revision++;saveActive();return snapshot();
         case "save_ai_key": assertRevision(args.revision);state.credential=true;state.aiConfig.revision++;saveActive();return snapshot();
         case "clear_ai_key": assertRevision(args.revision);state.credential=false;state.aiConfig.revision++;saveActive();return snapshot();
@@ -767,6 +770,55 @@ async function testSettingsRecovery() {
   console.log("PASS: snapshot preview, cancel and return focus, retained provider draft, unknown credentials and discard without sending.");
 }
 
+async function testProviderDrafts() {
+  const page=await browser.newPage({viewport:{width:320,height:460},colorScheme:"dark"});
+  await page.addInitScript(installDesktopFixture,[]);
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  for(const name of ["更多设置","应用设置","AI 助手"]) await button(name).click();
+  const compatible=page.getByRole("radio",{name:"OpenAI 兼容"});
+  const deepseek=page.getByRole("radio",{name:"DeepSeek 官方"});
+  const address=page.getByLabel("API 基础地址");
+  const model=page.getByLabel("模型名称");
+  const name=page.getByLabel("服务商名称");
+  const prompt=page.getByLabel("自定义场景提示词");
+  const enabled=page.getByLabel("启用此服务商");
+  await model.fill("deepseek-test");
+  await prompt.fill("仅用于第一套");
+  await enabled.check();
+  await compatible.check();
+  assert.equal(await address.inputValue(),"https://api.openai.com/v1");
+  assert.equal(await name.inputValue(),"OpenAI");
+  assert.match(await page.getByLabel("当前服务商").locator("option:checked").innerText(),/编辑 · OpenAI/);
+  assert.equal(await model.inputValue(),"");
+  assert.equal(await prompt.inputValue(),"");
+  assert.equal(await enabled.isChecked(),false);
+  await address.fill("https://example.invalid/v1");
+  await name.fill("自定义");
+  await model.fill("custom-test");
+  await deepseek.check();
+  assert.equal(await address.inputValue(),"https://api.deepseek.com");
+  assert.equal(await name.inputValue(),"DeepSeek");
+  assert.equal(await model.inputValue(),"deepseek-test");
+  assert.equal(await prompt.inputValue(),"仅用于第一套");
+  assert.equal(await enabled.isChecked(),true);
+  await compatible.check();
+  assert.equal(await address.inputValue(),"https://example.invalid/v1");
+  assert.equal(await name.inputValue(),"自定义");
+  assert.equal(await model.inputValue(),"custom-test");
+  await button("取消未保存修改").click();
+  assert.equal(await deepseek.isChecked(),true);
+  assert.equal(await model.inputValue(),"");
+  await compatible.check();
+  assert.equal(await address.inputValue(),"https://api.openai.com/v1");
+  await button("取消未保存修改").click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.revision),0);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
+  await page.close();
+  console.log("PASS: protocol defaults, independent drafts, cancel and no implicit save or AI request.");
+}
+
 async function testSettingsAndAi() {
   const page=await browser.newPage({viewport:{width:360,height:460},timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,{tasks:[
@@ -806,21 +858,59 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
   await page.getByLabel("启用此服务商").check();
   await page.getByLabel("模型名称").fill("fixture-model");
+  await page.getByLabel("自定义场景提示词").fill("第一套提示");
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   await page.getByLabel("新 API Key").fill("test-placeholder-not-secret");
   await page.getByRole("button",{name:"安全保存"}).click();
   await page.getByText("已保存至系统凭据库。").waitFor();
   assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
+  const compatible=page.getByRole("radio",{name:"OpenAI 兼容"});
+  const deepseek=page.getByRole("radio",{name:"DeepSeek 官方"});
+  await compatible.check();
+  await page.getByText("API Key · 仅原配置已保存").waitFor();
+  assert.equal(await page.getByLabel("新 API Key").isDisabled(),true);
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByText(/请先删除原地址的 API Key/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>[window.todoFixture.aiConfig.provider,window.todoFixture.credential]),["deepseek",true]);
+  await page.getByRole("button",{name:"取消未保存修改"}).click();
   await page.getByRole("button",{name:"新增服务商"}).click();
-  await page.getByLabel("快速选用接口").selectOption({label:"硅基流动"});
+  const preset=page.getByLabel("快速选用接口");
+  await preset.selectOption({label:"硅基流动"});
   await page.getByLabel("模型名称").fill("fixture-second-model");
+  await page.getByLabel("自定义场景提示词").fill("第二套提示");
+  await deepseek.check();
+  assert.equal(await preset.locator("option:checked").innerText(),"DeepSeek");
+  assert.equal(await page.getByLabel("模型名称").inputValue(),"");
+  await compatible.check();
+  assert.equal(await preset.locator("option:checked").innerText(),"硅基流动");
+  await preset.selectOption({label:"OpenAI"});
+  assert.equal(await page.getByLabel("模型名称").inputValue(),"");
+  await page.getByLabel("API 基础地址").fill("https://custom.invalid/api");
+  assert.equal(await preset.locator("option:checked").innerText(),"自定义兼容接口");
+  await preset.selectOption({label:"硅基流动"});
+  await preset.selectOption({label:"自定义兼容接口"});
+  assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://custom.invalid/api");
+  await preset.selectOption({label:"硅基流动"});
+  assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-second-model");
   await page.getByRole("button",{name:"保存新服务商（默认关闭）"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.siliconflow.cn/v1");
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),false);
   const second=await page.getByLabel("当前服务商").inputValue();
+  await page.getByLabel("当前服务商").selectOption("legacy");
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.equal(await deepseek.isChecked(),true);
+  assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.deepseek.com");
+  assert.equal(await page.getByLabel("启用此服务商").isChecked(),true);
+  assert.equal(await page.getByLabel("自定义场景提示词").inputValue(),"第一套提示");
+  await page.getByLabel("当前服务商").selectOption(second);
+  await page.getByText("API Key · 未保存").waitFor();
+  assert.equal(await compatible.isChecked(),true);
+  assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
+  assert.equal(await page.getByLabel("自定义场景提示词").inputValue(),"第二套提示");
+  assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-providers.png")});
   await page.getByLabel("启用此服务商").check();
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
@@ -1406,6 +1496,7 @@ async function run() {
   browser = await chromium.launch({ headless: true, ignoreDefaultArgs:["--hide-scrollbars"], ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
   await testFullscreenEffects();
   await testReminders();
+  await testProviderDrafts();
   await testPolishedSurfaces();
   await testAppearanceLayout();
   await testQuickEntryRefresh();

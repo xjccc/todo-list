@@ -4197,6 +4197,8 @@ dependencies = [
  "base64 0.23.1",
  "keyring",
  "minisign-verify",
+ "objc2-app-kit",
+ "objc2-foundation",
  "reqwest",
  "rusqlite",
  "semver",

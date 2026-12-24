@@ -18,6 +18,7 @@ function installDesktopFixture(data = []) {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
     prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,marqueeTitles:true},launchAtLogin:false},
     aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
+    reminders:false, effectRequests:[],
     credential:false, aiCalls:[], menuRequested:false, delayAi:false,
     updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,quickEntryBlocked:false,...(Array.isArray(data)?{}:data.update)},
     updateCalls:[], updateResult:"available", updateCancel:false, signatureFail:false, backupFail:false, installs:0, installAttempts:0,
@@ -32,7 +33,7 @@ function installDesktopFixture(data = []) {
     return {
       config:structuredClone(state.aiConfig),credentialSaved:state.credentialUnknown?null:state.credential,credentialSupported:true,
       endpoint:state.aiConfig.model ? state.aiConfig.baseUrl+"/chat/completions" : null,
-      systemPrompt:"仅输出待办建议。",scenarioPrompts:{plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
+      systemPrompt:"仅输出待办建议。",effectSystemPrompt:"仅输出动效配置。",scenarioPrompts:{plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
       profiles:[...profiles.values()].map(p=>({id:p.config.profileId,name:p.config.profileName,model:p.config.model,enabled:p.config.enabled}))
     };
   }
@@ -42,6 +43,12 @@ function installDesktopFixture(data = []) {
     metadata:{currentWindow:{label:"main"},currentWebview:{label:"main"}},
     invoke: async (command, args) => {
       switch (command) {
+        case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
+        case "read_reminders": return state.reminders;
+        case "set_reminders": state.reminders=args.enabled; return;
+        case "generate_reminder_effect":
+          state.effectRequests.push(structuredClone(args));
+          return {effect:"slap",palette:"rose",duration:3,count:50};
         case "window_material": return state.material;
         case "update_status": return structuredClone(state.updateStatus);
         case "set_auto_check": state.updateStatus.autoCheck=args.enabled;return structuredClone(state.updateStatus);
@@ -1183,9 +1190,222 @@ async function testUpdater() {
   await auto.close();
   console.log("PASS: updater opt-in, offline/no-release/current/unsupported/bad-manifest/downgrade, download confirmation, cancel, signature failure, unsaved draft protection, backup failure, explicit installation ordering (synthetic IPC only).");
 }
+async function testReminders() {
+  const page = await browser.newPage({ viewport: { width: 320, height: 340 }, colorScheme: "dark" });
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(installDesktopFixture, []);
+  await page.goto(base);
+  await settled(page);
+  const button = name => page.getByRole("button", {name, exact: true});
+  await button("更多设置").click();
+  await button("应用设置").click();
+  await button("提醒").click();
+  const toggle = page.getByRole("checkbox", {name:"到期提醒"});
+  assert.equal(await toggle.isChecked(), false);
+  await toggle.check();
+  assert.equal(await page.evaluate(() => window.todoFixture.reminders), true);
+  await button("大逼斗").click();
+  const sound = page.getByRole("checkbox",{name:"系统提示音"});
+  assert.equal(await sound.isChecked(),true);
+  await sound.uncheck();
+  await button("全屏预览").click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.previewEffect.effect),"slap");
+  await button("保存动效").click();
+  await button("动效已保存").waitFor();
+  await button("关闭").click();
+  await button("更多设置").click();
+  await button("应用设置").click();
+  await button("提醒").click();
+  assert.equal(await button("大逼斗").getAttribute("aria-pressed"), "true");
+  assert.equal(await sound.isChecked(),false);
+  await sound.check();
+  await button("JSON").click();
+  assert.equal(JSON.parse(await page.getByLabel("JSON 代码").inputValue()).effect, "slap");
+  await button("取消").click();
+  await button("礼花").click();
+  await button("关闭").click();
+  await button("继续编辑").click();
+  await button("JSON").click();
+  const json = page.getByLabel("JSON 代码");
+  const spec = { effect:"ring", palette:"silver", duration:2, count:40 };
+  for (const invalid of [{...spec,count:101},{...spec,effect:"unknown"},{...spec,duration:0},{...spec,extra:true}]) {
+    await json.fill(JSON.stringify(invalid));
+    await button("预览动效").click();
+    await page.getByRole("alert").waitFor();
+  }
+  await json.fill(JSON.stringify(spec));
+  await button("预览动效").click();
+  await page.getByText("银白 · 2 秒").waitFor();
+  await button("HTML").click();
+  const html = page.getByLabel("HTML 代码");
+  const example = await html.inputValue();
+  for (const invalid of ["<script>throw Error()</script>", "<span onclick='x()'>x</span>", '<span style="background:url(x)">x</span>']) {
+    await html.fill(invalid);
+    await button("预览动效").click();
+    await page.getByRole("alert").waitFor();
+  }
+  await html.fill(example);
+  await button("预览动效").click();
+  await button("保存动效").click();
+  await button("动效已保存").waitFor();
+  await button("关闭").click();
+  await button("更多设置").click();
+  await button("应用设置").click();
+  await button("提醒").click();
+  await page.getByText("自定义 HTML", {exact:true}).waitFor();
+  assert.equal(await toggle.isChecked(), true);
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
+  await button("检查发送内容").click();
+  await page.getByText(/请先在「AI 助手」/).waitFor();
+  await page.evaluate(() => {
+    window.todoFixture.credential = true;
+    Object.assign(window.todoFixture.aiConfig, {enabled:true, model:"fixture"});
+  });
+  for (const [width,height] of [[320,340],[360,460]]) {
+    await page.setViewportSize({width,height});
+    await button("检查发送内容").dblclick({ position:{x:80,y:32}, delay:70 });
+    await button("返回").click();
+  }
+  assert.equal(await page.evaluate(() => window.todoFixture.effectRequests.length), 0);
+  await button("检查发送内容").click();
+  await button("确认发送").click();
+  await page.getByText("玫瑰色 · 3 秒").waitFor();
+  assert.equal(await button("大逼斗").getAttribute("aria-pressed"), "true");
+  const requests = await page.evaluate(() => window.todoFixture.effectRequests);
+  assert.equal(requests.length,1);
+  assert.deepEqual(Object.keys(requests[0]).sort(), ["approved","config","prompt","requestId"]);
+  assert.equal(requests[0].approved,true);
+  assert.equal(requests[0].prompt,"玫瑰色大逼斗");
+  await button("还原").click();
+  await page.getByText("自定义 HTML", {exact:true}).waitFor();
+  await page.close();
+
+  const popup = await browser.newPage({viewport:{width:320,height:248}, reducedMotion:"reduce"});
+  popup.setDefaultTimeout(5000);
+  await popup.addInitScript(() => {
+    window.isTauri = true;
+    const state = window.reminderFixture = { current:null, dismissed:[], plays:[] };
+    window.__TAURI_INTERNALS__ = {
+      metadata:{currentWindow:{label:"reminder"},currentWebview:{label:"reminder"}},
+      transformCallback(handler) { state.notify = handler; return 1; },
+      async invoke(cmd,args) {
+        if (cmd === "plugin:event|listen") return 1;
+        if (cmd === "reminder_current") return structuredClone(state.current);
+        if (cmd === "play_due_effect") { state.plays.push(args); return; }
+        if (cmd === "reminder_dismiss") {
+          state.dismissed.push(args);
+          if (args.id === "one") {
+            state.current.task = {...state.current.task, id:"two", title:"下一条提醒"};
+            return;
+          }
+          state.current = null;
+          throw "模拟确认回执丢失";
+        }
+        throw Error(cmd);
+      },
+    };
+  });
+  await popup.goto(base);
+  await popup.waitForFunction(() => !!window.reminderFixture.notify);
+  const deadline = {id:"one",dueDate:"2026-12-24",dueTime:"14:30"};
+  await popup.evaluate(deadline => {
+    const state = window.reminderFixture;
+    state.current = {task:{...deadline,title:"打开提醒"},theme:"dark",surface:"system",material:"liquidGlass"};
+    state.notify({});
+  },deadline);
+  await popup.getByRole("heading",{name:"打开提醒"}).waitFor();
+  const background = () => popup.locator(".reminder-window").evaluate(node => getComputedStyle(node).backgroundColor);
+  assert.match(await background(), /^rgba/);
+  await popup.emulateMedia({ contrast:"more" });
+  assert.equal(await background(), "rgb(16, 16, 16)");
+  assert.equal(await popup.evaluate(()=>window.reminderFixture.plays.length),0);
+  await popup.emulateMedia({reducedMotion:"no-preference"});
+  const dismiss = popup.getByRole("button",{name:"知道了"});
+  await dismiss.dblclick({ delay:40 });
+  await popup.getByRole("heading",{name:"下一条提醒"}).waitFor();
+  assert.deepEqual(await popup.evaluate(() => window.reminderFixture.dismissed),[deadline]);
+  await popup.evaluate(()=>window.reminderFixture.notify({}));
+  assert.deepEqual(await popup.evaluate(()=>window.reminderFixture.plays.map(entry=>entry.deadline)),[{...deadline,id:"two"}]);
+  for (const [id,title] of [["earlier","插队提醒"],["two","下一条提醒"]]) {
+    await popup.evaluate(({id,title})=>{
+      const state=window.reminderFixture;
+      state.current.task={...state.current.task,id,title,dueTime:id==="earlier"?"14:29":"14:30"};
+      state.notify({});
+    },{id,title});
+    await popup.getByRole("heading",{name:title}).waitFor();
+  }
+  assert.deepEqual(await popup.evaluate(()=>window.reminderFixture.plays.map(entry=>entry.deadline.id)),["two","earlier"]);
+  await dismiss.press("Enter");
+  await popup.getByRole("heading").waitFor({state:"detached"});
+  assert.deepEqual(await popup.evaluate(() => window.reminderFixture.dismissed),[deadline,{...deadline,id:"two"}]);
+  await popup.close();
+  console.log("PASS: reminder settings, HTML/JSON validation, AI confirmation, native window event and lost receipt recovery.");
+}
+
+async function testFullscreenEffects() {
+  const page = await browser.newPage({viewport:{width:960,height:540}});
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.isTauri = true;
+    const state = window.screenFixture = { current:null, cues:[], finished:[] };
+    window.__TAURI_INTERNALS__ = {
+      metadata:{currentWindow:{label:"effect"},currentWebview:{label:"effect"}},
+      transformCallback(handler) { state.notify = handler; return 1; },
+      async invoke(cmd,args) {
+        if (cmd === "plugin:event|listen") return 1;
+        if (cmd === "effect_current") return structuredClone(state.current);
+        if (cmd === "effect_cue") return state.cues.push(args);
+        if (cmd === "effect_finished") return state.finished.push(args.id);
+        throw Error(cmd);
+      },
+    };
+  });
+  await page.goto(base);
+  await page.waitForFunction(() => !!window.screenFixture.notify);
+  const start = (id,effect) => page.evaluate(({id,effect}) => {
+    const fixture = window.screenFixture;
+    fixture.current = {id, spec:{effect,duration:1,palette:"gold",count:56}};
+    fixture.notify({});
+  },{id,effect});
+  const done = id => page.waitForFunction(id=>window.screenFixture.finished.includes(id),id);
+  for (const [id,effect] of ["slap","bomb","confetti","ring"].entries()) {
+    await start(id,effect);
+    const canvas = page.locator(".screen-effect canvas");
+    await canvas.waitFor();
+    assert.deepEqual(await canvas.boundingBox(),{x:0,y:0,...page.viewportSize()});
+    if (id===0) {
+      await page.waitForFunction(()=>window.screenFixture.cues.length>0);
+      await page.setViewportSize({width:540,height:960});
+      await page.evaluate(()=>window.screenFixture.notify({}));
+    }
+    await done(id);
+    await canvas.waitFor({state:"detached"});
+  }
+  assert.deepEqual(await page.evaluate(()=>window.screenFixture.cues),[
+    {id:0,cue:"wind"},{id:0,cue:"hit"},{id:1,cue:"hit"},{id:2,cue:"hit"},{id:3,cue:"hit"},
+  ]);
+  await page.evaluate(()=>localStorage.setItem("todo-reminder-muted-v1","yes"));
+  await start(4,"slap");
+  await done(4);
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.evaluate(()=>localStorage.clear());
+  await start(5,"slap");
+  await done(5);
+  assert.equal(await page.evaluate(()=>window.screenFixture.cues.length),5);
+  assert.deepEqual(await page.evaluate(()=>window.screenFixture.finished),[0,1,2,3,4,5]);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log("PASS: fullscreen canvas, all four effects, resize, ordered single cues, mute and reduced motion.");
+}
+
 async function run() {
   await ready();
-  browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
+  browser = await chromium.launch({ headless: true, ignoreDefaultArgs:["--hide-scrollbars"], ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) });
+  await testFullscreenEffects();
+  await testReminders();
   await testPolishedSurfaces();
   await testAppearanceLayout();
   await testQuickEntryRefresh();

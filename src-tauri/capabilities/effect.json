@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "effect",
+  "description": "全屏动效层只接收动效参数、触发系统提示音和结束本次播放",
+  "windows": ["effect"],
+  "permissions": [
+    "allow-effect-current",
+    "allow-effect-finished",
+    "allow-effect-cue",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

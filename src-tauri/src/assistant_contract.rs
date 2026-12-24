@@ -324,6 +324,7 @@ pub struct AiSettings {
     pub profiles: Vec<ProfileSummary>,
     pub endpoint: Option<String>,
     pub system_prompt: &'static str,
+    pub effect_system_prompt: &'static str,
     pub scenario_prompts: CustomPrompts,
     // None means keyring access failed; never report unknown as absent.
     pub credential_saved: Option<bool>,
@@ -356,7 +357,7 @@ pub(crate) const SYSTEM: &str = concat!(
     r#"{"type":"setPriority","id":"已有任务ID","priority":"high"}、"#,
     r#"{"type":"split","id":"已有任务ID","subtasks":[{"title":"具体步骤","dueDate":null,"dueTime":null,"priority":"normal"}]}。"#,
     "日期按本地 YYYY-MM-DD 表示，截止时间 dueTime 为本地 24 小时制 HH:mm 或 null。没有日期时必须为 null。仅改日期时保留原有时分。",
-    "结合 day 和 localTime 理解相对时间。只说「10点前」时可提出合理的下一次截止日期和时分，在 summary 中说明推断，请用户确认日期和上下午。无法确定时返回 null 并说明歧义。截止时间不产生提醒。",
+    "结合 day 和 localTime 理解相对时间。只说「10点前」时可提出合理的下一次截止日期和时分，在 summary 中说明推断，请用户确认日期和上下午。无法确定时返回 null 并说明歧义。是否到期提醒由本机设置决定。",
     "priority 只能 low、normal、high。已有任务只能使用输入所列未完成任务ID。不输出其他字段或类型，不生成新增任务ID，不删除、完成或恢复任务，不建议执行 SQL/系统命令。最多20项操作或新增任务。操作只有在用户查看、修改并确认后才有效。",
 );
 pub(crate) fn scenario_prompt(s: Scenario) -> &'static str {
@@ -383,6 +384,62 @@ pub(crate) fn preview_prompts() -> CustomPrompts {
         split: scenario_prompt(Scenario::Split).into(),
         priority: scenario_prompt(Scenario::Priority).into(),
     }
+}
+
+pub(crate) const EFFECT_SYSTEM: &str = concat!(
+    "将用户描述转换为一组提醒动效参数。只输出一个 JSON 对象，不输出 Markdown 或代码。",
+    r#"示例 {"effect":"bomb","palette":"gold","duration":2,"count":56}。"#,
+    "只允许这四个字段。effect 取 bomb（炸弹）、ring（光环）、confetti（礼花）或 slap（大逼斗、扇巴掌），",
+    "palette 取 gold（金色）、silver（银白）或 rose（玫瑰色），",
+    "duration 为 1 到 5 秒的数字，count 为 8 到 100 的整数。",
+);
+
+pub(crate) fn effect_payload(config: &Config, prompt: &str) -> Result<serde_json::Value> {
+    config.endpoint()?;
+    if !config.enabled {
+        return Err("请先启用 AI".into());
+    }
+    if prompt.trim().is_empty() || prompt.chars().count() > 2000 {
+        return Err("请输入 1 到 2000 字的动效描述".into());
+    }
+    Ok(chat_payload(config, EFFECT_SYSTEM, prompt))
+}
+
+fn chat_payload(config: &Config, system: &str, user: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": config.model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ],
+        "stream": false,
+        "max_tokens": 2048
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectSpec {
+    pub(crate) effect: String,
+    palette: String,
+    pub(crate) duration: f64,
+    count: u8,
+}
+
+pub(crate) fn parse_effect(text: &str) -> Result<EffectSpec> {
+    // Serde can also decode positional arrays into structs. Only accept objects.
+    if !text.trim_start().starts_with('{') {
+        return Err("模型未返回动效 JSON 对象".into());
+    }
+    let spec: EffectSpec = serde_json::from_str(text).map_err(|_| "模型返回的动效格式无效")?;
+    if !matches!(spec.effect.as_str(), "bomb" | "ring" | "confetti" | "slap")
+        || !matches!(spec.palette.as_str(), "gold" | "silver" | "rose")
+        || !(1.0..=5.0).contains(&spec.duration)
+        || !(8..=100).contains(&spec.count)
+    {
+        return Err("模型返回的动效参数超出支持范围".into());
+    }
+    Ok(spec)
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -422,9 +479,8 @@ pub(crate) fn payload(request: &Request) -> Result<serde_json::Value> {
         custom_prompt: request.config.prompts.for_scenario(request.scenario),
     })
     .map_err(|_| "请求格式无效")?;
-    Ok(
-        serde_json::json!({"model":request.config.model,"messages":[{"role":"system","content":format!("{SYSTEM}\n{}",scenario_prompt(request.scenario))},{"role":"user","content":context}],"stream":false,"max_tokens":2048}),
-    )
+    let system = format!("{SYSTEM}\n{}", scenario_prompt(request.scenario));
+    Ok(chat_payload(&request.config, &system, &context))
 }
 pub(crate) fn validate_request(request: &Request) -> Result<()> {
     request.config.endpoint()?;
@@ -608,6 +664,63 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn effect_request_sends_only_previewed_prompts_and_model() {
+        let mut config = request(Scenario::Plan).config;
+        config.prompts.plan = "私有内容".into();
+        let prompt = "玫瑰色的光环";
+        assert_eq!(
+            effect_payload(&config, prompt).unwrap(),
+            serde_json::json!({
+                "model": "mock",
+                "messages": [
+                    {"role": "system", "content": EFFECT_SYSTEM},
+                    {"role": "user", "content": prompt}
+                ],
+                "stream": false,
+                "max_tokens": 2048
+            })
+        );
+        assert!(effect_payload(&config, " \n").is_err());
+        assert!(effect_payload(&config, &"光".repeat(2000)).is_ok());
+        assert!(effect_payload(&config, &"光".repeat(2001)).is_err());
+        config.enabled = false;
+        assert!(effect_payload(&config, prompt).is_err());
+        config.enabled = true;
+        config.base_url = "http://api.deepseek.com".into();
+        assert!(effect_payload(&config, prompt).is_err());
+    }
+
+    #[test]
+    fn effect_reply_is_one_bounded_object_without_code_or_extra_fields() {
+        let valid = r#"{"effect":"bomb","palette":"gold","duration":1,"count":8}"#;
+        for body in [
+            valid,
+            r#"{"effect":"slap","palette":"gold","duration":2,"count":56}"#,
+            r#"{"effect":"confetti","palette":"silver","duration":5,"count":100}"#,
+            r#"{"effect":"ring","palette":"rose","duration":2.5,"count":56}"#,
+        ] {
+            assert!(parse_effect(body).is_ok());
+        }
+        for body in [
+            r#"["bomb","gold",1,8]"#.into(),
+            valid.replace("bomb", "script"),
+            valid.replace("gold", "cyan"),
+            valid.replace(":1", ":0.9"),
+            valid.replace(":1", ":5.1"),
+            valid.replace(":8", ":7"),
+            valid.replace(":8", ":101"),
+            valid.replace(":8", ":9.1"),
+            valid.replace(":8", r#":"8""#),
+            valid.replace(r#","count":8"#, ""),
+            valid.replace('}', r#","count":10}"#),
+            valid.replace('}', r#","html":"<script>"}"#),
+            format!("{valid}{valid}"),
+        ] {
+            assert!(parse_effect(&body).is_err(), "{body}");
+        }
+    }
+
     #[test]
     fn legacy_profile_and_new_profiles_persist_in_sqlite() {
         use std::time::{SystemTime, UNIX_EPOCH};

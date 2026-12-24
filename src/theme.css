@@ -8,7 +8,7 @@ html, body, #app { width: 100%; min-width: 0; height: 100%; margin: 0; backgroun
 
 /* Both windows sit directly on the system material. Keep opaque surfaces
    independent of the desktop, including when an OS effect is unavailable. */
-:where(.todo, .quick) {
+:where(.todo, .quick, .reminder-window) {
   color-scheme: light;
   --base: light-dark(#f8f8f5, #18242a);
   --glass: light-dark(rgb(238 242 254 / .8), rgb(15 36 51 / .85));

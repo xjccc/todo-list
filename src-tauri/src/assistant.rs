@@ -1,5 +1,9 @@
 //! Native effects: OS credential storage and one explicit HTTPS request.
-use crate::{Database, assistant_contract::*, storage::Result};
+use crate::{
+    Database,
+    assistant_contract::*,
+    storage::{Result, Task},
+};
 use reqwest::Client;
 use std::{
     collections::HashSet,
@@ -75,6 +79,7 @@ fn settings(profiles: &Profiles) -> Result<AiSettings> {
     Ok(AiSettings {
         endpoint: config.endpoint().ok().map(|url| url.to_string()),
         system_prompt: SYSTEM,
+        effect_system_prompt: EFFECT_SYSTEM,
         scenario_prompts: preview_prompts(),
         config,
         profiles: profiles
@@ -199,36 +204,74 @@ pub async fn generate_ai(
     request: Request,
     approved: bool,
 ) -> Result<Proposal> {
-    if !approved {
-        return Err("需先确认发送内容".into());
-    }
-    if request_id.len() != 32 || !request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("请求标识无效".into());
-    }
     validate_request(&request)?;
-    if requests.busy.swap(true, Ordering::AcqRel) {
-        return Err("已有 AI 请求正在处理，请稍后再试".into());
-    }
-    let _guard = BusyGuard(&requests.busy);
-    {
-        let mut seen = requests.seen.lock().map_err(|_| "AI 请求暂不可用")?;
+    let _guard = requests.begin(&request_id, approved)?;
+    let text = send_request(
+        &database,
+        &request.config,
+        &request.tasks,
+        payload(&request)?,
+    )
+    .await?;
+    parse_plan(&text, &request, &request_id)
+}
+
+#[tauri::command]
+pub async fn generate_reminder_effect(
+    database: tauri::State<'_, Database>,
+    requests: tauri::State<'_, Requests>,
+    request_id: String,
+    config: Config,
+    prompt: String,
+    approved: bool,
+) -> Result<EffectSpec> {
+    let payload = effect_payload(&config, &prompt)?;
+    let _guard = requests.begin(&request_id, approved)?;
+    let text = send_request(&database, &config, &[], payload).await?;
+    parse_effect(&text)
+}
+
+impl Requests {
+    fn begin(&self, request_id: &str, approved: bool) -> Result<BusyGuard<'_>> {
+        if !approved {
+            return Err("需先确认发送内容".into());
+        }
+        if request_id.len() != 32 || !request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("请求标识无效".into());
+        }
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return Err("已有 AI 请求正在处理，请稍后再试".into());
+        }
+        let guard = BusyGuard(&self.busy);
+        let mut seen = self.seen.lock().map_err(|_| "AI 请求暂不可用")?;
         if seen.len() >= 10000 {
             return Err("本次运行请求记录已满，请重启应用".into());
         }
-        if !seen.insert(request_id.clone()) {
+        if !seen.insert(request_id.to_owned()) {
             return Err("该请求已经提交；不会自动重复收费".into());
         }
+        Ok(guard)
     }
+}
+
+async fn send_request(
+    database: &Database,
+    approved_config: &Config,
+    selected: &[Task],
+    payload: serde_json::Value,
+) -> Result<String> {
     // Resolve and validate the exact approved profile, current tasks and
     // credential under one database lock. Never use a key from another revision.
     let (config, key) = database.with(|store| {
         let config = read_profiles(store)?.active()?;
-        if config != request.config {
+        if &config != approved_config {
             return Err("AI 设置发生变化，请重新确认发送内容".into());
         }
-        let tasks = store.tasks()?;
-        if request.tasks.iter().any(|task| !tasks.contains(task)) {
-            return Err("待办内容发生变化，请重新确认发送".into());
+        if !selected.is_empty() {
+            let tasks = store.tasks()?;
+            if selected.iter().any(|task| !tasks.contains(task)) {
+                return Err("待办内容发生变化，请重新确认发送".into());
+            }
         }
         let key = secret::get(&config)?;
         Ok((config, key))
@@ -239,7 +282,6 @@ pub async fn generate_ai(
         .retry(reqwest::retry::never())
         .build()
         .map_err(|_| "无法初始化 HTTPS 请求")?;
-    let payload = payload(&request)?;
     let mut response = client
         .post(config.endpoint()?)
         .bearer_auth(key)
@@ -272,8 +314,27 @@ pub async fn generate_ai(
         .ok_or("AI 未返回有效内容")?;
     // A setting/key change after an already confirmed request cannot cancel
     // its supplier cost, but prevents adopting a now-stale response locally.
-    if database.with(|store| read_profiles(store)?.active())? != request.config {
+    if &database.with(|store| read_profiles(store)?.active())? != approved_config {
         return Err("AI 服务商或设置已变化，已放弃旧请求结果；已发送请求可能产生费用".into());
     }
-    parse_plan(text, &request, &request_id)
+    Ok(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_request_guard_requires_approval_and_blocks_overlap_and_replay() {
+        let requests = Requests::default();
+        let first = "1".repeat(32);
+        let second = "2".repeat(32);
+        assert!(requests.begin(&first, false).is_err());
+        assert!(requests.begin("invalid", true).is_err());
+        let guard = requests.begin(&first, true).unwrap();
+        assert!(requests.begin(&second, true).is_err());
+        drop(guard);
+        assert!(requests.begin(&first, true).is_err());
+        assert!(requests.begin(&second, true).is_ok());
+    }
 }

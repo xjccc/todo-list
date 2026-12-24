@@ -204,6 +204,12 @@ pub fn apply_theme(window: &WebviewWindow, theme: Theme) -> Result<()> {
         Theme::Light => Some(tauri::Theme::Light),
         Theme::Dark => Some(tauri::Theme::Dark),
     };
+    if window.label() == "main"
+        && let Some(reminder) = window.app_handle().get_webview_window("reminder")
+        && let Err(error) = reminder.set_theme(native)
+    {
+        eprintln!("提醒窗口主题更新失败：{error}");
+    }
     window
         .set_theme(native)
         .map_err(|_| "无法应用窗口主题".into())

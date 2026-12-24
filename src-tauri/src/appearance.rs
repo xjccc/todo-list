@@ -15,6 +15,7 @@ pub enum WindowMaterial {
 /// Native material is negotiated separately for each window. A successful
 /// main-window material must not imply a successful quick-entry material.
 pub struct QuickMaterial(pub WindowMaterial);
+pub struct ReminderMaterial(pub WindowMaterial);
 
 #[cfg(target_os = "macos")]
 pub fn apply(window: &WebviewWindow) -> WindowMaterial {

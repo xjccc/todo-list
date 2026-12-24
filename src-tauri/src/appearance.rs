@@ -23,7 +23,13 @@ pub fn apply(window: &WebviewWindow) -> WindowMaterial {
         Error, LiquidGlassOptions, NSGlassEffectViewStyle, NSVisualEffectMaterial,
         apply_liquid_glass, apply_vibrancy, clear_liquid_glass,
     };
-    let options = LiquidGlassOptions::new(NSGlassEffectViewStyle::Regular)
+    let radius = if window.label() == "quick-entry" {
+        22.0
+    } else {
+        16.0
+    };
+    let options = LiquidGlassOptions::new(NSGlassEffectViewStyle::Clear)
+        .radius(radius)
         .opaque(false)
         .interactive(false);
     match apply_liquid_glass(window, options) {
@@ -31,7 +37,7 @@ pub fn apply(window: &WebviewWindow) -> WindowMaterial {
         // NSGlassEffectView needs macOS 26. Older supported systems use
         // the platform's established NSVisualEffectView material instead.
         Err(Error::UnsupportedPlatformVersion(_)) => {
-            match apply_vibrancy(window, NSVisualEffectMaterial::Sidebar, None, None) {
+            match apply_vibrancy(window, NSVisualEffectMaterial::Sidebar, None, Some(radius)) {
                 Ok(()) => WindowMaterial::Vibrancy,
                 Err(error) => {
                     eprintln!("窗口材质不可用：{error}");

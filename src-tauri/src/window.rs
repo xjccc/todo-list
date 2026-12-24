@@ -99,28 +99,67 @@ pub fn drag_window(window: WebviewWindow) -> crate::storage::Result<()> {
     }
     window.start_dragging().map_err(|_| "无法移动窗口".into())
 }
-pub fn restore_floating(window: &WebviewWindow, mode: ViewMode) -> tauri::Result<()> {
-    if let Some(key) = geometry_key(mode) {
-        let result = window
-            .state::<Database>()
-            .with(|s| s.setting::<FloatingGeometry>(key));
-        if let Ok(settings) = result {
-            if let (Some(x), Some(y)) = (settings.x, settings.y) {
-                window.set_position(PhysicalPosition::new(x, y))?;
-            }
-            if mode == ViewMode::Compact {
-                if let (Some(width), Some(height)) =
-                    (settings.logical_width, settings.logical_height)
-                {
-                    if width.is_finite() && height.is_finite() {
-                        window.set_size(LogicalSize::new(
-                            width.clamp(320.0, 1920.0),
-                            height.clamp(180.0, 1080.0),
-                        ))?;
-                    }
-                }
-            }
+
+impl FloatingGeometry {
+    fn position(&self, origin: Option<PhysicalPosition<i32>>) -> Option<PhysicalPosition<i32>> {
+        origin.or_else(|| Some(PhysicalPosition::new(self.x?, self.y?)))
+    }
+
+    fn size(&self, mode: ViewMode) -> LogicalSize<f64> {
+        if mode == ViewMode::Edge {
+            return LogicalSize::new(320.0, 148.0);
         }
+        match (self.logical_width, self.logical_height) {
+            (Some(w), Some(h)) if w.is_finite() && h.is_finite() => {
+                LogicalSize::new(w.clamp(320.0, 1920.0), h.clamp(180.0, 1080.0))
+            }
+            _ => LogicalSize::new(320.0, 240.0),
+        }
+    }
+}
+
+// The two floating views are the same window at different sizes. Only
+// startup and entry from a non-floating view use the destination's history.
+pub fn floating_origin(
+    window: &WebviewWindow,
+    from: ViewMode,
+    to: ViewMode,
+) -> crate::storage::Result<Option<PhysicalPosition<i32>>> {
+    let (Some(key), Some(_)) = (geometry_key(from), geometry_key(to)) else {
+        return Ok(None);
+    };
+    if from == to {
+        return Ok(None);
+    }
+    if settings_expanded(window) {
+        // Opening settings saved the floating frame before expanding it.
+        return window
+            .state::<Database>()
+            .with(|s| Ok(s.setting::<FloatingGeometry>(key)?.position(None)));
+    }
+    window
+        .outer_position()
+        .map(Some)
+        .map_err(|_| "无法读取悬浮位置".into())
+}
+
+pub fn restore_floating(
+    window: &WebviewWindow,
+    mode: ViewMode,
+    origin: Option<PhysicalPosition<i32>>,
+) -> tauri::Result<()> {
+    let Some(key) = geometry_key(mode) else {
+        return Ok(());
+    };
+    let saved = window
+        .state::<Database>()
+        .with(|s| s.setting::<FloatingGeometry>(key))
+        .unwrap_or_default();
+    // AppKit can shift the top edge when resizing. Apply the final size
+    // once, then anchor its top left before work-area and snap adjustments.
+    window.set_size(saved.size(mode))?;
+    if let Some(position) = saved.position(origin) {
+        window.set_position(position)?;
     }
     recover_geometry(window)?;
     let display = window
@@ -282,5 +321,35 @@ pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
         // on explicit mode changes, snap, close or quit to avoid saving the
         // transient settings rectangle under a different mode.
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_switch_uses_live_position_and_destination_size() {
+        let saved = FloatingGeometry {
+            x: Some(460),
+            y: Some(266),
+            logical_width: Some(418.0),
+            logical_height: Some(318.0),
+        };
+        let live = PhysicalPosition::new(-925, 388);
+        assert_eq!(saved.position(Some(live)), Some(live));
+        assert_eq!(saved.size(ViewMode::Edge), LogicalSize::new(320.0, 148.0));
+        assert_eq!(
+            saved.size(ViewMode::Compact),
+            LogicalSize::new(418.0, 318.0)
+        );
+        assert_eq!(saved.position(None), Some(PhysicalPosition::new(460, 266)));
+        let first = FloatingGeometry::default();
+        assert_eq!(first.position(Some(live)), Some(live));
+        assert_eq!(first.position(None), None);
+        assert_eq!(
+            first.size(ViewMode::Compact),
+            LogicalSize::new(320.0, 240.0)
+        );
     }
 }

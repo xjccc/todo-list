@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useScrollActivity } from "./useScrollActivity";
 import ReminderSettings from "./ReminderSettings.vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import SettingsAiProviders from "./SettingsAiProviders.vue";
@@ -32,6 +33,7 @@ const tab = ref<"display" | "ai" | "reminder" | "about">(props.initialTab ?? "di
 const scroll = ref<HTMLElement>();
 const shortcutCard = ref<HTMLElement>();
 const atShortcut = ref(false);
+const { scrolling, onScroll } = useScrollActivity();
 
 function updateFooter() {
   const area = scroll.value;
@@ -119,7 +121,7 @@ async function saveDisplay() {
       <button :aria-pressed="tab==='reminder'" :disabled="navigationBlocked" @click="reminderOpened=true; tab='reminder'">提醒</button>
       <button :aria-pressed="tab==='about'" :disabled="navigationBlocked" @click="tab='about'">关于</button>
     </nav>
-    <div ref="scroll" class="panel-scroll" tabindex="0" @scroll="updateFooter" :class="{ 'display-scroll': tab==='display' }">
+    <div ref="scroll" class="panel-scroll inset-scroll" tabindex="0" @scroll="updateFooter(); onScroll()" :class="{ 'display-scroll': tab==='display', scrolling }">
       <div v-show="tab==='display'" class="display-sections" :inert="busy">
         <div class="window-group">
           <section class="setting-card">
@@ -221,6 +223,12 @@ async function saveDisplay() {
 .themes button:first-child { flex-grow: 1.25; }
 .settings-panel .panel-scroll { flex: 1; }
 .settings-panel .panel-scroll:focus-visible { outline-offset: 1px; }
+@media (forced-colors: none) and (prefers-contrast: no-preference) {
+  .settings-panel {
+    margin-inline-end: calc(-1 * var(--scroll-gutter));
+    padding-inline-end: var(--scroll-gutter);
+  }
+}
 .settings-panel .display-scroll {
   padding: 0 4px; scroll-padding-block: 0; scroll-snap-type: y mandatory;
   overscroll-behavior: contain;

@@ -6,7 +6,7 @@
 
 ## 下载与版本
 
-当前源码版本为 **0.4.0**，参见 [v0.4.0 发行说明](docs/release-notes/v0.4.0.md)。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
+当前源码版本为 **0.4.1**，参见 [v0.4.1 发行说明](docs/release-notes/v0.4.1.md)。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
 
 **注意：** 下文描述本分支源码，包含快捷搜索、直接修改和可选截止时间。已签名的 0.2.0 草稿基于此前的 [4233810](https://github.com/xjccc/todo-list/commit/423381043fff5d379aba4d23b0fbfe3f1e63717d)，只包含快捷录入，尚无搜索、直接编辑和截止时分。
 

@@ -393,7 +393,7 @@ test("unsigned release notes disclose Windows Authenticode status without changi
 test("tagged release freezes selected Windows signing policy and never supplies Authenticode secrets to unsigned packaging",async()=>{
   const workflow=await readFile(".github/workflows/release.yml","utf8");
   assert.match(workflow,/tags: \['v\*'\]/);
-  assert.match(workflow,/environment: desktop-release/);
+  assert.match(workflow,/environment: desktop-mac-signing/);
   assert.match(workflow,/WINDOWS_SIGNING_MODE: \${{ vars\.DESKTOP_WINDOWS_SIGNING_MODE \|\| 'unsigned' }}/);
   assert.match(workflow,/windows_signing_mode: \${{ steps\.version\.outputs\.windows_signing_mode }}/);
   assert.match(workflow,/windows-signing-mode "\$WINDOWS_SIGNING_MODE"/);
@@ -423,6 +423,84 @@ test("tagged release freezes selected Windows signing policy and never supplies 
   assert.match(script,/\$signature\.Status -ne 'Valid'/);
   assert.match(script,/\$signature\.SignerCertificate\.Thumbprint -ne \$thumbprint/);
   assert.match(script,/!\$signature\.TimeStamperCertificate/);
+});
+
+test("release workflows reuse one protected environment with separate entry and platform scopes",async()=>{
+  const [workflow,mac,ci]=await Promise.all(["release.yml","mac-signing-verification.yml","ci.yml"].map(name=>readFile(join(".github/workflows",name),"utf8")));
+  const [preflight,afterPreflight]=workflow.split("\n  sign:\n");
+  const [sign,draft]=afterPreflight.split("\n  draft-release:\n");
+  assert.match(preflight,/DESKTOP_RELEASE_ENABLED/);
+  assert.match(preflight,/bash scripts\/verify-release-ref\.sh "\$TAG" "\$commit"/);
+  assert.doesNotMatch(preflight,/secrets\.|environment:/);
+  assert.match(sign,/needs: preflight\n    #.*\n    environment: desktop-mac-signing\n/);
+  assert.equal((workflow.match(/\n    environment:/g)||[]).length,1);
+  const recheck=sign.indexOf('bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"');
+  assert(recheck>=0 && recheck<sign.indexOf("secrets."));
+  assert.match(sign,/COMMIT: \$\{\{ needs\.preflight\.outputs\.commit \}\}/);
+  const secretSteps=sign.split("\n      - ").filter(step=>step.includes("secrets."));
+  for(const step of secretSteps.filter(step=>step.includes("APPLE_"))){
+    assert.match(step,/if: runner\.os == 'macOS'/);
+    assert.doesNotMatch(step,/WINDOWS_CERTIFICATE/);
+  }
+  for(const step of secretSteps.filter(step=>step.includes("runner.os == 'Windows'"))){
+    assert.doesNotMatch(step,/APPLE_/);
+  }
+  assert.match(draft,/bash scripts\/verify-release-ref\.sh "\$TAG" "\$COMMIT"/);
+  assert(draft.indexOf('bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"')<draft.indexOf("gh release create"));
+  assert.doesNotMatch(draft,/secrets\.|environment:/);
+  assert.match(mac,/environment: desktop-mac-signing/);
+  assert.match(mac,/test "\$GITHUB_REF" = refs\/heads\/main/);
+  assert.match(mac,/DESKTOP_MAC_SIGNING_ENABLED/);
+  assert.doesNotMatch(mac,/DESKTOP_RELEASE_ENABLED/);
+  assert.doesNotMatch(ci,/environment: desktop-mac-signing|TAURI_SIGNING_PRIVATE_KEY|APPLE_CERTIFICATE/);
+});
+
+test("release ref guard accepts precise tag pushes and rejects main or tag drift at any boundary",async t=>{
+  const root=await mkdtemp(join(tmpdir(),"todo-release-ref-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const work=join(root,"work");
+  const remote=join(root,"origin.git");
+  const gitEnv={...process.env,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:join(root,"empty-gitconfig")};
+  const git=(cwd,...args)=>execFileSync("git",args,{cwd,env:gitEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+  git(root,"init","--bare",remote);
+  git(root,"init","--initial-branch=main",work);
+  git(work,"config","user.name","Synthetic Release Fixture");
+  git(work,"config","user.email","fixture@example.invalid");
+  git(work,"commit","--allow-empty","-m","frozen candidate");
+  const commit=git(work,"rev-parse","HEAD");
+  const tag="v0.4.1";
+  const annotated="v0.4.2";
+  git(work,"tag",tag);
+  git(work,"tag","-a",annotated,"-m","test annotated tag");
+  git(work,"remote","add","origin",remote);
+  git(work,"push","origin","main","refs/tags/"+tag,"refs/tags/"+annotated);
+  const script=fileURLToPath(new URL("../scripts/verify-release-ref.sh",import.meta.url));
+  const run=(tagName=tag,sha=commit,env={})=>spawnSync("bash",[script,tagName,sha],{
+    cwd:work,encoding:"utf8",env:{...gitEnv,GITHUB_EVENT_NAME:"push",GITHUB_REF_TYPE:"tag",GITHUB_REF:"refs/tags/"+tagName,...env},
+  });
+  const accepts=result=>assert.equal(result.status,0,result.stderr+result.stdout);
+  const rejects=result=>assert.notEqual(result.status,0,result.stderr+result.stdout);
+  accepts(run());
+  accepts(run(annotated));
+  rejects(run(tag,commit,{GITHUB_EVENT_NAME:"workflow_dispatch"}));
+  rejects(run(tag,commit,{GITHUB_REF_TYPE:"branch",GITHUB_REF:"refs/heads/main"}));
+  rejects(run(tag,commit,{GITHUB_REF:"refs/tags/v0.9.0"}));
+  rejects(run("v01.4.1"));
+  rejects(run("v0.4.3"));
+  rejects(run(tag,"not-a-commit"));
+  git(work,"commit","--allow-empty","-m","new main");
+  const newer=git(work,"rev-parse","HEAD");
+  rejects(run());
+  git(work,"push","origin","main");
+  git(work,"checkout","--detach",commit);
+  rejects(run()); // main advanced during approval
+  git(remote,"update-ref","refs/heads/main",commit,newer);
+  accepts(run());
+  git(remote,"update-ref","refs/tags/"+tag,newer,commit);
+  rejects(run()); // tag moved after approval
+  git(remote,"update-ref","-d","refs/tags/"+tag);
+  rejects(run()); // tag deleted; main still unchanged
+  accepts(run(annotated));
 });
 
 test("Chinese product retains its identity with a single matching WiX locale",async()=>{

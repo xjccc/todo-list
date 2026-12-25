@@ -64,6 +64,14 @@ impl Default for DisplayPreferences {
         }
     }
 }
+impl DisplayPreferences {
+    fn changes_geometry(self, prior: Self) -> bool {
+        self.mode != prior.mode
+            || (self.mode == ViewMode::Compact && self.count != prior.count)
+            || (matches!(self.mode, ViewMode::Compact | ViewMode::Edge)
+                && self.snap_edge != prior.snap_edge)
+    }
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreferencesState {
@@ -120,7 +128,8 @@ pub fn save_preferences(
     }
     let prior: DisplayPreferences = database.with(|s| s.setting("display"))?;
     let origin = crate::window::floating_origin(&window, prior.mode, display.mode)?;
-    if display.mode != prior.mode {
+    let change_geometry = display.changes_geometry(prior);
+    if change_geometry {
         crate::window::persist_geometry(&window);
     }
     let previous_launch = current(&app);
@@ -141,8 +150,8 @@ pub fn save_preferences(
     }
     let expanded = crate::window::settings_expanded(&window);
     crate::window::set_settings_expanded(&window, false);
-    let applied = if display.mode != prior.mode || expanded {
-        apply_mode_at(&window, display.mode, origin)
+    let applied = if change_geometry || expanded {
+        apply_mode_at(&window, display, origin)
     } else {
         Ok(())
     };
@@ -158,7 +167,7 @@ pub fn save_preferences(
     });
     if let Err(error) = result {
         let _ = database.with(|s| s.save_setting("display", &prior));
-        let _ = apply_mode(&window, prior.mode);
+        let _ = apply_mode(&window, prior);
         let _ = apply_theme(&window, prior.theme);
         if expanded {
             let _ = settings_window(window.clone(), true);
@@ -233,15 +242,17 @@ fn set_window_chrome(window: &WebviewWindow, floating: bool) -> Result<()> {
 
 // The compact view is a real smaller native window, not merely hidden rows.
 // Full dimensions remain in SQLite; compact resize events don't overwrite them.
-pub fn apply_mode(window: &WebviewWindow, mode: ViewMode) -> Result<()> {
-    apply_mode_at(window, mode, None)
+pub fn apply_mode(window: &WebviewWindow, display: DisplayPreferences) -> Result<()> {
+    apply_mode_at(window, display, None)
 }
 
 fn apply_mode_at(
     window: &WebviewWindow,
-    mode: ViewMode,
+    display: DisplayPreferences,
     origin: Option<tauri::PhysicalPosition<i32>>,
 ) -> Result<()> {
+    let mode = display.mode;
+    crate::window::set_auto_snap(window, false);
     #[cfg(target_os = "macos")]
     window
         .app_handle()
@@ -259,23 +270,17 @@ fn apply_mode_at(
         .map_err(|_| "无法恢复置顶设置")?;
     #[cfg(target_os = "macos")]
     set_window_chrome(window, floating)?;
-    window.set_resizable(true).map_err(|_| "无法恢复窗口调整")?;
-    let min_height = match mode {
-        ViewMode::Edge => 148.0,
-        ViewMode::Compact => 180.0,
-        _ => 340.0,
-    };
+    window
+        .set_resizable(mode != ViewMode::Edge)
+        .map_err(|_| "无法恢复窗口调整")?;
+    let min_height = crate::window::min_height(display);
     window
         .set_min_size(Some(LogicalSize::new(320.0, min_height)))
         .map_err(|_| "无法设置窗口尺寸")?;
     if floating {
-        crate::window::restore_floating(window, mode, origin)
+        crate::window::restore_floating(window, display, origin)
             .map_err(|_| "无法恢复悬浮位置或尺寸")?;
-        if mode == ViewMode::Edge {
-            window
-                .set_resizable(false)
-                .map_err(|_| "无法固定贴条尺寸")?;
-        }
+        crate::window::set_auto_snap(window, display.snap_edge);
     } else {
         if saved.width.is_none() || saved.height.is_none() {
             window
@@ -314,9 +319,45 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
             .map_err(|_| "无法显示完整设置")?;
         window
             .set_size(LogicalSize::new(360.0, 460.0))
+            .and_then(|_| crate::window::recover_geometry(&window))
             .map_err(|_| "无法显示完整设置".to_owned())
     } else {
         crate::window::set_settings_expanded(&window, false);
-        apply_mode(&window, pref.mode)
+        apply_mode(&window, pref)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_affected_modes_reapply_geometry_for_saved_options() {
+        for mode in [
+            ViewMode::Full,
+            ViewMode::Menu,
+            ViewMode::Compact,
+            ViewMode::Edge,
+        ] {
+            let prior = DisplayPreferences {
+                mode,
+                ..Default::default()
+            };
+            let count = DisplayPreferences { count: 1, ..prior };
+            let snap = DisplayPreferences {
+                snap_edge: true,
+                ..prior
+            };
+            let sort = DisplayPreferences {
+                focus: FocusMode::Deadline,
+                ..prior
+            };
+            assert_eq!(count.changes_geometry(prior), mode == ViewMode::Compact);
+            assert_eq!(
+                snap.changes_geometry(prior),
+                matches!(mode, ViewMode::Compact | ViewMode::Edge)
+            );
+            assert!(!sort.changes_geometry(prior));
+        }
     }
 }

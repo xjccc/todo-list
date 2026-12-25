@@ -260,7 +260,7 @@ fn main() {
                     eprintln!("恢复窗口主题失败：{error}");
                 }
                 if display.mode != preferences::ViewMode::Full {
-                    if let Err(error) = preferences::apply_mode(&main, display.mode) {
+                    if let Err(error) = preferences::apply_mode(&main, display) {
                         let text = format!("系统窗口模式暂不可用，已恢复完整清单：{error}");
                         eprintln!("{text}");
                         if let Ok(mut warning) = app.state::<preferences::StartupWarning>().0.lock()
@@ -271,7 +271,7 @@ fn main() {
                         let _ = app
                             .state::<Database>()
                             .with(|s| s.save_setting("display", &display));
-                        let _ = preferences::apply_mode(&main, display.mode);
+                        let _ = preferences::apply_mode(&main, display);
                     }
                 }
                 if display.mode != preferences::ViewMode::Menu {

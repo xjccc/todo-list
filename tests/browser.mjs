@@ -930,7 +930,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"应用设置"}).click();
   await page.getByRole("button",{name:"悬浮窗 精简置顶"}).click();
   await page.getByRole("button",{name:"2 项",exact:true}).click();
-  await page.getByRole("button",{name:"保存窗口设置"}).click();
+  await page.getByRole("button",{name:"保存并切换到悬浮窗"}).click();
   await page.getByText("专注待办").waitFor({state:"attached"});
   assert.deepEqual(await page.locator(".compact-title").allTextContents(),["重要事项","最近事项"]);
   assert.deepEqual(await page.locator(".focus-row .date-button").allInnerTexts(),["12月24日 10:00","今天"]);
@@ -962,7 +962,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"悬浮窗选项",exact:true}).click();
   await page.getByRole("button",{name:"悬浮窗设置"}).click();
   await page.getByRole("button",{name:"完整清单 全部待办"}).click();
-  await page.getByRole("button",{name:"保存窗口设置"}).click();
+  await page.getByRole("button",{name:"保存并切换到完整清单"}).click();
   await settled(page);
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"应用设置"}).click();
@@ -1266,6 +1266,63 @@ async function testCompactScrollbar() {
   assert.equal(await page.evaluate(() => window.todoFixture.calls.length),0);
   await page.close();
   console.log("PASS: compact scrollbar clears row controls and preserves layout when expanding completed items.");
+}
+
+async function testFloatingPreferences() {
+  const tasks = ["整理周报","喝水","准备会议纪要"].map((title,i) => ({
+    id:String(i), title, dueDate:["2026-12-26","2026-12-24","2026-12-25"][i],
+    priority:i===0?"high":"normal", completed:false, createdOrder:i+1,
+  }));
+  const page = await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark"});
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(installDesktopFixture,tasks);
+  await page.clock.setFixedTime(new Date("2026-12-25T04:00:00Z"));
+  await page.goto(base);
+  await settled(page);
+  const button = name => page.getByRole("button",{name,exact:true});
+  const capture = async name => {
+    if (!process.env.TODO_SCREENSHOT) return;
+    await page.mouse.move(1,1);
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-"+name+".png")});
+  };
+  for (const [count,height] of [[3,216],[2,174],[1,148]]) {
+    await button("更多设置").click();
+    await button("应用设置").click();
+    await button("最近截止").click();
+    await button(count+" 项").click();
+    await page.getByRole("checkbox",{name:/自动吸附/}).check();
+    if (count===3) {
+      await button("悬浮窗 精简置顶").click();
+      assert.equal(await page.locator('.mode-grid [aria-pressed=true]').innerText(),"悬浮窗");
+      await capture("mode-choice");
+      await button("保存并切换到悬浮窗").click();
+    } else {
+      await button("保存窗口设置").click();
+      await button("更多设置").click();
+      await page.getByText("最近截止 · 最多 "+count+" 项").waitFor();
+      if (count===2) await capture("menu");
+      await button("缩为悬浮窗").click();
+    }
+    await page.setViewportSize({width:320,height});
+    await button("切换悬浮排序：最近截止").waitFor();
+    const prefs = await page.evaluate(()=>window.todoFixture.prefs.display);
+    assert.deepEqual([prefs.mode,prefs.focus,prefs.count,prefs.snapEdge],["compact","deadline",count,true]);
+    assert.deepEqual(await page.locator(".compact-title").allTextContents(),["喝水","准备会议纪要","整理周报"].slice(0,count));
+    assert.ok(await page.locator(".compact-scroll").evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
+    await capture("compact-"+count);
+    await button("悬浮窗选项").click();
+    await button("恢复完整清单").click();
+    await page.setViewportSize({width:360,height:460});
+    await settled(page);
+  }
+  await button("更多设置").click();
+  await button("缩为边角贴条").click();
+  await button("贴条选项").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.mode),"edge");
+  assert.equal(await page.locator(".focus-task-name").innerText(),"喝水");
+  await page.close();
+  console.log("PASS: saved floating count, ordering, snap preference and direct menu actions at 148/174/216px.");
 }
 
 async function testWindowModes() {
@@ -1751,6 +1808,7 @@ async function run() {
   await testShortcutRecorder();
   await testSettingsRecovery();
   await testSettingsAndAi();
+  await testFloatingPreferences();
   await testWindowModes();
   await testLongTitles();
   await testUpdater();

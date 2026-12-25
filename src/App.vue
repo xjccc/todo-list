@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { useScrollActivity } from "./useScrollActivity";
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
-import { defaultDisplay } from "./preferences";
+import { defaultDisplay, focusLabels } from "./preferences";
 import type { PreferencesState, ViewMode, FocusMode, Theme, Surface } from "./preferences";
 import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
@@ -575,15 +575,19 @@ function confirmRestore() {
           <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'">今天 <span>{{ todayCount }}</span></button>
         </nav>
       </header>
-      <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="180" @dismiss="dismissMenu">
+      <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="202" @dismiss="dismissMenu">
         <div class="settings-menu">
           <button data-initial-focus :disabled="locked" @click="openSettings()"><UiIcon name="settings" />应用设置</button>
-          <button :disabled="locked" @click="dismissMenu(); switchDisplay('compact')"><UiIcon name="compact" />缩为悬浮窗</button>
+          <button :disabled="locked" aria-label="缩为悬浮窗" aria-describedby="compact-summary" @click="dismissMenu(); switchDisplay('compact')">
+            <UiIcon name="compact" />
+            <span>缩为悬浮窗<small id="compact-summary">{{ focusLabels[prefs.display.focus] }} · 最多 {{ prefs.display.count }} 项</small></span>
+          </button>
+          <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
-          <button :disabled="locked" @click="backupAction('export')"><UiIcon name="download" />导出备份</button>
+          <button class="menu-divider" :disabled="locked" @click="backupAction('export')"><UiIcon name="download" />导出备份</button>
           <button :disabled="locked" @click="backupAction('pick')"><UiIcon name="upload" />从文件恢复</button>
           <button :disabled="locked" @click="backupAction('snapshots')"><UiIcon name="layers" />本机快照</button>
-          <button v-if="nativeMaterial !== 'opaque'" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
+          <button v-if="nativeMaterial !== 'opaque'" class="menu-divider" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
             <UiIcon name="window" />{{ opaqueContent ? '使用系统材质' : '不透明内容' }}
           </button>
         </div>
@@ -691,15 +695,20 @@ function confirmRestore() {
 }
 .controls .active, .controls button[aria-expanded="true"] { color: var(--accent); background: var(--tint); }
 .heading:not(.sr-only) { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin: -10px 2px 4px; }
-.heading h1 { margin: 0; font-size: 25px; font-weight: 680; letter-spacing: .01em; line-height: 1.28; }
-.heading time { font-size: 13.5px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.heading h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
+.heading time { color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
 .settings-menu { display: flex; flex-direction: column; }
 .settings-menu button {
-  display: flex; align-items: center; gap: 12px; padding: 9px 10px; text-align: left;
-  min-height: 37px; border-radius: 8px; position: relative; font-weight: 510;
+  display: flex; align-items: center; gap: 12px; padding: 7px 10px; text-align: left;
+  min-height: 35px; border-radius: 8px; position: relative; font-weight: 450;
 }
-.settings-menu button + button::before {
-  content: ""; position: absolute; top: 0; left: 4px; right: 4px; height: 1px; background: var(--line);
+@media (max-height: 390px) {
+  .settings-menu button { min-height: 28px; padding-block: 4px; }
+}
+.settings-menu small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.settings-menu .menu-divider { margin-top: 9px; }
+.settings-menu .menu-divider::before {
+  content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
 }
 .tabs { justify-self: start; min-width: 188px; max-width: 100%; }
 .tabs button { flex-basis: auto; min-width: 88px; gap: 6px; font-size: 14px; min-height: 30px; padding-inline: 10px; }

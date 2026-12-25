@@ -71,6 +71,13 @@ const modes = computed(() => [
   { id: "edge", label: "边角贴条", icon: "snap", hint: "单项置顶" },
   { id: "menu", label: props.nativeMaterial === "mica" || navigator.platform.startsWith("Win") ? "仅托盘" : "仅菜单栏", icon: "tray", hint: "按需打开" },
 ] as const);
+const saveLabel = computed(() => {
+  if (busy.value) return "正在保存…";
+  if (display.value.mode === props.preferences.display.mode || modeBlocked.value) return "保存窗口设置";
+  if (display.value.mode === "menu") return "保存并隐藏主窗";
+  const target = modes.value.find(item => item.id === display.value.mode);
+  return target ? "保存并切换到" + target.label : "保存窗口设置";
+});
 const focusModes = ["priority", "deadline", "today"] as const;
 const themes = [
   { id: "system", label: "跟随系统", icon: "monitor" },
@@ -140,15 +147,15 @@ async function saveDisplay() {
                 @click="display.focus=mode">{{ focusLabels[mode] }}</button>
             </div>
             <div class="setting-row">
-              <span>数量</span>
+              <span>显示数量<span v-if="display.mode==='edge'" class="muted">（贴条仅 1 项）</span></span>
               <div class="segments count" role="group" aria-label="悬浮窗事项数量">
                 <button v-for="count in [1,2,3]" :key="count" :aria-pressed="display.count===count"
                   :aria-label="count+' 项'" @click="display.count=count">{{ count }}</button>
               </div>
             </div>
-            <label class="setting-row checklabel" title="进入单项贴条时吸附最近边角">
-              <UiIcon name="magnet" /><span>自动吸附</span>
-              <input class="switch" type="checkbox" v-model="display.snapEdge" aria-label="进入单项贴条时自动吸附最近边角">
+            <label class="setting-row checklabel" title="悬浮窗和贴条在显示时、拖动松手后吸附到最近的屏幕边角">
+              <UiIcon name="magnet" /><span>自动吸附到最近边角</span>
+              <input class="switch" type="checkbox" v-model="display.snapEdge" aria-label="悬浮窗和贴条自动吸附到最近边角">
             </label>
             <label class="setting-row checklabel" title="悬停或键盘聚焦时暂停">
               <UiIcon name="scroll" /><span>长标题自动滚动</span>
@@ -195,10 +202,10 @@ async function saveDisplay() {
       <div v-show="!atShortcut" class="window-actions">
         <p v-if="modeBlocked" role="alert" class="panel-error">请先返回清单保存或取消待办草稿，再切换窗口。</p>
         <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
-        <button class="primary" type="button" aria-label="保存窗口设置" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
+        <button class="primary" type="button" :aria-label="otherDirty ? '保存窗口设置' : undefined" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
           :disabled="navigationBlocked||otherDirty||modeBlocked" @click="saveDisplay">
           <span v-if="otherDirty" id="window-save-blocked">请先保存或还原{{ aiState.dirty ? ' AI 设置' : reminderState.dirty ? '提醒动效' : '快捷键设置' }}</span>
-          <template v-else>{{ busy ? '正在保存…' : '保存窗口设置' }}</template>
+          <template v-else>{{ saveLabel }}</template>
         </button>
       </div>
     </div>

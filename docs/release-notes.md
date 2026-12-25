@@ -2,6 +2,7 @@
 
 每个稳定版本使用独立 Markdown，功能介绍来自对应版本的实际代码，不代表已经公开发布。
 
+- [v0.5.0 · 悬浮窗定位与快捷录入时间](release-notes/v0.5.0.md)
 - [v0.4.1 · Windows 无证书双端发行](release-notes/v0.4.1.md)
 - [v0.4.0 · 到期提醒与全屏动效](release-notes/v0.4.0.md)
 - [v0.3.0 · 快捷编辑与截止时间](release-notes/v0.3.0.md)

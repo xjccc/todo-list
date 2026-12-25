@@ -232,7 +232,7 @@ impl Active {
                 self.hit = true;
                 Some(match self.show.spec.effect.as_str() {
                     "slap" => "Pop",
-                    "bomb" => "Basso",
+                    "bomb" => "Poof",
                     "ring" => "Glass",
                     "confetti" => "Tink",
                     _ => return None,
@@ -258,12 +258,35 @@ pub fn effect_cue(playback: tauri::State<Playback>, id: u64, cue: Cue) -> Result
 }
 
 #[cfg(target_os = "macos")]
-fn play_system_sound(name: &str) -> Result<()> {
+fn system_sound(name: &str) -> Result<objc2::rc::Retained<objc2_app_kit::NSSound>> {
+    use objc2::AnyThread;
     use objc2_app_kit::NSSound;
     use objc2_foundation::NSString;
-    let sound = NSSound::soundNamed(&NSString::from_str(name)).ok_or("找不到系统提示音")?;
+
+    let named = |name| NSSound::soundNamed(&NSString::from_str(name));
+    let (sound, volume) = match name {
+        // This short Dock effect is optional and stays on the user's Mac.
+        "Poof" => {
+            const POOF: &str = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/dock/poof item off dock.aif";
+            let burst = NSSound::initWithContentsOfFile_byReference(
+                NSSound::alloc(),
+                &NSString::from_str(POOF),
+                false,
+            );
+            (burst.or_else(|| named("Pop")), 0.3)
+        }
+        "Blow" => (named(name), 0.32),
+        _ => (named(name), 0.65),
+    };
+    let sound = sound.ok_or("找不到系统提示音")?;
+    sound.setVolume(volume);
+    Ok(sound)
+}
+
+#[cfg(target_os = "macos")]
+fn play_system_sound(name: &str) -> Result<()> {
+    let sound = system_sound(name)?;
     sound.stop();
-    sound.setVolume(if name == "Blow" { 0.32 } else { 0.65 });
     if sound.play() {
         Ok(())
     } else {
@@ -338,12 +361,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn system_alerts_are_installed() {
-        for name in ["Blow", "Pop", "Basso", "Tink", "Glass"] {
-            assert!(
-                objc2_app_kit::NSSound::soundNamed(&objc2_foundation::NSString::from_str(name))
-                    .is_some(),
-                "{name}"
-            );
+        for name in ["Blow", "Pop", "Tink", "Glass"] {
+            assert!(system_sound(name).is_ok(), "{name}");
         }
+        let cue = active("bomb").take_sound(42, Cue::Hit).unwrap();
+        assert_eq!(cue, "Poof");
+        let burst = system_sound(cue).unwrap();
+        assert!((0.0..=0.3).contains(&burst.volume()));
     }
 }

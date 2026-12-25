@@ -8,7 +8,7 @@ import SettingsShortcut from "./SettingsShortcut.vue";
 import UiIcon from "./UiIcon.vue";
 import type { UpdateStatus } from "./update";
 import { desktop, type WindowMaterial } from "./desktop";
-import { focusLabels, type PreferencesState, type Theme, type Surface } from "./preferences";
+import { focusLabels, snapCorners, type PreferencesState, type Theme, type Surface, type ViewMode } from "./preferences";
 
 const props = defineProps<{
   preferences: PreferencesState;
@@ -20,7 +20,7 @@ const props = defineProps<{
   nativeMaterial: WindowMaterial;
 }>();
 const emit = defineEmits<{
-  close: [];
+  close: [mode?: ViewMode];
   saved: [preferences: PreferencesState];
   preview: [theme: Theme, surface: Surface];
   drag: [event: PointerEvent];
@@ -95,11 +95,23 @@ watch(tab, () => {
 }, { flush: "post" });
 watch([() => display.value.theme, () => display.value.surface], ([theme, surface]) => emit("preview", theme, surface));
 
-function requestClose() {
+let closeTarget: ViewMode | undefined;
+function requestClose(mode?: ViewMode) {
   if (navigationBlocked.value) return;
+  closeTarget = mode;
   if (dirtySettings.value) confirmClose.value?.showModal();
-  else emit("close");
+  else emit("close", mode);
 }
+defineExpose({ requestClose, navigationBlocked });
+
+function escapeSettings(event: KeyboardEvent) {
+  if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229
+    || document.querySelector("dialog[open], .anchored-popover")) return;
+  event.preventDefault();
+  requestClose();
+}
+onMounted(() => window.addEventListener("keydown", escapeSettings));
+onBeforeUnmount(() => window.removeEventListener("keydown", escapeSettings));
 
 async function saveDisplay() {
   if (navigationBlocked.value || otherDirty.value || modeBlocked.value) return;
@@ -120,7 +132,7 @@ async function saveDisplay() {
   <section class="overlay-panel settings-panel" aria-label="应用设置">
     <div class="panel-heading settings-heading" @pointerdown="emit('drag', $event)">
       <h2>设置</h2>
-      <button type="button" aria-label="关闭" :disabled="navigationBlocked" @click="requestClose"><UiIcon name="x" /></button>
+      <button type="button" aria-label="关闭" title="关闭设置 (Esc)" :disabled="navigationBlocked" @click="requestClose()"><UiIcon name="x" /></button>
     </div>
     <nav class="panel-tabs segments" aria-label="设置类别">
       <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'">外观与窗口</button>
@@ -154,10 +166,13 @@ async function saveDisplay() {
                   :aria-label="count+' 项'" @click="display.count=count">{{ count }}</button>
               </div>
             </div>
-            <label class="setting-row checklabel" title="悬浮窗和贴条在显示时、拖动松手后吸附到最近的屏幕边角">
-              <UiIcon name="magnet" /><span>自动吸附到最近边角</span>
-              <input class="switch" type="checkbox" v-model="display.snapEdge" aria-label="悬浮窗和贴条自动吸附到最近边角">
-            </label>
+            <div class="setting-row snap-row" title="进入悬浮窗或贴条、拖动松手时按所选位置吸附">
+              <label for="auto-snap"><UiIcon name="magnet" />自动吸附</label>
+              <select v-if="display.snapEdge" v-model="display.snapCorner" aria-label="吸附位置">
+                <option v-for="(label, corner) in snapCorners" :key="corner" :value="corner">{{ label }}</option>
+              </select>
+              <input id="auto-snap" class="switch" type="checkbox" v-model="display.snapEdge">
+            </div>
             <label class="setting-row checklabel" title="悬停或键盘聚焦时暂停">
               <UiIcon name="scroll" /><span>长标题自动滚动</span>
               <input class="switch" type="checkbox" v-model="display.marqueeTitles" aria-label="悬浮窗长标题自动缓慢滚动">
@@ -216,7 +231,7 @@ async function saveDisplay() {
       <p id="discard-note">退出设置将放弃当前更改。</p>
       <div>
         <button class="primary" autofocus @click="confirmClose?.close()">继续编辑</button>
-        <button :disabled="navigationBlocked" @click="emit('close')">放弃并关闭</button>
+        <button :disabled="navigationBlocked" @click="emit('close', closeTarget)">放弃并关闭</button>
       </div>
     </dialog>
   </section>
@@ -271,6 +286,9 @@ async function saveDisplay() {
   padding: 5px 2px; font-size: 14px; font-weight: 450; border-top: 1px solid var(--line);
 }
 .setting-row > span { flex: 1; }
+.snap-row label { display: flex; align-items: center; gap: 10px; flex: 1; cursor: pointer; }
+.snap-row label svg { color: var(--muted); }
+.snap-row select { font-size: 13px; min-height: 26px; padding: 2px 6px; cursor: pointer; }
 .setting-row > svg { color: var(--muted); }
 .setting-row .muted { font-size: 12px; }
 .setting-row small { display: block; color: var(--muted); font-weight: 400; }

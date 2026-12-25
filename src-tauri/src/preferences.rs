@@ -1,9 +1,6 @@
 use crate::{Database, storage::Result};
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Mutex;
 use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
@@ -40,6 +37,16 @@ pub enum Surface {
     Dense,
     Opaque,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SnapCorner {
+    #[default]
+    Nearest,
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct DisplayPreferences {
@@ -49,6 +56,7 @@ pub struct DisplayPreferences {
     pub surface: Surface,
     pub theme: Theme,
     pub snap_edge: bool,
+    pub snap_corner: SnapCorner,
     pub marquee_titles: bool,
 }
 impl Default for DisplayPreferences {
@@ -60,16 +68,21 @@ impl Default for DisplayPreferences {
             surface: Surface::System,
             theme: Theme::System,
             snap_edge: false,
+            snap_corner: SnapCorner::Nearest,
             marquee_titles: true,
         }
     }
 }
 impl DisplayPreferences {
+    pub fn auto_snap_corner(self) -> Option<SnapCorner> {
+        (self.snap_edge && matches!(self.mode, ViewMode::Compact | ViewMode::Edge))
+            .then_some(self.snap_corner)
+    }
+
     fn changes_geometry(self, prior: Self) -> bool {
         self.mode != prior.mode
             || (self.mode == ViewMode::Compact && self.count != prior.count)
-            || (matches!(self.mode, ViewMode::Compact | ViewMode::Edge)
-                && self.snap_edge != prior.snap_edge)
+            || self.auto_snap_corner() != prior.auto_snap_corner()
     }
 }
 #[derive(Serialize)]
@@ -79,22 +92,28 @@ pub struct PreferencesState {
     pub launch_at_login: Option<bool>,
     pub warning: Option<String>,
 }
-#[derive(Default)]
-pub struct MenuIntent(pub AtomicBool);
-#[derive(Default)]
-pub struct ModeIntent(pub Mutex<Option<ViewMode>>);
-#[tauri::command]
-pub fn mode_intent(app: AppHandle) -> Option<ViewMode> {
-    app.state::<ModeIntent>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|mut value| value.take())
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum TrayAction {
+    Show,
+    Settings,
+    Mode { mode: ViewMode },
 }
-pub fn request_mode(app: &AppHandle, mode: ViewMode) {
-    if let Ok(mut value) = app.state::<ModeIntent>().0.lock() {
-        *value = Some(mode);
+
+#[derive(Default)]
+pub struct MenuIntent(Mutex<Option<TrayAction>>);
+
+impl MenuIntent {
+    pub fn request(&self, action: TrayAction) {
+        if let Ok(mut pending) = self.0.lock() {
+            *pending = Some(action);
+        }
     }
+}
+
+#[tauri::command]
+pub fn menu_intent(intent: State<MenuIntent>) -> Option<TrayAction> {
+    intent.0.lock().ok()?.take()
 }
 #[derive(Default)]
 pub struct StartupWarning(pub Mutex<Option<String>>);
@@ -177,6 +196,7 @@ pub fn save_preferences(
         }
         return Err(error);
     }
+    app.state::<crate::ModeChecks>().sync(display.mode);
     if let Ok(mut warning) = app.state::<StartupWarning>().0.lock() {
         *warning = None;
     }
@@ -292,13 +312,6 @@ fn apply_mode_at(
     Ok(())
 }
 #[tauri::command]
-pub fn menu_intent(app: AppHandle) -> bool {
-    app.state::<MenuIntent>().0.swap(false, Ordering::AcqRel)
-}
-pub fn request_settings(app: &AppHandle) {
-    app.state::<MenuIntent>().0.store(true, Ordering::Release);
-}
-#[tauri::command]
 pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
     let pref: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
     // Saving preferences already restores the target mode. A subsequent
@@ -332,6 +345,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snap_corner_accepts_old_preferences_and_validates_new_values() {
+        let old: DisplayPreferences =
+            serde_json::from_str(r#"{"mode":"compact","snapEdge":true}"#).unwrap();
+        assert_eq!(old.auto_snap_corner(), Some(SnapCorner::Nearest));
+        for (value, corner) in [
+            ("nearest", SnapCorner::Nearest),
+            ("topRight", SnapCorner::TopRight),
+            ("topLeft", SnapCorner::TopLeft),
+            ("bottomRight", SnapCorner::BottomRight),
+            ("bottomLeft", SnapCorner::BottomLeft),
+        ] {
+            let display: DisplayPreferences =
+                serde_json::from_value(serde_json::json!({"snapCorner": value})).unwrap();
+            assert_eq!(display.snap_corner, corner);
+            assert_eq!(serde_json::to_value(display).unwrap()["snapCorner"], value);
+        }
+        assert!(serde_json::from_str::<DisplayPreferences>(r#"{"snapCorner":"center"}"#).is_err());
+    }
+
+    #[test]
     fn only_affected_modes_reapply_geometry_for_saved_options() {
         for mode in [
             ViewMode::Full,
@@ -348,6 +381,14 @@ mod tests {
                 snap_edge: true,
                 ..prior
             };
+            let fixed = DisplayPreferences {
+                snap_corner: SnapCorner::TopRight,
+                ..snap
+            };
+            let disabled = DisplayPreferences {
+                snap_edge: false,
+                ..fixed
+            };
             let sort = DisplayPreferences {
                 focus: FocusMode::Deadline,
                 ..prior
@@ -357,6 +398,11 @@ mod tests {
                 snap.changes_geometry(prior),
                 matches!(mode, ViewMode::Compact | ViewMode::Edge)
             );
+            assert_eq!(
+                fixed.changes_geometry(snap),
+                matches!(mode, ViewMode::Compact | ViewMode::Edge)
+            );
+            assert!(!disabled.changes_geometry(prior));
             assert!(!sort.changes_geometry(prior));
         }
     }

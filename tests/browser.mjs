@@ -16,10 +16,10 @@ function installDesktopFixture(data = []) {
   window.isTauri = true;
   const state = window.todoFixture = {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
-    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,marqueeTitles:true},launchAtLogin:false},
+    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,snapCorner:"nearest",marqueeTitles:true},launchAtLogin:false},
     aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
     reminders:false, effectRequests:[],
-    credential:false, aiCalls:[], menuRequested:false, delayAi:false,
+    credential:false, aiCalls:[], menuRequested:null, delayAi:false,
     updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,quickEntryBlocked:false,...(Array.isArray(data)?{}:data.update)},
     updateCalls:[], updateResult:"available", updateCancel:false, signatureFail:false, backupFail:false, installs:0, installAttempts:0,
 
@@ -88,10 +88,9 @@ function installDesktopFixture(data = []) {
         case "read_preferences": return structuredClone(state.prefs);
         case "switch_display": state.prefs=structuredClone({...state.prefs,display:args.display});return structuredClone(state.prefs);
         case "save_preferences": state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
-        case "mode_intent": {const answer=state.modeRequested??null;state.modeRequested=null;return answer;}
         case "snap_window": state.snapCount=(state.snapCount??0)+1;return null;
         case "drag_window": state.dragCount=(state.dragCount??0)+1;return null;
-        case "menu_intent": {const answer=state.menuRequested;state.menuRequested=false;return answer;}
+        case "menu_intent": {const answer=state.menuRequested??null;state.menuRequested=null;return answer;}
         case "settings_window": return null;
         case "read_ai_settings":
           if(state.aiOffline)throw Error("暂时无法读取配置");
@@ -200,6 +199,19 @@ function installDesktopFixture(data = []) {
                 break;
               }
               case "undoDelete": state.tasks.push(structuredClone(operation.task)); break;
+              case "clearCompleted": {
+                const actual=state.tasks.filter(task=>task.completed);
+                if(JSON.stringify(actual)!==JSON.stringify(operation.expected))throw "TASK_CONFLICT: 已完成列表已变化，请重新确认清空。";
+                state.tasks=state.tasks.filter(task=>!task.completed);
+                state.clearTasks=structuredClone(operation.expected);
+                break;
+              }
+              case "undoClearCompleted": {
+                if(JSON.stringify(state.clearTasks)!==JSON.stringify(operation.tasks))throw "TASK_CONFLICT: 已清空事项已变化，无法撤销。";
+                state.tasks.push(...structuredClone(operation.tasks));
+                state.clearTasks=null;
+                break;
+              }
               case "restore": state.tasks = structuredClone(operation.backup.tasks); break;
               default: throw Error("unexpected operation");
             }
@@ -293,7 +305,7 @@ async function testPolishedSurfaces() {
       const rect=button.getBoundingClientRect();
       return [button.title,Math.round(innerWidth-rect.x-rect.width/2),rect.y+rect.height/2];
     }));
-    assert.deepEqual(controls,[["置顶",60,16],["更多设置",26,16]]);
+    assert.deepEqual(controls,[["缩为悬浮窗 (⌘⌥S)",94,16],["置顶",60,16],["更多设置",26,16]]);
     const fills=await page.locator(".todo,.tabs .selected,.new-task").evaluateAll(nodes=>
       nodes.map(node=>getComputedStyle(node).backgroundColor.match(/[\d.]+/g).slice(0,3).map(Number)));
     assert.ok(fills.every(([r,g,b])=>r===g && g===b),"neutral window surface and selection");
@@ -912,7 +924,10 @@ async function testProviderDrafts() {
   await compatible.check();
   assert.equal(await address.inputValue(),"https://api.openai.com/v1");
   assert.equal(await name.inputValue(),"OpenAI");
-  assert.match(await page.getByLabel("当前服务商").locator("option:checked").innerText(),/编辑 · OpenAI/);
+  assert.equal(await page.getByLabel("当前服务商").locator("option:checked").innerText(),"DeepSeek");
+  await page.getByText("保存后将「DeepSeek」改名为「OpenAI」").waitFor();
+  await page.locator(".panel-scroll").evaluate(el=>el.scrollTop=0);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-provider-draft.png")});
   assert.equal(await model.inputValue(),"");
   assert.equal(await prompt.inputValue(),"");
   assert.equal(await enabled.isChecked(),false);
@@ -1292,6 +1307,127 @@ async function testCompactScrollbar() {
   console.log("PASS: compact scrollbar clears row controls and preserves layout when expanding completed items.");
 }
 
+async function testTrayAndWindowKeys() {
+  for (const material of ["liquidGlass", "mica"]) {
+    const page = await browser.newPage({ viewport: { width: 320, height: 460 } });
+    page.setDefaultTimeout(5000);
+    await page.addInitScript(installDesktopFixture, { material, tasks: [] });
+    await page.goto(base);
+    await settled(page);
+    const button = name => page.getByRole("button", { name, exact: true });
+    const tray = action => page.evaluate(value => {
+      window.todoFixture.menuRequested = value;
+      window.dispatchEvent(new Event("focus"));
+    }, action);
+    const settings = button("外观与窗口");
+    const toggle = () => page.keyboard.press(material === "mica" ? "Control+Alt+KeyS" : "Meta+Alt+KeyS");
+    const input = page.getByRole("textbox", { name: "添加待办", exact: true });
+    await input.fill("待保存的草稿");
+    await toggle();
+    assert.equal(await input.inputValue(), "待保存的草稿");
+    await input.fill("");
+    await tray({type:"settings"});
+    await settings.waitFor();
+    await page.keyboard.press("Escape");
+    await input.waitFor();
+    await tray({type:"settings"});
+    await settings.waitFor();
+    await button("2 项").click();
+    await tray({type:"mode",mode:"edge"});
+    await button("继续编辑").waitFor();
+    await page.keyboard.press("Escape");
+    await button("继续编辑").waitFor({state:"hidden"});
+    assert.equal(await button("2 项").getAttribute("aria-pressed"),"true");
+    await page.keyboard.press("Escape");
+    await button("放弃并关闭").click();
+    await input.waitFor();
+    assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.count),3);
+    await button("切换到悬浮窗").click();
+    await button("悬浮窗选项").waitFor();
+    await toggle();
+    await input.waitFor();
+    await toggle();
+    await button("悬浮窗选项").waitFor();
+    await tray({type:"settings"});
+    await settings.waitFor();
+    await tray({type:"show"});
+    await button("悬浮窗选项").waitFor();
+    await tray({type:"settings"});
+    await settings.waitFor();
+    await button("2 项").click();
+    await tray({type:"mode",mode:"edge"});
+    await button("放弃并关闭").click();
+    await button("贴条选项").waitFor();
+    await tray({type:"settings"});
+    await settings.waitFor();
+    await tray({type:"mode",mode:"full"});
+    await input.waitFor();
+    await page.close();
+  }
+  console.log("PASS: tray navigation from settings, discard/cancel, Esc, panel shrink and macOS/Windows key bindings.");
+}
+
+async function testClearCompleted() {
+  for (const mode of ["full", "compact", "edge"]) {
+    const page = await browser.newPage({viewport:{width:360,height:460},colorScheme:mode==="full"?"light":"dark"});
+    page.setDefaultTimeout(5000);
+    const seed = ["整理设计评审材料", "确认会议时间", "订好车票"].map((title,index)=>({
+      id:String(index),title,createdOrder:index+1,completed:index>0,priority:"normal",dueDate:null,dueTime:null
+    }));
+    await page.addInitScript(installDesktopFixture,seed);
+    await page.goto(base);
+    await settled(page);
+    const button=name=>page.getByRole("button",{name,exact:true});
+    if (mode!=="full") {
+      await button("更多设置").click();
+      await button(mode==="compact"?"缩为悬浮窗":"缩为边角贴条").click();
+      await page.setViewportSize({width:320,height:148});
+    }
+    const clear=button("清空已完成事项");
+    assert.equal(await clear.count(),0);
+    await button("已完成 2").click();
+    await clear.waitFor();
+    const capture=async suffix=>{
+      if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-"+mode+suffix+".png")});
+    };
+    await page.mouse.move(1,1);
+    await capture("-clear");
+    await clear.click();
+    await button("取消").waitFor();
+    assert.ok(await button("确认清空").evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight));
+    await capture("-confirm");
+    await page.keyboard.press("Escape");
+    await clear.click();
+    await button("取消").click();
+    assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+    if(mode==="full") {
+      await clear.click();
+      await page.evaluate(()=>window.todoFixture.tasks[1].title="更新后的标题");
+      await button("确认清空").click();
+      await page.getByText(/重新确认清空/).waitFor();
+      assert.equal(await page.evaluate(()=>window.todoFixture.tasks.length),3);
+      await button("关闭").click();
+      await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
+    }
+    const original=await page.evaluate(()=>window.todoFixture.tasks);
+    await clear.click();
+    await button("确认清空").click();
+    if(mode==="full") {
+      await button("重试保存").click();
+      const ids=await page.evaluate(()=>window.todoFixture.calls.slice(-2).map(call=>call.operationId));
+      assert.equal(ids[0],ids[1]);
+    }
+    await button("撤销").waitFor();
+    assert.ok(await button("已完成 0").isDisabled());
+    assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks),[seed[0]]);
+    await button("撤销").click();
+    await clear.waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks),original);
+    await page.close();
+  }
+  console.log("PASS: clear/undo, conflicts, lost receipts, cancel and smallest floating modes.");
+}
+
 async function testFloatingPreferences() {
   const tasks = ["整理周报","喝水","准备会议纪要"].map((title,i) => ({
     id:String(i), title, dueDate:["2026-12-26","2026-12-24","2026-12-25"][i],
@@ -1316,7 +1452,9 @@ async function testFloatingPreferences() {
     await button("最近截止").click();
     await button(count+" 项").click();
     await page.getByRole("checkbox",{name:/自动吸附/}).check();
+    const corner=page.getByLabel("吸附位置");
     if (count===3) {
+      await corner.selectOption("topRight");
       await button("悬浮窗 精简置顶").click();
       assert.equal(await page.locator('.mode-grid [aria-pressed=true]').innerText(),"悬浮窗");
       await capture("mode-choice");
@@ -1332,6 +1470,7 @@ async function testFloatingPreferences() {
     await button("切换悬浮排序：最近截止").waitFor();
     const prefs = await page.evaluate(()=>window.todoFixture.prefs.display);
     assert.deepEqual([prefs.mode,prefs.focus,prefs.count,prefs.snapEdge],["compact","deadline",count,true]);
+    assert.equal(prefs.snapCorner,"topRight");
     assert.deepEqual(await page.locator(".compact-title").allTextContents(),["喝水","准备会议纪要","整理周报"].slice(0,count));
     assert.ok(await page.locator(".compact-scroll").evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
     await capture("compact-"+count);
@@ -1405,7 +1544,7 @@ async function testWindowModes() {
  await page.getByRole("button",{name:"悬浮窗选项",exact:true}).click();
  await page.getByRole("button",{name:"恢复完整清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
  await page.setViewportSize({width:360,height:460});
- await page.evaluate(()=>window.todoFixture.modeRequested="edge");
+ await page.evaluate(()=>window.todoFixture.menuRequested={type:"mode",mode:"edge"});
  await page.getByText("单项贴条",{exact:true}).waitFor({state:"attached"});
  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.mode),"edge");
  await page.getByRole("button",{name:"展开清单"}).click();await page.getByRole("textbox",{name:"添加待办",exact:true}).waitFor();
@@ -1832,6 +1971,8 @@ async function run() {
   await testShortcutRecorder();
   await testSettingsRecovery();
   await testSettingsAndAi();
+  await testClearCompleted();
+  await testTrayAndWindowKeys();
   await testFloatingPreferences();
   await testWindowModes();
   await testLongTitles();

@@ -5,7 +5,7 @@ use tauri::{
 };
 
 use crate::geometry::{Bounds, clamp_window, intersect, nearest_corner};
-use crate::preferences::{DisplayPreferences, ViewMode};
+use crate::preferences::{DisplayPreferences, SnapCorner, ViewMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -87,26 +87,60 @@ pub fn snap_window(window: WebviewWindow) -> crate::storage::Result<()> {
     if !matches!(display.mode, ViewMode::Edge | ViewMode::Compact) || settings_expanded(&window) {
         return Err("仅可在悬浮窗中贴边".into());
     }
-    snap(&window).map_err(|_| "无法贴边")?;
+    snap(&window, SnapCorner::Nearest).map_err(|_| "无法贴边")?;
     persist_geometry(&window);
     Ok(())
 }
-fn snap(window: &WebviewWindow) -> tauri::Result<()> {
+
+fn snap(window: &WebviewWindow, corner: SnapCorner) -> tauri::Result<()> {
     if let Some(monitor) = chosen_monitor(window)? {
-        let pos = window.outer_position()?;
-        let size = window.outer_size()?;
-        let target = nearest_corner(
-            Bounds {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-            },
-            work_area(&monitor),
-            (8.0 * monitor.scale_factor()).round() as u32,
-        );
-        window.set_position(PhysicalPosition::new(target.x, target.y))?;
-        recover_geometry(window)?;
+        snap_on_monitor(window, &monitor, corner)?;
+    }
+    Ok(())
+}
+
+fn snap_on_monitor(
+    window: &WebviewWindow,
+    monitor: &tauri::Monitor,
+    corner: SnapCorner,
+) -> tauri::Result<()> {
+    let pos = window.outer_position()?;
+    let size = window.outer_size()?;
+    let target = corner_target(
+        Bounds {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        },
+        work_area(monitor),
+        (8.0 * monitor.scale_factor()).round() as u32,
+        corner,
+    );
+    window.set_position(PhysicalPosition::new(target.x, target.y))?;
+    recover_geometry(window)
+}
+
+fn corner_target(bounds: Bounds, area: Bounds, inset: u32, corner: SnapCorner) -> Bounds {
+    // Fixed corners use the same inset and small-screen clamping as nearest.
+    let (x, y) = match corner {
+        SnapCorner::Nearest => (bounds.x, bounds.y),
+        SnapCorner::TopLeft => (area.x, area.y),
+        SnapCorner::TopRight => (area.x.saturating_add_unsigned(area.width), area.y),
+        SnapCorner::BottomLeft => (area.x, area.y.saturating_add_unsigned(area.height)),
+        SnapCorner::BottomRight => (
+            area.x.saturating_add_unsigned(area.width),
+            area.y.saturating_add_unsigned(area.height),
+        ),
+    };
+    nearest_corner(Bounds { x, y, ..bounds }, area, inset)
+}
+
+fn snap_after_drag(window: &WebviewWindow) -> crate::storage::Result<()> {
+    let display: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
+    if let Some(corner) = display.auto_snap_corner() {
+        snap(window, corner).map_err(|_| "无法贴边")?;
+        persist_geometry(window);
     }
     Ok(())
 }
@@ -179,7 +213,7 @@ fn watch_drag_end(window: &WebviewWindow, origin: Option<PhysicalPosition<i32>>)
                     {
                         return;
                     }
-                    if let Err(error) = snap_window(target) {
+                    if let Err(error) = snap_after_drag(&target) {
                         eprintln!("自动吸附失败：{error}");
                     }
                 });
@@ -269,6 +303,15 @@ pub fn restore_floating(
         .state::<Database>()
         .with(|s| s.setting::<FloatingGeometry>(key))
         .unwrap_or_default();
+    // A fixed corner belongs to the source display, even if the previous
+    // floating session was on a different monitor.
+    if let Some(corner) = display.auto_snap_corner()
+        && corner != SnapCorner::Nearest
+        && let Some(monitor) = chosen_monitor(window)?
+    {
+        window.set_size(saved.size(display))?;
+        return snap_on_monitor(window, &monitor, corner);
+    }
     // AppKit can shift the top edge when resizing. Apply the final size
     // once, then anchor its top left before work-area and snap adjustments.
     window.set_size(saved.size(display))?;
@@ -276,8 +319,8 @@ pub fn restore_floating(
         window.set_position(position)?;
     }
     recover_geometry(window)?;
-    if display.snap_edge {
-        snap(window)?;
+    if let Some(corner) = display.auto_snap_corner() {
+        snap(window, corner)?;
     }
     Ok(())
 }
@@ -443,6 +486,34 @@ pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_corners_use_work_area_even_when_window_started_in_opposite_corner() {
+        let area = Bounds {
+            x: -1920,
+            y: 42,
+            width: 1920,
+            height: 1020,
+        };
+        let start = Bounds {
+            x: -1830,
+            y: 830,
+            width: 480,
+            height: 220,
+        };
+        for (corner, x, y) in [
+            (SnapCorner::Nearest, -1904, 826),
+            (SnapCorner::TopLeft, -1904, 58),
+            (SnapCorner::TopRight, -496, 58),
+            (SnapCorner::BottomLeft, -1904, 826),
+            (SnapCorner::BottomRight, -496, 826),
+        ] {
+            assert_eq!(
+                corner_target(start, area, 16, corner),
+                Bounds { x, y, ..start }
+            );
+        }
+    }
 
     fn compact(count: u8) -> DisplayPreferences {
         DisplayPreferences {

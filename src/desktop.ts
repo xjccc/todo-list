@@ -8,6 +8,8 @@ import type { UpdateStatus } from "./update";
 
 export type WindowMaterial = "opaque" | "liquidGlass" | "vibrancy" | "mica";
 
+type TrayAction = { type: "show" | "settings" } | { type: "mode"; mode: ViewMode };
+
 export const desktop = {
   available: isTauri,
   updateStatus:()=>invoke<UpdateStatus>("update_status"),
@@ -20,10 +22,9 @@ export const desktop = {
   switchDisplay:(display:DisplayPreferences)=>invoke<PreferencesState>("switch_display",{display}),
   savePreferences: (display: DisplayPreferences, launchAtLogin: boolean | null) => invoke<PreferencesState>("save_preferences", { display, launchAtLogin }),
   settingsWindow: (expanded: boolean) => invoke<void>("settings_window", { expanded }),
-  modeIntent:()=>invoke<ViewMode|null>("mode_intent"),
   snapWindow:()=>invoke<void>("snap_window"),
   dragWindow:()=>invoke<void>("drag_window"),
-  menuIntent: () => invoke<boolean>("menu_intent"),
+  menuIntent: () => invoke<TrayAction | null>("menu_intent"),
   aiSettings: () => invoke<AiSettings>("read_ai_settings"),
   saveAiSettings: (config: AiConfig) => invoke<AiSettings>("save_ai_settings", { config }),
   addAiProfile: (config:AiConfig, revision:number) => invoke<AiSettings>("add_ai_profile",{config,revision}),

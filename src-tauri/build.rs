@@ -14,7 +14,6 @@ fn main() {
             "save_preferences",
             "switch_display",
             "menu_intent",
-            "mode_intent",
             "snap_window",
             "drag_window",
             "settings_window",

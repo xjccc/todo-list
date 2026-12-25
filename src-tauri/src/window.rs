@@ -5,18 +5,35 @@ use tauri::{
 };
 
 use crate::geometry::{Bounds, clamp_window, intersect, nearest_corner};
-use crate::preferences::{DisplayPreferences, ViewMode};
+use crate::preferences::{DisplayPreferences, SnapCorner, ViewMode};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 #[derive(Default)]
-pub struct WindowRuntime(pub AtomicBool);
+pub struct WindowRuntime {
+    settings_expanded: AtomicBool,
+    auto_snap: AtomicBool,
+    watching_drag: AtomicBool,
+}
+
+pub fn set_auto_snap(window: &WebviewWindow, enabled: bool) {
+    window
+        .state::<WindowRuntime>()
+        .auto_snap
+        .store(enabled, Ordering::Release);
+}
+
 pub fn set_settings_expanded(window: &WebviewWindow, expanded: bool) {
     window
         .state::<WindowRuntime>()
-        .0
+        .settings_expanded
         .store(expanded, Ordering::Release);
 }
 pub fn settings_expanded(window: &WebviewWindow) -> bool {
-    window.state::<WindowRuntime>().0.load(Ordering::Acquire)
+    window
+        .state::<WindowRuntime>()
+        .settings_expanded
+        .load(Ordering::Acquire)
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -25,6 +42,7 @@ struct FloatingGeometry {
     y: Option<i32>,
     logical_width: Option<f64>,
     logical_height: Option<f64>,
+    count: Option<u8>,
 }
 fn geometry_key(mode: ViewMode) -> Option<&'static str> {
     match mode {
@@ -69,26 +87,60 @@ pub fn snap_window(window: WebviewWindow) -> crate::storage::Result<()> {
     if !matches!(display.mode, ViewMode::Edge | ViewMode::Compact) || settings_expanded(&window) {
         return Err("仅可在悬浮窗中贴边".into());
     }
-    snap(&window).map_err(|_| "无法贴边")?;
+    snap(&window, SnapCorner::Nearest).map_err(|_| "无法贴边")?;
     persist_geometry(&window);
     Ok(())
 }
-fn snap(window: &WebviewWindow) -> tauri::Result<()> {
+
+fn snap(window: &WebviewWindow, corner: SnapCorner) -> tauri::Result<()> {
     if let Some(monitor) = chosen_monitor(window)? {
-        let pos = window.outer_position()?;
-        let size = window.outer_size()?;
-        let target = nearest_corner(
-            Bounds {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-            },
-            work_area(&monitor),
-            (8.0 * monitor.scale_factor()).round() as u32,
-        );
-        window.set_position(PhysicalPosition::new(target.x, target.y))?;
-        recover_geometry(window)?;
+        snap_on_monitor(window, &monitor, corner)?;
+    }
+    Ok(())
+}
+
+fn snap_on_monitor(
+    window: &WebviewWindow,
+    monitor: &tauri::Monitor,
+    corner: SnapCorner,
+) -> tauri::Result<()> {
+    let pos = window.outer_position()?;
+    let size = window.outer_size()?;
+    let target = corner_target(
+        Bounds {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        },
+        work_area(monitor),
+        (8.0 * monitor.scale_factor()).round() as u32,
+        corner,
+    );
+    window.set_position(PhysicalPosition::new(target.x, target.y))?;
+    recover_geometry(window)
+}
+
+fn corner_target(bounds: Bounds, area: Bounds, inset: u32, corner: SnapCorner) -> Bounds {
+    // Fixed corners use the same inset and small-screen clamping as nearest.
+    let (x, y) = match corner {
+        SnapCorner::Nearest => (bounds.x, bounds.y),
+        SnapCorner::TopLeft => (area.x, area.y),
+        SnapCorner::TopRight => (area.x.saturating_add_unsigned(area.width), area.y),
+        SnapCorner::BottomLeft => (area.x, area.y.saturating_add_unsigned(area.height)),
+        SnapCorner::BottomRight => (
+            area.x.saturating_add_unsigned(area.width),
+            area.y.saturating_add_unsigned(area.height),
+        ),
+    };
+    nearest_corner(Bounds { x, y, ..bounds }, area, inset)
+}
+
+fn snap_after_drag(window: &WebviewWindow) -> crate::storage::Result<()> {
+    let display: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
+    if let Some(corner) = display.auto_snap_corner() {
+        snap(window, corner).map_err(|_| "无法贴边")?;
+        persist_geometry(window);
     }
     Ok(())
 }
@@ -97,7 +149,91 @@ pub fn drag_window(window: WebviewWindow) -> crate::storage::Result<()> {
     if window.state::<Database>().installing() {
         return Err("正在安装更新".into());
     }
-    window.start_dragging().map_err(|_| "无法移动窗口".into())
+    let origin = auto_snap_enabled(&window)
+        .then(|| window.outer_position().ok())
+        .flatten();
+    window.start_dragging().map_err(|_| "无法移动窗口")?;
+    if let Some(position) = origin {
+        watch_drag_end(&window, Some(position));
+    }
+    Ok(())
+}
+
+fn auto_snap_enabled(window: &WebviewWindow) -> bool {
+    // Initial platform move events can precede registration of app state.
+    window.try_state::<WindowRuntime>().is_some_and(|runtime| {
+        runtime.auto_snap.load(Ordering::Acquire)
+            && !runtime.settings_expanded.load(Ordering::Acquire)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn primary_button_down() -> bool {
+    objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0
+}
+
+#[cfg(target_os = "windows")]
+fn primary_button_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SAFETY: SM_SWAPBUTTON, VK_LBUTTON and VK_RBUTTON are scalar Win32 constants.
+    unsafe { GetAsyncKeyState(if GetSystemMetrics(23) == 0 { 1 } else { 2 }) < 0 }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn primary_button_down() -> bool {
+    false
+}
+
+// Native dragging may return before mouse-up, and the webview loses pointer
+// capture. Only observe one active gesture, off the UI thread and with a cap.
+fn watch_drag_end(window: &WebviewWindow, origin: Option<PhysicalPosition<i32>>) {
+    let runtime = window.state::<WindowRuntime>();
+    if runtime.watching_drag.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            if !auto_snap_enabled(&window) {
+                break;
+            }
+            if !primary_button_down() {
+                let target = window.clone();
+                let _ = window.run_on_main_thread(move || {
+                    if !auto_snap_enabled(&target)
+                        || primary_button_down()
+                        || !target.is_visible().unwrap_or(false)
+                        || !target.outer_position().is_ok_and(|end| Some(end) != origin)
+                    {
+                        return;
+                    }
+                    if let Err(error) = snap_after_drag(&target) {
+                        eprintln!("自动吸附失败：{error}");
+                    }
+                });
+                break;
+            }
+        }
+        window
+            .state::<WindowRuntime>()
+            .watching_drag
+            .store(false, Ordering::Release);
+    });
+}
+
+pub fn min_height(display: DisplayPreferences) -> f64 {
+    match display.mode {
+        // Reserve 90 points for the header, completed toggle and insets.
+        ViewMode::Compact => (90.0 + 42.0 * f64::from(display.count.clamp(1, 3))).max(148.0),
+        ViewMode::Edge => 148.0,
+        _ => 340.0,
+    }
 }
 
 impl FloatingGeometry {
@@ -105,16 +241,28 @@ impl FloatingGeometry {
         origin.or_else(|| Some(PhysicalPosition::new(self.x?, self.y?)))
     }
 
-    fn size(&self, mode: ViewMode) -> LogicalSize<f64> {
-        if mode == ViewMode::Edge {
-            return LogicalSize::new(320.0, 148.0);
+    fn size(&self, display: DisplayPreferences) -> LogicalSize<f64> {
+        let natural = min_height(display);
+        if display.mode == ViewMode::Edge {
+            return LogicalSize::new(320.0, natural);
         }
-        match (self.logical_width, self.logical_height) {
-            (Some(w), Some(h)) if w.is_finite() && h.is_finite() => {
-                LogicalSize::new(w.clamp(320.0, 1920.0), h.clamp(180.0, 1080.0))
-            }
-            _ => LogicalSize::new(320.0, 240.0),
-        }
+        let width = self
+            .logical_width
+            .filter(|w| w.is_finite())
+            .unwrap_or(320.0);
+        let height = self
+            .logical_height
+            .filter(|h| h.is_finite())
+            .filter(|&h| {
+                match self.count {
+                    Some(saved) => saved == display.count,
+                    // Legacy frames have no count. Discard the old default (240)
+                    // and stale full/settings frames (minimum height 340).
+                    None => display.count == 3 && h != 240.0 && h < 340.0,
+                }
+            })
+            .unwrap_or(natural);
+        LogicalSize::new(width.clamp(320.0, 1920.0), height.clamp(natural, 1080.0))
     }
 }
 
@@ -145,34 +293,39 @@ pub fn floating_origin(
 
 pub fn restore_floating(
     window: &WebviewWindow,
-    mode: ViewMode,
+    display: DisplayPreferences,
     origin: Option<PhysicalPosition<i32>>,
 ) -> tauri::Result<()> {
-    let Some(key) = geometry_key(mode) else {
+    let Some(key) = geometry_key(display.mode) else {
         return Ok(());
     };
     let saved = window
         .state::<Database>()
         .with(|s| s.setting::<FloatingGeometry>(key))
         .unwrap_or_default();
+    // A fixed corner belongs to the source display, even if the previous
+    // floating session was on a different monitor.
+    if let Some(corner) = display.auto_snap_corner()
+        && corner != SnapCorner::Nearest
+        && let Some(monitor) = chosen_monitor(window)?
+    {
+        window.set_size(saved.size(display))?;
+        return snap_on_monitor(window, &monitor, corner);
+    }
     // AppKit can shift the top edge when resizing. Apply the final size
     // once, then anchor its top left before work-area and snap adjustments.
-    window.set_size(saved.size(mode))?;
+    window.set_size(saved.size(display))?;
     if let Some(position) = saved.position(origin) {
         window.set_position(position)?;
     }
     recover_geometry(window)?;
-    let display = window
-        .state::<Database>()
-        .with(|s| s.setting::<DisplayPreferences>("display"))
-        .unwrap_or_default();
-    if mode == ViewMode::Edge && display.snap_edge {
-        snap(window)?;
+    if let Some(corner) = display.auto_snap_corner() {
+        snap(window, corner)?;
     }
     Ok(())
 }
 
-fn recover_geometry(window: &WebviewWindow) -> tauri::Result<()> {
+pub fn recover_geometry(window: &WebviewWindow) -> tauri::Result<()> {
     let position = window.outer_position()?;
     let outer = window.outer_size()?;
     let inner = window.inner_size()?;
@@ -259,6 +412,7 @@ pub fn persist_geometry(window: &WebviewWindow) {
                     .then_some(f64::from(width) / scale),
                 logical_height: (display.mode == ViewMode::Compact)
                     .then_some(f64::from(height) / scale),
+                count: (display.mode == ViewMode::Compact).then_some(display.count),
             };
             return store.save_setting(key, &geometry);
         }
@@ -310,6 +464,11 @@ pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
         return;
     };
     match event {
+        // Windows also exposes a system title bar independent of drag_window.
+        #[cfg(target_os = "windows")]
+        WindowEvent::Moved(_) if auto_snap_enabled(&webview) && primary_button_down() => {
+            watch_drag_end(&webview, None);
+        }
         WindowEvent::CloseRequested { api, .. } => {
             persist_geometry(&webview);
             api.prevent_close();
@@ -329,27 +488,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fixed_corners_use_work_area_even_when_window_started_in_opposite_corner() {
+        let area = Bounds {
+            x: -1920,
+            y: 42,
+            width: 1920,
+            height: 1020,
+        };
+        let start = Bounds {
+            x: -1830,
+            y: 830,
+            width: 480,
+            height: 220,
+        };
+        for (corner, x, y) in [
+            (SnapCorner::Nearest, -1904, 826),
+            (SnapCorner::TopLeft, -1904, 58),
+            (SnapCorner::TopRight, -496, 58),
+            (SnapCorner::BottomLeft, -1904, 826),
+            (SnapCorner::BottomRight, -496, 826),
+        ] {
+            assert_eq!(
+                corner_target(start, area, 16, corner),
+                Bounds { x, y, ..start }
+            );
+        }
+    }
+
+    fn compact(count: u8) -> DisplayPreferences {
+        DisplayPreferences {
+            mode: ViewMode::Compact,
+            count,
+            ..Default::default()
+        }
+    }
+
+    #[test]
     fn floating_switch_uses_live_position_and_destination_size() {
         let saved = FloatingGeometry {
             x: Some(460),
             y: Some(266),
             logical_width: Some(418.0),
             logical_height: Some(318.0),
+            count: Some(3),
         };
         let live = PhysicalPosition::new(-925, 388);
         assert_eq!(saved.position(Some(live)), Some(live));
-        assert_eq!(saved.size(ViewMode::Edge), LogicalSize::new(320.0, 148.0));
         assert_eq!(
-            saved.size(ViewMode::Compact),
-            LogicalSize::new(418.0, 318.0)
+            saved.size(DisplayPreferences {
+                mode: ViewMode::Edge,
+                ..Default::default()
+            }),
+            LogicalSize::new(320.0, 148.0)
         );
+        assert_eq!(saved.size(compact(3)), LogicalSize::new(418.0, 318.0));
+        assert_eq!(saved.size(compact(1)), LogicalSize::new(418.0, 148.0));
         assert_eq!(saved.position(None), Some(PhysicalPosition::new(460, 266)));
         let first = FloatingGeometry::default();
         assert_eq!(first.position(Some(live)), Some(live));
         assert_eq!(first.position(None), None);
-        assert_eq!(
-            first.size(ViewMode::Compact),
-            LogicalSize::new(320.0, 240.0)
-        );
+        for (count, height) in [(1, 148.0), (2, 174.0), (3, 216.0)] {
+            assert_eq!(first.size(compact(count)), LogicalSize::new(320.0, height));
+        }
+    }
+
+    #[test]
+    fn compact_ignores_legacy_full_window_and_default_height() {
+        let mut saved: FloatingGeometry =
+            serde_json::from_str(r#"{"logicalWidth":360,"logicalHeight":460}"#).unwrap();
+        assert_eq!(saved.size(compact(3)), LogicalSize::new(360.0, 216.0));
+        saved.logical_height = Some(240.0);
+        assert_eq!(saved.size(compact(3)).height, 216.0);
+        saved.logical_height = Some(318.0);
+        assert_eq!(saved.size(compact(3)).height, 318.0);
+        saved.count = Some(3);
+        saved.logical_height = Some(460.0);
+        assert_eq!(saved.size(compact(3)).height, 460.0);
+        assert_eq!(saved.size(compact(2)).height, 174.0);
     }
 }

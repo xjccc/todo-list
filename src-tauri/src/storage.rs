@@ -120,6 +120,13 @@ pub enum Mutation {
     UndoDelete {
         task: Task,
     },
+    ClearCompleted {
+        expected: Vec<Task>,
+    },
+    UndoClearCompleted {
+        clear_id: String,
+        tasks: Vec<Task>,
+    },
     Restore {
         backup: Backup,
     },
@@ -555,10 +562,7 @@ impl Store {
         if !valid_date(day) {
             return Err("当前日期无效".into());
         }
-        let serialized: String = Sha256::digest(json(serde_json::to_vec(operation))?)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hash = operation_hash(operation)?;
         let tx = db(self.connection.transaction())?;
         let previous: Option<String> = db(tx
             .query_row(
@@ -568,7 +572,7 @@ impl Store {
             )
             .optional())?;
         if let Some(previous) = previous {
-            if previous != serialized {
+            if previous != hash {
                 return Err("重复请求与原操作不一致".into());
             }
             return read_tasks(&tx);
@@ -576,7 +580,7 @@ impl Store {
         let changed = apply_mutation(&tx, day, operation)?;
         db(tx.execute(
             "INSERT INTO receipts(id,operation_hash) VALUES(?1,?2)",
-            params![operation_id, serialized],
+            params![operation_id, hash],
         ))?;
         if changed {
             let today_recorded: bool = db(tx.query_row(
@@ -774,6 +778,56 @@ fn update_deadline(
     ))
 }
 
+fn operation_hash(operation: &Mutation) -> Result<String> {
+    Ok(Sha256::digest(json(serde_json::to_vec(operation))?)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn clear_completed(tx: &Transaction<'_>, expected: &[Task]) -> Result<usize> {
+    // Compare the entire ordered selection inside the delete transaction. A
+    // different window may have edited, restored or completed tasks meanwhile.
+    if expected.is_empty()
+        || !read_tasks(tx)?
+            .iter()
+            .filter(|task| task.completed)
+            .eq(expected)
+        || expected.iter().any(|task| validate_task(task).is_err())
+    {
+        return Err("TASK_CONFLICT: 已完成列表已变化，请重新确认清空。".into());
+    }
+    db(tx.execute("DELETE FROM tasks WHERE completed=1", []))
+}
+
+fn undo_clear_completed(tx: &Transaction<'_>, clear_id: &str, tasks: &[Task]) -> Result<usize> {
+    let conflict = "TASK_CONFLICT: 已完成记录已变化，无法撤销清空。";
+    validate_id(clear_id).map_err(|_| conflict)?;
+    let hash = operation_hash(&Mutation::ClearCompleted {
+        expected: tasks.to_vec(),
+    })?;
+    // ':' is not allowed in client operation IDs. Claim each matching receipt
+    // once, even if the restored tasks are later cleared again. The claim and
+    // all inserts roll back together. Same-ID retries are handled by apply.
+    let claimed = db(tx.execute(
+        "INSERT INTO receipts(id,operation_hash)
+         SELECT 'undo-clear:' || id, operation_hash FROM receipts
+         WHERE id=?1 AND operation_hash=?2 ON CONFLICT(id) DO NOTHING",
+        params![clear_id, hash],
+    ))?;
+    if claimed != 1 {
+        return Err(conflict.into());
+    }
+    let mut occupied = db(tx.prepare("SELECT 1 FROM tasks WHERE id=?1 OR created_order=?2"))?;
+    for task in tasks {
+        if db(occupied.exists(params![task.id, task.created_order]))? {
+            return Err(conflict.into());
+        }
+        insert_task(tx, task)?;
+    }
+    Ok(tasks.len())
+}
+
 fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool> {
     let changes = match op {
         Mutation::SetPriority { id, priority } => {
@@ -873,6 +927,10 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
         Mutation::UndoDelete { task } => {
             insert_task(tx, task)?;
             1
+        }
+        Mutation::ClearCompleted { expected } => clear_completed(tx, expected)?,
+        Mutation::UndoClearCompleted { clear_id, tasks } => {
+            undo_clear_completed(tx, clear_id, tasks)?
         }
         Mutation::Restore { backup } => {
             backup.validate()?;
@@ -1276,6 +1334,183 @@ mod tests {
         };
         assert_eq!(store.apply("undo", day, &undo).unwrap(), current);
         assert_eq!(store.apply("delete", day, &confirmed).unwrap(), current);
+    }
+
+    #[test]
+    fn clear_completed_checks_full_snapshot_and_preserves_concurrent_changes() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let day = "2026-12-23";
+        let clear = |expected| Mutation::ClearCompleted { expected };
+        let changed = "TASK_CONFLICT: 已完成列表已变化，请重新确认清空。";
+        assert_eq!(
+            store.apply("clear", day, &clear(vec![])).unwrap_err(),
+            changed
+        );
+        let mut completed = vec![];
+        for id in ["a", "b"] {
+            store.apply(id, day, &create(id, "待办", None)).unwrap();
+            completed = store
+                .apply(
+                    &format!("complete-{id}"),
+                    day,
+                    &Mutation::Complete {
+                        id: id.into(),
+                        completed: true,
+                    },
+                )
+                .unwrap();
+        }
+        let mut reversed = completed.clone();
+        reversed.reverse();
+        for stale in [vec![completed[0].clone()], reversed] {
+            assert_eq!(
+                store.apply("clear", day, &clear(stale)).unwrap_err(),
+                changed
+            );
+            assert_eq!(store.tasks().unwrap(), completed);
+        }
+        let current = store
+            .apply(
+                "edit",
+                day,
+                &Mutation::QuickEdit {
+                    expected: completed[0].clone(),
+                    title: "改过标题".into(),
+                    due_date: None,
+                    due_time: None,
+                    completed: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.apply("clear", day, &clear(completed)).unwrap_err(),
+            changed
+        );
+        let restored = store
+            .apply(
+                "restore-a",
+                day,
+                &Mutation::Complete {
+                    id: "a".into(),
+                    completed: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.apply("clear", day, &clear(current)).unwrap_err(),
+            changed
+        );
+        assert_eq!(
+            store
+                .apply("clear", day, &clear(vec![restored[1].clone()]))
+                .unwrap(),
+            restored[..1]
+        );
+    }
+
+    #[test]
+    fn clear_completed_and_undo_replay_only_the_confirmed_batch() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let day = "2026-12-23";
+        let original = Backup::decode(r#"{"version":3,"tasks":[
+            {"id":"a","title":"甲","completed":true,"createdOrder":1,"priority":"high","dueDate":"2026-12-23","dueTime":"12:34"},
+            {"id":"b","title":"乙","completed":false,"createdOrder":2,"dueDate":null},
+            {"id":"c","title":"丙","completed":true,"createdOrder":3,"priority":"low","dueDate":null}
+        ]}"#.as_bytes()).unwrap();
+        let before = store
+            .apply("load", day, &Mutation::Restore { backup: original })
+            .unwrap();
+        let tasks = vec![before[0].clone(), before[2].clone()];
+        let clear = Mutation::ClearCompleted {
+            expected: tasks.clone(),
+        };
+        let undo = Mutation::UndoClearCompleted {
+            clear_id: "clear".into(),
+            tasks: tasks.clone(),
+        };
+        let payload = serde_json::to_value(&undo).unwrap();
+        assert_eq!(payload["type"], "undoClearCompleted");
+        assert_eq!(payload["clearId"], "clear");
+        assert_eq!(store.apply("clear", day, &clear).unwrap(), before[1..2]);
+        let after = store
+            .apply("add", day, &create("later", "新增", None))
+            .unwrap();
+        assert_eq!(store.apply("clear", day, &clear).unwrap(), after);
+        for rejected in [
+            Mutation::UndoClearCompleted {
+                clear_id: "load".into(),
+                tasks: tasks.clone(),
+            },
+            Mutation::UndoClearCompleted {
+                clear_id: "clear".into(),
+                tasks: tasks[..1].to_vec(),
+            },
+        ] {
+            assert!(
+                store
+                    .apply("undo", day, &rejected)
+                    .unwrap_err()
+                    .starts_with("TASK_CONFLICT:")
+            );
+            assert_eq!(store.tasks().unwrap(), after);
+        }
+        let mut restored = before;
+        restored.push(after[1].clone());
+        assert_eq!(store.apply("undo", day, &undo).unwrap(), restored);
+        assert_eq!(store.apply("clear", day, &clear).unwrap(), restored);
+        assert_eq!(store.apply("clear-again", day, &clear).unwrap(), after);
+        assert_eq!(store.apply("undo", day, &undo).unwrap(), after);
+        assert!(
+            store
+                .apply("undo-again", day, &undo)
+                .unwrap_err()
+                .starts_with("TASK_CONFLICT:")
+        );
+        assert_eq!(store.tasks().unwrap(), after);
+    }
+
+    #[test]
+    fn undo_clear_completed_rolls_back_batch_and_claim_on_conflict() {
+        let day = "2026-12-23";
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        db(store
+            .connection
+            .execute_batch("INSERT INTO tasks(id,title,completed) VALUES('a','A',1),('b','B',1);"))
+        .unwrap();
+        let tasks = store.tasks().unwrap();
+        store
+            .apply(
+                "clear",
+                day,
+                &Mutation::ClearCompleted {
+                    expected: tasks.clone(),
+                },
+            )
+            .unwrap();
+        let undo = Mutation::UndoClearCompleted {
+            clear_id: "clear".into(),
+            tasks: tasks.clone(),
+        };
+        for (id, order) in [("b", 5), ("other", 2)] {
+            db(store.connection.execute(
+                "INSERT INTO tasks(id,title,completed,created_order) VALUES(?1,'冲突',0,?2)",
+                params![id, order],
+            ))
+            .unwrap();
+            let current = store.tasks().unwrap();
+            assert!(
+                store
+                    .apply("undo", day, &undo)
+                    .unwrap_err()
+                    .starts_with("TASK_CONFLICT:")
+            );
+            assert_eq!(store.tasks().unwrap(), current);
+            db(store
+                .connection
+                .execute("DELETE FROM tasks WHERE id=?1", [id]))
+            .unwrap();
+        }
+        assert_eq!(store.apply("undo", day, &undo).unwrap(), tasks);
     }
 
     #[test]

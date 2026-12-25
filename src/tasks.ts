@@ -39,6 +39,8 @@ export type Mutation =
   | { type: "complete"; id: string; completed: boolean }
   | { type: "delete"; id: string; expected: Task }
   | { type: "undoDelete"; task: Task }
+  | { type: "clearCompleted"; expected: Task[] }
+  | { type: "undoClearCompleted"; clearId: string; tasks: Task[] }
   | { type: "restore"; backup: Backup };
 
 export function localDay(date = new Date()): string {

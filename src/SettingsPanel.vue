@@ -8,7 +8,7 @@ import SettingsShortcut from "./SettingsShortcut.vue";
 import UiIcon from "./UiIcon.vue";
 import type { UpdateStatus } from "./update";
 import { desktop, type WindowMaterial } from "./desktop";
-import { focusLabels, type PreferencesState, type Theme, type Surface } from "./preferences";
+import { focusLabels, snapCorners, type PreferencesState, type Theme, type Surface, type ViewMode } from "./preferences";
 
 const props = defineProps<{
   preferences: PreferencesState;
@@ -20,7 +20,7 @@ const props = defineProps<{
   nativeMaterial: WindowMaterial;
 }>();
 const emit = defineEmits<{
-  close: [];
+  close: [mode?: ViewMode];
   saved: [preferences: PreferencesState];
   preview: [theme: Theme, surface: Surface];
   drag: [event: PointerEvent];
@@ -71,6 +71,13 @@ const modes = computed(() => [
   { id: "edge", label: "边角贴条", icon: "snap", hint: "单项置顶" },
   { id: "menu", label: props.nativeMaterial === "mica" || navigator.platform.startsWith("Win") ? "仅托盘" : "仅菜单栏", icon: "tray", hint: "按需打开" },
 ] as const);
+const saveLabel = computed(() => {
+  if (busy.value) return "正在保存…";
+  if (display.value.mode === props.preferences.display.mode || modeBlocked.value) return "保存窗口设置";
+  if (display.value.mode === "menu") return "保存并隐藏主窗";
+  const target = modes.value.find(item => item.id === display.value.mode);
+  return target ? "保存并切换到" + target.label : "保存窗口设置";
+});
 const focusModes = ["priority", "deadline", "today"] as const;
 const themes = [
   { id: "system", label: "跟随系统", icon: "monitor" },
@@ -88,11 +95,23 @@ watch(tab, () => {
 }, { flush: "post" });
 watch([() => display.value.theme, () => display.value.surface], ([theme, surface]) => emit("preview", theme, surface));
 
-function requestClose() {
+let closeTarget: ViewMode | undefined;
+function requestClose(mode?: ViewMode) {
   if (navigationBlocked.value) return;
+  closeTarget = mode;
   if (dirtySettings.value) confirmClose.value?.showModal();
-  else emit("close");
+  else emit("close", mode);
 }
+defineExpose({ requestClose, navigationBlocked });
+
+function escapeSettings(event: KeyboardEvent) {
+  if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229
+    || document.querySelector("dialog[open], .anchored-popover")) return;
+  event.preventDefault();
+  requestClose();
+}
+onMounted(() => window.addEventListener("keydown", escapeSettings));
+onBeforeUnmount(() => window.removeEventListener("keydown", escapeSettings));
 
 async function saveDisplay() {
   if (navigationBlocked.value || otherDirty.value || modeBlocked.value) return;
@@ -113,7 +132,7 @@ async function saveDisplay() {
   <section class="overlay-panel settings-panel" aria-label="应用设置">
     <div class="panel-heading settings-heading" @pointerdown="emit('drag', $event)">
       <h2>设置</h2>
-      <button type="button" aria-label="关闭" :disabled="navigationBlocked" @click="requestClose"><UiIcon name="x" /></button>
+      <button type="button" aria-label="关闭" title="关闭设置 (Esc)" :disabled="navigationBlocked" @click="requestClose()"><UiIcon name="x" /></button>
     </div>
     <nav class="panel-tabs segments" aria-label="设置类别">
       <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'">外观与窗口</button>
@@ -130,6 +149,7 @@ async function saveDisplay() {
               <button v-for="mode in modes" :key="mode.id" type="button" :aria-pressed="display.mode===mode.id"
                 :aria-label="mode.label+' '+mode.hint" :title="mode.hint" @click="display.mode=mode.id">
                 <UiIcon :name="mode.icon" :size="21" />{{ mode.label }}
+                <UiIcon v-if="display.mode===mode.id" class="mode-check" name="check" :size="14" />
               </button>
             </div>
           </section>
@@ -140,16 +160,19 @@ async function saveDisplay() {
                 @click="display.focus=mode">{{ focusLabels[mode] }}</button>
             </div>
             <div class="setting-row">
-              <span>数量</span>
+              <span>显示数量<span v-if="display.mode==='edge'" class="muted">（贴条仅 1 项）</span></span>
               <div class="segments count" role="group" aria-label="悬浮窗事项数量">
                 <button v-for="count in [1,2,3]" :key="count" :aria-pressed="display.count===count"
                   :aria-label="count+' 项'" @click="display.count=count">{{ count }}</button>
               </div>
             </div>
-            <label class="setting-row checklabel" title="进入单项贴条时吸附最近边角">
-              <UiIcon name="magnet" /><span>自动吸附</span>
-              <input class="switch" type="checkbox" v-model="display.snapEdge" aria-label="进入单项贴条时自动吸附最近边角">
-            </label>
+            <div class="setting-row snap-row" title="进入悬浮窗或贴条、拖动松手时按所选位置吸附">
+              <label for="auto-snap"><UiIcon name="magnet" />自动吸附</label>
+              <select v-if="display.snapEdge" v-model="display.snapCorner" aria-label="吸附位置">
+                <option v-for="(label, corner) in snapCorners" :key="corner" :value="corner">{{ label }}</option>
+              </select>
+              <input id="auto-snap" class="switch" type="checkbox" v-model="display.snapEdge">
+            </div>
             <label class="setting-row checklabel" title="悬停或键盘聚焦时暂停">
               <UiIcon name="scroll" /><span>长标题自动滚动</span>
               <input class="switch" type="checkbox" v-model="display.marqueeTitles" aria-label="悬浮窗长标题自动缓慢滚动">
@@ -195,10 +218,10 @@ async function saveDisplay() {
       <div v-show="!atShortcut" class="window-actions">
         <p v-if="modeBlocked" role="alert" class="panel-error">请先返回清单保存或取消待办草稿，再切换窗口。</p>
         <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
-        <button class="primary" type="button" aria-label="保存窗口设置" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
+        <button class="primary" type="button" :aria-label="otherDirty ? '保存窗口设置' : undefined" :aria-describedby="otherDirty ? 'window-save-blocked' : undefined"
           :disabled="navigationBlocked||otherDirty||modeBlocked" @click="saveDisplay">
           <span v-if="otherDirty" id="window-save-blocked">请先保存或还原{{ aiState.dirty ? ' AI 设置' : reminderState.dirty ? '提醒动效' : '快捷键设置' }}</span>
-          <template v-else>{{ busy ? '正在保存…' : '保存窗口设置' }}</template>
+          <template v-else>{{ saveLabel }}</template>
         </button>
       </div>
     </div>
@@ -208,7 +231,7 @@ async function saveDisplay() {
       <p id="discard-note">退出设置将放弃当前更改。</p>
       <div>
         <button class="primary" autofocus @click="confirmClose?.close()">继续编辑</button>
-        <button :disabled="navigationBlocked" @click="emit('close')">放弃并关闭</button>
+        <button :disabled="navigationBlocked" @click="emit('close', closeTarget)">放弃并关闭</button>
       </div>
     </dialog>
   </section>
@@ -243,25 +266,35 @@ async function saveDisplay() {
 .appearance-card .themes + h4 { margin-top: 11px; }
 .setting-card { min-width: 0; }
 .window-group .setting-card + .setting-card { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 12px; }
-.setting-card h3 { font-size: 16px; line-height: 1.3; font-weight: 650; margin: 0 0 8px; }
+.setting-card h3 { font-size: 15px; line-height: 1.4; font-weight: 600; margin: 0 0 8px; }
 .setting-card h4 { display: flex; align-items: center; gap: 9px; font-size: 14px; margin: 11px 0 7px; }
 .mode-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
 .setting-card .mode-grid button {
-  display: grid; justify-items: center; align-content: center; gap: 7px;
-  min-height: 64px; padding: 6px 1px; white-space: nowrap; border-radius: 11px; border: 1px solid var(--outline);
-  background: var(--field); box-shadow: var(--control-shadow); font-size: 13px; font-weight: 550;
+  position: relative; display: grid; justify-items: center; align-content: center; gap: 5px;
+  min-height: 64px; padding: 6px 1px; white-space: nowrap; border-radius: 11px; border: 1px solid transparent;
+  background: transparent; color: var(--muted); font-size: 13px; font-weight: 500;
 }
-.mode-grid button[aria-pressed="true"] { border-color: var(--tint-line); color: var(--accent); background: var(--tint); font-weight: 650; }
-.mode-grid button:hover:enabled { box-shadow: inset 0 0 0 1px var(--tint-line); }
+.mode-grid button[aria-pressed="false"]:hover:enabled { background: var(--option-hover); color: var(--text); }
+.setting-card .mode-grid button[aria-pressed="true"] {
+  color: var(--selection-fg); background: var(--selection-bg);
+  border-color: var(--selection-border); font-weight: 600;
+  box-shadow: var(--control-shadow);
+}
+.mode-check { position: absolute; top: 4px; right: 4px; stroke-width: 2.5; }
 .setting-card .setting-row {
   display: flex; align-items: center; gap: 10px; min-height: 44px;
-  padding: 5px 3px; font-size: 14px; font-weight: 550; border-top: 1px solid var(--line);
+  padding: 5px 2px; font-size: 14px; font-weight: 450; border-top: 1px solid var(--line);
 }
-.setting-row span { flex: 1; }
+.setting-row > span { flex: 1; }
+.snap-row label { display: flex; align-items: center; gap: 10px; flex: 1; cursor: pointer; }
+.snap-row label svg { color: var(--muted); }
+.snap-row select { font-size: 13px; min-height: 26px; padding: 2px 6px; cursor: pointer; }
+.setting-row > svg { color: var(--muted); }
+.setting-row .muted { font-size: 12px; }
 .setting-row small { display: block; color: var(--muted); font-weight: 400; }
 .setting-card .segments + .setting-row { margin-top: 8px; }
-.setting-card .count { width: 48%; }
-.settings-panel .segments button { font-size: 13.5px; }
+.setting-card .count { width: 42%; }
+.settings-panel .segments button { font-size: 13px; }
 .material-note > svg { flex: none; }
 .material-note {
   display: flex; align-items: start; gap: 10px; padding: 11px;
@@ -269,11 +302,11 @@ async function saveDisplay() {
 }
 .material-note .muted { margin-top: 4px; }
 .settings-footer {
-  flex: none; padding: 8px 8px 0; border-top: 1px solid var(--line);
+  flex: none; padding: 8px 4px 0; border-top: 1px solid var(--line);
 }
 .window-actions { display: grid; gap: 6px; }
 .settings-footer p { margin: 0; max-height: 22vh; overflow: auto; font-size: 12px; line-height: 1.5; }
-.settings-footer button { min-height: 38px; border-radius: 11px; font-size: 15px; }
+.settings-footer button { min-height: 38px; border-radius: 10px; font-size: 14px; }
 .shortcut-card { display: flex; flex-direction: column; }
 .settings-close {
   width: min(276px,90%); padding: 21px 16px 16px; border: 1px solid var(--outline); border-radius: 18px;
@@ -307,6 +340,6 @@ async function saveDisplay() {
   .settings-panel .segments button { font-size: 12.5px; gap: 3px; }
 }
 @media (forced-colors: active) {
-  .mode-grid button[aria-pressed="true"] { border-color: Highlight; }
+  .setting-card .mode-grid button[aria-pressed="true"] { border-color: Highlight; }
 }
 </style>

@@ -16,6 +16,8 @@ export interface QuickEntryRequest {
   id: string;
   day: string;
   title: string;
+  dueDate: string;
+  dueTime: string | null;
 }
 export interface QuickEditRequest extends Deadline {
   operationId: string;

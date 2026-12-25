@@ -23,12 +23,25 @@ use std::{
 use storage::{Backup, Mutation, Result, SnapshotInfo, Task};
 use tauri::{
     AppHandle, Manager, State, WebviewWindow,
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem},
     tray::TrayIconBuilder,
 };
 use tauri_plugin_dialog::DialogExt;
 
 use database::Database;
+use preferences::{TrayAction, ViewMode};
+
+struct ModeChecks([(ViewMode, CheckMenuItem<tauri::Wry>); 3]);
+
+impl ModeChecks {
+    fn sync(&self, active: ViewMode) {
+        for (mode, item) in &self.0 {
+            if let Err(error) = item.set_checked(*mode == active) {
+                eprintln!("更新窗口模式对勾失败：{error}");
+            }
+        }
+    }
+}
 
 #[tauri::command]
 fn window_material(app: AppHandle) -> appearance::WindowMaterial {
@@ -161,44 +174,51 @@ fn main() {
             shortcut::initialize(app.handle());
             app.manage(updater::Updates::new(app.handle()));
             app.manage(preferences::MenuIntent::default());
-            app.manage(preferences::ModeIntent::default());
             app.manage(window::WindowRuntime::default());
             app.manage(preferences::StartupWarning::default());
             app.manage(assistant::Requests::default());
             let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "显示待办清单", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let full = MenuItem::with_id(app, "full", "完整清单", true, None::<&str>)?;
-            let compact = MenuItem::with_id(app, "compact", "专注悬浮窗", true, None::<&str>)?;
-            let edge = MenuItem::with_id(app, "edge", "单项贴条", true, None::<&str>)?;
+            let full = CheckMenuItem::with_id(app, "full", "完整清单", true, false, None::<&str>)?;
+            let compact =
+                CheckMenuItem::with_id(app, "compact", "专注悬浮窗", true, false, None::<&str>)?;
+            let edge = CheckMenuItem::with_id(app, "edge", "单项贴条", true, false, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &full, &compact, &edge, &settings, &quit])?;
+            app.manage(ModeChecks([
+                (ViewMode::Full, full),
+                (ViewMode::Compact, compact),
+                (ViewMode::Edge, edge),
+            ]));
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("待办清单")
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => {
-                        if let Err(error) = window::show(app) {
-                            eprintln!("显示窗口失败：{error}");
-                        }
-                    }
-                    "full" | "compact" | "edge" => {
-                        if app.state::<Database>().installing() {
-                            return;
-                        }
-                        let mode = match event.id().as_ref() {
-                            "compact" => preferences::ViewMode::Compact,
-                            "edge" => preferences::ViewMode::Edge,
-                            _ => preferences::ViewMode::Full,
+                    "show" | "settings" | "full" | "compact" | "edge" => {
+                        let action = match event.id().as_ref() {
+                            "show" => TrayAction::Show,
+                            "settings" => TrayAction::Settings,
+                            id => {
+                                // Native check items toggle before the webview can
+                                // ask whether to discard unsaved changes.
+                                if let Ok(display) = app.state::<Database>().with(|s| {
+                                    s.setting::<preferences::DisplayPreferences>("display")
+                                }) {
+                                    app.state::<ModeChecks>().sync(display.mode);
+                                }
+                                let mode = match id {
+                                    "compact" => ViewMode::Compact,
+                                    "edge" => ViewMode::Edge,
+                                    _ => ViewMode::Full,
+                                };
+                                TrayAction::Mode { mode }
+                            }
                         };
-                        preferences::request_mode(app, mode);
+                        if !app.state::<Database>().installing() {
+                            app.state::<preferences::MenuIntent>().request(action);
+                        }
                         if let Err(error) = window::show(app) {
                             eprintln!("显示窗口失败：{error}");
-                        }
-                    }
-                    "settings" => {
-                        preferences::request_settings(app);
-                        if let Err(error) = window::show(app) {
-                            eprintln!("打开设置失败：{error}");
                         }
                     }
                     "quit" => {
@@ -260,7 +280,7 @@ fn main() {
                     eprintln!("恢复窗口主题失败：{error}");
                 }
                 if display.mode != preferences::ViewMode::Full {
-                    if let Err(error) = preferences::apply_mode(&main, display.mode) {
+                    if let Err(error) = preferences::apply_mode(&main, display) {
                         let text = format!("系统窗口模式暂不可用，已恢复完整清单：{error}");
                         eprintln!("{text}");
                         if let Ok(mut warning) = app.state::<preferences::StartupWarning>().0.lock()
@@ -271,9 +291,10 @@ fn main() {
                         let _ = app
                             .state::<Database>()
                             .with(|s| s.save_setting("display", &display));
-                        let _ = preferences::apply_mode(&main, display.mode);
+                        let _ = preferences::apply_mode(&main, display);
                     }
                 }
+                app.state::<ModeChecks>().sync(display.mode);
                 if display.mode != preferences::ViewMode::Menu {
                     main.show()?;
                     main.set_focus()?;
@@ -303,7 +324,6 @@ fn main() {
             preferences::save_preferences,
             preferences::switch_display,
             preferences::menu_intent,
-            preferences::mode_intent,
             window::snap_window,
             window::drag_window,
             preferences::settings_window,

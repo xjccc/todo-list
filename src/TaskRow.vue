@@ -202,7 +202,7 @@ function keydown(event: KeyboardEvent) {
   gap: 7px; align-items: start;
 }
 .task-main .task-check { justify-self: center; margin: 5px 0 0; }
-.title-cell { min-width: 0; font-size: 15px; font-weight: 510; line-height: 1.45; }
+.title-cell { min-width: 0; font-size: 15px; font-weight: 450; line-height: 1.45; }
 .task-title {
   width: 100%; min-height: 30px; padding: 4px 2px; text-align: left;
   border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere;

@@ -19,7 +19,6 @@
     "allow-save-preferences",
     "allow-switch-display",
     "allow-menu-intent",
-    "allow-mode-intent",
     "allow-snap-window",
     "allow-drag-window",
     "allow-settings-window",

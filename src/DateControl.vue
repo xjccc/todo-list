@@ -218,12 +218,12 @@ watch([() => props.value, () => props.time], () => {
 .date-button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   min-height: 30px; max-width: 100%; padding: 3px 4px; border-radius: 9px;
-  color: var(--muted); white-space: nowrap; font-size: 13.5px; font-weight: 500;
+  color: var(--muted); white-space: nowrap; font-size: 13px; font-weight: 450;
   font-variant-numeric: tabular-nums;
 }
 .date-button.with-icon { padding-inline: 7px; font-size: 14px; border-radius: 12px; }
 .date-button[aria-expanded="true"] { background: var(--soft); box-shadow: inset 0 0 0 1px var(--line); }
-.date-button.overdue { color: var(--danger); font-weight: 600; }
+.date-button.overdue { color: var(--danger); font-weight: 550; }
 .calendar-header, .custom-date header { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
 .calendar-header button, .custom-date header button { display: grid; place-items: center; width: 30px; height: 29px; padding: 0; }
 .calendar-header .month-title { width: auto; font-size: 16px; font-weight: 620; padding: 0 8px; }

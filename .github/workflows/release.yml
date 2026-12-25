@@ -34,7 +34,7 @@ jobs:
           PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
         run: |
           if [ "$ENABLED" != true ]; then
-            echo "::error::Set up desktop-release environment, required signing material, protection and DESKTOP_RELEASE_ENABLED=true before a release. No release was created."
+            echo "::error::Set up the protected desktop-mac-signing environment (main and the approved release tag), required signing material and DESKTOP_RELEASE_ENABLED=true before a release. No release was created."
             exit 1
           fi
           if [ -z "$PUBLIC_KEY" ]; then
@@ -60,6 +60,7 @@ jobs:
           node scripts/ci-release.mjs notes "$TAG" >/dev/null
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$commit"
           test "$(git rev-parse origin/main)" = "$commit" || { echo "::error::Release tag must be on current main"; exit 1; }
+          bash scripts/verify-release-ref.sh "$TAG" "$commit"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Ensure release tag was not previously used
@@ -85,7 +86,8 @@ jobs:
 
   sign:
     needs: preflight
-    environment: desktop-release
+    # Reuse the protected signing environment; each platform maps only the secrets it needs.
+    environment: desktop-mac-signing
     strategy:
       fail-fast: true
       matrix:
@@ -106,6 +108,12 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
+      - name: Recheck frozen main and tag after environment approval
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
       - name: Check Mac signing and notarization configuration (no secret values printed)
         if: runner.os == 'macOS'
         shell: bash
@@ -278,10 +286,6 @@ jobs:
           WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
         run: |
           set -euo pipefail
-          # Recheck remote tag at write boundary; never retarget or create another tag.
-          current=$(git ls-remote origin "refs/tags/$TAG^{}" | awk '{print $1}')
-          if [ -z "$current" ]; then current=$(git ls-remote origin "refs/tags/$TAG" | awk '{print $1}'); fi
-          test "$current" = "$COMMIT"
           tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
           if grep -Fxq "$TAG" <<< "$tags"; then echo "::error::Release already exists"; exit 1; fi
           test "$(git rev-parse HEAD)" = "$COMMIT"
@@ -292,6 +296,8 @@ jobs:
             unsigned) node scripts/ci-release.mjs body "$TAG" desktop-unsigned "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md" ;;
             *) exit 1 ;;
           esac
+          # Recheck frozen main and remote tag at write boundary; never retarget or create another tag.
+          bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
           gh release create "$TAG" packages/*.dmg packages/*.exe packages/*.msi packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \
             --verify-tag --draft --title "桌面待办清单 $TAG" \
             --notes-file "$RUNNER_TEMP/desktop-release-notes.md"

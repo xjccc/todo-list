@@ -716,7 +716,7 @@ function confirmRestore() {
 .new-task {
   display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 7px;
   min-height: 45px; padding: 6px 5px 6px 9px; align-items: center; flex: none;
-  border-radius: 16px; background: var(--field); border: 1px solid var(--outline);
+  border-radius: 12px; background: var(--field); border: 1px solid var(--outline);
   box-shadow: var(--control-shadow);
 }
 .plus { color: var(--focus); display: grid; place-items: center; padding: 0; height: 28px; }
@@ -736,7 +736,7 @@ function confirmRestore() {
 .task-list { padding: 0; margin: 0; list-style: none; }
 .completed-toggle {
   display: flex; align-items: center; gap: 10px; width: 100%; min-height: 51px; padding: 8px 2px;
-  text-align: left; color: var(--text); font-size: 14.5px; font-weight: 530;
+  text-align: left; color: var(--muted); font-size: 14px; font-weight: 500;
 }
 .completed-toggle:focus-visible { outline-offset: -2px; }
 .empty { display: grid; justify-items: center; gap: 10px; padding: 30px 0; font-size: 14px; font-weight: 550; }

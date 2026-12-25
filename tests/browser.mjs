@@ -328,6 +328,19 @@ async function testPolishedSurfaces() {
     await page.getByRole("button",{name:"应用设置"}).click();
     const settings=page.getByRole("region",{name:"应用设置"});
     await settings.waitFor();
+    const selectedMode = settings.locator('.mode-grid [aria-pressed="true"]');
+    const otherMode = settings.locator('.mode-grid [aria-pressed="false"]').first();
+    assert.equal(await otherMode.evaluate(el=>getComputedStyle(el).backgroundColor),"rgba(0, 0, 0, 0)");
+    const modeFill = await selectedMode.evaluate(el=>getComputedStyle(el).backgroundColor);
+    const saveFill = await settings.locator('.window-actions .primary').evaluate(el=>getComputedStyle(el).backgroundColor);
+    assert.notEqual(modeFill,saveFill,"窗口模式选中底色应与保存按钮区分");
+    await otherMode.hover();
+    const hoverFill = await otherMode.evaluate(el=>getComputedStyle(el).backgroundColor);
+    assert.notEqual(hoverFill,"rgba(0, 0, 0, 0)");
+    assert.notEqual(hoverFill,modeFill);
+    await selectedMode.hover();
+    assert.equal(await selectedMode.evaluate(el=>getComputedStyle(el).backgroundColor),modeFill);
+    await page.mouse.move(1,1);
     assert.ok(await settings.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
     await capture("polished-settings");
@@ -336,6 +349,11 @@ async function testPolishedSurfaces() {
     assert.equal(await page.getByLabel("当前服务商").inputValue(),"legacy");
     assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+    const picker = await page.getByLabel("当前服务商").boundingBox();
+    const remove = await page.getByRole("button",{name:"删除服务商",exact:true}).boundingBox();
+    assert.equal(picker.height,remove.height);
+    assert.equal(picker.y,remove.y);
+    assert.ok(picker.x + picker.width < remove.x);
     await capture("polished-ai");
     await page.getByRole("button",{name:"关于",exact:true}).click();
     await page.getByText("未配置可信更新公钥").waitFor();
@@ -347,6 +365,12 @@ async function testPolishedSurfaces() {
       node.querySelector(".about-details").getBoundingClientRect().right);
     assert.ok(rightGap>=12,"scrollbar needs clear space beyond the section dividers");
     await capture("about");
+    await page.locator(".about-details summary").click();
+    const info = page.locator(".about-details details[open] p");
+    await info.waitFor();
+    assert.ok(await info.evaluate(el=>el.scrollWidth<=el.clientWidth && parseFloat(getComputedStyle(el).lineHeight)>=19));
+    await capture("about-expanded");
+    await page.locator(".about-details summary").click();
     await scrollArea.press("End");
     await page.waitForFunction(()=>{
       const area=document.querySelector(".settings-panel .panel-scroll");

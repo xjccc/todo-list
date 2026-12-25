@@ -279,13 +279,13 @@ onBeforeUnmount(()=>{
       </div>
     </form>
     <div v-if="showingResults" id="quick-results" class="results inset-scroll" :class="{ scrolling }" @scroll="onScroll" role="listbox" aria-label="匹配的待办">
-      <button :id="'quick-option-'+matches.length" class="new-result" type="button" role="option"
+      <button :id="'quick-option-'+matches.length" class="new-result" type="button" role="option" tabindex="-1"
         aria-label="新建待办" :aria-description="draft.trim()" :aria-selected="selected===matches.length"
         :disabled="busy" @click="add">
         <UiIcon name="plus" :size="22" /><span class="result-title">新建「{{draft.trim()}}」</span>
       </button>
       <button v-for="(task,index) in matches" :id="'quick-option-'+index" :key="task.id" type="button"
-        class="result" :class="{ completed: task.completed }" role="option" :aria-selected="selected===index"
+        class="result" :class="{ completed: task.completed }" role="option" tabindex="-1" :aria-selected="selected===index"
         :disabled="busy" @click="beginEdit(task)">
         <span class="indicator"><UiIcon v-if="task.completed" name="check" :size="17" /></span>
         <span class="result-title">{{task.title}}</span>
@@ -435,32 +435,35 @@ onBeforeUnmount(()=>{
   align-items:center;
   flex-shrink:0;
   min-height:48px;
-  gap:16px;
+  gap:12px;
   padding:6px 12px;
-  font-size:16px;
+  font-size:15px;
+  line-height:1.4;
   text-align:left;
   border:1px solid transparent;
-  border-radius:13px;
+  border-radius:10px;
 }
 .results button:focus-visible { outline-offset:-2px; }
 .result-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.result { position:relative; }
-.result:not(:last-child)::after {
-  content:"";
-  position:absolute;
-  inset:auto 12px -2px 49px;
-  height:1px;
-  background:var(--line);
-}
 .indicator { width:21px; height:21px; border:1.5px solid var(--control-border); border-radius:5px; background:transparent; }
 .completed .indicator { color:var(--accent-text); background:var(--accent-fill); border-color:var(--accent-fill); }
-.result-state { padding:3px 10px; border-radius:20px; background:var(--soft); color:var(--muted); font-size:13px; }
-.completed .result-state { color:var(--accent); background:var(--tint); }
-.result[aria-selected="true"] .result-state { color:var(--text); background:var(--soft); }
-.result-date { min-width:5em; text-align:right; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.results .new-result { color:var(--accent); font-weight:550; background:var(--subtle); border-color:var(--tint-line); }
-.results button[aria-selected="true"] { border-color:var(--focus); background:var(--tint); }
-.results button:hover:not(:disabled),.edit-actions button:hover:not(:disabled,.primary) { box-shadow:inset 0 0 0 1px var(--tint-line); }
+.result-state,.result-date { color:var(--muted); font-size:13px; white-space:nowrap; }
+.result-state { padding:2px 8px; border-radius:20px; }
+.result-date { min-width:5em; text-align:right; font-variant-numeric:tabular-nums; }
+.new-result { font-weight:500; }
+.results button[aria-selected="false"]:hover:enabled { background:var(--option-hover); }
+.new-result[aria-selected="false"] .ui-icon { color:var(--focus); }
+.results button[aria-selected="true"] {
+  color:var(--selection-fg);
+  background:var(--selection-bg);
+  border-color:var(--selection-border);
+  font-weight:550;
+}
+.result[aria-selected="true"] .indicator { border-color:light-dark(#3768a5,#acd3ff); }
+.completed[aria-selected="true"] .indicator { color:var(--selection-bg); background:var(--selection-fg); }
+.result:is(:hover,[aria-selected="true"]) :is(.result-state,.result-date) { color:inherit; }
+.result[aria-selected="true"] .result-state { background:light-dark(#c6defd,#223e60); }
+.edit-actions button:hover:not(:disabled,.primary) { box-shadow:inset 0 0 0 1px var(--tint-line); }
 .editor { flex-wrap:wrap; gap:10px; }
 .editor-title { flex:1; }
 .deadline { display:grid; grid-template-columns:1.1fr 1fr; width:100%; gap:10px; }
@@ -521,8 +524,7 @@ onBeforeUnmount(()=>{
   .hint .retry { padding:6px 5px; }
   .close span,.directions span { display:none; }
   .results button { gap:8px; font-size:14px; padding-inline:6px; }
-  .result:not(:last-child)::after { left:35px; }
-  .result-state { font-size:11px; padding-inline:5px; }
+  .result-state { font-size:12px; padding-inline:5px; }
   .result-date { min-width:0; font-size:12px; }
   .deadline { gap:6px; }
   .date-field { font-size:13px; }
@@ -541,6 +543,13 @@ onBeforeUnmount(()=>{
   .quick[data-material][data-surface] { background:Canvas; color:CanvasText; border-color:CanvasText; }
   .quick button,.quick .error,.indicator { border-color:CanvasText; }
   .quick:has(.entry input:focus-visible),.quick input:focus-visible,.quick button:focus-visible { outline-color:Highlight; }
-  .results button[aria-selected="true"] { border-color:Highlight; }
+  .results button[aria-selected="true"] {
+    --selection-bg:Highlight;
+    --selection-fg:HighlightText;
+    --selection-border:Highlight;
+    forced-color-adjust:none;
+  }
+  .result[aria-selected="true"] .indicator { border-color:HighlightText; }
+  .result[aria-selected="true"] .result-state { background:transparent; }
 }
 </style>

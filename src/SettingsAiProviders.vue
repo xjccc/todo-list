@@ -163,12 +163,15 @@ function deleteProfile(){return run(async()=>{
           </button>
         </div>
         <div class="profile-picker">
-          <select :value="config.profileId" aria-label="当前服务商" :disabled="busy||dirty" @change="switchProfile">
-            <option v-if="dirtyConfig" :value="config.profileId">{{ adding?'新增':'编辑' }} · {{ config.profileName||'未命名' }} · {{ config.model||'未设置模型' }}</option>
-            <template v-else>
-              <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{ item.name }} · {{ item.model||'未设置模型' }}</option>
-            </template>
-          </select>
+          <div class="select-field">
+            <select :value="config.profileId" aria-label="当前服务商" :disabled="busy||dirty" @change="switchProfile">
+              <option v-if="dirtyConfig" :value="config.profileId">{{ adding?'新增':'编辑' }} · {{ config.profileName||'未命名' }} · {{ config.model||'未设置模型' }}</option>
+              <template v-else>
+                <option v-for="item in ai.profiles" :key="item.id" :value="item.id">{{ item.name }} · {{ item.model||'未设置模型' }}</option>
+              </template>
+            </select>
+            <UiIcon name="chevron-down" :size="16" />
+          </div>
           <button class="delete-profile" type="button" aria-label="删除服务商" title="删除服务商"
             :disabled="busy||dirty||ai.profiles.length<=1||ai.credentialSaved===null" @click="confirmDelete?.showModal()">
             <UiIcon name="trash" />
@@ -197,10 +200,13 @@ function deleteProfile(){return run(async()=>{
       <section class="provider-section">
         <label v-if="adding" class="provider-row">
           <span><UiIcon name="list" :size="16" />预设</span>
-          <select aria-label="快速选用接口" :value="presetIndex" :disabled="busy" @change="selectPreset">
-            <option value="-1" disabled>自定义地址</option>
-            <option v-for="(item,index) in providerPresets" :key="item.name" :value="index">{{ item.name }}</option>
-          </select>
+          <div class="select-field">
+            <select aria-label="快速选用接口" :value="presetIndex" :disabled="busy" @change="selectPreset">
+              <option value="-1" disabled>自定义地址</option>
+              <option v-for="(item,index) in providerPresets" :key="item.name" :value="index">{{ item.name }}</option>
+            </select>
+            <UiIcon name="chevron-down" :size="16" />
+          </div>
         </label>
         <label class="provider-row provider-switch">
           <span><UiIcon name="sparkles" />启用 AI</span>
@@ -288,7 +294,7 @@ function deleteProfile(){return run(async()=>{
 .section-heading, .profile-picker, .provider-section h3, .provider-row > span, .note, .key-status, .key-entry {
   display: flex; align-items: center; gap: 8px;
 }
-.provider-section h3 { font-size: 15px; font-weight: 650; }
+.provider-section h3 { font-size: 15px; font-weight: 600; }
 .section-heading { justify-content: space-between; }
 .provider-section button:not(.primary,[aria-pressed]) {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
@@ -304,14 +310,25 @@ function deleteProfile(){return run(async()=>{
 .provider-section textarea { padding: 10px; line-height: 1.55; resize: vertical; }
 .provider-section :is(textarea,input)::placeholder { color: var(--muted); opacity: 1; }
 .provider-section option { color: var(--text); background: var(--surface); }
-.profile-picker select { min-height: 36px; font-weight: 550; font-size: 14px; text-overflow: ellipsis; }
-.profile-picker button { height: 36px; }
-.provider-section .note { align-items: flex-start; font-size: 12px; line-height: 1.5; }
+.select-field { position: relative; flex: 1; min-width: 0; }
+.select-field select {
+  display: block; appearance: none; padding-inline: 11px 32px; cursor: pointer;
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+}
+.select-field select:enabled:hover { border-color: var(--tint-line); }
+.select-field > svg { position: absolute; right: 10px; top: calc(50% - 8px); color: var(--muted); pointer-events: none; }
+.profile-picker select { height: 36px; font-weight: 500; font-size: 14px; }
+.profile-picker .delete-profile { flex: none; width: 36px; height: 36px; padding: 0; }
+@media (forced-colors: active) {
+  .select-field select { appearance: auto; padding-inline-end: 6px; }
+  .select-field > svg { display: none; }
+}
+.provider-section .note { align-items: flex-start; font-size: 13px; line-height: 1.55; }
 .note span { overflow-wrap: anywhere; }
 .note svg { margin-top: 1px; }
 .provider-section .provider-row {
   display: grid; grid-template-columns: 30% minmax(0,1fr); align-items: center;
-  gap: 8px; font-size: 13px; font-weight: 550;
+  gap: 8px; font-size: 13px; font-weight: 500;
 }
 .provider-section .provider-switch { grid-template-columns: 1fr auto; border-bottom: 1px solid var(--line); padding-bottom: 12px; font-size: 14px; }
 .provider-section .protocols { align-items: start; }

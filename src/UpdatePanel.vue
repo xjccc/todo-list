@@ -144,7 +144,7 @@ function install() {
     <div class="about-details">
       <details>
         <summary class="about-row"><UiIcon name="info" />关于待办清单<UiIcon name="chevron-right" :size="16" /></summary>
-        <p class="muted">正式版本来自公开的 GitHub Releases。检查更新时不会上传待办清单、API 密钥或本机文件。</p>
+        <p class="muted">正式版通过 GitHub Releases 发布。检查更新时不会上传待办、API 密钥或本机文件。</p>
       </details>
       <label v-if="status" class="about-row checklabel update-switch">
         <UiIcon name="refresh" />每次启动时后台检查更新
@@ -181,15 +181,18 @@ function install() {
 .about-heading h3 { font-size: 19px; font-weight: 650; }
 .about-heading p { font-size: 13px; font-variant-numeric: tabular-nums; }
 .about-details, .backup-section { border-top: 1px solid var(--line); }
-.about-update .about-row { display: flex; align-items: center; gap: 10px; padding: 10px 6px; min-height: 44px; font-size: 13px; font-weight: 500; }
+.about-update .about-row { display: flex; align-items: center; gap: 10px; padding: 10px 6px; min-height: 44px; font-size: 14px; font-weight: 500; }
 .about-row > :last-child { margin-left: auto; }
+.about-row > svg { color: var(--muted); }
 .about-update summary { list-style: none; border-radius: 9px; cursor: pointer; }
 summary::-webkit-details-marker { display: none; }
-summary:hover { background: var(--hover); }
+summary:hover { background: var(--soft); }
+details[open] { background: var(--field); border-radius: 10px; margin-block: 6px; }
+details[open] summary { background: transparent; }
 summary:focus-visible, .update-notes:focus-visible, .about-heading:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .about-heading:focus-visible { outline-offset: -2px; border-radius: 12px; }
 details[open] summary > :last-child { transform: rotate(90deg); }
-details p { padding: 0 7px 10px; }
+details p.muted { padding: 0 12px 12px 34px; line-height: 1.6; text-wrap: pretty; }
 .about-update .update-switch { border-top: 1px solid var(--line); cursor: pointer; }
 .about-update .check-update, .update-actions button { border-radius: 11px; min-height: 39px; padding: 8px 12px; font-size: 14px; font-weight: 600; }
 .check-update, .update-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); box-shadow: var(--control-shadow); }

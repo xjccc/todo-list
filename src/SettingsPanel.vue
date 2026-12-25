@@ -137,6 +137,7 @@ async function saveDisplay() {
               <button v-for="mode in modes" :key="mode.id" type="button" :aria-pressed="display.mode===mode.id"
                 :aria-label="mode.label+' '+mode.hint" :title="mode.hint" @click="display.mode=mode.id">
                 <UiIcon :name="mode.icon" :size="21" />{{ mode.label }}
+                <UiIcon v-if="display.mode===mode.id" class="mode-check" name="check" :size="14" />
               </button>
             </div>
           </section>
@@ -250,25 +251,32 @@ async function saveDisplay() {
 .appearance-card .themes + h4 { margin-top: 11px; }
 .setting-card { min-width: 0; }
 .window-group .setting-card + .setting-card { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 12px; }
-.setting-card h3 { font-size: 16px; line-height: 1.3; font-weight: 650; margin: 0 0 8px; }
+.setting-card h3 { font-size: 15px; line-height: 1.4; font-weight: 600; margin: 0 0 8px; }
 .setting-card h4 { display: flex; align-items: center; gap: 9px; font-size: 14px; margin: 11px 0 7px; }
 .mode-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
 .setting-card .mode-grid button {
-  display: grid; justify-items: center; align-content: center; gap: 7px;
-  min-height: 64px; padding: 6px 1px; white-space: nowrap; border-radius: 11px; border: 1px solid var(--outline);
-  background: var(--field); box-shadow: var(--control-shadow); font-size: 13px; font-weight: 550;
+  position: relative; display: grid; justify-items: center; align-content: center; gap: 5px;
+  min-height: 64px; padding: 6px 1px; white-space: nowrap; border-radius: 11px; border: 1px solid transparent;
+  background: transparent; color: var(--muted); font-size: 13px; font-weight: 500;
 }
-.mode-grid button[aria-pressed="true"] { border-color: var(--tint-line); color: var(--accent); background: var(--tint); font-weight: 650; }
-.mode-grid button:hover:enabled { box-shadow: inset 0 0 0 1px var(--tint-line); }
+.mode-grid button[aria-pressed="false"]:hover:enabled { background: var(--option-hover); color: var(--text); }
+.setting-card .mode-grid button[aria-pressed="true"] {
+  color: var(--selection-fg); background: var(--selection-bg);
+  border-color: var(--selection-border); font-weight: 600;
+  box-shadow: var(--control-shadow);
+}
+.mode-check { position: absolute; top: 4px; right: 4px; stroke-width: 2.5; }
 .setting-card .setting-row {
   display: flex; align-items: center; gap: 10px; min-height: 44px;
-  padding: 5px 3px; font-size: 14px; font-weight: 550; border-top: 1px solid var(--line);
+  padding: 5px 2px; font-size: 14px; font-weight: 450; border-top: 1px solid var(--line);
 }
-.setting-row span { flex: 1; }
+.setting-row > span { flex: 1; }
+.setting-row > svg { color: var(--muted); }
+.setting-row .muted { font-size: 12px; }
 .setting-row small { display: block; color: var(--muted); font-weight: 400; }
 .setting-card .segments + .setting-row { margin-top: 8px; }
-.setting-card .count { width: 48%; }
-.settings-panel .segments button { font-size: 13.5px; }
+.setting-card .count { width: 42%; }
+.settings-panel .segments button { font-size: 13px; }
 .material-note > svg { flex: none; }
 .material-note {
   display: flex; align-items: start; gap: 10px; padding: 11px;
@@ -276,11 +284,11 @@ async function saveDisplay() {
 }
 .material-note .muted { margin-top: 4px; }
 .settings-footer {
-  flex: none; padding: 8px 8px 0; border-top: 1px solid var(--line);
+  flex: none; padding: 8px 4px 0; border-top: 1px solid var(--line);
 }
 .window-actions { display: grid; gap: 6px; }
 .settings-footer p { margin: 0; max-height: 22vh; overflow: auto; font-size: 12px; line-height: 1.5; }
-.settings-footer button { min-height: 38px; border-radius: 11px; font-size: 15px; }
+.settings-footer button { min-height: 38px; border-radius: 10px; font-size: 14px; }
 .shortcut-card { display: flex; flex-direction: column; }
 .settings-close {
   width: min(276px,90%); padding: 21px 16px 16px; border: 1px solid var(--outline); border-radius: 18px;
@@ -314,6 +322,6 @@ async function saveDisplay() {
   .settings-panel .segments button { font-size: 12.5px; gap: 3px; }
 }
 @media (forced-colors: active) {
-  .mode-grid button[aria-pressed="true"] { border-color: Highlight; }
+  .setting-card .mode-grid button[aria-pressed="true"] { border-color: Highlight; }
 }
 </style>

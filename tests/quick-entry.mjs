@@ -14,6 +14,14 @@ for(const invalid of ["","0:00","24:00","12:60","10:00:00","09:30\n"])assert.equ
 const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
 const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
 let browser;
+function contrastRatio(a,b) {
+  function luminance(color) {
+    const [r,g,b]=color.map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);
+    return 0.2126*r+0.7152*g+0.0722*b;
+  }
+  const first=luminance(a),second=luminance(b);
+  return (Math.max(first,second)+0.05)/(Math.min(first,second)+0.05);
+}
 function fixture(){
   window.isTauri=true;
   const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],searchCalls:[],editCalls:[],expands:[],searchDelays:{},failAfterCommit:false,rejectNextEditDate:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
@@ -86,13 +94,12 @@ try{
       function srgb(color) {
         return color.match(/[\d.]+/g).map(Number);
       }
-      function lum(rgb){const [r,g,b]=rgb.map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);return 0.2126*r+0.7152*g+0.0722*b;}
       const style=getComputedStyle(document.querySelector(".quick")),fg=srgb(style.color),muted=srgb(getComputedStyle(document.querySelector(".hint")).color),rgba=srgb(style.backgroundColor),alpha=rgba[3]??1;
-      const ratio=(a,b)=>(Math.max(lum(a),lum(b))+0.05)/(Math.min(lum(a),lum(b))+0.05);
       const backgrounds=[0,255].map(channel=>rgba.slice(0,3).map(v=>v*alpha+channel*(1-alpha)));
-      return {alpha,foreground:Math.min(...backgrounds.map(bg=>ratio(fg,bg))),muted:Math.min(...backgrounds.map(bg=>ratio(muted,bg)))};
+      return {alpha,fg,muted,backgrounds};
     });
-    assert(contrast.alpha<1 && contrast.foreground>=4.5 && contrast.muted>=4.5,JSON.stringify(contrast));
+    assert(contrast.alpha<1 && contrast.backgrounds.every(bg=>
+      contrastRatio(contrast.fg,bg)>=4.5 && contrastRatio(contrast.muted,bg)>=4.5),JSON.stringify(contrast));
     await page.emulateMedia({contrast:"more"});
     assert.equal(await quick.evaluate(el=>getComputedStyle(el).backgroundColor.startsWith("rgb(")),true);
     await page.emulateMedia({contrast:"no-preference"});
@@ -203,12 +210,59 @@ try{
     const resultsHeight=await fitQuickWindow();
     const results=page.getByRole("listbox");
     const firstOption=results.getByRole("option").first();
+    const activeOption=results.getByRole("option",{selected:true});
+    async function checkSelection(name,action) {
+      assert.equal(await activeOption.count(),1);
+      assert.match(await activeOption.innerText(),name);
+      assert.equal(await input.getAttribute("aria-activedescendant"),await activeOption.getAttribute("id"));
+      assert.ok(await page.getByRole("button",{name:action,exact:true}).isVisible());
+      assert.ok(await activeOption.evaluate(option=>{
+        const box=option.getBoundingClientRect(),list=option.parentElement.getBoundingClientRect();
+        return box.top>=list.top-1 && box.bottom<=list.bottom+1;
+      }),"键盘选中项应滚入可见区域");
+      const colors=await activeOption.evaluate(option=>{
+        const style=getComputedStyle(option);
+        return {
+          background:style.backgroundColor,
+          border:style.borderTopColor,
+          labels:Array.from(option.querySelectorAll("span:not(.indicator)"),el=>{
+            const label=getComputedStyle(el);
+            return [label.color,el.matches(".result-state") ? label.backgroundColor : style.backgroundColor];
+          }),
+        };
+      });
+      assert.match(colors.background,/^rgb\(/,"选中项需要不透明底色");
+      const rgb=color=>color.match(/[\d.]+/g).map(Number);
+      assert.match(colors.border,/^rgb\(/,"选中行需要可见的描边");
+      assert.notEqual(colors.border,colors.background);
+      assert.ok(colors.labels.every(([color,background])=>contrastRatio(rgb(color),rgb(background))>=4.5),
+        "选中行的标题、状态和日期应清晰可读");
+      return colors.background;
+    }
     assert.ok(await results.evaluate(el=>el.scrollHeight===el.clientHeight && el.scrollWidth===el.clientWidth));
     const row=await firstOption.boundingBox();
     await page.setViewportSize({width,height:resultsHeight-32});
     assert.ok(await results.evaluate(el=>el.scrollHeight>el.clientHeight &&
       el.getBoundingClientRect().right-el.firstElementChild.getBoundingClientRect().right>=12));
     assert.equal((await firstOption.boundingBox()).width,row.width);
+    await page.mouse.move(1,1);
+    assert.equal(await firstOption.evaluate(el=>getComputedStyle(el).backgroundColor),"rgba(0, 0, 0, 0)");
+    await firstOption.hover();
+    const highlight=await checkSelection(/复盘用户输入/,"编辑待办");
+    const hover=await firstOption.evaluate(el=>getComputedStyle(el).backgroundColor);
+    assert.notEqual(hover,"rgba(0, 0, 0, 0)");
+    assert.notEqual(hover,highlight);
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-hover-"+scheme+"-"+width+".png")});
+    await input.press("ArrowUp");
+    assert.equal(await checkSelection(/新建/,"新建待办"),highlight);
+    await input.press("ArrowUp");
+    assert.equal(await checkSelection(/复盘用户输入细节/,"编辑待办"),highlight);
+    await input.press("ArrowDown");
+    assert.equal(await checkSelection(/新建/,"新建待办"),highlight);
+    await input.press("ArrowDown");
+    assert.equal(await checkSelection(/复盘用户输入/,"编辑待办"),highlight);
+    assert.equal(await input.evaluate(el=>document.activeElement===el),true);
+    await page.mouse.move(1,1);
     await page.setViewportSize({width,height:resultsHeight});
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-results-"+scheme+"-"+width+".png")});
     const before=await page.evaluate(()=>window.quickFixture.tasks.length);

@@ -4,7 +4,8 @@ import { useScrollActivity } from "./useScrollActivity";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
-import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type Task } from "./tasks";
+import { parseQuickDeadline } from "./quickDeadline";
+import { isCompositionKey, localDay, localTime, nextDay, operationId, shortDateLabel, validCalendarDate, validDeadline, type Task } from "./tasks";
 import UiIcon from "./UiIcon.vue";
 
 const { scrolling, onScroll } = useScrollActivity();
@@ -18,7 +19,7 @@ const edit=ref<{expected:Task;title:string;dueDate:string;dueTime:string;complet
 const editInput=ref<HTMLInputElement|null>(null);
 const editDateInput=ref<HTMLInputElement|null>(null);
 const editTimeInput=ref<HTMLInputElement|null>(null);
-const dateError="截止日期无效，请选择 0001-01-01 至 9999-12-31，或清空日期。";
+const dateError="截止日期无效，请选择 0001-01-01 至 9999-12-31。";
 const timeError="截止时间无效，请选择 00:00 至 23:59，或清空时间。";
 const titleError="待办不能为空或超过 2000 个字符";
 const editFields = {
@@ -30,7 +31,30 @@ const showingResults=computed(()=>!edit.value&&!pending.value&&!composing.value&
 const selectedTask=computed(()=>showingResults.value?matches.value[selected.value]:undefined);
 const today = ref(localDay());
 const now = ref(localTime());
-watch(showingResults, (visible, _, onCleanup) => {
+const creating = computed(() => !edit.value && !pending.value && !!draft.value.trim());
+const keepOriginal = ref(false);
+const detected = computed(() => keepOriginal.value ? null : parseQuickDeadline(draft.value));
+const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
+const manual = ref<{dueDate:string;dueTime:string} | null>(null);
+const deadlineFields = computed(() => edit.value ?? manual.value);
+const newDeadline = computed(() => {
+  if (manual.value) return manual.value;
+  const days = detected.value?.daysAhead;
+  const dueDate = days === 2 ? nextDay(nextDay(today.value)) : days === 1 ? nextDay(today.value) : today.value;
+  return { dueDate, dueTime: detected.value?.dueTime ?? "" };
+});
+function setDeadline() {
+  selected.value = matches.value.length;
+  manual.value = { ...newDeadline.value };
+  void nextTick(() => editTimeInput.value?.focus());
+}
+function cancelDetection() {
+  keepOriginal.value = true;
+  manual.value = null;
+  issue.value = "";
+  focusInput();
+}
+watch(creating, (visible, _, onCleanup) => {
   if (!visible) return;
   function refreshClock() {
     const date = new Date();
@@ -48,9 +72,11 @@ const expandedHeight = computed(() => {
     const editorHeight = stacked.value ? 202 : 218;
     return issue.value ? editorHeight + 90 : editorHeight;
   }
-  // Include the explicit new-task row. Longer result sets scroll within the native limit.
-  if (showingResults.value) return (stacked.value ? 72 : 90) + 51 * (matches.value.length + 1);
-  return null;
+  if (!creating.value) return null;
+  // Keep the input and deadline in view while long lists scroll below.
+  const fields = manual.value ? (stacked.value ? 48 : 52) : 0;
+  const results = showingResults.value ? 51 * (matches.value.length + 1) : 0;
+  return (stacked.value ? 112 : 134) + fields + results + (issue.value || searchIssue.value ? 72 : 0);
 });
 function updateWidth() { stacked.value = narrow.matches; }
 let querySequence=0;
@@ -73,14 +99,21 @@ async function search(){
     await new Promise(resolve=>setTimeout(resolve,100));
     if(closed||sequence!==querySequence)return;
     const result=await shortcutApi.search(query);
-    if(!closed&&sequence===querySequence){matches.value=result;selected.value=0;}
+    if(!closed&&sequence===querySequence){matches.value=result;selected.value=manual.value ? result.length : 0;}
   }catch{
     if(!closed&&sequence===querySequence)searchIssue.value="搜索暂不可用，仍可明确选择新建。";
   }finally{
     if(!closed&&sequence===querySequence)searching.value=false;
   }
 }
-watch(draft,()=>void search(),{flush:"sync"});
+watch(draft, value => {
+  keepOriginal.value = false;
+  if (!value.trim()) {
+    manual.value = null;
+    if (issue.value === dateError || issue.value === timeError) issue.value = "";
+  }
+  void search();
+}, {flush:"sync"});
 function beginEdit(task:Task){
   if(busy.value||pending.value||composing.value)return;
   const query=draft.value.trim();
@@ -139,16 +172,20 @@ async function close(){
 }
 async function add(){
   if(busy.value||composing.value||pending.value)return;
-  const title=draft.value.trim();
+  const title=newTitle.value;
   if(!title)return;
   if(Array.from(title).length>2000){issue.value="待办不能超过 2000 个字符";return;}
-  pending.value={kind:"create",request:{operationId:operationId(),id:operationId(),day:localDay(),title}};
+  const day = localDay();
+  today.value = day;
+  const { dueDate, dueTime } = newDeadline.value;
+  if (manual.value && !validateFields(dueDate, dueTime)) return;
+  pending.value={kind:"create",request:{operationId:operationId(),id:operationId(),day,title,dueDate,dueTime:dueTime || null}};
   resetSearch();
   await write();
 }
 function clearTime() {
-  if (!edit.value || busy.value || pending.value || conflict.value) return;
-  edit.value.dueTime = "";
+  if (!deadlineFields.value || busy.value || pending.value || conflict.value) return;
+  deadlineFields.value.dueTime = "";
   // A partially filled native control can already have an empty model value.
   if (editTimeInput.value) editTimeInput.value.value = "";
   if (issue.value === timeError) issue.value = "";
@@ -158,11 +195,7 @@ function dateChanged(event: Event) {
   if (!field.value && !field.validity.badInput) clearTime();
   if (issue.value === dateError) issue.value = "";
 }
-async function saveEdit(){
-  if(busy.value||composing.value||!edit.value||conflict.value)return;
-  if(pending.value){await write();return;}
-  const {expected,title,dueDate,dueTime,completed,query}=edit.value;
-  if(!title.trim()||Array.from(title.trim()).length>2000){issue.value=titleError;return;}
+function validateFields(dueDate: string, dueTime: string) {
   // Native date inputs can represent years beyond the SQLite contract, and
   // a partially entered date can have an empty value but badInput=true.
   const dateControl=editDateInput.value;
@@ -170,15 +203,23 @@ async function saveEdit(){
     ||(dueDate!==""&&!validCalendarDate(dueDate))){
     issue.value=dateError;
     dateControl?.focus();
-    return;
+    return false;
   }
   const timeControl = editTimeInput.value;
   if (!timeControl || !timeControl.validity.valid || timeControl.value !== dueTime
       || !validDeadline(dueDate || null, dueTime || null)) {
     issue.value = timeError;
     timeControl?.focus();
-    return;
+    return false;
   }
+  return true;
+}
+async function saveEdit(){
+  if(busy.value||composing.value||!edit.value||conflict.value)return;
+  if(pending.value){await write();return;}
+  const {expected,title,dueDate,dueTime,completed,query}=edit.value;
+  if(!title.trim()||Array.from(title.trim()).length>2000){issue.value=titleError;return;}
+  if (!validateFields(dueDate, dueTime)) return;
   pending.value={kind:"edit",request:{
     operationId:operationId(),day:localDay(),query,expected:{...expected},title:title.trim(),
     dueDate:dueDate||null,dueTime:dueTime||null,completed,
@@ -253,7 +294,7 @@ onBeforeUnmount(()=>{
 <template>
   <main class="quick" :class="{ matching: showingResults }" :data-material="appearance.material"
     :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys">
-    <form v-if="!edit" class="entry" @submit.prevent="searchIssue?add():activate()">
+    <form v-if="!edit" id="quick-create" class="entry" novalidate @submit.prevent="searchIssue?add():activate()">
       <span class="entry-icon"><UiIcon name="check" :size="22" /></span>
       <input id="quick-title" ref="input" v-model="draft" class="title-input" role="combobox" aria-label="今天要做什么？"
         :readonly="busy||!!pending" autocomplete="off" placeholder="快速添加待办…" aria-autocomplete="list"
@@ -278,19 +319,14 @@ onBeforeUnmount(()=>{
         </button>
       </div>
     </form>
-    <div v-if="showingResults" id="quick-results" class="results inset-scroll" :class="{ scrolling }" @scroll="onScroll" role="listbox" aria-label="匹配的待办">
-      <button :id="'quick-option-'+matches.length" class="new-result" type="button" role="option" tabindex="-1"
-        aria-label="新建待办" :aria-description="draft.trim()" :aria-selected="selected===matches.length"
-        :disabled="busy" @click="add">
-        <UiIcon name="plus" :size="22" /><span class="result-title">新建「{{draft.trim()}}」</span>
+    <div v-if="creating" class="schedule">
+      <button v-if="!manual" type="button" :class="{ detected }" @click="setDeadline">
+        <UiIcon name="clock" :size="16" />
+        {{ detected ? shortDateLabel(newDeadline.dueDate, today, true, newDeadline.dueTime) : '设置时间' }}
       </button>
-      <button v-for="(task,index) in matches" :id="'quick-option-'+index" :key="task.id" type="button"
-        class="result" :class="{ completed: task.completed }" role="option" tabindex="-1" :aria-selected="selected===index"
-        :disabled="busy" @click="beginEdit(task)">
-        <span class="indicator"><UiIcon v-if="task.completed" name="check" :size="17" /></span>
-        <span class="result-title">{{task.title}}</span>
-        <span class="result-state">{{task.completed?"已完成":"待完成"}}</span>
-        <span class="result-date">{{shortDateLabel(task.dueDate,today,task.completed,task.dueTime,now)}}</span>
+      <span v-else>新建待办 · 截止时间</span>
+      <button v-if="detected || manual" type="button" class="cancel" @click="cancelDetection">
+        {{ detected ? '保留原文' : '取消设置' }}
       </button>
     </div>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
@@ -304,34 +340,49 @@ onBeforeUnmount(()=>{
       <label class="completion">
         <input type="checkbox" class="task-check" v-model="edit.completed" :disabled="busy||!!pending||conflict" />已完成
       </label>
-      <div class="deadline">
-        <div class="date-field">
-          <input ref="editDateInput" type="date" aria-label="截止日期" min="0001-01-01" max="9999-12-31"
-            v-model="edit.dueDate" :disabled="busy||!!pending||conflict" :aria-invalid="issue===dateError"
-            :aria-describedby="issue===dateError?'quick-info':undefined" @input="dateChanged" />
-          <span class="date-caption" aria-hidden="true">
-            <UiIcon name="calendar" :size="18" />
-            {{ shortDateLabel(edit.dueDate,localDay(),edit.completed) }}
-            <UiIcon name="chevron-down" :size="15" />
-          </span>
-        </div>
-        <div class="date-field time-field">
-          <input ref="editTimeInput" type="time" step="60" aria-label="截止时间"
-            v-model="edit.dueTime" :disabled="busy||!!pending||conflict||!edit.dueDate"
-            :aria-invalid="issue===timeError" :aria-describedby="issue===timeError?'quick-info':undefined"
-            @input="issue===timeError&&(issue='')" />
-          <span class="date-caption" aria-hidden="true">
-            <UiIcon name="clock" :size="18" />
-            <span>{{ edit.dueDate ? edit.dueTime || '不设时间' : '先选日期' }}</span>
-            <UiIcon v-if="!edit.dueTime" name="chevron-down" :size="15" />
-          </span>
-          <button v-if="edit.dueTime||issue===timeError" type="button" aria-label="清除截止时间"
-            :disabled="busy||!!pending||conflict||!edit.dueDate" @click="clearTime(); editTimeInput?.focus()">
-            <UiIcon name="x" :size="16" />
-          </button>
-        </div>
-      </div>
     </form>
+    <div v-if="deadlineFields && (edit || creating)" class="deadline">
+      <div class="date-field">
+        <input ref="editDateInput" type="date" :required="!edit" :form="edit ? 'quick-editor' : 'quick-create'" aria-label="截止日期" min="0001-01-01" max="9999-12-31"
+          v-model="deadlineFields.dueDate" :disabled="busy||!!pending||conflict" :aria-invalid="issue===dateError"
+          :aria-describedby="issue===dateError?'quick-info':undefined" @input="dateChanged" />
+        <span class="date-caption" aria-hidden="true">
+          <UiIcon name="calendar" :size="18" />
+          {{ shortDateLabel(deadlineFields.dueDate,today,edit?.completed) }}
+          <UiIcon name="chevron-down" :size="15" />
+        </span>
+      </div>
+      <div class="date-field time-field">
+        <input ref="editTimeInput" type="time" :form="edit ? 'quick-editor' : 'quick-create'" step="60" aria-label="截止时间"
+          v-model="deadlineFields.dueTime" :disabled="busy||!!pending||conflict||!deadlineFields.dueDate"
+          :aria-invalid="issue===timeError" :aria-describedby="issue===timeError?'quick-info':undefined"
+          @input="issue===timeError&&(issue='')" />
+        <span class="date-caption" aria-hidden="true">
+          <UiIcon name="clock" :size="18" />
+          <span>{{ deadlineFields.dueDate ? deadlineFields.dueTime || '不设时间' : '先选日期' }}</span>
+          <UiIcon v-if="!deadlineFields.dueTime" name="chevron-down" :size="15" />
+        </span>
+        <button v-if="deadlineFields.dueTime||issue===timeError" type="button" aria-label="清除截止时间"
+          :disabled="busy||!!pending||conflict||!deadlineFields.dueDate" @click="clearTime(); editTimeInput?.focus()">
+          <UiIcon name="x" :size="16" />
+        </button>
+      </div>
+    </div>
+    <div v-if="showingResults" id="quick-results" class="results inset-scroll" :class="{ scrolling }" @scroll="onScroll" role="listbox" aria-label="匹配的待办">
+      <button :id="'quick-option-'+matches.length" class="new-result" type="button" role="option" tabindex="-1"
+        aria-label="新建待办" :aria-description="newTitle" :aria-selected="selected===matches.length"
+        :disabled="busy" @click="add">
+        <UiIcon name="plus" :size="22" /><span class="result-title">新建「{{newTitle}}」</span>
+      </button>
+      <button v-for="(task,index) in matches" :id="'quick-option-'+index" :key="task.id" type="button"
+        class="result" :class="{ completed: task.completed }" role="option" tabindex="-1" :aria-selected="selected===index"
+        :disabled="busy" @click="beginEdit(task)">
+        <span class="indicator"><UiIcon v-if="task.completed" name="check" :size="17" /></span>
+        <span class="result-title">{{task.title}}</span>
+        <span class="result-state">{{task.completed?"已完成":"待完成"}}</span>
+        <span class="result-date">{{shortDateLabel(task.dueDate,today,task.completed,task.dueTime,now)}}</span>
+      </button>
+    </div>
     <p v-if="issue||searchIssue" id="quick-info" class="error" :class="{ warning: conflict||pending||searchIssue }" role="alert">
       <UiIcon name="circle-alert" :size="18" /><span>{{issue||searchIssue}}</span>
     </p>
@@ -424,6 +475,12 @@ onBeforeUnmount(()=>{
   .entry input:focus-visible { outline:none; }
 }
 
+.schedule,.schedule button { display:flex; align-items:center; gap:6px; }
+.schedule { flex-shrink:0; color:var(--muted); font-size:13px; }
+.schedule button { min-height:30px; padding:3px 9px; border-radius:9px; border:1px solid transparent; }
+.schedule button:hover { background:var(--option-hover); color:var(--accent); }
+.schedule button.detected { background:var(--selection-bg); color:var(--selection-fg); border-color:var(--selection-border); }
+.schedule .cancel { margin-left:auto; }
 .results {
   display:flex;
   flex-direction:column;
@@ -496,7 +553,7 @@ onBeforeUnmount(()=>{
 .date-field input:enabled:valid:not(:focus) { cursor:pointer; }
 .date-field input:is(:valid,:disabled):not(:focus,[aria-invalid="true"]) + .date-caption { display:flex; }
 .date-field:hover { border-color:var(--control-border); }
-.editor input[aria-invalid="true"] { color:var(--danger); outline:2px solid var(--danger); }
+.quick input[aria-invalid="true"] { color:var(--danger); outline:2px solid var(--danger); }
 .completion { gap:8px; min-height:38px; font-size:15px; cursor:pointer; }
 .completion input { width:24px; height:24px; border-radius:6px; }
 .edit-actions {

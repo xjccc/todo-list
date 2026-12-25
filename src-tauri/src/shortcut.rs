@@ -327,6 +327,23 @@ pub fn hide_quick_entry(
     hiding.hidden(pending_receipt);
     Ok(())
 }
+fn quick_create(
+    day: &str,
+    id: String,
+    title: String,
+    due_date: Option<String>,
+    due_time: Option<String>,
+) -> Mutation {
+    // Older clients send only the local day used for the daily snapshot.
+    // Store::apply validates the deadline before creating the task.
+    Mutation::Create {
+        id,
+        title,
+        due_date: Some(due_date.unwrap_or_else(|| day.to_owned())),
+        due_time,
+    }
+}
+
 #[tauri::command]
 pub fn quick_entry_submit(
     app: AppHandle,
@@ -335,6 +352,8 @@ pub fn quick_entry_submit(
     id: String,
     day: String,
     title: String,
+    due_date: Option<String>,
+    due_time: Option<String>,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     let runtime = app.state::<ShortcutRuntime>();
@@ -342,20 +361,9 @@ pub fn quick_entry_submit(
         .gate
         .begin_submit()
         .ok_or("快速输入窗正在处理，请重试原待办")?;
-    app.state::<Database>().with(|store| {
-        store
-            .apply(
-                &operation_id,
-                &day,
-                &Mutation::Create {
-                    id,
-                    title,
-                    due_date: Some(day.clone()),
-                    due_time: None,
-                },
-            )
-            .map(|_| ())
-    })?;
+    let operation = quick_create(&day, id, title, due_date, due_time);
+    app.state::<Database>()
+        .with(|store| store.apply(&operation_id, &day, &operation).map(|_| ()))?;
     // Notify the main window without returning a potentially stale task
     // snapshot from a second writer. Increment only after commit/receipt.
     app.state::<ShortcutRuntime>()
@@ -491,7 +499,40 @@ pub fn quick_entry_expand(
 
 #[cfg(test)]
 mod tests {
-    use super::quick_entry_height;
+    use super::{quick_create, quick_entry_height};
+    use crate::storage::Store;
+
+    #[test]
+    fn quick_create_validates_deadlines_and_retries_the_same_receipt() {
+        let day = "2026-12-23";
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let create = |date: Option<&str>, time: Option<&str>| {
+            quick_create(
+                day,
+                "task".into(),
+                "喝水".into(),
+                date.map(str::to_owned),
+                time.map(str::to_owned),
+            )
+        };
+        for invalid in [
+            create(Some("2026-02-29"), None),
+            create(None, Some("24:00")),
+        ] {
+            assert!(store.apply("create", day, &invalid).is_err());
+        }
+        let scheduled = create(Some("2026-12-24"), Some("09:00"));
+        let saved = store.apply("create", day, &scheduled).unwrap();
+        assert_eq!(saved[0].due_date.as_deref(), Some("2026-12-24"));
+        assert_eq!(saved[0].due_time.as_deref(), Some("09:00"));
+        assert_eq!(store.apply("create", day, &scheduled).unwrap(), saved);
+        assert!(store.apply("create", day, &create(None, None)).is_err());
+
+        let mut legacy = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let saved = legacy.apply("old", day, &create(None, None)).unwrap();
+        assert_eq!(saved[0].due_date.as_deref(), Some(day));
+        assert_eq!(saved[0].due_time, None);
+    }
 
     #[test]
     fn quick_entry_layout_stays_within_window_limits() {

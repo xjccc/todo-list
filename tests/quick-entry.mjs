@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { validCalendarDate, validClockTime } from "../src/tasks.ts";
+import { parseQuickDeadline } from "../src/quickDeadline.ts";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
   assert.equal(validCalendarDate(valid),true,valid);
 }
@@ -11,6 +12,15 @@ for(const invalid of ["","0000-01-01","10000-01-01","1900-02-29","2026-02-29","2
 }
 for(const valid of ["00:00","09:30","23:59"])assert.ok(validClockTime(valid),valid);
 for(const invalid of ["","0:00","24:00","12:60","10:00:00","09:30\n"])assert.equal(validClockTime(invalid),false,invalid);
+const quickDates = new Map([
+  ["喝水 9:30", ["喝水", "09:30", 0]], ["下午三点开会", ["开会", "15:00", 0]],
+  ["明天 9点半交报告", ["交报告", "09:30", 1]], ["后天晚上8点整理", ["整理", "20:00", 2]],
+  ["中午12:15吃饭", ["吃饭", "12:15", 0]], ["下午12点开会", ["开会", "12:00", 0]],
+]);
+for (const [input, expected] of quickDates) assert.deepEqual(parseQuickDeadline(input), {title:expected[0],dueTime:expected[1],daysAhead:expected[2]}, input);
+for (const input of ["明天的计划", "9:30到10:30会议", "24:00开会", "明天和后天安排", "会议 9:30 10:00"]) {
+  assert.equal(parseQuickDeadline(input), null, input);
+}
 const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
 const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
 let browser;
@@ -64,7 +74,7 @@ function fixture(){
         if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
         if(!state.receipts.has(args.operationId)){
           state.receipts.set(args.operationId,JSON.stringify(args));
-          state.tasks.push({id:args.id,title:args.title,dueDate:args.day,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
+          state.tasks.push({id:args.id,title:args.title,dueDate:args.dueDate??args.day,dueTime:args.dueTime??null,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
           if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟保存后响应丢失，请保留当前记录并重试原待办。".repeat(8);}
         }else if(state.receipts.get(args.operationId)!==JSON.stringify(args))throw "重复请求不同";
         return null;
@@ -160,6 +170,7 @@ try{
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),1);
     const request=await page.evaluate(()=>window.quickFixture.calls[0]);
     assert.equal(request.day,"2026-12-23");
+    assert.deepEqual([request.title,request.dueDate,request.dueTime],["复盘用户输入","2026-12-23",null]);
     assert(await input.evaluate(el=>el.readOnly));
     await input.press("Escape");
     await page.waitForFunction(()=>window.quickFixture.hidden===2);
@@ -430,6 +441,37 @@ try{
       const task=window.quickFixture.tasks.find(t=>t.id==="similar");
       return [task.dueDate,task.dueTime];
     }),["2026-12-25",null]);
+    const create = async (expected) => {
+      const count = await page.evaluate(()=>window.quickFixture.tasks.length);
+      await page.getByRole("button",{name:"新建待办",exact:true}).click();
+      await page.waitForFunction(n=>window.quickFixture.tasks.length===n+1,count);
+      assert.deepEqual(await page.evaluate(()=>{
+        const {title,dueDate,dueTime}=window.quickFixture.tasks.at(-1);
+        return [title,dueDate,dueTime];
+      }),expected);
+      await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    };
+    await input.fill("明天 9点半喝水");
+    await page.getByRole("button",{name:"明天 09:30"}).waitFor();
+    await page.setViewportSize({width,height:width===320?112:134});
+    assert.ok(await quick.evaluate(node=>node.clientHeight>=node.scrollHeight && node.clientWidth>=node.scrollWidth));
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-auto-"+scheme+"-"+width+".png")});
+    await create(["喝水","2026-12-24","09:30"]);
+    await input.fill("明天 9:30开会");
+    await page.getByRole("button",{name:"保留原文"}).click();
+    await create(["明天 9:30开会","2026-12-23",null]);
+    await input.fill("整理资料");
+    await page.getByRole("button",{name:"设置时间"}).click();
+    await fitQuickWindow();
+    assert.equal(await editDate.inputValue(),"2026-12-23");
+    await editDate.fill("2026-12-26"); await editTime.fill("18:20");
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-manual-"+scheme+"-"+width+".png")});
+    await create(["整理资料","2026-12-26","18:20"]);
+    await input.fill("后天晚上8点整理");
+    await page.locator(".schedule .detected").click();
+    assert.equal(await editTime.inputValue(),"20:00");
+    await editTime.fill("21:20");
+    await create(["整理","2026-12-25","21:20"]);
     await page.close();
     console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure, date/time validation and recovery.");
   }

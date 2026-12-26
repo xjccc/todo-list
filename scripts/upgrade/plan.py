@@ -1,4 +1,5 @@
 """Resolve public assets once, before allocating any desktop runner."""
+import hashlib
 import json
 import os
 import re
@@ -47,6 +48,30 @@ def public_asset(release, names):
 
 def has_windows(release):
     return any("-windows-" in a["name"] for a in release["assets"])
+
+
+def verify_layout(release, version, raw):
+    # A missing Windows upload must never silently turn a two-platform release
+    # into a passing Mac-only run. Match the public manifest and the actual assets.
+    manifest = public_asset(release, ["latest.json"])
+    if hashlib.sha256(raw).hexdigest() != manifest["digest"]:
+        raise ValueError("Manifest digest does not match the release")
+    payload = json.loads(raw)
+    archive = f"todo-list-{version}-macos-universal-notarized.app.tar.gz"
+    expected = {"darwin-aarch64": archive, "darwin-x86_64": archive}
+    if has_windows(release):
+        for kind in ("nsis", "msi"):
+            installer = public_asset(release, installers(version, kind))
+            expected["windows-x86_64-" + kind] = installer["name"]
+    if payload["version"] != version or set(payload["platforms"]) != set(expected):
+        raise ValueError("Published platform set or version differs from the manifest")
+    for key, name in expected.items():
+        entry = payload["platforms"][key]
+        public_asset(release, [name])
+        signature = public_asset(release, [name + ".sig"])
+        if (entry["url"] != f"https://github.com/{REPO}/releases/download/v{version}/{name}"
+                or hashlib.sha256(entry["signature"].encode()).hexdigest() != signature["digest"]):
+            raise ValueError(f"Wrong updater URL or detached signature for {key}")
 
 
 def build_matrix(releases, target, source="", platform="all", mode="all",
@@ -109,7 +134,18 @@ def main():
     if mode in ("live", "all") and api("releases/latest")["tag_name"] != "v" + target:
         raise ValueError("The installed updater only follows the current latest stable release")
     # Never select drafts as the source, even with a maintainer's token.
-    releases = api("releases?per_page=100")
+    pages = subprocess.check_output(["gh", "api", f"repos/{REPO}/releases?per_page=100",
+                                     "--paginate", "--slurp"])
+    releases = [release for page in json.loads(pages) for release in page]
+    if not env.get("CANDIDATE"):
+        release, = [r for r in releases if r["tag_name"] == "v" + target
+                    and not r["draft"] and not r["prerelease"]]
+        manifest = subprocess.check_output([
+            "curl", "-q", "-fsSL", "--proto", "=https", "--max-time", "30", "--retry", "2",
+            "--max-filesize", "131072",
+            f"https://github.com/{REPO}/releases/download/v{target}/latest.json",
+        ])
+        verify_layout(release, target, manifest)
     matrix = build_matrix(releases, target, env.get("SOURCE", ""), env["PLATFORM"], mode,
                           env["SCALE"], env.get("CANDIDATE", ""))
     for case in matrix["include"]:

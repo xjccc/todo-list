@@ -46,7 +46,12 @@ class Desktop:
     def start(self, version: str) -> None:
         if self.pid:
             raise RuntimeError("Test application is already running")
-        process = subprocess.Popen([str(self.exe)])
+        # GUI executables have no console. Supply explicit standard handles to
+        # retain startup diagnostics while keeping the runner's checkout untouched.
+        trace = self.temp / "app.log"
+        with trace.open("wb") as output:
+            process = subprocess.Popen([str(self.exe)], stdout=output, stderr=output,
+                                       stdin=subprocess.DEVNULL, env=dict(os.environ, RUST_BACKTRACE="1"))
         self.pid = process.pid
         try:
             self._drive("ready", version)
@@ -54,11 +59,7 @@ class Desktop:
             code = process.poll()
             reason = f"0x{code:08X}" if code is not None else "still running"
             print(f"App {self.pid} {reason}, database present: {self.db.is_file()}", flush=True)
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                            "Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000,1001;"
-                            "StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction SilentlyContinue | "
-                            "Where-Object Message -match 'todo-list|msedgewebview2' | "
-                            "Select-Object -First 3 -ExpandProperty Message"], timeout=30)
+            print(trace.read_text(encoding="utf-8", errors="replace")[:4096])
             raise
 
     def stop(self) -> None:

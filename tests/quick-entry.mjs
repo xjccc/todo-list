@@ -28,6 +28,11 @@ const entries = [
   ["明天交周报", "交周报", "2026-12-27", null],
   ["提交材料 明天", "提交材料", "2026-12-27", null],
   ["周五交报告", "交报告", "2027-01-01", null],
+  ["下周一9点开会", "开会", "2026-12-28", "09:00"],
+  ["下周一九点开会", "开会", "2026-12-28", "09:00"],
+  ["星期二八点交作业", "交作业", "2026-12-29", "08:00"],
+  ["周一9点半复诊", "复诊", "2026-12-28", "09:30"],
+  ["整理资料 下星期三十一点", "整理资料", "2026-12-30", "11:00"],
   ["检查资料 下周一上午九点半", "检查资料", "2026-12-28", "09:30"],
   ["下周日 11:20 复诊，提前半小时提醒", "复诊", "2027-01-03", "11:20", 30],
   ["半小时后回电话", "回电话", "2026-12-27", "00:15"],
@@ -45,6 +50,8 @@ for (const [input,title,dueDate,dueTime,remindBefore] of entries) {
     { title, dueDate, dueTime, ...(remindBefore ? {remindBefore} : {}) }, input);
 }
 for (const text of ["明天的计划", "明天和后天开会", "下周开会 9:30", "每周五写报告", "开会 每周五下午三点",
+  "明晚开会 19:00", "下个月开会 9:30", "两周后开会 9:00", "9点下月交报告", "10:00 3个星期后取票",
+  "下周一25点开会", "周二9点到10点会议", "开会9点周二", "下周一9点开会周二",
   "大后天", "交周报 大后天", "开会 上星期二", "送材料 下下星期二", "收件 下下周一 9 点",
   "明天25点开会", "开会 9:30–10:00", "今天下午三点开会 提前8天提醒", "明天开会 提前30分钟提醒",
   "明天 20分钟后回电话", "两小时后开会 9:30", "明天开会\n下午三点交材料", "今天", "0分钟后联系"]) {
@@ -83,6 +90,16 @@ function fixture(){
         const normalized=v=>v.toLowerCase().replace(/\s/g,"");
         const query=normalized(args.query), results=state.tasks.filter(task=>normalized(task.title).includes(query));
         if(state.searchDelays[args.query])await new Promise(resolve=>setTimeout(resolve,state.searchDelays[args.query]));
+        if (state.holdNextSearch) {
+          state.holdNextSearch = false;
+          await new Promise((resolve, reject) => {
+            state.finishSearch = fail => {
+              delete state.finishSearch;
+              if (fail) reject(new Error("搜索失败"));
+              else resolve();
+            };
+          });
+        }
         return structuredClone(results);
       }
       if(command==="quick_entry_edit"){
@@ -119,9 +136,67 @@ function fixture(){
   window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
   state.emit=(name)=>state.callbacks.get(state.events.get(name))?.({event:name,payload:null,id:state.events.get(name)});
 }
+
+async function checkEarlyEnter(browser) {
+  const page = await browser.newPage({ viewport: { width:320, height:250 }, timezoneId:"Asia/Shanghai" });
+  await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
+  await page.addInitScript(fixture);
+  await page.goto(base);
+  const input = page.getByRole("combobox");
+  const calls = () => page.evaluate(() => window.quickFixture.calls.length);
+  const waitForSearch = () => page.waitForFunction(() => document.querySelector("#quick-title").ariaBusy === "false");
+  async function pressDuringSearch(title) {
+    await page.evaluate(() => { window.quickFixture.holdNextSearch = true; });
+    await input.fill(title);
+    await page.waitForFunction(() => !!window.quickFixture.finishSearch);
+    await input.press("Enter");
+  }
+  const finish = (fail = false) => page.evaluate(value => window.quickFixture.finishSearch(value), fail);
+
+  await pressDuringSearch("查资料");
+  assert.equal(await calls(), 0, "搜索返回前不能写入");
+  await finish();
+  await waitForSearch();
+  assert.equal(await calls(), 1, "查询未命中时只需按一次回车");
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  await pressDuringSearch("再查一份资料");
+  await input.press("Enter");
+  await finish();
+  await waitForSearch();
+  assert.equal(await calls(), 2, "重复回车也只提交一次");
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  await pressDuringSearch("查资料");
+  await finish();
+  await page.getByRole("listbox").waitFor();
+  assert.equal(await page.locator("#quick-editor").count(), 0, "命中只展示候选");
+
+  await pressDuringSearch("编辑中的文字");
+  await input.fill("已改成新标题");
+  await waitForSearch();
+  await finish();
+  await pressDuringSearch("明天开个会");
+  await page.getByRole("button", {name:"保留原文"}).click();
+  await finish();
+  await waitForSearch();
+  await pressDuringSearch("选词中");
+  await input.dispatchEvent("compositionstart");
+  await finish();
+  await input.dispatchEvent("compositionend");
+  await waitForSearch();
+  await pressDuringSearch("搜索出错");
+  await finish(true);
+  await page.getByRole("alert").waitFor();
+  await pressDuringSearch("取消这次添加");
+  await input.press("Escape");
+  await finish();
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
+  await page.close();
+}
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
+  await checkEarlyEnter(browser);
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
     await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));

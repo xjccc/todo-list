@@ -55,8 +55,12 @@ function titleOutside(source: string, start: number, end: number): string | null
     || /^[\d.:：/+~～—\-零〇一二两三四五六七八九十点分秒半刻]/.test(after)) return null;
   const title = (before || after.replace(/^(?:之前|前(?!(?:往|台|线|端|景|期|辈|言|门|天)))/, ""))
     .replace(/^[\s，,]+|[\s，,]+$/gu, "");
+  // An unsupported date left in the title must not turn a trailing clock
+  // into a reminder for today (e.g. “两周后开会 9:00”).
   if (!title || /^的/.test(title)
-    || /今天|今日|明天|明日|后天|昨天|周[一二三四五六日天末]|星期|下周|本周|这周|凌晨|早上|上午|中午|下午|晚上|今晚|明早|每[天周月]|提前|小时后|分钟后|下班前|\d月|\d[-/]\d/.test(title)) return null;
+    || /今天|今日|明天|明日|后天|昨天|前天|[今明昨后][早晨晚]|周[一二三四五六日天末]|星期|[本这上下]个?[周月]|每[天周月]|\d月|\d[-/]\d/.test(title)
+    || /[\d零〇一二两三四五六七八九十半]\s*(?:个\s*)?[周月]\s*[前后]/.test(title)
+    || /凌晨|早上|上午|中午|下午|晚上|提前|小时后|分钟后|下班前/.test(title)) return null;
   return title;
 }
 
@@ -68,8 +72,11 @@ interface CalendarEntry {
 
 function calendarEntry(source: string, now: Date): CalendarEntry | null {
   const dates = Array.from(source.matchAll(dayWord));
-  const times = Array.from(source.matchAll(clock));
-  if (dates.length > 1 || times.length > 1 || (!dates.length && !times.length)) return null;
+  if (dates.length > 1) return null;
+  // Keep source offsets while excluding the weekday digit from “周一九点”.
+  const clockSource = source.replace(dayWord, word => " ".repeat(word.length));
+  const times = Array.from(clockSource.matchAll(clock));
+  if (times.length > 1 || (!dates.length && !times.length)) return null;
   const date = dates[0], time = times[0];
   if (date && time) {
     const dateEnd = date.index + date[0].length;

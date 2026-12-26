@@ -110,6 +110,12 @@ const expandedHeight = computed(() => {
 });
 function updateWidth() { stacked.value = narrow.matches; }
 let querySequence=0;
+// A quick Enter may precede even the debounced search. Only that query
+// may create a task, and only after confirming that it has no matches.
+let enterForQuery: number | undefined;
+function cancelEarlyEnter() {
+  enterForQuery = undefined;
+}
 let resizeChain=Promise.resolve();
 function resize(height: number | null) {
   resizeChain = resizeChain.then(() => shortcutApi.expand(height)).catch(() => {
@@ -132,6 +138,7 @@ async function search(){
     if (!closed && sequence === querySequence) {
       matches.value = result;
       selected.value = manual.value || chosenLead.value ? result.length : 0;
+      if (!result.length && enterForQuery === sequence) void add();
     }
   }catch{
     if(!closed&&sequence===querySequence)searchIssue.value="搜索暂不可用，仍可明确选择新建。";
@@ -203,6 +210,7 @@ async function refreshAppearance(){
 }
 function focusEntry(){focusInput();void refreshAppearance();resize(expandedHeight.value);}
 async function close(){
+  cancelEarlyEnter();
   if(busy.value){notice.value="正在保存，请稍候。";return;}
   busy.value=true;
   try{
@@ -358,7 +366,9 @@ function keys(event:KeyboardEvent){
     void nextTick(()=>document.querySelector("#quick-option-"+selected.value)?.scrollIntoView({block:"nearest"}));
   }
   if(event.key==="Enter"&&event.target===input.value){
-    event.preventDefault();if(!event.repeat)activate();
+    event.preventDefault();
+    if (searching.value) enterForQuery = querySequence;
+    else activate();
   }
 }
 async function connect(event:string,handler:()=>void){
@@ -381,7 +391,7 @@ onBeforeUnmount(()=>{
 </script>
 <template>
   <main class="quick" :class="{ matching: showingResults }" :data-material="appearance.material"
-    :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys">
+    :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys" @pointerdown.capture="cancelEarlyEnter">
     <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
       @cancel="cancelBatch" @confirm="addBatch" />
     <form v-if="!edit" id="quick-create" class="entry" novalidate @submit.prevent="searchIssue?add():activate()">
@@ -391,7 +401,7 @@ onBeforeUnmount(()=>{
         aria-autocomplete="list" :aria-busy="searching" :aria-expanded="showingResults"
         :aria-controls="showingResults?'quick-results':undefined"
         :aria-activedescendant="showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
-        @paste="paste" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
+        @paste="paste" @blur="cancelEarlyEnter" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
       <div class="hint">
         <button v-if="creating && !manual && !detected && !composing" type="button" class="time-toggle"
           aria-label="设置时间" title="设置新待办的时间，默认为今天" @click="setDeadline">

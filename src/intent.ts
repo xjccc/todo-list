@@ -33,8 +33,8 @@ const scenes: readonly Scene[] = [
 function sceneFor(title: string): Scene | undefined {
   // “别忘了回电话” is affirmative. Avoid prompting an action that was
   // cancelled, prohibited or still awaiting a decision.
-  const intent = title.replace(/(?:别|不要)忘(?:记|了)?/g, "");
-  if (/取消|改期|不|别|禁止|严禁|无需|推迟|暂停|暂缓|已完成|是否|待确认|如果|能否|[?？]/.test(intent)) return;
+  const intent = title.replace(/(?:别|不要|勿|莫)忘(?:记|了)?/g, "");
+  if (/取消|改期|不|别|勿|莫|切忌|避免|禁止|严禁|无需|推迟|暂停|暂缓|已完成|是否|待确认|如果|能否|[?？]/.test(intent)) return;
   return scenes.find(scene => scene.pattern.test(title));
 }
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
-import { reminderHint, suggestedLead } from "../src/intent.ts";
+import { reminderHint, sceneIcon, suggestedLead } from "../src/intent.ts";
 import { advanceTime, countdown, focusedTasks, unfinished } from "../src/tasks.ts";
 
 const day = "2026-12-26";
@@ -22,11 +22,17 @@ for (const [title,minutes,icon] of [
 }
 assert.equal(suggestedLead("开会",day,"14:48",day,now),5);
 assert.equal(suggestedLead("开会",day,"14:45",day,now),undefined);
-for (const title of ["取消开会", "不开会", "禁止通话", "别给客户打电话", "是否去机场", "待确认开会时间"]) {
-  assert.equal(suggestedLead(title,day,"15:00",day,now),undefined);
-  assert.equal(reminderHint({...meeting,title},0,false).icon,"bell");
+for (const title of ["取消开会", "不开会", "禁止通话", "别给客户打电话", "是否去机场", "待确认开会时间",
+  "请勿给客户打电话", "切勿回电话", "避免给客户打电话", "切忌打电话", "莫要打电话", "勿忘取消会议"]) {
+  assert.equal(sceneIcon(title),undefined,title);
+  assert.equal(suggestedLead(title,day,"15:00",day,now),undefined,title);
+  assert.deepEqual(reminderHint({...meeting,title},0,false),{icon:"bell",label:"待办提醒",text:""},title);
 }
-assert.equal(suggestedLead("别忘了回电话",day,"15:00",day,now),5);
+for (const title of ["别忘了回电话", "请勿忘记回电话", "不要忘了回电话", "莫忘回电话"]) {
+  assert.equal(sceneIcon(title),"phone",title);
+  assert.equal(suggestedLead(title,day,"15:00",day,now),5,title);
+  assert.equal(reminderHint({...meeting,title},0,false).icon,"phone",title);
+}
 assert.equal(suggestedLead("开会",next,null,day,now),undefined);
 assert.equal(reminderHint(meeting,0,true).icon,"follow");
 assert.equal(reminderHint(meeting,-8,false).icon,"timer");

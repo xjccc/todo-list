@@ -1,14 +1,34 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
+
+#[path = "storage/alarms.rs"]
+mod alarms;
+#[cfg(test)]
+#[path = "storage/planning_tests.rs"]
+mod planning_tests;
+#[path = "storage/repeat.rs"]
+mod repeat;
+#[path = "storage/schedule.rs"]
+mod schedule;
+#[cfg(test)]
+#[path = "storage/smart_tests.rs"]
+mod smart_tests;
+
+pub use alarms::{ReminderAction, ReminderEvent, ReminderScope};
+pub use schedule::{ChecklistItem, NewTask, Schedule};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const QUICK_EDIT_INVALID_DATE: &str = "快速编辑日期无效";
 pub const QUICK_EDIT_INVALID_TIME: &str = "快速编辑时间无效";
 pub const QUICK_EDIT_INVALID_TITLE: &str = "快速编辑标题无效";
 pub const QUICK_EDIT_CONFLICT: &str = "该待办已在其他窗口修改或删除，请重新选择。";
-const BACKUP_VERSION: u32 = 3;
+const BACKUP_VERSION: u32 = 5;
 const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +44,9 @@ pub struct Task {
     pub created_order: i64,
     #[serde(default)]
     pub priority: Priority,
+    // Omit empty schedules to preserve existing mutation and undo hashes.
+    #[serde(default, skip_serializing_if = "Schedule::is_empty")]
+    pub schedule: Schedule,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +111,20 @@ pub enum Mutation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         due_time: Option<String>,
     },
+    CreateBatch {
+        items: Vec<NewTask>,
+    },
+    MergeDraft {
+        expected: Task,
+        item: NewTask,
+    },
+    Schedule {
+        expected: Task,
+        schedule: Schedule,
+    },
+    SkipOccurrence {
+        expected: Task,
+    },
     QuickEdit {
         expected: Task,
         title: String,
@@ -99,6 +136,8 @@ pub enum Mutation {
     Rename {
         id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Task>,
     },
     Reschedule {
         id: String,
@@ -107,10 +146,14 @@ pub enum Mutation {
         due_time: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<Deadline>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remind_before: Option<u32>,
     },
     Complete {
         id: String,
         completed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Task>,
     },
     Delete {
         id: String,
@@ -279,6 +322,11 @@ fn validate_task(task: &Task) -> Result<()> {
     validate_id(&task.id)?;
     validate_title(&task.title)?;
     validate_deadline(&task.due_date, &task.due_time)?;
+    task.schedule.validate(
+        task.due_date.as_deref(),
+        task.due_time.as_deref(),
+        task.completed,
+    )?;
     if task.created_order <= 0 || task.created_order > 1_000_000_000_000 {
         return Err("任务创建顺序无效".into());
     }
@@ -292,11 +340,25 @@ impl Backup {
         }
         let mut ids = HashSet::new();
         let mut orders = HashSet::new();
+        let mut focus_counts = HashMap::<&str, u32>::new();
         for task in &self.tasks {
             if self.version < 3 && task.due_time.is_some() {
                 return Err("旧版备份不能包含截止时间".into());
             }
+            if self.version < 4 && !task.schedule.is_empty() {
+                return Err("旧版备份不能包含任务安排".into());
+            }
+            if self.version < 5 && task.schedule.has_details() {
+                return Err("旧版备份不能包含任务图标、提醒文案或准备清单".into());
+            }
             validate_task(task)?;
+            if let Some(date) = &task.schedule.focus_date {
+                let count = focus_counts.entry(date).or_default();
+                *count += 1;
+                if *count > schedule::FOCUS_LIMIT {
+                    return Err("备份中的单日重点超过 3 项".into());
+                }
+            }
             if !ids.insert(&task.id) || !orders.insert(task.created_order) {
                 return Err("备份包含重复任务或创建顺序".into());
             }
@@ -340,7 +402,7 @@ impl Store {
         let version: i64 = db(self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if version > 3 {
+        if version > 5 {
             return Err("此数据库由更新版本创建，请先升级应用".into());
         }
         let tx = db(self.connection.transaction())?;
@@ -377,18 +439,12 @@ impl Store {
                 PRAGMA user_version=3;",
             ))?;
         }
-        // Additive structures only. Task backups and older clients keep the
-        // existing task schema, with no reminder state in a JSON export.
-        db(tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS timed_tasks
-                ON tasks(due_date || ' ' || due_time, created_order)
-                WHERE completed=0 AND due_time IS NOT NULL;
-             CREATE TABLE IF NOT EXISTS reminder_dismissals (
-                deadline TEXT NOT NULL,
-                task_id TEXT NOT NULL,
-                PRIMARY KEY (deadline, task_id)
-             ) WITHOUT ROWID;",
-        ))?;
+        if version < 4 {
+            db(tx.execute_batch(include_str!("storage/v4.sql")))?;
+        }
+        if version < 5 {
+            db(tx.execute_batch(include_str!("storage/v5.sql")))?;
+        }
         db(tx.commit())
     }
 
@@ -420,34 +476,6 @@ impl Store {
             [],
             |row| row.get(0),
         ))
-    }
-
-    pub fn next_reminder(&self, enabled_at: &str, now: &str) -> Result<Option<Task>> {
-        // A bounded range of the partial index also covers wake from sleep.
-        // Query live rows, so edits, completions and restores need no queue sync.
-        let mut lookup = db(self.connection.prepare_cached(
-            "SELECT id,title,due_date,due_time,completed,created_order,priority
-             FROM tasks WHERE completed=0 AND due_time IS NOT NULL
-               AND due_date || ' ' || due_time BETWEEN
-                   max(?1, strftime('%Y-%m-%d %H:%M', ?2, '-1 day')) AND ?2
-               AND NOT EXISTS (SELECT 1 FROM reminder_dismissals
-                   WHERE deadline=tasks.due_date || ' ' || tasks.due_time AND task_id=tasks.id)
-             ORDER BY due_date || ' ' || due_time, created_order LIMIT 1",
-        ))?;
-        db(lookup.query_row([enabled_at, now], read_task).optional())
-    }
-
-    pub fn dismiss_reminder(&mut self, id: &str, deadline: &str, now: &str) -> Result<()> {
-        let tx = db(self.connection.transaction())?;
-        db(tx.execute(
-            "DELETE FROM reminder_dismissals WHERE deadline < strftime('%Y-%m-%d %H:%M', ?1, '-1 day')",
-            [now],
-        ))?;
-        db(tx.execute(
-            "INSERT INTO reminder_dismissals(deadline,task_id) VALUES(?1,?2)",
-            [deadline, id],
-        ))?;
-        db(tx.commit())
     }
 
     /// Full SQLite copy (not the existing task-only JSON export), including
@@ -562,7 +590,7 @@ impl Store {
         if !valid_date(day) {
             return Err("当前日期无效".into());
         }
-        let hash = operation_hash(operation)?;
+        let hash = serialized_hash(operation)?;
         let tx = db(self.connection.transaction())?;
         let previous: Option<String> = db(tx
             .query_row(
@@ -583,16 +611,7 @@ impl Store {
             params![operation_id, hash],
         ))?;
         if changed {
-            let today_recorded: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM daily_backup_days WHERE day=?1)",
-                [day],
-                |row| row.get(0),
-            ))?;
-            if !today_recorded {
-                save_snapshot(&tx, day, "daily")?;
-                db(tx.execute("INSERT INTO daily_backup_days(day) VALUES(?1)", [day]))?;
-            }
-            db(tx.execute("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 7)", []))?;
+            record_daily_snapshot(&tx, day)?;
         }
         let tasks = read_tasks(&tx)?;
         db(tx.commit())?;
@@ -686,40 +705,71 @@ fn match_normalized(query: &str, title: &str) -> Option<u8> {
 }
 
 fn task_matches(tx: &Transaction<'_>, task: &Task) -> Result<bool> {
-    db(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND title=?2 AND due_date IS ?3
-         AND due_time IS ?4 AND completed=?5 AND created_order=?6 AND priority=?7)",
-        params![
-            task.id,
-            task.title,
-            task.due_date,
-            task.due_time,
-            task.completed,
-            task.created_order,
-            task.priority.number()
-        ],
-        |row| row.get(0),
-    ))
+    let current = db(tx
+        .query_row("SELECT * FROM tasks WHERE id=?1", [&task.id], read_task)
+        .optional())?;
+    Ok(current.as_ref() == Some(task))
+}
+
+fn read_json_column<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    name: &str,
+) -> rusqlite::Result<Option<T>> {
+    let index = row.as_ref().column_index(name)?;
+    let raw: Option<String> = row.get(index)?;
+    raw.map(|text| {
+        serde_json::from_str(&text).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })
+    })
+    .transpose()
 }
 
 fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        due_date: row.get(2)?,
-        due_time: row.get(3)?,
-        completed: row.get(4)?,
-        created_order: row.get(5)?,
-        priority: Priority::from_number(row.get(6)?),
+        id: row.get("id")?,
+        title: row.get("title")?,
+        due_date: row.get("due_date")?,
+        due_time: row.get("due_time")?,
+        completed: row.get("completed")?,
+        created_order: row.get("created_order")?,
+        priority: Priority::from_number(row.get("priority")?),
+        schedule: Schedule {
+            plan_date: row.get("plan_date")?,
+            focus_date: row.get("focus_date")?,
+            waiting_until: row.get("waiting_until")?,
+            remind_before: row.get("remind_before")?,
+            repeat: read_json_column(row, "repeat_rule")?,
+            icon: row.get("icon")?,
+            hint: row.get("hint")?,
+            checklist: read_json_column(row, "checklist")?.unwrap_or_default(),
+        },
     })
 }
 
 fn read_tasks(connection: &Connection) -> Result<Vec<Task>> {
-    let mut statement = db(connection.prepare(
-        "SELECT id,title,due_date,due_time,completed,created_order,priority FROM tasks ORDER BY created_order",
-    ))?;
+    let mut statement = db(connection.prepare("SELECT * FROM tasks ORDER BY created_order"))?;
     let rows = db(statement.query_map([], read_task))?;
     db(rows.collect())
+}
+
+fn record_daily_snapshot(tx: &Transaction<'_>, day: &str) -> Result<()> {
+    if db(tx.execute(
+        "INSERT OR IGNORE INTO daily_backup_days(day) VALUES(?1)",
+        [day],
+    ))? == 1
+    {
+        save_snapshot(tx, day, "daily")?;
+    }
+    db(tx.execute(
+        "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 7)",
+        [],
+    ))?;
+    Ok(())
 }
 
 fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
@@ -737,8 +787,10 @@ fn save_snapshot(tx: &Transaction<'_>, day: &str, kind: &str) -> Result<()> {
 
 fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     validate_task(task)?;
+    schedule::check_focus(tx, &task.id, &task.schedule)?;
     db(tx.execute(
-        "INSERT INTO tasks(id,title,due_date,due_time,completed,created_order,priority) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO tasks(id,title,due_date,due_time,completed,created_order,priority,plan_date,focus_date,waiting_until,remind_before,repeat_rule,icon,hint,checklist)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             task.id,
             task.title,
@@ -746,7 +798,15 @@ fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
             task.due_time,
             task.completed,
             task.created_order,
-            task.priority.number()
+            task.priority.number(),
+            task.schedule.plan_date,
+            task.schedule.focus_date,
+            task.schedule.waiting_until,
+            task.schedule.remind_before,
+            repeat::encode(&task.schedule.repeat)?,
+            task.schedule.icon,
+            task.schedule.hint,
+            schedule::encode_checklist(&task.schedule.checklist)?,
         ],
     ))?;
     Ok(())
@@ -771,14 +831,17 @@ fn update_deadline(
     id: &str,
     date: &Option<String>,
     time: &Option<String>,
+    restore_lead: Option<u32>,
 ) -> Result<usize> {
     db(tx.execute(
-        "UPDATE tasks SET due_date=?1,due_time=?2 WHERE id=?3 AND (due_date IS NOT ?1 OR due_time IS NOT ?2)",
-        params![date, time, id],
+        "UPDATE tasks SET due_date=?1,due_time=?2,
+            remind_before=CASE WHEN ?2 IS NOT NULL THEN coalesce(?4, remind_before) END
+         WHERE id=?3 AND (due_date IS NOT ?1 OR due_time IS NOT ?2)",
+        params![date, time, id, restore_lead],
     ))
 }
 
-fn operation_hash(operation: &Mutation) -> Result<String> {
+fn serialized_hash(operation: &impl Serialize) -> Result<String> {
     Ok(Sha256::digest(json(serde_json::to_vec(operation))?)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -803,7 +866,7 @@ fn clear_completed(tx: &Transaction<'_>, expected: &[Task]) -> Result<usize> {
 fn undo_clear_completed(tx: &Transaction<'_>, clear_id: &str, tasks: &[Task]) -> Result<usize> {
     let conflict = "TASK_CONFLICT: 已完成记录已变化，无法撤销清空。";
     validate_id(clear_id).map_err(|_| conflict)?;
-    let hash = operation_hash(&Mutation::ClearCompleted {
+    let hash = serialized_hash(&Mutation::ClearCompleted {
         expected: tasks.to_vec(),
     })?;
     // ':' is not allowed in client operation IDs. Claim each matching receipt
@@ -826,6 +889,19 @@ fn undo_clear_completed(tx: &Transaction<'_>, clear_id: &str, tasks: &[Task]) ->
         insert_task(tx, task)?;
     }
     Ok(tasks.len())
+}
+
+// v3 receipts use id-only payloads and are replayed before this check.
+// New writes must match the row that was displayed in the issuing window.
+fn require_current_task(tx: &Transaction<'_>, id: &str, expected: Option<&Task>) -> Result<()> {
+    let Some(task) = expected else {
+        return Err("TASK_CONFLICT: 请刷新后重新操作。".into());
+    };
+    validate_task(task)?;
+    if task.id != id || !task_matches(tx, task)? {
+        return Err("TASK_CONFLICT: 待办已在其他窗口更新或删除，请核对后再操作。".into());
+    }
+    Ok(())
 }
 
 fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool> {
@@ -852,6 +928,10 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             validate_deadline(due_date, due_time)?;
             insert_new_task(tx, id, title, due_date, due_time, Priority::Normal)?
         }
+        Mutation::CreateBatch { items } => schedule::create_batch(tx, items)?,
+        Mutation::MergeDraft { expected, item } => schedule::merge_draft(tx, expected, item)?,
+        Mutation::Schedule { expected, schedule } => schedule::save(tx, day, expected, schedule)?,
+        Mutation::SkipOccurrence { expected } => repeat::skip(tx, expected, day)?,
         Mutation::QuickEdit {
             expected,
             title,
@@ -868,17 +948,35 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             if !task_matches(tx, expected)? {
                 return Err(QUICK_EDIT_CONFLICT.into());
             }
-            db(tx.execute(
-                "UPDATE tasks SET title=?1,due_date=?2,due_time=?3,completed=?4
-                 WHERE id=?5 AND (title<>?1 OR due_date IS NOT ?2 OR due_time IS NOT ?3 OR completed<>?4)",
-                params![title.trim(), due_date, due_time, completed, expected.id],
-            ))?
+            if let Some(rule) = &expected.schedule.repeat {
+                rule.validate(due_date.as_deref())
+                    .map_err(|_| QUICK_EDIT_INVALID_DATE.to_owned())?;
+            }
+            // The suggested icon and hint describe the old title. Keep them
+            // on a time-only edit, and keep user checklist progress on either.
+            let changed = db(tx.execute(
+                "UPDATE tasks SET title=?1,due_date=?2,due_time=?3,
+                    icon=CASE WHEN title=?1 THEN icon END,
+                    hint=CASE WHEN title=?1 THEN hint END,
+                    remind_before=CASE WHEN ?3 IS NOT NULL THEN remind_before END
+                 WHERE id=?4 AND (title<>?1 OR due_date IS NOT ?2 OR due_time IS NOT ?3)",
+                params![title.trim(), due_date, due_time, expected.id],
+            ))?;
+            if expected.completed != *completed {
+                repeat::complete(tx, &expected.id, *completed, day)?
+            } else {
+                changed
+            }
         }
-        Mutation::Rename { id, title } => {
-            validate_id(id)?;
+        Mutation::Rename {
+            id,
+            title,
+            expected,
+        } => {
+            require_current_task(tx, id, expected.as_ref())?;
             validate_title(title)?;
             db(tx.execute(
-                "UPDATE tasks SET title=?1 WHERE id=?2 AND title<>?1",
+                "UPDATE tasks SET title=?1,icon=NULL,hint=NULL WHERE id=?2 AND title<>?1",
                 params![title.trim(), id],
             ))?
         }
@@ -887,9 +985,19 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             due_date,
             due_time,
             expected,
+            remind_before,
         } => {
             validate_id(id)?;
             validate_deadline(due_date, due_time)?;
+            // Only undoing a removal of the time needs an explicit lead.
+            // Moving a timed task preserves the latest value in storage.
+            if let Some(minutes) = remind_before
+                && (!expected.as_ref().is_some_and(|old| old.due_time.is_none())
+                    || !schedule::valid_lead(*minutes, due_time.as_deref()))
+            {
+                return Err("TASK_CONFLICT: 无法将提前提醒还原到当前任务。".into());
+            }
+
             // A replay of a committed operation has already returned above. An
             // old editor or undo must not replace a more recent quick edit.
             if let Some(previous) = expected {
@@ -904,14 +1012,19 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
                     );
                 }
             }
-            update_deadline(tx, id, due_date, due_time)?
+            if let Some((rule, _)) = repeat::current(tx, id)? {
+                rule.validate(due_date.as_deref())
+                    .map_err(|s| format!("TASK_CONFLICT: {s}"))?;
+            }
+            update_deadline(tx, id, due_date, due_time, *remind_before)?
         }
-        Mutation::Complete { id, completed } => {
-            validate_id(id)?;
-            db(tx.execute(
-                "UPDATE tasks SET completed=?1 WHERE id=?2 AND completed<>?1",
-                params![completed, id],
-            ))?
+        Mutation::Complete {
+            id,
+            completed,
+            expected,
+        } => {
+            require_current_task(tx, id, expected.as_ref())?;
+            repeat::complete(tx, id, *completed, day)?
         }
         Mutation::Delete { id, expected } => {
             validate_id(id)?;
@@ -988,6 +1101,13 @@ pub fn validate_ai(expected: &[Task], operations: &[AiAction]) -> Result<()> {
             } => {
                 check_existing(id, "date")?;
                 validate_deadline(due_date, due_time)?;
+                if let Some(rule) = expected
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .and_then(|task| task.schedule.repeat.as_ref())
+                {
+                    rule.validate(due_date.as_deref())?;
+                }
             }
             AiAction::SetPriority { id, .. } => check_existing(id, "priority")?,
             AiAction::Split { id, subtasks } => {
@@ -1037,7 +1157,7 @@ fn apply_ai(tx: &Transaction<'_>, expected: &[Task], operations: &[AiAction]) ->
                 id,
                 due_date,
                 due_time,
-            } => update_deadline(tx, id, due_date, due_time)?,
+            } => update_deadline(tx, id, due_date, due_time, None)?,
             AiAction::SetPriority { id, priority } => db(tx.execute(
                 "UPDATE tasks SET priority=?1 WHERE id=?2 AND priority<>?1",
                 params![priority.number(), id],
@@ -1071,7 +1191,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    fn fresh_path() -> PathBuf {
+    pub(super) fn fresh_path() -> PathBuf {
         // Parallel backup and migration tests can read the same clock tick.
         static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_DB.fetch_add(1, Ordering::Relaxed);
@@ -1271,6 +1391,7 @@ mod tests {
             .unwrap();
         let change = |from: Option<&str>, to: &str| Mutation::Reschedule {
             id: "a".into(),
+            remind_before: None,
             expected: Some(Deadline {
                 due_date: Some(day.into()),
                 due_time: from.map(str::to_owned),
@@ -1348,13 +1469,14 @@ mod tests {
         );
         let mut completed = vec![];
         for id in ["a", "b"] {
-            store.apply(id, day, &create(id, "待办", None)).unwrap();
+            let mut latest = store.apply(id, day, &create(id, "待办", None)).unwrap();
             completed = store
                 .apply(
                     &format!("complete-{id}"),
                     day,
                     &Mutation::Complete {
                         id: id.into(),
+                        expected: Some(latest.pop().unwrap()),
                         completed: true,
                     },
                 )
@@ -1392,6 +1514,7 @@ mod tests {
                 day,
                 &Mutation::Complete {
                     id: "a".into(),
+                    expected: Some(current[0].clone()),
                     completed: false,
                 },
             )
@@ -1522,6 +1645,8 @@ mod tests {
             r#"{"type":"create","id":"a","title":"A","dueDate":null}"#.to_owned(),
             r#"{"type":"reschedule","id":"a","dueDate":"2026-12-23"}"#.to_owned(),
             r#"{"type":"delete","id":"a"}"#.to_owned(),
+            r#"{"type":"rename","id":"a","title":"B"}"#.to_owned(),
+            r#"{"type":"complete","id":"a","completed":true}"#.to_owned(),
             format!(
                 r#"{{"type":"quickEdit","expected":{task},"title":"B","dueDate":null,"completed":false}}"#
             ),
@@ -1556,6 +1681,7 @@ mod tests {
                     "2026-12-22",
                     &Mutation::Complete {
                         id: "a".into(),
+                        expected: Some(store.tasks().unwrap().remove(0)),
                         completed: true,
                     },
                 )
@@ -1602,6 +1728,7 @@ mod tests {
                         &format!("2026-12-{day:02}"),
                         &Mutation::Rename {
                             id: "a".into(),
+                            expected: Some(store.tasks().unwrap().remove(0)),
                             title: format!("修改 {day}"),
                         },
                     )
@@ -1678,7 +1805,7 @@ mod tests {
         assert!(!valid_date("2026-02-29"));
         assert!(!valid_date("2026-02-31"));
         assert!(!valid_date("💥26-12-22"));
-        assert!(Backup::decode(b"{\"version\":4,\"tasks\":[]}").is_err());
+        assert!(Backup::decode(b"{\"version\":6,\"tasks\":[]}").is_err());
         assert!(Backup::decode(b"{\"version\":1,\"tasks\":[],\"extra\":0}").is_err());
         for value in ["00:00", "09:30", "10:00", "19:59", "23:59"] {
             assert!(valid_time(value), "{value}");
@@ -1735,6 +1862,7 @@ mod tests {
         assert_eq!(legacy.tasks[0].priority, Priority::High);
         let change = |time: Option<&str>| Mutation::Reschedule {
             id: "a".into(),
+            remind_before: None,
             expected: None,
             due_date: Some(day.into()),
             due_time: time.map(str::to_owned),
@@ -1742,7 +1870,7 @@ mod tests {
         let timed = store.apply("time", day, &change(Some("00:00"))).unwrap();
         assert_eq!(timed[0].due_time.as_deref(), Some("00:00"));
         let daily = store.snapshot(store.snapshots().unwrap()[0].id).unwrap();
-        assert_eq!(daily.version, 3);
+        assert_eq!(daily.version, 5);
         assert_eq!(daily.tasks, timed);
         drop(store);
 
@@ -1813,6 +1941,7 @@ mod tests {
                     Task {
                         id: "good".into(),
                         title: "新任务".into(),
+                        schedule: Schedule::default(),
                         due_date: None,
                         due_time: None,
                         completed: false,
@@ -1822,6 +1951,7 @@ mod tests {
                     Task {
                         id: "fail".into(),
                         title: "失败".into(),
+                        schedule: Schedule::default(),
                         due_date: None,
                         due_time: None,
                         completed: false,

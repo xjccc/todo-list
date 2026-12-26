@@ -6,6 +6,48 @@ export interface Deadline {
   dueTime: string | null;
 }
 
+export type Repeat = {
+  kind: "daily" | "workdays" | "weekly" | "monthly" | "monthEnd" | "interval" | "afterCompletion";
+  weekdays?: number[];
+  day?: number;
+  every?: number;
+  until?: string;
+};
+
+export function repeatLabel(rule: Repeat): string {
+  switch (rule.kind) {
+    case "daily": return "每天";
+    case "workdays": return "周一至周五";
+    case "weekly": return "每周" + rule.weekdays?.map(n => " 一二三四五六日"[n]).join("、");
+    case "monthly": return "每月 " + rule.day + " 日";
+    case "monthEnd": return "每月最后一天";
+    case "interval": return "每 " + rule.every + " 天";
+    case "afterCompletion": return "完成 " + rule.every + " 天后";
+  }
+}
+
+export interface ChecklistItem {
+  text: string;
+  done: boolean;
+}
+
+export interface Schedule {
+  icon?: string;
+  hint?: string;
+  checklist?: ChecklistItem[];
+  repeat?: Repeat;
+  planDate?: string;
+  focusDate?: string;
+  waitingUntil?: string;
+  remindBefore?: number;
+}
+
+export interface NewTask extends Deadline {
+  id: string;
+  title: string;
+  schedule?: Schedule;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -14,10 +56,11 @@ export interface Task {
   completed: boolean;
   createdOrder: number;
   priority: Priority;
+  schedule?: Schedule;
 }
 
 export interface Backup {
-  version: 1 | 2 | 3;
+  version: 1 | 2 | 3 | 4 | 5;
   tasks: Task[];
 }
 
@@ -31,17 +74,39 @@ import type { AiAction } from "./assistant";
 import type { DisplayPreferences } from "./preferences";
 
 export type Mutation =
+  | { type: "skipOccurrence"; expected: Task }
+  | { type: "schedule"; expected: Task; schedule: Schedule }
+  | { type: "createBatch"; items: NewTask[] }
+  | { type: "mergeDraft"; expected: Task; item: NewTask }
   | { type: "setPriority"; id: string; priority: Priority }
   | { type: "applyAi"; expected: Task[]; operations: AiAction[] }
   | ({ type: "create"; id: string; title: string } & Deadline)
-  | { type: "rename"; id: string; title: string }
-  | ({ type: "reschedule"; id: string; expected: Deadline } & Deadline)
-  | { type: "complete"; id: string; completed: boolean }
+  | { type: "rename"; id: string; expected: Task; title: string }
+  | ({ type: "reschedule"; id: string; expected: Deadline; remindBefore?: number } & Deadline)
+  | { type: "complete"; id: string; expected: Task; completed: boolean }
   | { type: "delete"; id: string; expected: Task }
   | { type: "undoDelete"; task: Task }
   | { type: "clearCompleted"; expected: Task[] }
   | { type: "undoClearCompleted"; clearId: string; tasks: Task[] }
   | { type: "restore"; backup: Backup };
+
+// Mirrors the native merge guard. A plain search match can be too broad for a write.
+export function mergeableTitle(a: string, b: string): boolean {
+  const normalize = (text: string) =>
+    Array.from(text.replace(/\p{White_Space}/gu, ""), c => c.toLowerCase()).join("");
+  const left = normalize(a), right = normalize(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const x = Array.from(left), y = Array.from(right);
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  if (short.length < 2 || 2 * short.length < long.length) return false;
+  let i = 0;
+  for (const c of long) {
+    if (short[i] === c) i++;
+    if (i === short.length) return true;
+  }
+  return false;
+}
 
 export function localDay(date = new Date()): string {
   return [String(date.getFullYear()).padStart(4, "0"), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
@@ -109,8 +174,25 @@ export function shortDateLabel(day: string | null, today: string, completed = fa
   return dateLabel(day, today, completed, time, now, true);
 }
 
-export function unfinished(tasks: readonly Task[], today: string, view: "all" | "today"): Task[] {
-  return tasks.filter((task) => !task.completed && (view === "all" || (task.dueDate !== null && task.dueDate <= today)))
+export type ListView = "all" | "today" | "waiting";
+
+export function waiting(task: Task, today: string, now: string) {
+  return !!task.schedule?.waitingUntil && task.schedule.waitingUntil > today + " " + now;
+}
+
+export function forToday(task: Task, today: string, now: string) {
+  if (task.completed || waiting(task, today, now)) return false;
+  const schedule = task.schedule;
+  return !!schedule?.waitingUntil || schedule?.focusDate === today ||
+    (!!schedule?.planDate && schedule.planDate <= today) || (!!task.dueDate && task.dueDate <= today);
+}
+
+export function unfinished(tasks: readonly Task[], today: string, view: ListView, now = localTime()): Task[] {
+  if (view === "waiting") {
+    return tasks.filter(task => !task.completed && task.schedule?.waitingUntil)
+      .sort((a, b) => (a.schedule?.waitingUntil ?? "").localeCompare(b.schedule?.waitingUntil ?? ""));
+  }
+  return tasks.filter(task => !task.completed && (view === "all" || forToday(task, today, now)))
     .sort((a, b) => {
       if (a.dueDate === b.dueDate) {
         // A date without a time stays current through the whole day.
@@ -133,8 +215,53 @@ export function isCompositionKey(event: KeyboardEvent, composing: boolean): bool
   return composing || event.isComposing || event.keyCode === 229;
 }
 
-export function focusedTasks(tasks: readonly Task[], today: string, display: DisplayPreferences): Task[] {
-  const result = unfinished(tasks, today, display.focus === "today" ? "today" : "all");
+// SQLite records local wall minutes. Use a calendar axis for the same rollover
+// rules on both systems, including a reminder on the previous calendar day.
+export function wallMinutes(day: string, time: string) {
+  return utcCalendarDay(day) / 60_000 + Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+}
+
+export function advanceTime(day: string, time: string, minutes: number) {
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080 ||
+      !validCalendarDate(day) || !validClockTime(time)) return "";
+  const value = new Date((wallMinutes(day, time) - minutes) * 60_000);
+  if (value.getUTCFullYear() < 1) return "";
+  return value.toISOString().slice(0, 16).replace("T", " ");
+}
+
+export function countdown(task: Task, today: string, now: string) {
+  if (!task.dueDate || !task.dueTime) return "";
+  const minutes = wallMinutes(task.dueDate, task.dueTime) - wallMinutes(today, now);
+  if (minutes < 0 || minutes > 1440) return "";
+  if (!minutes) return "现在到期";
+  if (minutes < 60) return minutes + " 分钟后";
+  const rest = minutes % 60;
+  return Math.floor(minutes / 60) + " 小时" + (rest ? rest + " 分" : "") + "后";
+}
+
+export function backlog(task: Task, today: string, now: string) {
+  return !task.completed && !task.schedule?.waitingUntil &&
+    isOverdue(task.dueDate, today, task.dueTime, now);
+}
+
+function upcomingRank(task: Task, today: string, now: string) {
+  if (task.dueDate && task.dueTime && !isOverdue(task.dueDate, today, task.dueTime, now) &&
+      wallMinutes(task.dueDate, task.dueTime) - wallMinutes(today, now) <= 60) return 0;
+  if (task.schedule?.waitingUntil) return 1;
+  if (task.schedule?.focusDate === today) return 2;
+  if (forToday(task, today, now)) return 3;
+  return 4;
+}
+
+export function focusedTasks(tasks: readonly Task[], today: string, display: DisplayPreferences, now = localTime()): Task[] {
+  const result = unfinished(tasks, today, display.focus === "today" ? "today" : "all", now)
+    .filter(task => !waiting(task, today, now));
+  if (display.focus === "highlights") return result.filter(task => task.schedule?.focusDate === today).slice(0, display.count);
+  if (display.focus === "upcoming") {
+    return result.filter(task => !backlog(task, today, now))
+      .sort((a, b) => upcomingRank(a, today, now) - upcomingRank(b, today, now))
+      .slice(0, display.count);
+  }
   if (display.focus === "deadline") return result.filter(task => task.dueDate !== null).slice(0, display.count);
   if (display.focus === "priority") {
     const rank = { high: 2, normal: 1, low: 0 };

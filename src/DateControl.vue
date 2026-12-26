@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { dateLabel, isOverdue, nextDay, shortDateLabel, validCalendarDate, validClockTime, validDeadline, type Deadline } from "./tasks";
 import AnchoredPopover from "./AnchoredPopover.vue";
+import QuickTimes from "./QuickTimes.vue";
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{
@@ -208,12 +209,15 @@ watch([() => props.value, () => props.time], () => {
             <UiIcon name="clock" :size="15" />{{ time || '时间' }}
           </button>
         </div>
+        <QuickTimes v-if="!draft && !completed" class="reschedule" :today="today" :now="now" :time="time"
+          @choose="choose($event.dueDate,$event.dueTime)"/>
       </template>
     </AnchoredPopover>
   </div>
 </template>
 
 <style scoped>
+.reschedule { margin-top:6px; }
 .date-control { display: grid; justify-items: end; min-width: 0; }
 .date-button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
@@ -221,7 +225,9 @@ watch([() => props.value, () => props.time], () => {
   color: var(--muted); white-space: nowrap; font-size: 13px; font-weight: 450;
   font-variant-numeric: tabular-nums;
 }
-.date-button.with-icon { padding-inline: 7px; font-size: 14px; border-radius: 12px; }
+.date-button.with-icon { padding-inline: 8px; font-size: 13px; border-radius: 9px; background: var(--brand-soft); color: var(--brand-ink); }
+.date-button.with-icon:enabled:hover { box-shadow: inset 0 0 0 1px var(--brand); }
+.date-button.today:not(.with-icon, .overdue) { color: var(--brand-ink); }
 .date-button[aria-expanded="true"] { background: var(--soft); box-shadow: inset 0 0 0 1px var(--line); }
 .date-button.overdue { color: var(--danger); font-weight: 550; }
 .calendar-header, .custom-date header { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }

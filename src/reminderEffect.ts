@@ -7,7 +7,7 @@ export interface EffectSpec {
   count: number;
 }
 export type ReminderEffect = EffectSpec | { html: string };
-export const defaultEffect: EffectSpec = { effect: "bomb", palette: "gold", duration: 2, count: 56 };
+export const defaultEffect: EffectSpec = { effect: "ring", palette: "silver", duration: 2, count: 24 };
 export const exampleHtml = `<span style="font-size:46px; animation:pop 2s">⏰</span>
 <span style="left:30%; top:60%; color:#EFA049; animation:float 2s">✦</span>
 <span style="left:70%; top:38%; color:#EFA049; animation:spin 2s">✦</span>`;

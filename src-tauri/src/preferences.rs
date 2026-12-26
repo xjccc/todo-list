@@ -18,6 +18,8 @@ pub enum ViewMode {
 pub enum FocusMode {
     Today,
     #[default]
+    Upcoming,
+    Highlights,
     Priority,
     Deadline,
 }
@@ -63,7 +65,7 @@ impl Default for DisplayPreferences {
     fn default() -> Self {
         Self {
             mode: ViewMode::Full,
-            focus: FocusMode::Priority,
+            focus: FocusMode::Upcoming,
             count: 3,
             surface: Surface::System,
             theme: Theme::System,

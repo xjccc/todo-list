@@ -266,10 +266,8 @@ pub(crate) fn ensure_endpoint_change_allowed(
     next: &Config,
     presence: impl FnOnce(&Config) -> Result<bool>,
 ) -> Result<()> {
-    if old.slot_version != next.slot_version {
-        if presence(old)? {
-            return Err("请先删除原地址的 API Key，再修改服务商地址".into());
-        }
+    if old.slot_version != next.slot_version && presence(old)? {
+        return Err("请先删除原地址的 API Key，再修改服务商地址".into());
     }
     Ok(())
 }
@@ -405,7 +403,7 @@ pub(crate) fn effect_payload(config: &Config, prompt: &str) -> Result<serde_json
     Ok(chat_payload(config, EFFECT_SYSTEM, prompt))
 }
 
-fn chat_payload(config: &Config, system: &str, user: &str) -> serde_json::Value {
+pub(crate) fn chat_payload(config: &Config, system: &str, user: &str) -> serde_json::Value {
     serde_json::json!({
         "model": config.model,
         "messages": [
@@ -992,6 +990,7 @@ mod tests {
     fn timed_task() -> Task {
         Task {
             id: "weekly".into(),
+            schedule: Default::default(),
             title: "提交周报".into(),
             due_date: Some("2026-12-22".into()),
             due_time: Some("10:00".into()),
@@ -1004,11 +1003,15 @@ mod tests {
     #[test]
     fn timed_suggestions_preserve_existing_times_and_reject_orphan_times() {
         let mut req = request(Scenario::Plan);
-        req.tasks.push(timed_task());
+        let mut task = timed_task();
+        task.schedule.plan_date = Some("2026-12-21".into());
+        task.schedule.remind_before = Some(15);
+        req.tasks.push(task);
         let value = payload(&req).unwrap();
         let context: serde_json::Value =
             serde_json::from_str(value["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(context["tasks"][0]["dueTime"], "10:00");
+        assert!(context["tasks"][0].get("schedule").is_none());
         let result = r#"{"summary":"安排","actions":[
             {"type":"create","title":"准备材料","dueDate":"2026-12-22","dueTime":"09:30","priority":"normal"},
             {"type":"reschedule","id":"weekly","dueDate":"2026-12-23"}
@@ -1056,6 +1059,7 @@ mod tests {
         assert!(validate_request(&r).is_ok());
         r.tasks.push(Task {
             id: "only".into(),
+            schedule: Default::default(),
             title: "所选".into(),
             due_date: None,
             due_time: None,

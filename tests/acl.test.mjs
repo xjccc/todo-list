@@ -9,8 +9,9 @@ const registered = declaration.split(',').map(s => s.trim().split('::').at(-1)).
 const manifest = read('build.rs').match(/AppManifest::new\(\)\.commands\(&\[([\s\S]*?)\]\)/)[1]
 const declared = [...manifest.matchAll(/"([a-z_]+)"/g)].map(m => m[1])
 const allow = (command) => 'allow-' + command.replaceAll('_', '-')
+const sharedEntry = ['read_smart_prefs', 'recognize_entry']
 const quick = ['hide_quick_entry', 'quick_entry_submit', 'quick_entry_appearance', 'quick_entry_search', 'quick_entry_edit', 'quick_entry_expand']
-const reminder = ['reminder_current', 'reminder_dismiss', 'play_due_effect']
+const reminder = ['reminder_check', 'reminder_current', 'reminder_dismiss', 'play_due_effect']
 const effect = ['effect_current', 'effect_finished', 'effect_cue']
 const effectCapability = json('capabilities/effect.json')
 const reminderCapability = json('capabilities/reminder.json')
@@ -40,7 +41,7 @@ test('only the four local desktop windows have capabilities', () => {
 test('each secondary window has only its own commands and event subscriptions', () => {
   assert.deepEqual([...mainCapability.permissions].sort(), declared.filter(c => !quick.includes(c) && !reminder.includes(c) && !effect.includes(c)).map(allow).sort())
   assert.deepEqual([...quickCapability.permissions].sort(),
-    [...quick.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())
+    [...sharedEntry.map(allow), ...quick.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())
   assert.deepEqual([...reminderCapability.permissions].sort(),
     [...reminder.map(allow), 'core:event:allow-listen','core:event:allow-unlisten'].sort())
   assert.deepEqual([...effectCapability.permissions].sort(),
@@ -48,6 +49,6 @@ test('each secondary window has only its own commands and event subscriptions', 
   for (const command of declared) {
     assert.equal(effectCapability.permissions.includes(allow(command)), effect.includes(command), command)
     assert.equal(reminderCapability.permissions.includes(allow(command)), reminder.includes(command), command)
-    assert.equal(quickCapability.permissions.includes(allow(command)), quick.includes(command), command)
+    assert.equal(quickCapability.permissions.includes(allow(command)), quick.includes(command) || sharedEntry.includes(command), command)
   }
 })

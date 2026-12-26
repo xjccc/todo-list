@@ -35,6 +35,7 @@ export const desktop = {
   generateAi: (requestId: string, request: AiRequest) => invoke<AiProposal>("generate_ai", { requestId, request, approved: true }),
   material: () => invoke<WindowMaterial>("window_material"),
   tasks: () => invoke<Task[]>("list_tasks"),
+  snoozes: () => invoke<Record<string, string>>("read_snoozes"),
   mutate: (operationId: string, day: string, operation: Mutation) =>
     invoke<Task[]>("mutate_tasks", { operationId, day, operation }),
   pin: () => invoke<boolean>("read_pin"),

@@ -1,6 +1,6 @@
 # 桌面 CI 与发版流程
 
-当前开发候选四处版本统一为 **0.5.0**；以实际 `node scripts/ci-release.mjs version` 输出为准，PR 不代表发布。
+运行 `node scripts/ci-release.mjs version` 检查四处版本是否一致。公开版本和安装包以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 为准。
 
 ## 日常 CI
 - 普通 Draft PR 的打开/同步事件只形成跳过的检查；转 Ready、非草稿同步/重开、合并到 main 后运行正式检查。转回 Draft 会取消同 PR 在途检查。不用 `pull_request_target`，不接触发布凭据、没有 repo 写权限。

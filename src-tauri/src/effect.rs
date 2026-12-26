@@ -4,7 +4,7 @@ use crate::{
     Database,
     assistant_contract::{EffectSpec, parse_effect},
     reminders,
-    storage::{Result, Task},
+    storage::Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{sync::Mutex, time::Duration};
@@ -16,25 +16,9 @@ pub struct Show {
     spec: EffectSpec,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Deadline {
-    id: String,
-    due_date: String,
-    due_time: String,
-}
-
-impl Deadline {
-    fn matches(&self, task: &Task) -> bool {
-        task.id == self.id
-            && task.due_date.as_ref() == Some(&self.due_date)
-            && task.due_time.as_ref() == Some(&self.due_time)
-    }
-}
-
 struct Active {
     show: Show,
-    deadline: Option<Deadline>,
+    occurrence: Option<String>,
     wind: bool,
     hit: bool,
 }
@@ -99,13 +83,18 @@ fn cover(window: &WebviewWindow, monitor: &tauri::Monitor) -> tauri::Result<()> 
     window.show()
 }
 
-fn play(app: &AppHandle, spec: EffectSpec, deadline: Option<Deadline>) -> Result<()> {
+fn play(app: &AppHandle, spec: EffectSpec, occurrence: Option<String>) -> Result<()> {
     let window = app.get_webview_window("effect").ok_or("全屏提醒不可用")?;
     let monitor = screen(&window)?;
     let playback = app.state::<Playback>();
     let id = {
         let mut state = playback.0.lock().map_err(|_| "无法启动动效")?;
-        if deadline.is_none() && state.active.as_ref().is_some_and(|a| a.deadline.is_some()) {
+        if occurrence.is_none()
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|a| a.occurrence.is_some())
+        {
             return Err("到期提醒正在播放，请稍后预览".into());
         }
         state.generation += 1;
@@ -115,7 +104,7 @@ fn play(app: &AppHandle, spec: EffectSpec, deadline: Option<Deadline>) -> Result
                 id,
                 spec: spec.clone(),
             },
-            deadline,
+            occurrence,
             wind: false,
             hit: false,
         });
@@ -151,14 +140,14 @@ pub fn preview_effect(app: AppHandle, spec: String) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn play_due_effect(app: AppHandle, spec: String, deadline: Deadline) -> Result<()> {
+pub fn play_due_effect(app: AppHandle, spec: String, occurrence: String) -> Result<()> {
     let spec = screen_spec(&spec)?;
     let valid = app.state::<Database>().with(|store| {
         Ok(reminders::current(store, &store.local_minute()?)?
-            .is_some_and(|task| deadline.matches(&task)))
+            .is_some_and(|event| event.occurrence == occurrence))
     })?;
     if valid {
-        play(&app, spec, Some(deadline))?;
+        play(&app, spec, Some(occurrence))?;
     }
     Ok(())
 }
@@ -190,14 +179,10 @@ fn finish(app: &AppHandle, id: u64) {
     }
 }
 
-pub fn cancel_due(app: &AppHandle, task: &Task) {
+pub fn cancel_due(app: &AppHandle, occurrence: &str) {
     let id = app.state::<Playback>().0.lock().ok().and_then(|s| {
         let active = s.active.as_ref()?;
-        active
-            .deadline
-            .as_ref()?
-            .matches(task)
-            .then_some(active.show.id)
+        (active.occurrence.as_deref() == Some(occurrence)).then_some(active.show.id)
     });
     if let Some(id) = id {
         let owner = app.clone();
@@ -326,7 +311,7 @@ mod tests {
         .unwrap();
         Active {
             show: Show { id: 42, spec },
-            deadline: None,
+            occurrence: None,
             wind: false,
             hit: false,
         }

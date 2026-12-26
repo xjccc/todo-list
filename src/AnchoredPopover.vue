@@ -96,7 +96,7 @@ onBeforeUnmount(() => {
     /* Preserve legibility when the WebView compositor omits backdrop blur. */
     background:
       linear-gradient(155deg, light-dark(#ffffff60, #ffffff0e), transparent 40%, transparent 75%, light-dark(#dedede4d, #ffffff08)),
-      light-dark(rgb(246 246 246 / .995), rgb(34 34 34 / .995));
+      light-dark(rgb(250 253 255 / .992), rgb(27 39 56 / .992));
     border-color: light-dark(#ffffffdf, #ffffff42);
     backdrop-filter: blur(22px) saturate(145%);
     box-shadow: inset 0 1px 1px rgb(255 255 255 / .18), 0 9px 24px rgb(0 0 0 / .22), 0 2px 5px rgb(0 0 0 / .1);
@@ -130,7 +130,7 @@ onBeforeUnmount(() => {
 }
 .anchored-popover[data-arrow="top"]::before { top: -1px; transform: translate(-50%, -50%) rotate(45deg); }
 .anchored-popover[data-arrow="bottom"]::before { bottom: -1px; transform: translate(-50%, 50%) rotate(225deg); }
-.todo[data-platform="windows"] .anchored-popover { border-radius: 9px; }
+.todo[data-platform="windows"] .anchored-popover { border-radius: 14px; }
 @media (prefers-contrast: more) {
   .anchored-popover { border-color: var(--control-border); }
 }

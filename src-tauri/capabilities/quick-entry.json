@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "quick-entry",
-  "description": "快速输入窗口仅允许本机有界待办查找、原记录编辑、新增、调整自身尺寸、关闭、自身外观及监听",
+  "description": "快速输入窗口允许本机受限查找、编辑、新增或合并、窗口控制和按授权识别当前单条输入",
   "windows": [
     "quick-entry"
   ],
@@ -11,6 +11,8 @@
     "allow-quick-entry-search",
     "allow-quick-entry-edit",
     "allow-quick-entry-expand",
+    "allow-read-smart-prefs",
+    "allow-recognize-entry",
     "allow-quick-entry-appearance",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

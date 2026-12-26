@@ -56,6 +56,11 @@ fn list_tasks(database: State<Database>) -> Result<Vec<Task>> {
 }
 
 #[tauri::command]
+fn read_snoozes(database: State<Database>) -> Result<std::collections::HashMap<String, String>> {
+    database.with(|store| store.snoozes())
+}
+
+#[tauri::command]
 fn mutate_tasks(
     database: State<Database>,
     operation_id: String,
@@ -313,6 +318,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             window_material,
             list_tasks,
+            read_snoozes,
             mutate_tasks,
             read_pin,
             set_pin,
@@ -327,6 +333,10 @@ fn main() {
             window::snap_window,
             window::drag_window,
             preferences::settings_window,
+            assistant::read_smart_prefs,
+            assistant::recognize_entry,
+            assistant::read_smart_settings,
+            assistant::save_smart_settings,
             assistant::read_ai_settings,
             assistant::save_ai_settings,
             assistant::add_ai_profile,
@@ -342,6 +352,10 @@ fn main() {
             effect::effect_finished,
             effect::effect_cue,
             reminders::focus_reminder,
+            reminders::reminder_center,
+            reminders::save_quiet_hours,
+            reminders::answer_center,
+            reminders::reminder_check,
             reminders::read_reminders,
             reminders::set_reminders,
             reminders::reminder_current,

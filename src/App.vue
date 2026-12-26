@@ -9,6 +9,16 @@ import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
+import ScheduleDialog from "./ScheduleDialog.vue";
+import BatchPreview from "./BatchPreview.vue";
+import DailyPicks from "./DailyPicks.vue";
+import SmartStrip from "./SmartStrip.vue";
+import ReminderCenter from "./ReminderCenter.vue";
+import { useEntry, duplicateOf, scheduleFor } from "./useEntry";
+import { recordLead } from "./habits";
+import type { Entry } from "./entryRules";
+import { getBatchPaste } from "./quickDeadline";
+import { alarmLabel, sceneIcon, taskIcon as entryIcon } from "./intent";
 import CompletedSection from "./CompletedSection.vue";
 import FocusTitle from "./FocusTitle.vue";
 import FocusControls from "./FocusControls.vue";
@@ -16,25 +26,44 @@ import BackupDialog from "./BackupDialog.vue";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
-import { focusReminder } from "./reminders";
+import { focusReminder, readReminders, setReminders } from "./reminders";
 import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
-import type { Backup, Deadline, Mutation, Snapshot, Task } from "./tasks";
+import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
 
 interface Pending {
   id: string;
+  day: string;
   operation: Mutation;
   done: () => void;
+  onConflict?: () => void;
 }
 
 const available = desktop.available();
-const tasks = ref<Task[]>([]);
+// Each IPC result replaces the complete snapshot. Keep nested records plain
+// so an expected task can be sent back unchanged for conflict detection.
+const tasks = shallowRef<Task[]>([]);
 const today = ref(localDay());
 const now = ref(localTime());
-const view = ref<"all" | "today">("all");
+const view = ref<ListView>("all");
+const center = ref(false);
+const scheduling = shallowRef<Task | null>(null);
+const scheduleConflict = ref("");
+const scheduleVersion = ref(0);
+const batchText = ref("");
+const expandedBacklog = ref(false);
+const snoozes = shallowRef(new Map<string, string>());
+const remindersOn = ref<boolean | null>(null);
+const offerReminders = ref(false);
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
+const compactFinished = ref<HTMLUListElement>();
+watch(showCompactCompleted, show => {
+  if (show) compactFinished.value?.querySelector("input")?.scrollIntoView({block:"nearest"});
+}, {flush:"post"});
+const renameDialog = ref<HTMLDialogElement>();
+const renameConflict = shallowRef<{ draft: string; current?: Task } | null>(null);
 const clearDialog = ref<HTMLDialogElement>();
 const clearPreview = shallowRef<Task[] | null>(null);
 const undoButton = ref<HTMLButtonElement>();
@@ -42,8 +71,48 @@ const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
 const customDeadline = ref<Deadline | null>(null);
-const draftDeadline = computed(() => customDeadline.value ?? { dueDate: today.value, dueTime: null });
+const keepOriginal = ref(false);
+const chosenLead = ref<number>();
+watch(draft, value => {
+  keepOriginal.value = false;
+  chosenLead.value = undefined;
+  if (!value.trim()) customDeadline.value = null;
+}, { flush: "sync" });
 const composing = ref(false);
+const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.value + "T" + now.value),
+  () => !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
+    !center.value && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
+const parsed = computed(() => smart.entry);
+const duplicate = computed(() => duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
+const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
+  dueDate: parsed.value ? parsed.value.dueDate : today.value,
+  dueTime: parsed.value?.dueTime ?? null,
+});
+const offeredLead = computed(() => {
+  const entry = parsed.value;
+  if (!entry?.dueTime || entry.schedule?.remindBefore || customDeadline.value || smart.edited) return;
+  return chosenLead.value ?? smart.suggest(entry, today.value, now.value);
+});
+const draftAdvance = computed(() => draftDeadline.value.dueTime ? parsed.value?.schedule?.remindBefore ?? chosenLead.value : undefined);
+const previewEntry = computed<Entry|null>(() => parsed.value && ({
+  ...parsed.value,...draftDeadline.value,schedule:scheduleFor(parsed.value,draftAdvance.value),
+}));
+function editEntry(value: Entry) {
+  customDeadline.value = null;
+  chosenLead.value = undefined;
+  smart.edit(value);
+  focusInput();
+}
+function toggleLead() {
+  smart.suspend();
+  chosenLead.value = chosenLead.value ? undefined : offeredLead.value;
+  focusInput();
+}
+const draftAlarm = computed(() => {
+  const { dueDate, dueTime } = draftDeadline.value;
+  if (!draftAdvance.value || !dueDate || !dueTime) return "";
+  return alarmLabel(dueDate, dueTime, draftAdvance.value, today.value, now.value);
+});
 const loaded = ref(false);
 const loading = ref(false);
 const busy = ref(false);
@@ -61,13 +130,13 @@ const appearance = computed(() => appearancePreview.value ?? prefs.value.display
 function previewAppearance(theme: Theme, surface: Surface) {
   appearancePreview.value = { theme, surface };
 }
-type SettingsTab = "display" | "ai" | "about";
+type SettingsTab = "display" | "ai" | "about" | "backup";
 const settingsTab = ref<SettingsTab>("display");
 const updateStatus=ref<UpdateStatus|null>(null);
 const rowEdits=ref(new Set<string>());
 function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
-const hasDraft = computed(() => hasRowEdits.value || !!draft.value.trim() || composing.value);
+const hasDraft = computed(() => center.value || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
 let updatePolling=false;
 let initialUpdateCheck=false;
@@ -94,7 +163,8 @@ const edge = computed(()=>compact.value && prefs.value.display.mode==="edge");
 const modeBusy = ref(false);
 const visibleFocusItems = computed(()=>edge.value?focusItems.value.slice(0,1):focusItems.value);
 const previewId=ref<string|null>(null);
-const previewTask=computed(()=>previewId.value?visibleFocusItems.value.find(task=>task.id===previewId.value):undefined);
+const previewTask=computed(()=>previewId.value ? visibleFocusItems.value.find(task=>task.id===previewId.value)
+  ?? (expandedBacklog.value ? overdueTasks.value.find(task=>task.id===previewId.value) : undefined) : undefined);
 const previewBody=ref<HTMLElement>();
 let previewTrigger:HTMLElement|null=null;
 async function openTitlePreview(task:Task,trigger:HTMLElement){
@@ -114,10 +184,15 @@ async function openFullTask(){
   if(prefs.value.display.mode!=="full")return;
   await closeTitlePreview(false);
   view.value="all";await nextTick();
-  const row=Array.from(document.querySelectorAll<HTMLElement>("[data-task-id]")).find(item=>item.dataset.taskId===id);
+  focusTaskTitle(id);
+}
+
+function focusTaskTitle(id?: string) {
+  const row = Array.from(document.querySelectorAll<HTMLElement>("[data-task-id]")).find(item => item.dataset.taskId === id);
   const title=row?.querySelector<HTMLElement>(".task-title");
   row?.scrollIntoView({block:"nearest"});
-  title?.focus({preventScroll:true});
+  if (title) title.focus({preventScroll:true});
+  else input.value?.focus();
 }
 watch(()=>updateStatus.value?.phase,phase=>{if(phase==="installing")void closeTitlePreview(false);});
 function previewEscape(event:KeyboardEvent){
@@ -135,7 +210,7 @@ watch(()=>[compact.value,previewTask.value?.id] as const,([isCompact,id])=>{
   if(previewId.value&&(!isCompact||!id))void closeTitlePreview(false);
 });
 async function switchDisplay(mode:ViewMode,focus:FocusMode=prefs.value.display.focus) {
-  if(modeBusy.value||locked.value||settingsPanel.value||aiPanel.value)return;
+  if(modeBusy.value||locked.value||settingsPanel.value||aiPanel.value||center.value||smart.reviewing)return;
   if(mode !== "full" && hasDraft.value){editWarning.value="请先保存或取消待办草稿，再切换窗口";return;}
   modeBusy.value=true;
   try{await savedPreferences(await desktop.switchDisplay({...prefs.value.display,mode,focus}));menu.value=false;}
@@ -151,11 +226,20 @@ function dragHeader(event: PointerEvent) {
 }
 async function snapWindow(){try{await desktop.snapWindow();}catch(error){issue.value=String(error);}}
 
-const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display));
+const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display,now.value));
+function edgeTiming(task: Task) {
+  if (task.schedule?.waitingUntil) return "待跟进";
+  const remaining = prefs.value.display.focus === "upcoming" && countdown(task, today.value, now.value);
+  return remaining || shortDateLabel(task.dueDate, today.value, false, task.dueTime, now.value);
+}
+const overdueTasks = computed(() => prefs.value.display.focus === "upcoming"
+  ? unfinished(tasks.value, today.value, "all").filter(task => backlog(task, today.value, now.value)) : []);
+const highlights = computed(() => tasks.value.filter(t => !t.completed && t.schedule?.focusDate === today.value));
+const waitingTasks = computed(() => unfinished(tasks.value, today.value, "waiting", now.value));
 let menuPoll = false;
 async function checkMenu() {
   if (!available || menuPoll || locked.value || showSnapshots.value || hasRowEdits.value || aiPanel.value || previewId.value
-    || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]")) return;
+    || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]")) return;
   menuPoll = true;
   try {
     const action = await desktop.menuIntent();
@@ -174,6 +258,31 @@ async function checkMenu() {
 let quickEntryPolling = false;
 let lastQuickEntryRevision = 0;
 let mutationGeneration = 0;
+let scheduleRead = 0;
+async function refreshReminders() {
+  const serial = ++scheduleRead;
+  const [delays, enabled] = await Promise.allSettled([desktop.snoozes(), readReminders()]);
+  if (serial !== scheduleRead) return;
+  snoozes.value = new Map(delays.status === "fulfilled" ? Object.entries(delays.value) : []);
+  remindersOn.value = enabled.status === "fulfilled" ? enabled.value : null;
+  if (remindersOn.value && offerReminders.value) dismissNotice();
+}
+async function enableReminders() {
+  if (locked.value || !offerReminders.value) return;
+  busy.value = true;
+  try {
+    await setReminders(true);
+    ++scheduleRead;
+    remindersOn.value = true;
+    dismissNotice();
+    notice.value = "已开启到期和跟进提醒";
+    void refreshReminders();
+  } catch {
+    issue.value = "未能开启提醒，请重试";
+  } finally {
+    busy.value = false;
+  }
+}
 function canRefreshQuickEntry() {
   return available && loaded.value && !locked.value && !showSnapshots.value && !hasRowEdits.value &&
     !settingsPanel.value && !aiPanel.value && !previewId.value;
@@ -188,6 +297,7 @@ async function checkQuickEntry() {
     const snapshot = await desktop.tasks();
     if (!canRefreshQuickEntry() || mutationGeneration !== generation) return;
     tasks.value = snapshot;
+    void refreshReminders();
     // Advance only after the corresponding task refresh succeeds.
     lastQuickEntryRevision = revision;
   } catch { /* Retain the previous snapshot; the next poll retries. */ }
@@ -214,6 +324,8 @@ function openAssistant() {
 async function closeSettings(mode?: ViewMode) {
   if (updateStatus.value?.phase === "installing") return;
   settingsPanel.value = false;
+  void smart.refresh();
+  void refreshReminders();
   appearancePreview.value = null;
   // A successful switch also restores the native frame expanded for settings.
   if (mode && mode !== prefs.value.display.mode) await switchDisplay(mode);
@@ -225,10 +337,12 @@ function applyAi(expected: Task[], operations: AiAction[]) {
 }
 function pickAiDate(dueDate: string, dueTime: string | null) {
   if (!validDeadline(dueDate, dueTime)) return;
+  chosenLead.value = undefined;
   customDeadline.value = { dueDate, dueTime };
   focusInput();
 }
 async function savedPreferences(value:PreferencesState){
+  if (prefs.value.display.mode !== value.display.mode && !undo.value) dismissNotice();
   prefs.value=value;
   if(value.display.surface!=="opaque" && opaqueContent.value) {
     opaqueContent.value=false;
@@ -248,7 +362,7 @@ function toggleWindow(event: KeyboardEvent) {
   const primary = windows.value ? event.ctrlKey && !event.metaKey : event.metaKey && !event.ctrlKey;
   if (!primary || !event.altKey || event.shiftKey || event.code !== "KeyS" || event.defaultPrevented
     || isCompositionKey(event, composing.value) || event.getModifierState("AltGraph")
-    || settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value
+    || settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value || scheduling.value || batchText.value
     || document.querySelector(".anchored-popover")) return;
   event.preventDefault();
   if (!event.repeat) void switchDisplay(compact.value ? "full" : "compact");
@@ -285,12 +399,12 @@ const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
 let backupTrigger: HTMLElement | undefined;
 
-const locked = computed(() => clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
+const locked = computed(() => renameConflict.value !== null || clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value || draftDeadline.value.dueTime !== null ||
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
-const visible = computed(() => unfinished(tasks.value, today.value, view.value));
+const visible = computed(() => view.value === "waiting" ? waitingTasks.value : unfinished(tasks.value, today.value, view.value, now.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
-const todayCount = computed(() => unfinished(tasks.value, today.value, "today").length);
+const todayCount = computed(() => tasks.value.filter(task => forToday(task, today.value, now.value)).length);
 const completed = computed(() => tasks.value.filter((task) => task.completed));
 watch(() => completed.value.length, count => {
   if (!count) showCompleted.value = showCompactCompleted.value = false;
@@ -311,6 +425,7 @@ async function load() {
   issue.value = "";
   try {
     tasks.value = await desktop.tasks();
+    void refreshReminders();
     loaded.value = true;
     try { pinned.value = await desktop.pin(); }
     catch (error) { issue.value = String(error); }
@@ -382,7 +497,8 @@ async function retry() {
   busy.value = true;
   issue.value = "";
   try {
-    tasks.value = await desktop.mutate(request.id, localDay(), request.operation);
+    tasks.value = await desktop.mutate(request.id, request.day, request.operation);
+    void refreshReminders();
     pending.value = null;
     refreshDay();
     request.done();
@@ -390,25 +506,30 @@ async function retry() {
     const message = String(error);
     const stalePlan = request.operation.type === "applyAi" && message.startsWith("AI_PLAN_REJECTED:");
     const staleTask = message.startsWith("TASK_CONFLICT:");
-    if (stalePlan || staleTask) {
+    const batchRejected = request.operation.type === "createBatch" && message.startsWith("BATCH_REJECTED:");
+    if (stalePlan || staleTask || batchRejected) {
       // A conflict rolls back the entire mutation. Other failures keep the original receipt.
       pending.value = null;
       if (staleTask) dismissNotice();
-      issue.value = message.replace("AI_PLAN_REJECTED: ", "AI 草案未写入：").replace("TASK_CONFLICT: ", "");
-      try { tasks.value = await desktop.tasks(); } catch { loaded.value = false; }
+      issue.value = message.replace("AI_PLAN_REJECTED: ", "AI 草案未写入：").replace("TASK_CONFLICT: ", "").replace("BATCH_REJECTED: ", "");
+      if (!batchRejected) {
+        try { tasks.value = await desktop.tasks(); void refreshReminders(); } catch { loaded.value = false; }
+      }
+      if (staleTask) request.onConflict?.();
     } else { issue.value = message; }
   } finally {
     busy.value = false;
   }
 }
 
-function mutate(operation: Mutation, done: (id: string) => void = () => {}) {
+function mutate(operation: Mutation, done: (id: string) => void = () => {}, onConflict?: () => void) {
   if (locked.value) return;
+  editWarning.value = "";
   mutationGeneration++;
   refreshDay();
   const id = operationId();
   pending.value = {
-    id, operation, done: () => {
+    id, day: today.value, operation, onConflict, done: () => {
       dismissNotice();
       done(id);
     },
@@ -416,31 +537,175 @@ function mutate(operation: Mutation, done: (id: string) => void = () => {}) {
   void retry();
 }
 
-function create(event?: KeyboardEvent) {
+function renameTask(expected: Task, title: string, finish?: () => void) {
+  mutate({type: "rename", id: expected.id, expected, title}, finish, () => {
+    // A row can disappear or move between lists during the reload. Keep the
+    // draft above the row and require a fresh decision before another write.
+    finish?.();
+    const current = loaded.value ? tasks.value.find(item => item.id === expected.id) : undefined;
+    if (loaded.value) issue.value = "";
+    if (current?.title === title) return;
+    renameConflict.value = { draft: title, current };
+    nextTick(() => renameDialog.value?.showModal());
+  });
+}
+
+function resolveRename(useDraft: boolean) {
+  const conflict = renameConflict.value;
+  renameDialog.value?.close();
+  renameConflict.value = null;
+  const restoreFocus = () => { void nextTick(() => focusTaskTitle(conflict?.current?.id)); };
+  if (useDraft && conflict?.current) renameTask(conflict.current, conflict.draft, restoreFocus);
+  else restoreFocus();
+}
+
+function setCompleted(expected: Task, completed: boolean) {
+  mutate({ type: "complete", id: expected.id, expected, completed });
+}
+
+function create(event?: KeyboardEvent, merge?: Task) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
-  const title = draft.value.trim();
-  if (!title || locked.value) return;
+  if (!draft.value.trim() || locked.value || smart.busy || smart.reviewing) return;
   refreshDay();
-  // Freeze the displayed deadline with the request until a write is confirmed.
-  customDeadline.value = draftDeadline.value;
-  mutate({ type: "create", id: operationId(), title, ...draftDeadline.value }, () => {
+  smart.suspend();
+  const lead = draftAdvance.value;
+  const schedule = scheduleFor(parsed.value,lead);
+  const deadline = merge && !parsed.value && !customDeadline.value ? {dueDate:null,dueTime:null} : draftDeadline.value;
+  const task: NewTask = { id:operationId(), title:parsed.value?.title ?? draft.value.trim(), ...deadline,
+    ...(schedule ? {schedule} : {}) };
+  if (schedule?.repeat && (!deadline.dueDate || (schedule.repeat.until && deadline.dueDate > schedule.repeat.until))) {
+    editWarning.value = "请先核对重复规则和截止日期";
+    return;
+  }
+  const operation: Mutation = merge ? {type:"mergeDraft",expected:merge,item:task}
+    : schedule ? {type:"createBatch",items:[task]} : {type:"create",...task};
+  const learn = smart.prefs?.learn && lead !== undefined && (!smart.generated || smart.edited || chosenLead.value);
+  mutate(operation, () => {
+    if (learn && lead) recordLead(sceneIcon(task.title),lead);
+    if (merge) notice.value = "已合并到「" + merge.title + "」";
     draft.value = "";
     customDeadline.value = null;
+    if (!visible.value.some(item => item.id === task.id)) view.value = "all";
+    if ((lead || schedule?.waitingUntil) && remindersOn.value === false) {
+      offerReminders.value = true;
+      notice.value = "已保存，提醒未开启";
+    }
     focusInput();
+  });
+}
+
+function pasteTasks(event: ClipboardEvent) {
+  if (locked.value || composing.value) return;
+  const text = getBatchPaste(event);
+  if (text) {
+    issue.value = "";
+    batchText.value = text;
+  }
+}
+
+function addBatch(items: NewTask[]) {
+  mutate({ type: "createBatch", items }, () => {
+    batchText.value = "";
+    view.value = "all";
+    notice.value = "已添加 " + items.length + " 项待办";
+    if (remindersOn.value === false && items.some(task => task.schedule?.remindBefore)) {
+      offerReminders.value = true;
+      notice.value += " · 到期提醒已关闭";
+    }
+    focusInput();
+  });
+}
+
+function closeCenter(task?: Task) {
+  center.value = false;
+  void refreshReminders();
+  void checkQuickEntry();
+  if (task) scheduling.value = task;
+}
+function closeSchedule() {
+  scheduling.value = null;
+  scheduleConflict.value = "";
+  void refreshReminders();
+}
+
+async function reloadSchedule() {
+  if (!scheduling.value || !scheduleConflict.value || busy.value || pending.value) return;
+  const id = scheduling.value.id;
+  busy.value = true;
+  mutationGeneration++;
+  try {
+    tasks.value = await desktop.tasks();
+    loaded.value = true;
+    issue.value = "";
+    const current = tasks.value.find(task => task.id === id && !task.completed);
+    if (!current) {
+      closeSchedule();
+      notice.value = "任务已完成或已删除";
+      return;
+    }
+    scheduling.value = current;
+    scheduleConflict.value = "";
+    scheduleVersion.value++;
+  } catch {
+    scheduleConflict.value = "读取最新安排失败，已保留草稿。";
+  } finally {
+    busy.value = false;
+  }
+}
+
+function saveSchedule(expected: Task, schedule: Schedule) {
+  if (scheduleConflict.value) return;
+  mutate({ type: "schedule", expected, schedule }, () => {
+    if (scheduling.value === expected) scheduling.value = null;
+    if (smart.prefs?.learn && expected.dueTime && expected.schedule?.remindBefore !== schedule.remindBefore)
+      recordLead(sceneIcon(expected.title),schedule.remindBefore ?? 0);
+    if (schedule.waitingUntil && !compact.value) notice.value = "跟进时间 " + schedule.waitingUntil;
+  }, () => {
+    // A star toggle also writes a schedule, but has no editor or unsaved draft.
+    if (scheduling.value !== expected) return;
+    scheduleConflict.value = loaded.value ? issue.value : "读取最新安排失败，已保留草稿。";
+    if (loaded.value) issue.value = "";
+  });
+}
+
+function toggleHighlight(task: Task) {
+  refreshDay();
+  const schedule = { ...task.schedule };
+  if (schedule.focusDate === today.value) delete schedule.focusDate;
+  else {
+    if (highlights.value.length >= 3) {
+      editWarning.value = "今日重点已满 3 项，请先取消一项";
+      return;
+    }
+    schedule.focusDate = today.value;
+  }
+  saveSchedule(task, schedule);
+}
+
+function skipOccurrence(expected: Task) {
+  mutate({ type: "skipOccurrence", expected }, () => {
+    const next = tasks.value.find(item => item.id === expected.id);
+    if (next?.dueDate) notice.value = "已跳过本次 · 下次 " + next.dueDate;
   });
 }
 
 function postpone(task: Task, { dueDate, dueTime }: Deadline) {
   if (task.dueDate === dueDate && (task.dueTime ?? null) === dueTime) return;
+  const repeat = task.schedule?.repeat;
+  if (repeat && (!dueDate || (repeat.until && dueDate > repeat.until))) {
+    editWarning.value = "请先在「计划与提醒」中调整或停止重复，再更改截止日期。";
+    return;
+  }
   const previous = { dueDate: task.dueDate, dueTime: task.dueTime ?? null };
   const next = { dueDate, dueTime };
-  const moved = view.value === "today" && (dueDate === null || dueDate > today.value);
+
   mutate({ type: "reschedule", id: task.id, expected: previous, ...next }, () => {
-    if (moved && !task.completed) {
+    if (!compact.value && !task.completed) {
       notice.value = dueDate === nextDay(today.value) ? "已移至明天" : dueDate ? `已移至 ${dueDate}` : "已移至无日期";
       if (dueTime) notice.value += " " + dueTime;
-      undo.value = { type: "reschedule", id: task.id, expected: next, ...previous };
+      undo.value = { type: "reschedule", id: task.id, expected: next, ...previous,
+        remindBefore: !next.dueTime && previous.dueTime ? task.schedule?.remindBefore : undefined };
     }
   });
 }
@@ -471,6 +736,7 @@ function confirmClearCompleted() {
 }
 
 function dismissNotice() {
+  offerReminders.value = false;
   notice.value = "";
   undo.value = null;
 }
@@ -567,18 +833,16 @@ function confirmRestore() {
         @scroll="onScroll"
         :inert="previewId !== null" aria-label="悬浮待办">
         <div v-if="edge" class="edge-row" @pointerdown="dragHeader">
-          <template v-for="task in visibleFocusItems" :key="task.id">
+          <template v-for="task in visibleFocusItems" :key="JSON.stringify(task)">
             <input type="checkbox" class="task-check" :aria-label="'完成：' + task.title" :disabled="locked"
-              :checked="task.completed" @change="($event.target as HTMLInputElement).checked = false; mutate({ type:'complete', id:task.id, completed:true })">
+              :checked="task.completed" @change="($event.target as HTMLInputElement).checked = false; setCompleted(task, true)">
             <div class="compact-title">
               <FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked"
                 :preview-open="previewId !== null" @preview="openTitlePreview(task, $event)" />
-              <small v-if="task.dueDate || task.priority !== 'normal'" :class="{ overdue: isOverdue(task.dueDate, today, task.dueTime, now) }">
-                {{ shortDateLabel(task.dueDate, today, false, task.dueTime, now) }}<template v-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
+              <small v-if="task.dueDate || task.priority !== 'normal' || task.schedule?.waitingUntil || task.schedule?.focusDate === today" :class="{ overdue: isOverdue(task.dueDate, today, task.dueTime, now) }">
+                {{ edgeTiming(task) }}<template v-if="task.schedule?.focusDate===today"> · 今日重点</template><template v-else-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
               </small>
             </div>
-            <button class="edge-check" aria-label="完成当前待办" title="完成当前待办" :disabled="locked"
-              @click="mutate({ type:'complete', id:task.id, completed:true })"><UiIcon name="check" /></button>
           </template>
           <span v-if="!visibleFocusItems.length" class="edge-empty">暂无符合条件的待办。<button @click="switchDisplay('full')">展开清单</button></span>
           <FocusControls edge :focus="prefs.display.focus" :locked="locked"
@@ -587,20 +851,35 @@ function confirmRestore() {
         <ul v-else-if="visibleFocusItems.length" class="task-list">
           <TaskRow v-for="task in visibleFocusItems" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
             compact :marquee-titles="prefs.display.marqueeTitles" :preview-open="previewId !== null"
+            :upcoming="prefs.display.focus==='upcoming'" :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
+            @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
             @preview="openTitlePreview(task, $event)" @reschedule="postpone(task, $event)"
-            @complete="mutate({ type:'complete', id:task.id, completed:$event })"
+            @complete="setCompleted(task, $event)"
             @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
         </ul>
         <div v-else class="empty">
           <UiIcon name="check-square" :size="34" />暂无符合条件的待办。
           <button @click="switchDisplay('full')">展开清单 <UiIcon name="chevron-right" :size="15" /></button>
         </div>
-        <CompletedSection v-model:expanded="showCompactCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
-          <ul class="task-list finished" aria-label="悬浮窗已完成任务">
-            <li v-for="task in completed" :key="task.id">
+        <template v-if="!edge && overdueTasks.length">
+          <button class="backlog-toggle" :aria-expanded="expandedBacklog" :disabled="locked" @click="expandedBacklog=!expandedBacklog">
+            <UiIcon :name="expandedBacklog?'chevron-down':'chevron-right'" :size="15"/>已逾期 · {{ overdueTasks.length }} 项
+          </button>
+          <ul v-if="expandedBacklog" class="task-list" aria-label="已逾期">
+            <TaskRow v-for="task in overdueTasks" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              compact :marquee-titles="prefs.display.marqueeTitles" :preview-open="previewId !== null"
+              :snooze="snoozes.get(task.id)" :reminders-on="remindersOn" @preview="openTitlePreview(task, $event)"
+              @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)" @reschedule="postpone(task, $event)"
+              @complete="setCompleted(task, $event)"
+              @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
+          </ul>
+        </template>
+        <CompletedSection v-if="completed.length" v-model:expanded="showCompactCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
+          <ul ref="compactFinished" class="task-list finished" aria-label="悬浮窗已完成任务">
+            <li v-for="task in completed" :key="JSON.stringify(task)">
               <label>
                 <input type="checkbox" class="task-check" :aria-label="'恢复：' + task.title" :disabled="locked" :checked="task.completed"
-                  @change="($event.target as HTMLInputElement).checked = true; mutate({ type:'complete', id:task.id, completed:false })">
+                  @change="($event.target as HTMLInputElement).checked = true; setCompleted(task, false)">
                 <span>{{ task.title }}</span><UiIcon name="undo" :size="16" />
               </label>
             </li>
@@ -625,7 +904,11 @@ function confirmRestore() {
     <template v-else>
       <header class="header" @pointerdown="dragHeader">
         <div class="controls">
+          <button aria-label="提醒中心" title="提醒中心与免打扰" :disabled="locked" @click="center=true">
+            <UiIcon name="bell" :size="18"/>
+          </button>
           <button aria-label="切换到悬浮窗" :title="shrinkTitle" :disabled="locked"
+            :aria-description="focusLabels[prefs.display.focus] + ' · 最多 ' + prefs.display.count + ' 项'"
             :aria-keyshortcuts="windows ? 'Control+Alt+S' : 'Meta+Alt+S'" @click="switchDisplay('compact')">
             <UiIcon name="compact" :size="18" />
           </button>
@@ -636,59 +919,74 @@ function confirmRestore() {
           <button ref="menuTrigger" aria-label="更多设置" title="更多设置" aria-haspopup="dialog"
             :aria-expanded="menu" :disabled="locked" @click="menu = !menu"><UiIcon name="ellipsis" :size="20" /></button>
         </div>
-        <div class="heading" :class="{ 'sr-only': windows }"><h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time></div>
+        <div class="heading"><img src="/checklist.png" width="34" height="34" alt="" draggable="false">
+          <h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time>
+        </div>
         <nav aria-label="清单视图" class="tabs segments">
-          <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'">全部 <span>{{ allCount }}</span></button>
-          <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'">今天 <span>{{ todayCount }}</span></button>
+          <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'"><UiIcon name="list" :size="16"/>全部 <span>{{ allCount }}</span></button>
+          <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'"><UiIcon name="calendar-check" :size="16"/>今天 <span>{{ todayCount }}</span></button>
+          <button :class="{ selected: view === 'waiting' }" :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'"><UiIcon name="follow" :size="16"/>跟进 <span>{{ waitingTasks.length }}</span></button>
         </nav>
       </header>
       <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="windows ? 244 : 222" @dismiss="dismissMenu">
         <div class="settings-menu">
           <button data-initial-focus :disabled="locked" @click="openSettings()"><UiIcon name="settings" />应用设置</button>
-          <button :disabled="locked" aria-label="缩为悬浮窗" :aria-keyshortcuts="windows ? 'Control+Alt+S' : 'Meta+Alt+S'" aria-describedby="compact-summary" @click="dismissMenu(); switchDisplay('compact')">
-            <UiIcon name="compact" />
-            <span>缩为悬浮窗<small id="compact-summary">{{ focusLabels[prefs.display.focus] }} · 最多 {{ prefs.display.count }} 项</small></span>
-            <kbd>{{ windowKeys }}</kbd>
-          </button>
           <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
-          <button class="menu-divider" :disabled="locked" @click="backupAction('export')"><UiIcon name="download" />导出备份</button>
-          <button :disabled="locked" @click="backupAction('pick')"><UiIcon name="upload" />从文件恢复</button>
-          <button :disabled="locked" @click="backupAction('snapshots')"><UiIcon name="layers" />本机快照</button>
-          <button v-if="nativeMaterial !== 'opaque'" class="menu-divider" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
+          <button class="menu-divider" :disabled="locked" @click="openSettings('backup')"><UiIcon name="layers" />备份与恢复</button>
+          <button v-if="nativeMaterial !== 'opaque'" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
             <UiIcon name="window" />{{ opaqueContent ? '使用系统材质' : '不透明内容' }}
           </button>
         </div>
       </AnchoredPopover>
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
       <section class="new-task" aria-label="添加待办">
-        <button class="plus" aria-label="添加新任务" :disabled="locked" @click="draft.trim() ? create() : focusInput()"><UiIcon name="plus" :size="22" /></button>
+        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy" @click="draft.trim() ? create() : focusInput()">
+          <UiIcon :name="draft.trim() ? 'arrow-return' : 'plus'" :size="18" />
+        </button>
         <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
-          @keydown.enter="create" @compositionstart="composing = true" @compositionend="composing = false" />
+          @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
-          :disabled="locked" label="新任务日期" draft @change="customDeadline = $event" />
+          :disabled="locked" label="新任务日期" draft @change="smart.suspend(); chosenLead=undefined; customDeadline = $event" />
+        <div v-if="parsed" class="parsed" role="status">
+          <UiIcon :name="entryIcon(parsed) ?? 'sparkles'" :size="15" />
+          <span :title="parsed.title">{{ parsed.title }}</span>
+          <time v-if="draftAlarm && !chosenLead">{{ draftAlarm }}{{ remindersOn===false ? '（已关闭）' : '' }}</time>
+          <button v-if="offeredLead" class="suggest" :aria-pressed="!!chosenLead" :disabled="locked"
+            :aria-label="chosenLead ? '取消建议提醒' : '提前'+offeredLead+'分钟提醒'" @click="toggleLead">
+            <UiIcon :name="chosenLead ? 'check' : 'bell'" :size="14"/>
+            {{ chosenLead ? draftAlarm + (remindersOn===false ? '（已关闭）' : '') : '提前'+offeredLead+'分提醒' }}
+          </button>
+          <button :disabled="locked" @click="keepOriginal=true; chosenLead=undefined; customDeadline=null; focusInput()">保留原文</button>
+        </div>
+        <SmartStrip v-if="draft.trim() && !composing" :smart="smart" :duplicate="duplicate" :today="today"
+          :disabled="locked" :preview="previewEntry" @apply="editEntry" @merge="create(undefined,$event)" @focus="focusInput"/>
       </section>
+      <DailyPicks v-if="smart.prefs?.dailyPlan && !draft.trim() && view!=='waiting'" :tasks="tasks"
+        :disabled="locked" :today="today" :now="now" @choose="toggleHighlight"/>
       <section class="list-area inset-scroll" :class="{ scrolling }" @scroll="onScroll" aria-label="待办任务" :aria-busy="busy || loading">
         <div v-if="loading" role="status" class="loading">
           正在读取本机清单…
           <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
         </div>
         <template v-else-if="loaded">
-          <h2 v-if="windows && visible.length && view === 'today'" class="group-heading">今天 {{ todayCount }}</h2>
           <ul class="task-list">
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
-              @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
-              @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
+              :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
+              @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
+              @editing="setRowEditing(task.id,$event)" @rename="renameTask"
+              @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
               @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
-          <div v-if="!visible.length" class="empty">
-            <UiIcon name="check-square" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : '还没有未完成的待办。' }}
+          <div v-if="!visible.length && !draft.trim()" class="empty">
+            <UiIcon :name="view==='waiting' ? 'follow' : 'orbit'" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : view==='waiting' ? '在任务菜单的「计划与提醒」中设置跟进时间。' : '还没有未完成的待办。' }}
+            <small v-if="view==='all' && !completed.length">试试输入「明天下午三点开会」或粘贴多行清单</small>
           </div>
-          <CompletedSection v-model:expanded="showCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
+          <CompletedSection v-if="completed.length" v-model:expanded="showCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
             <ul class="task-list" aria-label="已完成任务">
               <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
-                @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
-                @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
+                @editing="setRowEditing(task.id,$event)" @rename="renameTask"
+                @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
                 @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
             </ul>
           </CompletedSection>
@@ -699,6 +997,25 @@ function confirmRestore() {
       </footer>
     </template>
 
+    <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
+      @close="closeCenter()" @open-task="closeCenter"/>
+    <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"
+      :busy="busy" :pending="!!pending" :conflict="scheduleConflict"
+      @save="saveSchedule(scheduling,$event)" @close="closeSchedule" @reload="reloadSchedule" />
+    <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
+      @confirm="addBatch" @cancel="batchText=''; issue=''; focusInput()" />
+    <dialog ref="renameDialog" class="clear-dialog" aria-labelledby="rename-heading" @cancel.prevent="resolveRename(false)">
+      <template v-if="renameConflict">
+        <h2 id="rename-heading">{{ renameConflict.current ? '其他窗口已更新这项待办' : '暂时无法保存标题' }}</h2>
+        <p v-if="renameConflict.current">当前标题<strong>{{ renameConflict.current.title }}</strong></p>
+        <p v-else>{{ loaded ? "这项待办已不存在。" : "读取最新待办失败。" }}可以先复制草稿。</p>
+        <p>我的草稿<strong>{{ renameConflict.draft }}</strong></p>
+        <div>
+          <button type="button" autofocus @click="resolveRename(false)">{{ renameConflict.current ? '保留当前标题' : '关闭' }}</button>
+          <button v-if="renameConflict.current" type="button" @click="resolveRename(true)">使用我的草稿</button>
+        </div>
+      </template>
+    </dialog>
     <dialog ref="clearDialog" class="clear-dialog" aria-labelledby="clear-heading" aria-describedby="clear-description"
       @cancel="clearPreview = null" @close="clearPreview = null">
       <h2 id="clear-heading">清空 {{ clearPreview?.length }} 项已完成事项？</h2>
@@ -726,8 +1043,9 @@ function confirmRestore() {
         <UiIcon name="alert" /><span>{{ editWarning }}</span>
         <button aria-label="关闭提示" @click="editWarning = ''"><UiIcon name="x" :size="16" /></button>
       </div>
-      <div v-else-if="notice" class="banner notice" role="status">
+      <div v-else-if="notice && !(offerReminders && (settingsPanel || scheduling))" class="banner notice" role="status">
         <UiIcon name="check" /><span>{{ notice }}</span>
+        <button v-if="offerReminders && remindersOn===false" :disabled="locked" @click="enableReminders">开启全部提醒</button>
         <button v-if="undo" ref="undoButton" :disabled="locked" @click="undoLast">撤销</button>
         <button aria-label="关闭提示" @click="dismissNotice"><UiIcon name="x" :size="16" /></button>
       </div>
@@ -738,7 +1056,7 @@ function confirmRestore() {
 <style src="./theme.css"></style>
 <style>
 .todo {
-  display: flex; flex-direction: column; gap: 15px; height: 100vh; min-height: 0; min-width: 0;
+  display: flex; flex-direction: column; gap: 11px; height: 100vh; min-height: 0; min-width: 0;
   --inset: clamp(16px, 5.6vw, 26px);
   --top-inset: 10px;
   padding: var(--top-inset) var(--inset) 14px;
@@ -762,17 +1080,18 @@ function confirmRestore() {
 }
 .todo[data-platform="mac"]:not(.compact) { --title-inset: 32px; }
 .todo[data-platform="mac"]:not(.compact) .banner.update { order: 0; }
-.header { flex: none; display: grid; gap: 14px; }
+.header { flex: none; display: grid; gap: 10px; }
 .controls { display: flex; align-items: center; gap: 4px; justify-self: end; margin-right: calc(11px - var(--inset)); }
 /* Align the 30px controls with the native title bar, including short windows. */
 .todo[data-platform="mac"] .header .controls { position: relative; top: calc(1px - var(--top-inset)); }
 .controls button {
   display: grid; place-items: center; width: 30px; height: 30px; color: var(--muted); padding: 0;
 }
-.controls .active, .controls button[aria-expanded="true"] { color: var(--accent); background: var(--tint); }
-.heading:not(.sr-only) { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin: -10px 2px 4px; }
-.heading h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
-.heading time { color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
+.controls .active, .controls button[aria-expanded="true"] { color: var(--brand-ink); background: var(--brand-soft); }
+.heading { display: flex; align-items: center; gap: 7px; margin: -12px 0 0 -3px; }
+.heading img { pointer-events: none; }
+.heading h1 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
+.heading time { margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
 .settings-menu { display: flex; flex-direction: column; }
 .settings-menu button {
   display: flex; align-items: center; gap: 12px; padding: 7px 10px; text-align: left;
@@ -781,25 +1100,37 @@ function confirmRestore() {
 @media (max-height: 390px) {
   .settings-menu button { min-height: 28px; padding-block: 4px; }
 }
-.settings-menu kbd { margin-left: auto; font: 12px system-ui; color: var(--muted); }
-.settings-menu small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.settings-menu button svg { color: var(--brand-ink); }
 .settings-menu .menu-divider { margin-top: 9px; }
 .settings-menu .menu-divider::before {
   content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
 }
-.tabs { justify-self: start; min-width: 188px; max-width: 100%; }
-.tabs button { flex-basis: auto; min-width: 88px; gap: 6px; font-size: 14px; min-height: 30px; padding-inline: 10px; }
-.tabs span { font-variant-numeric: tabular-nums; }
+.tabs { width: 100%; justify-self: stretch; min-width: 0; border-radius: 12px; padding: 3px; }
+.tabs button { min-height: 29px; gap: 6px; font-size: 14px; padding-inline: 3px; }
+.tabs span { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tabs .selected span { padding: 1px 5px; border-radius: 6px; background: var(--brand-soft); }
+.tabs button[aria-pressed=true] { color: var(--brand-ink); }
+@media (max-width: 345px) { .tabs button { gap: 4px; font-size: 13px; } }
+.parsed { grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-left: 5px; color: var(--brand-ink); font-size: 12px; }
+.parsed span { flex: 1 1 6em; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.parsed time { flex: none; font-variant-numeric: tabular-nums; }
+.parsed button:last-child { margin-left: auto; }
+.parsed button, .backlog-toggle { flex: none; min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
+.parsed .suggest { display: inline-flex; align-items: center; gap: 3px; color: var(--brand-ink); background: var(--brand-soft); }
+.parsed .suggest[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--brand); }
+.backlog-toggle { font-size: 13px; display: flex; align-items: center; gap: 4px; }
 .new-task {
-  display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 7px;
-  min-height: 45px; padding: 6px 5px 6px 9px; align-items: center; flex: none;
-  border-radius: 12px; background: var(--field); border: 1px solid var(--outline);
+  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 6px 8px;
+  max-height: 40vh; overflow-y:auto; min-height: 46px; padding: 7px 7px 7px 9px; align-items: center; flex: none;
+  border-radius: 14px; background: var(--field); border: 1px solid var(--outline);
   box-shadow: var(--control-shadow);
 }
-.plus { color: var(--focus); display: grid; place-items: center; padding: 0; height: 28px; }
+.plus { color: var(--brand-ink); background: var(--brand-soft); display: grid; place-items: center; padding: 0; height: 28px; border-radius: 50%; }
+.plus.ready { background: var(--accent-fill); color: var(--accent-text); }
+.plus .ui-icon { stroke-width: 2.25; }
 .new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 15px; caret-color: var(--focus); }
 @supports selector(:has(*)) {
-  .new-task:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 11%, transparent); }
   .new-task input:focus-visible { outline: none; }
 }
 .list-area, .compact-scroll {
@@ -818,6 +1149,7 @@ function confirmRestore() {
 .clear-dialog::backdrop { background: rgb(8 14 22 / .35); }
 .clear-dialog h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .clear-dialog p { color: var(--muted); font-size: 13px; line-height: 1.45; margin: 7px 0 15px; }
+.clear-dialog strong { display: block; margin-top: 3px; color: var(--text); font-weight: 500; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22vh; overflow: auto; }
 .clear-dialog div { display: flex; gap: 10px; }
 .clear-dialog button { flex: 1; min-height: 34px; background: var(--subtle); font-size: 14px; font-weight: 500; }
 .clear-dialog .confirm-clear { background: var(--error-surface); color: var(--danger); }
@@ -827,7 +1159,8 @@ function confirmRestore() {
   .clear-dialog p { margin: 4px 0 8px; }
 }
 .empty { display: grid; justify-items: center; gap: 10px; padding: 30px 0; font-size: 14px; font-weight: 550; }
-.empty > svg { color: var(--focus); }
+.empty > svg { color: var(--brand); }
+.empty small { text-align: center; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.5; }
 .loading { padding: 12px 3px; font-size: 13px; color: var(--muted); }
 .skeleton { display: flex; gap: 12px; align-items: center; height: 42px; }
 .skeleton::before, .skeleton::after { content: ""; background: var(--subtle); border-radius: 20px; }
@@ -849,11 +1182,11 @@ function confirmRestore() {
 .notice button:last-child { color: var(--muted); }
 .banner.update { order: -1; }
 .panel .notice, .panel .error { order: 1; }
-.todo[data-platform="windows"] .header { display: flex; flex-direction: row-reverse; justify-content: space-between; align-items: center; gap: 4px; flex-wrap: wrap; }
-.todo[data-platform="windows"] .tabs { min-width: 156px; }
-.todo[data-platform="windows"] .tabs button { min-width: 68px; }
-.todo[data-platform="windows"] .new-task { border-radius: 12px; }
-.group-heading { margin: 10px 0 4px; font-size: 16px; }
+.todo[data-platform="windows"] .header { grid-template-columns: 1fr auto; align-items: center; gap: 10px 4px; }
+.todo[data-platform="windows"] .heading { grid-area: 1 / 1; margin-block: 0; }
+.todo[data-platform="windows"] .heading time { display: none; }
+.todo[data-platform="windows"] .controls { grid-area: 1 / 2; }
+.todo[data-platform="windows"] .tabs { grid-column: 1 / -1; }
 .todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
 .todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
 .compact:not(.edge) .compact-header { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
@@ -882,8 +1215,8 @@ function confirmRestore() {
 .edge-row .compact-title { min-width: 0; flex: 1; line-height: 1.45; font-size: 15px; font-weight: 550; }
 .edge-row small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-weight: 450; }
 .edge-row .overdue { color: var(--danger); }
-.edge-check { display: grid; place-items: center; width: 34px; height: 28px; background: var(--tint); border: 1px solid var(--outline); color: var(--accent); }
-.edge-check svg { stroke-width: 2.5; }
+.edge .edge-row:only-child { border: 0; min-height: 100%; }
+.edge-row .task-check { width: 23px; height: 23px; }
 .edge .finished, .edge .banner { margin-inline: 15px; }
 .edge-empty { flex: 1; font-size: 13px; }
 .title-preview-backdrop { position: fixed; inset: 0; background: rgb(10 22 35 / .28); display: flex; padding: 7px; z-index: 10; }
@@ -902,7 +1235,7 @@ function confirmRestore() {
 @media (max-height: 380px) {
   .todo:not(.panel, .compact) { --top-inset: 6px; gap: 9px; padding-bottom: 6px; }
   .header { gap: 8px; }
-  .heading:not(.sr-only) { margin-top: -6px; }
+  .heading { margin-top: -10px; }
   .heading h1 { font-size: 21px; }
 }
 @media (max-height: 189px) {

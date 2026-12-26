@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { validCalendarDate, validClockTime } from "../src/tasks.ts";
-import { parseQuickDeadline } from "../src/quickDeadline.ts";
+import { parseQuickDeadline, parseEntry } from "../src/quickDeadline.ts";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
   assert.equal(validCalendarDate(valid),true,valid);
 }
@@ -20,6 +20,61 @@ const quickDates = new Map([
 for (const [input, expected] of quickDates) assert.deepEqual(parseQuickDeadline(input), {title:expected[0],dueTime:expected[1],daysAhead:expected[2]}, input);
 for (const input of ["明天的计划", "9:30到10:30会议", "24:00开会", "明天和后天安排", "会议 9:30 10:00"]) {
   assert.equal(parseQuickDeadline(input), null, input);
+}
+const saturday = new Date(2026, 11, 26, 23, 45);
+// A Monday distinguishes next Friday from this Friday, including at the year boundary.
+const monday = new Date(2026, 11, 28, 8, 30);
+for (const week of ["周", "星期", "礼拜"]) {
+  for (const prefix of ["下", "下个", "下一个"]) {
+    const when = prefix + week + "五9点";
+    for (const input of [when + "开会", "开会 " + when]) {
+      assert.deepEqual(parseEntry(input,monday), {title:"开会",dueDate:"2027-01-08",dueTime:"09:00"}, input);
+    }
+  }
+  for (const prefix of ["上个", "上一个", "每个", "下下个", "每两", "隔"]) {
+    const input = "开会 " + prefix + week + "一9点";
+    assert.equal(parseEntry(input,monday),null,input);
+  }
+}
+const entries = [
+  ["今天下午三点开会，提前15分钟提醒", "开会", "2026-12-26", "15:00", 15],
+  ["明天下午三点前交周报", "交周报", "2026-12-27", "15:00"],
+  ["明天交周报", "交周报", "2026-12-27", null],
+  ["提交材料 明天", "提交材料", "2026-12-27", null],
+  ["周五交报告", "交报告", "2027-01-01", null],
+  ["明天九点整开会", "开会", "2026-12-27", "09:00"],
+  ["明天九点整理材料", "整理材料", "2026-12-27", "09:00"],
+  ["下礼拜一九点开会", "开会", "2026-12-28", "09:00"],
+  ["坐2号线 8:30", "坐2号线", "2026-12-26", "08:30"],
+  ["下周一9点开会", "开会", "2026-12-28", "09:00"],
+  ["下周一九点开会", "开会", "2026-12-28", "09:00"],
+  ["星期二八点交作业", "交作业", "2026-12-29", "08:00"],
+  ["周一9点半复诊", "复诊", "2026-12-28", "09:30"],
+  ["整理资料 下星期三十一点", "整理资料", "2026-12-30", "11:00"],
+  ["检查资料 下周一上午九点半", "检查资料", "2026-12-28", "09:30"],
+  ["下周日 11:20 复诊，提前半小时提醒", "复诊", "2027-01-03", "11:20", 30],
+  ["半小时后回电话", "回电话", "2026-12-27", "00:15"],
+  ["二十分钟后提醒我喝水", "喝水", "2026-12-27", "00:05"],
+  ["取餐 20分钟后", "取餐", "2026-12-27", "00:05"],
+  ["下午三点之前提交代码", "提交代码", "2026-12-26", "15:00"],
+  ["明天上午9点前往医院", "前往医院", "2026-12-27", "09:00"],
+  ["今天 9 点开会", "开会", "2026-12-26", "09:00"],
+  ["明天上午 9 点半交报告", "交报告", "2026-12-27", "09:30"],
+  ["下星期二 9 点 45 分开会", "开会", "2026-12-29", "09:45"],
+  ["取资料 下午三 点", "取资料", "2026-12-26", "15:00"],
+];
+for (const [input,title,dueDate,dueTime,remindBefore] of entries) {
+  assert.deepEqual(parseEntry(input,saturday),
+    { title, dueDate, dueTime, ...(remindBefore ? {remindBefore} : {}) }, input);
+}
+for (const text of ["明天的计划", "明天和后天开会", "下周开会 9:30", "每周五写报告", "开会 每周五下午三点",
+  "27日去机场 8:30", "15号开会 9:30", "下礼拜一开会 9:30", "9:00 二十七号交材料", "上礼拜三九点开会",
+  "明晚开会 19:00", "下个月开会 9:30", "两周后开会 9:00", "9点下月交报告", "10:00 3个星期后取票",
+  "下周一25点开会", "周二9点到10点会议", "开会9点周二", "下周一9点开会周二",
+  "大后天", "交周报 大后天", "开会 上星期二", "送材料 下下星期二", "收件 下下周一 9 点",
+  "明天25点开会", "开会 9:30–10:00", "今天下午三点开会 提前8天提醒", "明天开会 提前30分钟提醒",
+  "明天 20分钟后回电话", "两小时后开会 9:30", "明天开会\n下午三点交材料", "今天", "0分钟后联系"]) {
+  assert.equal(parseEntry(text, saturday), null, text);
 }
 const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
 const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
@@ -54,6 +109,16 @@ function fixture(){
         const normalized=v=>v.toLowerCase().replace(/\s/g,"");
         const query=normalized(args.query), results=state.tasks.filter(task=>normalized(task.title).includes(query));
         if(state.searchDelays[args.query])await new Promise(resolve=>setTimeout(resolve,state.searchDelays[args.query]));
+        if (state.holdNextSearch) {
+          state.holdNextSearch = false;
+          await new Promise((resolve, reject) => {
+            state.finishSearch = fail => {
+              delete state.finishSearch;
+              if (fail) reject(new Error("搜索失败"));
+              else resolve();
+            };
+          });
+        }
         return structuredClone(results);
       }
       if(command==="quick_entry_edit"){
@@ -72,9 +137,14 @@ function fixture(){
       if(command==="quick_entry_submit"){
         state.calls.push(structuredClone(args));
         if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
+        if(state.rejectBatch && args.items) {
+          state.rejectBatch=false;
+          throw "BATCH_REJECTED: 本次没有保存";
+        }
         if(!state.receipts.has(args.operationId)){
           state.receipts.set(args.operationId,JSON.stringify(args));
-          state.tasks.push({id:args.id,title:args.title,dueDate:args.dueDate??args.day,dueTime:args.dueTime??null,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
+          const items=args.items??[{id:args.id,title:args.title,dueDate:args.dueDate??args.day,dueTime:args.dueTime??null}];
+          for(const item of items)state.tasks.push({...item,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
           if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟保存后响应丢失，请保留当前记录并重试原待办。".repeat(8);}
         }else if(state.receipts.get(args.operationId)!==JSON.stringify(args))throw "重复请求不同";
         return null;
@@ -85,9 +155,67 @@ function fixture(){
   window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
   state.emit=(name)=>state.callbacks.get(state.events.get(name))?.({event:name,payload:null,id:state.events.get(name)});
 }
+
+async function checkEarlyEnter(browser) {
+  const page = await browser.newPage({ viewport: { width:320, height:250 }, timezoneId:"Asia/Shanghai" });
+  await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
+  await page.addInitScript(fixture);
+  await page.goto(base);
+  const input = page.getByRole("combobox");
+  const calls = () => page.evaluate(() => window.quickFixture.calls.length);
+  const waitForSearch = () => page.waitForFunction(() => document.querySelector("#quick-title").ariaBusy === "false");
+  async function pressDuringSearch(title) {
+    await page.evaluate(() => { window.quickFixture.holdNextSearch = true; });
+    await input.fill(title);
+    await page.waitForFunction(() => !!window.quickFixture.finishSearch);
+    await input.press("Enter");
+  }
+  const finish = (fail = false) => page.evaluate(value => window.quickFixture.finishSearch(value), fail);
+
+  await pressDuringSearch("查资料");
+  assert.equal(await calls(), 0, "搜索返回前不能写入");
+  await finish();
+  await waitForSearch();
+  assert.equal(await calls(), 1, "查询未命中时只需按一次回车");
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  await pressDuringSearch("再查一份资料");
+  await input.press("Enter");
+  await finish();
+  await waitForSearch();
+  assert.equal(await calls(), 2, "重复回车也只提交一次");
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  await pressDuringSearch("查资料");
+  await finish();
+  await page.getByRole("listbox").waitFor();
+  assert.equal(await page.locator("#quick-editor").count(), 0, "命中只展示候选");
+
+  await pressDuringSearch("编辑中的文字");
+  await input.fill("已改成新标题");
+  await waitForSearch();
+  await finish();
+  await pressDuringSearch("明天开个会");
+  await page.getByRole("button", {name:"保留原文"}).click();
+  await finish();
+  await waitForSearch();
+  await pressDuringSearch("选词中");
+  await input.dispatchEvent("compositionstart");
+  await finish();
+  await input.dispatchEvent("compositionend");
+  await waitForSearch();
+  await pressDuringSearch("搜索出错");
+  await finish(true);
+  await page.getByRole("alert").waitFor();
+  await pressDuringSearch("取消这次添加");
+  await input.press("Escape");
+  await finish();
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
+  await page.close();
+}
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
+  await checkEarlyEnter(browser);
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
     await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
@@ -141,6 +269,10 @@ try{
     assert.equal(await quick.getAttribute("data-theme"),"system");
     assert.equal(await quick.getAttribute("data-surface"),"system");
     await input.fill("写明天的计划");
+    assert.ok(await page.getByRole("button",{name:"设置时间"}).isVisible());
+    assert.equal(await quick.locator(".schedule").count(),0,"普通输入只显示一行");
+    assert.equal(await quick.locator("button[type=submit]").count(),1);
+    assert.ok(await quick.evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-"+scheme+"-"+width+".png")});
     await input.evaluate(node=>{node.dispatchEvent(new CompositionEvent("compositionstart",{bubbles:true}));node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,isComposing:true}));});
     assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),0);
@@ -385,6 +517,31 @@ try{
     await page.getByRole("option",{name:/新建/}).click();
     await page.waitForFunction(n=>window.quickFixture.tasks.length===n+1,before);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    // Closing the native window must clear an obsolete conflict along with the editor.
+    await page.evaluate(()=>window.quickFixture.tasks.push({
+      id:"close-conflict",title:"关闭冲突检查",dueDate:null,completed:false,createdOrder:11,priority:"normal"
+    }));
+    await input.fill("关闭冲突检查");
+    await page.getByRole("option",{name:/关闭冲突检查/}).click();
+    await page.getByRole("textbox",{name:"标题"}).fill("冲突后关闭");
+    await page.evaluate(()=>{
+      const state=window.quickFixture;
+      state.tasks=state.tasks.filter(task=>task.id!=="close-conflict");
+    });
+    await saveEdit.click();
+    await alert.waitFor();
+    assert.ok(await saveEdit.isDisabled());
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-close-requested"));
+    await input.waitFor();
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    await input.fill("新任务手动设置时间");
+    await page.getByRole("button",{name:"设置时间"}).click();
+    assert.ok(await editDate.isEditable(),"冲突关闭后应允许设置新任务日期");
+    await editDate.fill("2026-12-26");
+    assert.ok(await editTime.isEditable(),"冲突关闭后应允许设置新任务时间");
+    await input.press("Escape");
+    await page.waitForFunction(()=>document.querySelector("#quick-title").value==="");
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     // All inclusive limits and clearing the optional date really save.
     await page.evaluate(()=>{window.quickFixture.tasks.push({id:"date-edge",title:"日期边界验证",dueDate:null,completed:false,createdOrder:10,priority:"normal"});});
     for(const [boundary,expectedTime] of [["0001-01-01","00:00"],["9999-12-31","23:59"],["",null]]){
@@ -453,6 +610,8 @@ try{
     };
     await input.fill("明天 9点半喝水");
     await page.getByRole("button",{name:"明天 09:30"}).waitFor();
+    assert.equal(await quick.locator(".preview-title").innerText(),"喝水");
+    assert.equal(await page.getByRole("button",{name:"设置时间"}).count(),0,"识别结果本身可点击调整时间");
     await page.setViewportSize({width,height:width===320?112:134});
     assert.ok(await quick.evaluate(node=>node.clientHeight>=node.scrollHeight && node.clientWidth>=node.scrollWidth));
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-auto-"+scheme+"-"+width+".png")});
@@ -472,7 +631,173 @@ try{
     assert.equal(await editTime.inputValue(),"20:00");
     await editTime.fill("21:20");
     await create(["整理","2026-12-25","21:20"]);
+    await page.evaluate(()=>{
+      window.quickFixture.delay=false;
+      window.quickFixture.appearance.remindersEnabled=false;
+      window.quickFixture.emit("quick-entry-focus");
+    });
+    const suggestion = page.getByRole("button",{name:"提前15分钟提醒",exact:true});
+    // The preview and the search results each request their own window size.
+    // Keep the result from arriving between reading the height and applying it.
+    async function fitReminderPreview(text, preview) {
+      await page.evaluate(()=>{window.quickFixture.holdNextSearch=true;});
+      await input.fill(text);
+      await preview.waitFor();
+      await page.waitForFunction(()=>typeof window.quickFixture.finishSearch==="function");
+      const height=await fitQuickWindow();
+      await page.evaluate(()=>window.quickFixture.finishSearch(false));
+      await results.waitFor();
+      await page.waitForFunction(h=>window.quickFixture.expands.at(-1).contentHeight>h,height);
+      return height;
+    }
+    const previewHeight=await fitReminderPreview("今天下午三点开会",suggestion);
+    assert.ok(await fitQuickWindow()>previewHeight,"显示候选后按新高度检查提醒和结果");
+    assert.equal(await suggestion.getAttribute("aria-pressed"),"false");
+    await create(["开会","2026-12-23","15:00"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule),undefined,"未选择的建议不能写入");
+
+    await input.fill("今天下午三点开会");
+    await suggestion.press("Enter");
+    assert.equal(await suggestion.getAttribute("aria-pressed"),"true");
+    assert.match(await suggestion.innerText(),/14:45 提醒（已关闭）/);
+    assert.ok(await input.evaluate(el=>document.activeElement===el));
+    await suggestion.click();
+    assert.equal(await suggestion.getAttribute("aria-pressed"),"false");
+    await suggestion.click();
+    await input.fill("今天下午四点开会");
+    assert.equal(await suggestion.getAttribute("aria-pressed"),"false","更改时间需重新选择");
+    await suggestion.click();
+    await input.fill("今天下午四点开会讨论");
+    assert.equal(await suggestion.getAttribute("aria-pressed"),"false","更改标题需重新选择");
+    await suggestion.click();
+    await page.locator(".schedule .detected").click();
+    await editTime.fill("16:30");
+    assert.equal(await suggestion.count(),0);
+    await create(["开会讨论","2026-12-23","16:30"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule),undefined,"手选时间不继承建议");
+    await input.fill("明天上午九点出发");
+    const travelReminder = page.getByRole("button",{name:"提前30分钟提醒",exact:true});
+    await travelReminder.click();
+    assert.equal(await travelReminder.getAttribute("aria-pressed"),"true");
+    await fitQuickWindow();
+    await create(["出发","2026-12-24","09:00"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),30);
+
+    await fitReminderPreview("今天12:15开会，提前30分钟提醒",page.getByText("11:45 提醒已过（已关闭）"));
+    await create(["开会","2026-12-23","12:15"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),30);
+    await fitReminderPreview("今天下午三点开会，提前15分钟提醒",page.getByText("14:45 提醒（已关闭）"));
+    assert.equal(await suggestion.count(),0,"原文已指定提前量时不重复建议");
+    await page.setViewportSize({width,height:366});
+    assert.ok(await quick.evaluate(node=>node.clientWidth>=node.scrollWidth));
+    await page.evaluate(()=>{
+      window.quickFixture.appearance.remindersEnabled=true;
+      window.quickFixture.emit("quick-entry-focus");
+    });
+    await page.getByText("14:45 提醒",{exact:true}).waitFor();
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-lead-"+scheme+"-"+width+".png")});
+    await create(["开会","2026-12-23","15:00"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),15);
+    await input.fill("下周一上午九点半核对进度");
+    await create(["核对进度","2026-12-28","09:30"]);
+    await input.fill("明天交周报");
+    await create(["交周报","2026-12-24",null]);
+    await input.fill("半小时后回电话");
+    await create(["回电话","2026-12-23","12:30"]);
+
+    const paste = text => input.evaluate((el, value)=>{
+      const data = new DataTransfer();
+      data.setData("text/plain", value);
+      return el.dispatchEvent(new ClipboardEvent("paste", {clipboardData:data,bubbles:true,cancelable:true}));
+    },text);
+    const preview = page.getByRole("dialog",{name:"批量添加"});
+    const batch = "明天下午三点前交周报，提前15分钟提醒\r\n\r\n半小时后回电话\n整理草稿";
+    const beforeBatch=await page.evaluate(()=>window.quickFixture.tasks.length);
+    await input.fill("未提交的原文");
+    assert.equal(await paste(batch),false);
+    await preview.waitFor();
+    await page.waitForFunction(()=>window.quickFixture.expands.at(-1)?.contentHeight===366);
+    await page.setViewportSize({width,height:366});
+    assert.equal(await preview.getByLabel("第 1 项标题").inputValue(),"交周报");
+    const summaries = preview.locator("button.summary");
+    const firstSummary = summaries.first();
+    const secondSummary = summaries.nth(1);
+    const list = preview.locator(".batch-list");
+    assert.equal(await summaries.count(),3);
+    assert.equal(await preview.locator("input[type=date]").count(),0);
+    assert.match(await firstSummary.innerText(),/明天 15:00/);
+    assert.match(await firstSummary.innerText(),/15 分钟/);
+    assert.match(await secondSummary.innerText(),/今天 12:30/);
+    assert.ok(await list.evaluate(el=>el.scrollHeight<=el.clientHeight),"三行摘要应无需滚动");
+    assert.ok(await preview.evaluate(el=>el.scrollWidth<=el.clientWidth && el.querySelector(".batch-list").scrollWidth<=el.querySelector(".batch-list").clientWidth));
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-batch-"+scheme+"-"+width+".png")});
+    await firstSummary.press("Enter");
+    assert.equal(await firstSummary.getAttribute("aria-expanded"),"true");
+    assert.equal(await preview.getByLabel("第 1 项提前分钟").inputValue(),"15");
+    const firstDate = preview.getByLabel("第 1 项日期");
+    const firstTime = preview.getByLabel("第 1 项时间");
+    await firstDate.fill("2026-12-25");
+    await firstTime.fill("16:30");
+    await firstSummary.click();
+    assert.equal(await firstSummary.getAttribute("aria-expanded"),"false");
+    assert.match(await firstSummary.innerText(),/12月25日 16:30/);
+    await firstSummary.click();
+    assert.equal(await firstTime.inputValue(),"16:30");
+    assert.equal(await preview.getByLabel("第 1 项提前分钟").inputValue(),"15");
+    await firstDate.fill("");
+    assert.ok(await firstTime.isDisabled());
+    assert.equal(await firstTime.inputValue(),"");
+    assert.equal(await preview.getByLabel("第 1 项提前分钟").count(),0);
+    await preview.getByRole("button",{name:"保留原文"}).click();
+    assert.equal(await preview.getByLabel("第 1 项标题").inputValue(),batch.split("\r")[0]);
+    assert.match(await firstSummary.innerText(),/今天/);
+    await secondSummary.click();
+    assert.equal(await preview.getByLabel("第 2 项时间").inputValue(),"12:30");
+    assert.ok(await list.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await page.keyboard.press("Escape");
+    await preview.waitFor({state:"hidden"});
+    assert.equal(await input.inputValue(),"未提交的原文");
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch);
+    await paste(Array(51).fill("检查申请").join("\n"));
+    await preview.getByText(/最多添加 50 项/).waitFor();
+    assert.equal(await preview.getByRole("button",{name:/确认添加/}).count(),0);
+    await preview.getByRole("button",{name:"取消"}).click();
+    await paste(batch);
+    await preview.getByLabel("移除第 3 项").click();
+    await preview.getByLabel("第 2 项标题").fill("");
+    const confirmBatch = preview.getByRole("button",{name:"确认添加 2 项"});
+    assert.ok(await confirmBatch.isDisabled());
+    await preview.getByLabel("第 2 项标题").fill("给家里回电话");
+    await firstSummary.click();
+    await preview.getByLabel("第 1 项提前分钟").fill("10081");
+    assert.ok(await confirmBatch.isDisabled());
+    await preview.getByLabel("第 1 项提前分钟").fill("20");
+    await firstSummary.click();
+    assert.match(await firstSummary.innerText(),/20 分钟/);
+    await page.evaluate(()=>window.quickFixture.rejectBatch=true);
+    await confirmBatch.click();
+    await preview.getByText("本次没有保存").waitFor();
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch);
+    assert.equal(await preview.getByLabel("第 2 项标题").inputValue(),"给家里回电话");
+    await page.evaluate(()=>window.quickFixture.failAfterCommit=true);
+    await confirmBatch.click();
+    await page.getByRole("button",{name:"重试原待办"}).waitFor();
+    const firstBatch = await page.evaluate(()=>window.quickFixture.calls.at(-1));
+    assert.deepEqual(firstBatch.items.map(({title,dueDate,dueTime,schedule})=>[title,dueDate,dueTime,schedule?.remindBefore]),
+      [["交周报","2026-12-24","15:00",20],["给家里回电话","2026-12-23","12:30",undefined]]);
+    assert.equal(new Set(firstBatch.items.map(item=>item.id)).size,2);
+    await page.getByRole("button",{name:"重试原待办"}).click();
+    await page.waitForFunction(()=>!document.querySelector(".retry"));
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls.at(-1)),firstBatch);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch+2);
+    assert.equal(await input.inputValue(),"未提交的原文");
+    await input.fill("");
+    await paste("今日安排\n明天再做");
+    await preview.getByRole("button",{name:"确认添加 2 项"}).click();
+    await preview.waitFor({state:"hidden"});
+    assert.equal(await input.inputValue(),"");
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch+4);
     await page.close();
-    console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure, date/time validation and recovery.");
+    console.log("Quick-entry "+scheme+" "+width+"px PASS: theme, contrast, IME, search, editing, date/time, lead preview, batch correction, draft preservation and exact retry.");
   }
 }finally{await browser?.close();server.kill();}

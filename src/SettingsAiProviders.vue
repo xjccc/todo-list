@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed,onMounted,ref,watch} from "vue";
 import UiIcon from "./UiIcon.vue";
+import SmartSettings from "./SmartSettings.vue";
 import {desktop} from "./desktop";
 import {defaultAiConfig,providerPresets,scenarioDescriptions,scenarioLabels} from "./assistant";
 import type {AiConfig,AiSettings,Scenario} from "./assistant";
@@ -9,7 +10,9 @@ const emit=defineEmits<{state:[state:{dirty:boolean;busy:boolean}]}>();
 const ai=ref<AiSettings|null>(null);
 const config=ref<AiConfig>(structuredClone(defaultAiConfig));
 const key=ref("");
-const busy=ref(false);
+const providerBusy=ref(false);
+const smartState=ref({ dirty:false, busy:false });
+const busy=computed(()=>providerBusy.value || smartState.value.dirty || smartState.value.busy);
 const readFailed=ref(false);
 const adding=ref(false);
 const confirmDelete=ref<HTMLDialogElement>();
@@ -42,9 +45,15 @@ const presetIndex=computed(()=>{
 });
 // Only keep drafts for the profile being edited. API keys never enter AiConfig.
 const drafts=new Map<Protocol|Preset,AiConfig>();
-watch([dirty,busy],()=>emit("state",{dirty:dirty.value,busy:busy.value}),{immediate:true});
+watch([dirty,providerBusy,smartState],()=>emit("state",{
+  dirty:dirty.value || smartState.value.dirty,
+  busy:providerBusy.value || smartState.value.busy,
+}),{immediate:true});
 const clone=<T,>(v:T):T=>JSON.parse(JSON.stringify(v));
 function sync(next:AiSettings){
+  if (ai.value && ai.value.config.revision !== next.config.revision) {
+    window.dispatchEvent(new Event("smart-prefs-changed"));
+  }
   drafts.clear();
   readFailed.value=false;
   ai.value=next;config.value=clone(next.config);adding.value=false;
@@ -52,10 +61,10 @@ function sync(next:AiSettings){
 }
 async function run(task:()=>Promise<void>){
   if(busy.value)return;
-  busy.value=true;notice.value="";issue.value="";
+  providerBusy.value=true;notice.value="";issue.value="";
   try{await task();}
   catch(error){issue.value=String(error);}
-  finally{busy.value=false;}
+  finally{providerBusy.value=false;}
 }
 function reconcile(next: AiSettings, preserveDraft: boolean) {
   if (preserveDraft && ai.value?.config.profileId === next.config.profileId &&
@@ -243,7 +252,7 @@ function deleteProfile(){return run(async()=>{
           <button :disabled="busy||dirtyConfig||keyUnavailable||!key" @click="saveKey">安全保存</button>
           <button :disabled="busy||dirty||!ai.credentialSaved" @click="clearKey"><UiIcon name="trash" :size="15" />删除此密钥</button>
         </div>
-        <p class="note muted"><UiIcon name="shield-check" :size="16" />密钥仅存入系统凭据库，不进入备份。发送前需确认，可能产生费用。</p>
+        <p class="note muted"><UiIcon name="shield-check" :size="16" />密钥仅存入系统凭据库，不进入备份。默认逐次确认发送，可能产生费用。</p>
         <p v-if="!ai.credentialSupported" class="note muted"><UiIcon name="alert" />当前系统不支持凭据库，无法保存密钥或调用 AI。</p>
         <div v-else-if="ai.credentialSaved===null" class="key-unknown" role="status">
           <h3><UiIcon name="alert" />密钥状态未知</h3>
@@ -267,6 +276,8 @@ function deleteProfile(){return run(async()=>{
         </button>
         <button :disabled="busy||!dirty" @click="cancelEdit">取消未保存修改</button>
       </div>
+      <SmartSettings v-if="!adding" :profile-revision="ai.config.revision" :credential-saved="ai.credentialSaved"
+        :disabled="providerBusy || dirty" @state="smartState=$event" />
     </template>
     <p v-else-if="busy" role="status" class="muted">正在读取 AI 设置…</p>
     <template v-else>

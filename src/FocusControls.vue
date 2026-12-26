@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import UiIcon from "./UiIcon.vue";
-import { focusLabels, type FocusMode } from "./preferences";
+import { focusLabels, focusModes, type FocusMode } from "./preferences";
 
 const props = defineProps<{ edge: boolean; focus: FocusMode; locked: boolean }>();
 const emit = defineEmits<{
@@ -14,7 +14,6 @@ const trigger = ref<HTMLButtonElement>();
 const more = ref<HTMLButtonElement>();
 const open = ref<"filters" | "actions" | null>(null);
 const anchor = computed(() => open.value === "actions" ? more.value : trigger.value);
-const filters = ["priority", "deadline", "today"] as const;
 
 function close(restoreFocus: boolean) {
   if (restoreFocus) anchor.value?.focus();
@@ -32,7 +31,10 @@ function selectFocus(filter: FocusMode) {
     :aria-label="edge ? '贴条选项' : '切换悬浮排序：' + focusLabels[focus]" :title="edge ? '贴条选项' : '切换悬浮排序'"
     :aria-expanded="open==='filters'" aria-haspopup="dialog" @click="open = open==='filters' ? null : 'filters'">
     <UiIcon v-if="edge" name="chevron-down" :size="16" />
-    <template v-else><strong>待办</strong> · {{ focus==='today' ? '今天' : focusLabels[focus] }}</template>
+    <template v-else>
+      <UiIcon :name="focus==='upcoming' ? 'orbit' : focus==='highlights' ? 'star' : focus==='deadline' ? 'timer' : focus==='priority' ? 'flag' : 'calendar-check'" :size="17" />
+      <strong>{{ focusLabels[focus] }}</strong><UiIcon name="chevron-down" :size="13"/>
+    </template>
   </button>
   <div v-if="!edge" class="controls">
     <button ref="more" aria-label="悬浮窗选项" title="悬浮窗选项" :disabled="locked" aria-haspopup="dialog"
@@ -45,7 +47,7 @@ function selectFocus(filter: FocusMode) {
     :centered="edge" :width="edge ? 296 : open==='actions' ? 170 : 148" @dismiss="close">
     <div class="options" :class="{ 'edge-options': edge }">
       <div v-if="open==='filters'" role="group" aria-label="悬浮排序">
-        <button v-for="filter in filters" :key="filter" :aria-pressed="focus===filter" :disabled="locked"
+        <button v-for="filter in focusModes" :key="filter" :aria-pressed="focus===filter" :disabled="locked"
           :data-initial-focus="focus===filter ? '' : undefined"
           @click="selectFocus(filter)">
           {{ focusLabels[filter] }}<UiIcon v-if="focus===filter" name="check" :size="edge ? 14 : 16" />
@@ -67,7 +69,8 @@ function selectFocus(filter: FocusMode) {
 .filter.compact-label {
   gap: 5px; margin-left: -5px; font-size: 14px; font-weight: 500; color: var(--muted);
 }
-.filter strong { color: var(--text); font-weight: 650; }
+.filter.compact-label { color: var(--brand-ink); }
+.filter strong { font-weight: 650; }
 .options button {
   display: flex; width: 100%; align-items: center; gap: 8px;
   font-size: 13px; min-height: 31px; padding: 6px 10px;
@@ -75,12 +78,14 @@ function selectFocus(filter: FocusMode) {
 .options button[aria-pressed="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
 .options:not(.edge-options) button[aria-pressed] svg { margin-left: auto; }
 .edge-options [role="group"] {
-  display: grid; grid-template-columns: .88fr 1fr 1.12fr; gap: 4px;
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px 3px;
 }
-.edge-options [aria-pressed] { justify-content: center; gap: 4px; padding: 4px 6px; }
+.edge-options [aria-pressed] { grid-column: span 2; justify-content: center; gap: 3px; padding: 2px; font-size: 12px; }
+.edge-options [aria-pressed]:nth-last-child(-n+2) { grid-column: span 3; }
+.edge-options button { min-height: 24px; }
 .edge-options .options-actions {
   display: grid; grid-template-columns: 1fr 1fr; gap: 2px 4px;
-  margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line);
+  margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line);
 }
-.edge-options .options-actions button { padding: 4px 10px 4px 15px; }
+.edge-options .options-actions button { padding: 2px 10px 2px 15px; }
 </style>

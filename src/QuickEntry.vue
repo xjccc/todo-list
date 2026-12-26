@@ -4,14 +4,21 @@ import { useScrollActivity } from "./useScrollActivity";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
-import { parseQuickDeadline } from "./quickDeadline";
-import { isCompositionKey, localDay, localTime, nextDay, operationId, shortDateLabel, validCalendarDate, validDeadline, type Task } from "./tasks";
+import SmartStrip from "./SmartStrip.vue";
+import {useEntry, duplicateOf, scheduleFor} from "./useEntry";
+import {recordLead} from "./habits";
+import type {Entry} from "./entryRules";
+import { getBatchPaste } from "./quickDeadline";
+import { alarmLabel, sceneIcon, taskIcon } from "./intent";
+import BatchPreview from "./BatchPreview.vue";
+import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type NewTask, type Task } from "./tasks";
+import QuickTimes from "./QuickTimes.vue";
 import UiIcon from "./UiIcon.vue";
 
 const { scrolling, onScroll } = useScrollActivity();
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
-type EntryReceipt = { kind:"create"; request:QuickEntryRequest } | { kind:"edit"; request:QuickEditRequest };
+type EntryReceipt = { kind:"create"; request:QuickEntryRequest; keepDraft: boolean } | { kind:"edit"; request:QuickEditRequest };
 const pending=shallowRef<EntryReceipt|null>(null);
 const conflict=ref(false);
 const matches=ref<Task[]>([]), selected=ref(0), searching=ref(false), searchIssue=ref("");
@@ -29,26 +36,67 @@ const editFields = {
 };
 const showingResults=computed(()=>!edit.value&&!pending.value&&!composing.value&&matches.value.length>0);
 const selectedTask=computed(()=>showingResults.value?matches.value[selected.value]:undefined);
-const today = ref(localDay());
-const now = ref(localTime());
+const batchText = ref("");
+const clock = shallowRef(new Date());
+const today = computed(() => localDay(clock.value));
+const now = computed(() => localTime(clock.value));
 const creating = computed(() => !edit.value && !pending.value && !!draft.value.trim());
 const keepOriginal = ref(false);
-const detected = computed(() => keepOriginal.value ? null : parseQuickDeadline(draft.value));
+const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
+  ()=>creating.value && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
+const detected = computed(()=>smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
 const newDeadline = computed(() => {
   if (manual.value) return manual.value;
-  const days = detected.value?.daysAhead;
-  const dueDate = days === 2 ? nextDay(nextDay(today.value)) : days === 1 ? nextDay(today.value) : today.value;
-  return { dueDate, dueTime: detected.value?.dueTime ?? "" };
+  return {
+    dueDate: detected.value ? detected.value.dueDate ?? "" : today.value,
+    dueTime: detected.value?.dueTime ?? "",
+  };
 });
+const chosenLead = ref<number>();
+const offeredLead = computed(() => {
+  const entry = detected.value;
+  if (manual.value || !entry?.dueTime || entry.schedule?.remindBefore || smart.edited) return;
+  return chosenLead.value ?? smart.suggest(entry,today.value,now.value);
+});
+const remindBefore = computed(() => {
+  if (!newDeadline.value.dueTime) return;
+  return detected.value?.schedule?.remindBefore ?? chosenLead.value;
+});
+const alarm = computed(() => {
+  const { dueDate, dueTime } = newDeadline.value;
+  if (!remindBefore.value || !dueTime || !validDeadline(dueDate, dueTime)) return "";
+  return alarmLabel(dueDate, dueTime, remindBefore.value, today.value, now.value);
+});
+const previewEntry = computed<Entry|null>(()=>detected.value && ({
+  ...detected.value,dueDate:newDeadline.value.dueDate || null, dueTime:newDeadline.value.dueTime || null,
+  schedule:scheduleFor(detected.value,remindBefore.value),
+}));
+const duplicate = computed(()=> (detected.value || manual.value)
+  ? duplicateOf(matches.value, newTitle.value) : undefined);
+function editEntry(value: Entry) {
+  manual.value = null;
+  chosenLead.value = undefined;
+  smart.edit(value);
+  focusInput();
+}
+function toggleLead() {
+  smart.suspend();
+  chosenLead.value = chosenLead.value ? undefined : offeredLead.value;
+  selected.value = matches.value.length;
+  focusInput();
+}
 function setDeadline() {
+  smart.suspend();
+  chosenLead.value = undefined;
   selected.value = matches.value.length;
   manual.value = { ...newDeadline.value };
   void nextTick(() => editTimeInput.value?.focus());
 }
 function cancelDetection() {
+  chosenLead.value = undefined;
   keepOriginal.value = true;
   manual.value = null;
   issue.value = "";
@@ -58,8 +106,7 @@ watch(creating, (visible, _, onCleanup) => {
   if (!visible) return;
   function refreshClock() {
     const date = new Date();
-    today.value = localDay(date);
-    now.value = localTime(date);
+    if (localDay(date) !== today.value || localTime(date) !== now.value) clock.value = date;
   }
   refreshClock();
   const timer = window.setInterval(refreshClock, 1000);
@@ -68,18 +115,32 @@ watch(creating, (visible, _, onCleanup) => {
 const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
 const expandedHeight = computed(() => {
+  if (batchText.value || smart.reviewing) return 366;
   if (edit.value) {
-    const editorHeight = stacked.value ? 202 : 218;
+    const editorHeight = stacked.value ? 224 : 238;
     return issue.value ? editorHeight + 90 : editorHeight;
   }
   if (!creating.value) return null;
-  // Keep the input and deadline in view while long lists scroll below.
-  const fields = manual.value ? (stacked.value ? 48 : 52) : 0;
+  // Plain input stays in the native bar. Only previews, fields and results add height.
   const results = showingResults.value ? 51 * (matches.value.length + 1) : 0;
-  return (stacked.value ? 112 : 134) + fields + results + (issue.value || searchIssue.value ? 72 : 0);
+  const timing = manual.value ? 89 : detected.value ? 42 : 0;
+  const reminder = (remindBefore.value || offeredLead.value) && (stacked.value || manual.value) ? 32 : 0;
+  const message = issue.value || searchIssue.value ? 72 : notice.value ? 40 : 0;
+  const recognition = smart.canRequest || smart.warning || duplicate.value || smart.edited || detected.value?.schedule?.checklist ||
+    detected.value?.schedule?.repeat || detected.value?.schedule?.waitingUntil;
+  const extra = timing + results + reminder + message + (recognition ? (duplicate.value ? 86 : 46) : 0)
+    + (smart.warning || previewEntry.value?.note ? 43 : 0);
+  return extra ? (stacked.value ? 76 : 88) + extra : null;
 });
 function updateWidth() { stacked.value = narrow.matches; }
 let querySequence=0;
+let matchedQuery="";
+// A quick Enter may precede even the debounced search. Only that query
+// may create a task, and only after confirming that it has no matches.
+let enterForQuery: number | undefined;
+function cancelEarlyEnter() {
+  enterForQuery = undefined;
+}
 let resizeChain=Promise.resolve();
 function resize(height: number | null) {
   resizeChain = resizeChain.then(() => shortcutApi.expand(height)).catch(() => {
@@ -92,14 +153,19 @@ function resetSearch(){
 }
 async function search(){
   resetSearch();
-  const query=draft.value.trim(), sequence=querySequence;
-  if(!query||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
+  const query=newTitle.value, sequence=querySequence;
+  if(!query||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
     await new Promise(resolve=>setTimeout(resolve,100));
     if(closed||sequence!==querySequence)return;
     const result=await shortcutApi.search(query);
-    if(!closed&&sequence===querySequence){matches.value=result;selected.value=manual.value ? result.length : 0;}
+    if (!closed && sequence === querySequence) {
+      matchedQuery = query;
+      matches.value = result;
+      selected.value = manual.value || chosenLead.value || detected.value ? result.length : 0;
+      if (!result.length && enterForQuery === sequence) void add();
+    }
   }catch{
     if(!closed&&sequence===querySequence)searchIssue.value="搜索暂不可用，仍可明确选择新建。";
   }finally{
@@ -107,16 +173,24 @@ async function search(){
   }
 }
 watch(draft, value => {
+  chosenLead.value = undefined;
   keepOriginal.value = false;
+  notice.value = "";
   if (!value.trim()) {
     manual.value = null;
     if (issue.value === dateError || issue.value === timeError) issue.value = "";
   }
   void search();
 }, {flush:"sync"});
+watch(newTitle, () => {
+  cancelEarlyEnter();
+  if (creating.value && !composing.value) void search();
+}, {flush:"sync"});
 function beginEdit(task:Task){
   if(busy.value||pending.value||composing.value)return;
-  const query=draft.value.trim();
+  const query=matchedQuery;
+  if (!query || query !== newTitle.value || !matches.value.some(row=>row.id===task.id)) return;
+  smart.suspend();
   resetSearch();
   edit.value={expected:task,title:task.title,dueDate:task.dueDate??"",dueTime:task.dueTime??"",completed:task.completed,query};
   conflict.value=false;issue.value="";notice.value="";
@@ -129,7 +203,7 @@ function backToSearch(){
 function activate(){
   if(busy.value)return;
   if(pending.value){void write();return;}
-  if(searching.value||searchIssue.value||composing.value)return;
+  if(searching.value||searchIssue.value||composing.value||smart.busy)return;
   const task=selectedTask.value;
   if(task)beginEdit(task);else void add();
 }
@@ -138,13 +212,20 @@ type QuickAppearance = {
   material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
   theme: "system" | "light" | "dark";
   surface: "system" | "dense" | "opaque";
+  remindersEnabled?: boolean;
 };
 const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
 const appearance=ref<QuickAppearance>(fallbackAppearance);
 let appearanceRequest=0;
 let closed=false;
 const unlisteners:UnlistenFn[]=[];
-function focusInput(){void nextTick(()=>pending.value?submitButton.value?.focus():edit.value?editInput.value?.focus():input.value?.focus());}
+function focusInput() {
+  void nextTick(() => {
+    if (batchText.value && !pending.value) return;
+    const target = pending.value ? submitButton : edit.value ? editInput : input;
+    target.value?.focus();
+  });
+}
 async function refreshAppearance(){
   const sequence=++appearanceRequest;
   try{
@@ -152,36 +233,71 @@ async function refreshAppearance(){
     if(closed||sequence!==appearanceRequest)return;
     const valid=["opaque","liquidGlass","vibrancy","mica"].includes(value?.material)
       && ["system","light","dark"].includes(value?.theme)
-      && ["system","dense","opaque"].includes(value?.surface);
+      && ["system","dense","opaque"].includes(value?.surface)
+      && (value?.remindersEnabled === undefined || typeof value.remindersEnabled === "boolean");
     appearance.value=valid?value:fallbackAppearance;
   }catch{
     if(!closed&&sequence===appearanceRequest)appearance.value={...appearance.value,material:"opaque",surface:"opaque"};
   }
 }
-function focusEntry(){focusInput();void refreshAppearance();resize(expandedHeight.value);}
+function focusEntry(){void smart.refresh();focusInput();void refreshAppearance();resize(expandedHeight.value);}
 async function close(){
+  smart.suspend();
+  cancelEarlyEnter();
   if(busy.value){notice.value="正在保存，请稍候。";return;}
   busy.value=true;
   try{
     await shortcutApi.hide(pending.value!==null);
     // An uncertain write is not a fresh request. Closing may hide it but
     // reopening retains the same operation receipt for a safe retry.
-    if(!pending.value){edit.value=null;resetSearch();draft.value="";issue.value="";notice.value="";}
+    if (!pending.value) {
+      batchText.value = "";
+      edit.value = null;
+      conflict.value = false;
+      resetSearch();
+      draft.value = "";
+      issue.value = "";
+      notice.value = "";
+    }
   }catch(error){issue.value=String(error);}
   finally{busy.value=false;}
 }
-async function add(){
-  if(busy.value||composing.value||pending.value)return;
+function paste(event: ClipboardEvent) {
+  const text = getBatchPaste(event);
+  if (!text || busy.value || pending.value || composing.value) return;
+  resetSearch();
+  issue.value = "";
+  batchText.value = text;
+}
+function cancelBatch() {
+  batchText.value = "";
+  issue.value = "";
+  void search();
+  focusInput();
+}
+async function submitNew(request: QuickEntryRequest) {
+  if (busy.value || pending.value) return;
+  pending.value = { kind: "create", request, keepDraft: !!batchText.value && !!draft.value.trim() };
+  resetSearch();
+  await write();
+}
+function addBatch(items: NewTask[]) {
+  return submitNew({ operationId: operationId(), day: localDay(), items });
+}
+async function add(merge?: Task){
+  if(busy.value||composing.value||pending.value||batchText.value||smart.busy||smart.reviewing)return;
+  smart.suspend();
+  clock.value = new Date();
   const title=newTitle.value;
   if(!title)return;
   if(Array.from(title).length>2000){issue.value="待办不能超过 2000 个字符";return;}
-  const day = localDay();
-  today.value = day;
   const { dueDate, dueTime } = newDeadline.value;
   if (manual.value && !validateFields(dueDate, dueTime)) return;
-  pending.value={kind:"create",request:{operationId:operationId(),id:operationId(),day,title,dueDate,dueTime:dueTime || null}};
-  resetSearch();
-  await write();
+  const schedule=scheduleFor(detected.value,remindBefore.value);
+  const item:NewTask={id:operationId(),title,dueDate:dueDate||null,dueTime:dueTime||null,...(schedule?{schedule}:{})};
+  if (merge) return submitNew({operationId:operationId(),day:today.value,merge:{expected:merge,item}});
+  if (schedule || !dueDate) return addBatch([item]);
+  await submitNew({ operationId: operationId(), day: today.value, ...item, dueDate });
 }
 function clearTime() {
   if (!deadlineFields.value || busy.value || pending.value || conflict.value) return;
@@ -220,6 +336,12 @@ async function saveEdit(){
   const {expected,title,dueDate,dueTime,completed,query}=edit.value;
   if(!title.trim()||Array.from(title.trim()).length>2000){issue.value=titleError;return;}
   if (!validateFields(dueDate, dueTime)) return;
+  const repeat = expected.schedule?.repeat;
+  if (repeat && (!dueDate || (repeat.until && dueDate > repeat.until))) {
+    issue.value = "请先在清单的「计划与提醒」中调整或停止重复，再更改截止日期。";
+    editDateInput.value?.focus();
+    return;
+  }
   pending.value={kind:"edit",request:{
     operationId:operationId(),day:localDay(),query,expected:{...expected},title:title.trim(),
     dueDate:dueDate||null,dueTime:dueTime||null,completed,
@@ -249,9 +371,33 @@ async function write(){
       }
       if(result!=="saved")throw Error("无法确认编辑回执");
     }
-    pending.value=null;edit.value=null;draft.value="";
+    if (receipt.kind==="create" && !batchText.value && smart.prefs?.learn && remindBefore.value &&
+        (!smart.generated || smart.edited || chosenLead.value)) recordLead(sceneIcon(newTitle.value),remindBefore.value);
+    batchText.value = "";
+    pending.value = null;
+    if (receipt.kind === "create" && receipt.keepDraft) {
+      // A separate batch import must not consume a partially written single task.
+      notice.value = "批量待办已保存，原草稿已保留。";
+      void nextTick(() => { void search(); focusInput(); });
+      return;
+    }
+    edit.value=null;draft.value="";
     notice.value=receipt.kind==="create"?"已加入待办":"已保存待办";
-  }catch(error){issue.value="保存状态未确认；请重试原操作，不会重复保存。"+String(error);return;}
+  }catch(error){
+    const message = String(error);
+    if (receipt.kind === "create" && "merge" in receipt.request && message.startsWith("TASK_CONFLICT:")) {
+      pending.value = null;
+      issue.value = message.slice("TASK_CONFLICT:".length).trim();
+      void nextTick(()=>{void search();focusInput();});
+    } else if (receipt.kind === "create" && "items" in receipt.request && message.startsWith("BATCH_REJECTED:")) {
+      pending.value = null;
+      issue.value = message.slice("BATCH_REJECTED:".length).trim();
+    } else {
+      // The immutable pending request is now the only valid retry, even after hiding this window.
+      issue.value = "保存状态未确认；请重试原操作，不会重复保存。" + message;
+    }
+    return;
+  }
   finally{busy.value=false;}
   await close();
 }
@@ -270,7 +416,9 @@ function keys(event:KeyboardEvent){
     void nextTick(()=>document.querySelector("#quick-option-"+selected.value)?.scrollIntoView({block:"nearest"}));
   }
   if(event.key==="Enter"&&event.target===input.value){
-    event.preventDefault();if(!event.repeat)activate();
+    event.preventDefault();
+    if (searching.value) enterForQuery = querySequence;
+    else activate();
   }
 }
 async function connect(event:string,handler:()=>void){
@@ -293,45 +441,73 @@ onBeforeUnmount(()=>{
 </script>
 <template>
   <main class="quick" :class="{ matching: showingResults }" :data-material="appearance.material"
-    :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys">
+    :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys" @pointerdown.capture="cancelEarlyEnter">
+    <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
+      @cancel="cancelBatch" @confirm="addBatch" />
     <form v-if="!edit" id="quick-create" class="entry" novalidate @submit.prevent="searchIssue?add():activate()">
-      <span class="entry-icon"><UiIcon name="check" :size="22" /></span>
+      <span class="entry-icon"><UiIcon name="check-square" :size="21" /></span>
       <input id="quick-title" ref="input" v-model="draft" class="title-input" role="combobox" aria-label="今天要做什么？"
-        :readonly="busy||!!pending" autocomplete="off" placeholder="快速添加待办…" aria-autocomplete="list"
-        :aria-busy="searching" :aria-expanded="showingResults" :aria-controls="showingResults?'quick-results':undefined"
+        :readonly="busy||!!pending" autocomplete="off" :placeholder="stacked ? '添加或搜索待办' : '添加待办，或搜索已有任务'"
+        aria-autocomplete="list" :aria-busy="searching" :aria-expanded="showingResults"
+        :aria-controls="showingResults?'quick-results':undefined"
         :aria-activedescendant="showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
-        @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
+        @paste="paste" @blur="cancelEarlyEnter" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
       <div class="hint">
-        <template v-if="showingResults">
-          <span class="directions"><kbd>↑↓</kbd><span>选择</span></span>
-          <button type="submit" :disabled="busy" :aria-label="selectedTask?'编辑待办':'新建待办'">
-            <kbd>Enter</kbd>{{ selectedTask ? '编辑' : '新建' }}
-          </button>
-        </template>
-        <button v-else ref="submitButton" type="submit" class="submit" :class="{ retry: pending }"
-          :disabled="busy||composing||(!pending&&(!draft.trim()||searching))"
-          :aria-label="busy?'保存中…':pending?'重试原待办':'新建待办'">
-          <template v-if="busy||pending">{{busy?"保存中…":"重试原待办"}}</template>
-          <template v-else><kbd v-if="!searchIssue">Enter</kbd>新建</template>
+        <button v-if="creating && !manual && !detected && !composing" type="button" class="time-toggle"
+          aria-label="设置时间" title="设置新待办的时间，默认为今天" @click="setDeadline">
+          <UiIcon name="calendar" :size="17" /><span v-if="!stacked">今天</span>
         </button>
-        <button class="close" type="button" :disabled="busy" aria-label="关闭快速输入" @click="close">
-          <kbd>Esc</kbd><span>关闭</span>
+        <button v-else-if="manual && creating" type="button" class="cancel" @click="cancelDetection">
+          {{ detected ? '保留原文' : '取消设置' }}
+        </button>
+        <span v-if="showingResults && !stacked" class="directions" aria-hidden="true" title="上下键选择">
+          <UiIcon name="arrow-up" :size="14" /><UiIcon name="arrow-down" :size="14" />
+        </span>
+        <button ref="submitButton" type="submit" class="submit" :class="{ retry: pending }"
+          :disabled="busy||composing||(!pending&&(!draft.trim()||searching||smart.busy))"
+          :aria-label="busy?'保存中…':pending?'重试原待办':selectedTask?'编辑待办':'新建待办'"
+          :title="selectedTask ? '回车编辑所选待办' : pending ? '重试原待办' : searchIssue ? '添加待办' : '回车添加待办'">
+          <template v-if="busy||pending">{{busy?"保存中…":"重试原待办"}}</template>
+          <template v-else>
+            {{ selectedTask ? '编辑' : '添加' }}<UiIcon v-if="!searchIssue" name="arrow-return" :size="15" />
+          </template>
+        </button>
+        <button class="close" type="button" :disabled="busy" aria-label="关闭快速输入" title="关闭快速输入 (Esc)" @click="close">
+          <UiIcon name="x" :size="18" />
         </button>
       </div>
     </form>
-    <div v-if="creating" class="schedule">
-      <button v-if="!manual" type="button" :class="{ detected }" @click="setDeadline">
-        <UiIcon name="clock" :size="16" />
-        {{ detected ? shortDateLabel(newDeadline.dueDate, today, true, newDeadline.dueTime) : '设置时间' }}
+    <div v-if="creating && ((!manual && detected) || alarm)" class="schedule">
+      <template v-if="!manual && detected">
+        <button type="button" class="detected" title="调整日期和时间" @click="setDeadline">
+          <UiIcon name="calendar-check" :size="16" />
+          {{ newDeadline.dueDate ? shortDateLabel(newDeadline.dueDate, today, true, newDeadline.dueTime) : '无截止日期' }}
+        </button>
+        <span class="preview-title" :title="newTitle">
+          <UiIcon v-if="taskIcon(detected)" :name="taskIcon(detected) ?? 'sparkles'" :size="14"/>
+          <span>{{ newTitle }}</span>
+        </span>
+      </template>
+      <button v-if="offeredLead" class="early suggestion" type="button"
+        :aria-label="'提前' + offeredLead + '分钟提醒'" :aria-pressed="!!chosenLead"
+        :title="chosenLead ? '取消提前提醒' : '为新待办添加提醒'" @click="toggleLead">
+        <UiIcon :name="sceneIcon(newTitle) ?? 'bell'" :size="14" />
+        <template v-if="chosenLead">
+          {{ alarm }}{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}
+          <UiIcon name="x" :size="13" />
+        </template>
+        <template v-else>提前{{ offeredLead }}分提醒</template>
       </button>
-      <span v-else>新建待办 · 截止时间</span>
-      <button v-if="detected || manual" type="button" class="cancel" @click="cancelDetection">
-        {{ detected ? '保留原文' : '取消设置' }}
-      </button>
+      <span v-else-if="alarm" class="early">
+        <UiIcon name="bell" :size="14" />{{ alarm }}{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}
+      </span>
+      <button v-if="!manual" type="button" class="cancel" @click="cancelDetection">保留原文</button>
     </div>
+    <SmartStrip v-if="creating && !composing && !batchText" :smart="smart" :today="today" :disabled="busy"
+      :duplicate="duplicate" :preview="previewEntry" @apply="editEntry" @merge="add" @focus="focusInput"/>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
       <div class="editor-title">
-        <span class="entry-icon"><UiIcon name="check" :size="22" /></span>
+        <span class="entry-icon"><UiIcon name="edit" :size="19" /></span>
         <input ref="editInput" v-model="edit.title" class="title-input" aria-label="标题" placeholder="待办标题"
           :readonly="busy||!!pending||conflict" :aria-invalid="issue===titleError" aria-describedby="quick-info"
           @input="issue===titleError&&(issue='')"
@@ -368,10 +544,12 @@ onBeforeUnmount(()=>{
         </button>
       </div>
     </div>
+    <QuickTimes v-if="deadlineFields && (edit || creating)" :today="today" :now="now" :time="deadlineFields.dueTime" tomorrow
+      :disabled="busy||!!pending||conflict" @choose="deadlineFields.dueDate=$event.dueDate||'';deadlineFields.dueTime=$event.dueTime||'';issue=''"/>
     <div v-if="showingResults" id="quick-results" class="results inset-scroll" :class="{ scrolling }" @scroll="onScroll" role="listbox" aria-label="匹配的待办">
       <button :id="'quick-option-'+matches.length" class="new-result" type="button" role="option" tabindex="-1"
         aria-label="新建待办" :aria-description="newTitle" :aria-selected="selected===matches.length"
-        :disabled="busy" @click="add">
+        :disabled="busy" @click="add()">
         <UiIcon name="plus" :size="22" /><span class="result-title">新建「{{newTitle}}」</span>
       </button>
       <button v-for="(task,index) in matches" :id="'quick-option-'+index" :key="task.id" type="button"
@@ -383,7 +561,7 @@ onBeforeUnmount(()=>{
         <span class="result-date">{{shortDateLabel(task.dueDate,today,task.completed,task.dueTime,now)}}</span>
       </button>
     </div>
-    <p v-if="issue||searchIssue" id="quick-info" class="error" :class="{ warning: conflict||pending||searchIssue }" role="alert">
+    <p v-if="(!batchText || pending) && (issue||searchIssue)" id="quick-info" class="error" :class="{ warning: conflict||pending||searchIssue }" role="alert">
       <UiIcon name="circle-alert" :size="18" /><span>{{issue||searchIssue}}</span>
     </p>
     <p v-else-if="notice" id="quick-info" role="status">{{notice}}</p>
@@ -391,9 +569,9 @@ onBeforeUnmount(()=>{
       {{searching?"搜索中…":edit?"仅保存后生效":showingResults?"上下键选择，Enter 打开所选项":"新建默认今天"}}
     </p>
     <div v-if="edit" class="edit-actions">
-      <button type="button" :class="{ retry: conflict }" :disabled="busy||!!pending" @click="backToSearch">返回搜索</button>
+      <button type="button" :class="{ retry: conflict }" :disabled="busy||!!pending" @click="backToSearch"><UiIcon name="chevron-left" :size="16" />返回搜索</button>
       <button ref="submitButton" type="submit" form="quick-editor" class="submit primary" :disabled="busy||conflict||!edit.title.trim()">
-        {{busy?"保存中…":pending?"重试原操作":"保存修改"}}
+        <UiIcon :name="pending ? 'refresh' : 'check'" :size="16" />{{busy?"保存中…":pending?"重试原操作":"保存修改"}}
       </button>
     </div>
   </main>
@@ -403,13 +581,13 @@ onBeforeUnmount(()=>{
   display:flex;
   flex-direction:column;
   justify-content:safe center;
-  gap:14px;
+  gap:12px;
   height:100vh;
   min-width:0;
   overflow:auto;
-  padding:18px 20px;
-  border:1px solid var(--outline);
-  border-radius:22px;
+  padding:14px 16px;
+  border:1px solid var(--hairline);
+  border-radius:24px;
   background:var(--base);
   color:var(--text);
 }
@@ -424,63 +602,51 @@ onBeforeUnmount(()=>{
   align-items:center;
   min-width:0;
 }
-.entry,.editor-title,.editor { gap:14px; flex-shrink:0; }
+.entry,.editor-title,.editor { gap:10px; flex-shrink:0; }
 .entry-icon,.indicator {
   display:grid;
   flex-shrink:0;
   place-items:center;
-  width:30px;
-  height:30px;
-  border:1px solid var(--outline);
-  border-radius:8px;
-  color:var(--muted);
-  background:var(--field);
+  width:34px;
+  height:34px;
+  border-radius:12px;
+  color:var(--brand-ink);
+  background:var(--brand-soft);
 }
-.entry-icon svg { stroke-width:2.5; }
 .title-input {
   flex:1;
   min-width:0;
   padding:4px 2px;
-  font-size:18px;
+  font-size:17px;
   line-height:1.45;
-  caret-color:var(--accent);
+  caret-color:var(--brand);
 }
-.hint { flex-shrink:0; gap:8px; font-size:14px; color:var(--muted); }
-.hint button,.directions { padding:5px 4px; gap:6px; white-space:nowrap; }
-.hint .submit:enabled { color:var(--accent); font-weight:550; }
-.hint .submit:enabled kbd { background:var(--tint); }
-.hint .submit:disabled { opacity:1; }
-.hint .submit:disabled kbd { color:var(--muted); }
-.hint kbd {
-  padding:3px 6px;
-  border:1px solid var(--soft);
-  border-radius:7px;
-  background:var(--soft);
-  color:var(--text);
-  font-family:inherit;
-  font-size:13px;
-  font-weight:500;
-  line-height:1.25;
-}
-.hint .retry,.edit-actions .retry {
-  background:var(--tint);
-  border:1px solid var(--tint-line);
-  color:var(--accent);
-  font-weight:600;
-  padding:7px 10px;
-}
+.hint { flex-shrink:0; gap:6px; font-size:13px; color:var(--muted); }
+.hint button,.directions { justify-content:center; gap:5px; min-height:32px; padding:5px 9px; white-space:nowrap; border-radius:11px; }
+.hint .close { width:32px; padding:0; }
+.hint .time-toggle { background:var(--field); border:1px solid var(--hairline); }
+.hint .time-toggle:enabled:hover,.hint .cancel:enabled:hover { background:var(--option-hover); color:var(--brand-ink); }
+.hint .submit { color:var(--brand-ink); font-weight:600; background:var(--brand-soft); padding-inline:12px; }
+.hint .submit:enabled:hover { box-shadow:inset 0 0 0 1px var(--brand); }
+.directions { gap:0; padding-inline:0; }
+.hint .retry,.edit-actions .retry { background:var(--brand-soft); color:var(--brand-ink); font-weight:600; }
 /* The title has no separate field frame in the floating input bar. */
 @supports selector(:has(*)) {
-  .quick:has(.entry input:focus-visible) { outline:2px solid var(--focus); outline-offset:-2px; }
+  .quick:has(.entry input:focus-visible) { box-shadow:inset 0 0 0 1px var(--brand); }
   .entry input:focus-visible { outline:none; }
 }
-
-.schedule,.schedule button { display:flex; align-items:center; gap:6px; }
+.schedule,.schedule button,.early { display:flex; align-items:center; gap:6px; }
 .schedule { flex-shrink:0; color:var(--muted); font-size:13px; }
-.schedule button { min-height:30px; padding:3px 9px; border-radius:9px; border:1px solid transparent; }
-.schedule button:hover { background:var(--option-hover); color:var(--accent); }
-.schedule button.detected { background:var(--selection-bg); color:var(--selection-fg); border-color:var(--selection-border); }
+.schedule button { flex:none; min-height:30px; padding:3px 9px; border-radius:11px; }
+.schedule button:hover { background:var(--option-hover); color:var(--brand-ink); }
+.schedule button.detected { background:var(--brand-soft); color:var(--brand-ink); font-variant-numeric:tabular-nums; }
+.schedule button.detected:hover { box-shadow:inset 0 0 0 1px var(--brand); }
+.preview-title { flex:1; min-width:0; display:flex; align-items:center; gap:4px; }
+.preview-title span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .schedule .cancel { margin-left:auto; }
+.suggestion { justify-self:start; border:1px solid var(--hairline); background:var(--field); }
+.suggestion[aria-pressed="true"] { background:var(--brand-soft); border-color:var(--brand); }
+.early { flex:none; font-size:12px; color:var(--brand-ink); white-space:nowrap; }
 .results {
   display:flex;
   flex-direction:column;
@@ -498,18 +664,18 @@ onBeforeUnmount(()=>{
   line-height:1.4;
   text-align:left;
   border:1px solid transparent;
-  border-radius:10px;
+  border-radius:14px;
 }
 .results button:focus-visible { outline-offset:-2px; }
 .result-title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.indicator { width:21px; height:21px; border:1.5px solid var(--control-border); border-radius:5px; background:transparent; }
+.indicator { width:21px; height:21px; border:1.5px solid var(--control-border); border-radius:7px; background:transparent; }
 .completed .indicator { color:var(--accent-text); background:var(--accent-fill); border-color:var(--accent-fill); }
 .result-state,.result-date { color:var(--muted); font-size:13px; white-space:nowrap; }
 .result-state { padding:2px 8px; border-radius:20px; }
 .result-date { min-width:5em; text-align:right; font-variant-numeric:tabular-nums; }
 .new-result { font-weight:500; }
 .results button[aria-selected="false"]:hover:enabled { background:var(--option-hover); }
-.new-result[aria-selected="false"] .ui-icon { color:var(--focus); }
+.new-result[aria-selected="false"] .ui-icon { color:var(--brand-ink); }
 .results button[aria-selected="true"] {
   color:var(--selection-fg);
   background:var(--selection-bg);
@@ -528,8 +694,8 @@ onBeforeUnmount(()=>{
   display:grid;
   min-width:0;
   min-height:38px;
-  background:var(--soft);
-  border:1px solid var(--line);
+  background:var(--field);
+  border:1px solid var(--hairline);
   border-radius:13px;
   font-size:14px;
 }
@@ -560,10 +726,18 @@ onBeforeUnmount(()=>{
   display:grid;
   grid-template-columns:1fr 1fr;
   gap:12px;
-  padding:18px 6px 0;
-  border-top:1px solid var(--line);
+  padding-top:12px;
+  border-top:1px solid var(--hairline);
 }
-.edit-actions button { min-height:43px; font-size:16px; border-radius:13px; }
+.edit-actions button {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  min-height:40px;
+  font-size:15px;
+  border-radius:13px;
+}
 .edit-actions button:not(.primary,.retry) { border:1px solid var(--outline); background:var(--soft); }
 .quick p { margin:0; overflow-wrap:anywhere; font-size:13px; line-height:1.5; }
 .error { display:flex; gap:7px; min-height:32px; overflow:auto; border-radius:10px; padding:6px 8px; color:var(--danger); background:var(--error-surface); }
@@ -571,15 +745,18 @@ onBeforeUnmount(()=>{
 .error span { min-width:0; }
 
 @media(max-width:480px) {
-  .quick { border-radius:17px; padding:12px; gap:10px; }
-  .entry,.editor-title,.hint,.hint button,.directions { gap:5px; }
-  .entry-icon { width:26px; height:26px; }
+  .quick { border-radius:19px; padding:12px; gap:10px; }
+  .entry,.editor-title,.hint,.hint button { gap:4px; }
+  .entry-icon { width:29px; height:29px; border-radius:10px; }
   .title-input { font-size:16px; }
-  .hint,.hint kbd { font-size:12px; }
-  .hint button,.directions { padding:5px 1px; }
-  .hint kbd { padding:3px 4px; }
-  .hint .retry { padding:6px 5px; }
-  .close span,.directions span { display:none; }
+  .hint { font-size:12px; }
+  .hint button { padding:4px 6px; }
+  .hint .submit { padding-inline:8px; }
+  .hint .time-toggle,.hint .close { width:30px; }
+  .schedule { display:grid; grid-template-columns:auto minmax(0,1fr) auto; }
+  .schedule button { font-size:12px; padding-inline:7px; }
+  .schedule .early { grid-row:2; grid-column:1/-1; padding-inline:5px; }
+  .schedule .early:only-child { grid-row:1; }
   .results button { gap:8px; font-size:14px; padding-inline:6px; }
   .result-state { font-size:12px; padding-inline:5px; }
   .result-date { min-width:0; font-size:12px; }
@@ -599,7 +776,8 @@ onBeforeUnmount(()=>{
 @media(forced-colors:active) {
   .quick[data-material][data-surface] { background:Canvas; color:CanvasText; border-color:CanvasText; }
   .quick button,.quick .error,.indicator { border-color:CanvasText; }
-  .quick:has(.entry input:focus-visible),.quick input:focus-visible,.quick button:focus-visible { outline-color:Highlight; }
+  .quick:has(.entry input:focus-visible) { outline:2px solid Highlight; outline-offset:-2px; }
+  .quick input:focus-visible,.quick button:focus-visible { outline-color:Highlight; }
   .results button[aria-selected="true"] {
     --selection-bg:Highlight;
     --selection-fg:HighlightText;

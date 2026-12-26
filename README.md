@@ -11,6 +11,7 @@
 **注意：** 下文描述本分支源码，包含快捷搜索、直接修改和可选截止时间。已签名的 0.2.0 草稿基于此前的 [4233810](https://github.com/xjccc/todo-list/commit/423381043fff5d379aba4d23b0fbfe3f1e63717d)，只包含快捷录入，尚无搜索、直接编辑和截止时分。
 
 - [GitHub Releases](https://github.com/xjccc/todo-list/releases)：公开分发入口。正式 Mac 版使用经过 Developer ID 签名、公证的通用 DMG（Apple Silicon / Intel）；正式 Windows x64 安装包可按明确的未签名发行策略提供，可能出现 Windows 安全警告或被系统/组织策略阻止。以实际公开的 Release 资产为准，不要把 CI 成功或 Release 草稿当作已发布。
+- [网页打包与发版](https://github.com/xjccc/todo-list/actions/workflows/release.yml) · 选择 **Run workflow** 和 `main`，输入当前版本。默认 `all` + `draft` 准备双端草稿，`internal` 仅生成内测包。通过真机验收后再公开。
 - [Desktop CI · Actions](https://github.com/xjccc/todo-list/actions/workflows/ci.yml)：通过 CI 后生成内部试用包（Mac Apple Silicon 为 ad-hoc 签名、未公证 DMG；Windows x64 为未签名 EXE/MSI）。它们不是正式分发版，默认不启用应用内更新。
 - [Mac 签名验收 · Actions](https://github.com/xjccc/todo-list/actions/workflows/mac-signing-verification.yml)：管理员可生成 Mac 正式签名、公证的验收候选包，或准备仅 Mac 的 Release 草稿；实机验证通过后才公开。
 
@@ -126,7 +127,7 @@ pnpm tauri dev
 | `pnpm build` | 检查 TypeScript 类型并构建前端。 |
 | `pnpm tauri build --no-bundle` | 编译当前平台的桌面可执行文件，跳过安装包。 |
 | `pnpm test:ui` | Chromium 模拟 IPC 交互回归与 ACL 检查；先执行 `pnpm exec playwright install chromium`，或分别设置 `BROWSER_EXECUTABLE`（主窗）和 `TODO_CHROMIUM`（快捷窗）使用已安装 Chromium。 |
-| `node --test tests/release.test.mjs` | 发布版本、产物、签名认证与安全门禁的合成测试（需 Bash/openssl）。 |
+| `node --test tests/ci.test.mjs tests/release.test.mjs tests/online-release.test.mjs tests/windows-draft.test.mjs` | 发布版本、产物、签名认证与安全门禁的合成测试（需 Bash、Git、jq 和 OpenSSL）。 |
 | `cargo test --manifest-path src-tauri/Cargo.toml --locked` | 本机 Rust 存储、事务、窗口和快捷录入策略测试；需原生 Tauri 开发依赖。 |
 
 如果预检报告缺少依赖或版本不一致，先按 [本地验证环境](docs/local-test-validation.md) 配置相同的 Node、pnpm、Rust 和 Chromium，必要时传入已安装的 pnpm 原生可执行文件路径。预检成功不等于业务回归、原生构建或发布成功。

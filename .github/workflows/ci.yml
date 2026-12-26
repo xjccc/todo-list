@@ -7,13 +7,22 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  # A manual check of main must not cancel the push required for signing.
-  group: desktop-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Reusable runs inherit the caller's workflow name and event. Keep them
+  # separate from direct dispatches and the main push required for signing.
+  group: desktop-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,6 +38,7 @@ jobs:
     outputs:
       scope: ${{ steps.plan.outputs.scope }}
       version: ${{ steps.version.outputs.version }}
+      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -51,8 +61,32 @@ jobs:
         run: |
           version=$(node scripts/ci-release.mjs version)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Select internal test installers
+        id: targets
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Only the reusable entry passes inputs on a manual run.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || ( -z "$PLATFORM" && -z "$REQUESTED_VERSION" ) ]]; then
+            PLATFORM=all
+          else
+            test "$GITHUB_REF" = refs/heads/main
+            test "${REQUESTED_VERSION#v}" = "$VERSION"
+          fi
+          macos='{"os":"macos-15","target":"aarch64-apple-darwin","slug":"macos-arm64"}'
+          windows='{"os":"windows-2025","target":"x86_64-pc-windows-msvc","slug":"windows-x64"}'
+          case "$PLATFORM" in
+            all) targets="$macos,$windows" ;;
+            macos) targets="$macos" ;;
+            windows) targets="$windows" ;;
+            *) echo "::error::Expected all, macos or windows"; exit 1 ;;
+          esac
+          printf 'matrix={"include":[%s]}\n' "$targets" >> "$GITHUB_OUTPUT"
       - name: Verify CI, release guards and artifact contract
-        run: node --test tests/ci.test.mjs tests/release.test.mjs
+        run: node --test tests/ci.test.mjs tests/release.test.mjs tests/online-release.test.mjs tests/windows-draft.test.mjs
       - name: Check Rust formatting before starting platform jobs
         if: steps.plan.outputs.scope == 'full'
         shell: bash
@@ -82,14 +116,7 @@ jobs:
     if: needs.preflight.outputs.scope == 'full'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            slug: macos-arm64
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            slug: windows-x64
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     name: Native ${{ matrix.slug }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40

@@ -205,6 +205,9 @@ jobs:
     name: Prepare verified Mac-only release draft (not public)
     if: inputs.prepare_release_draft
     needs: [preflight, sign-mac]
+    concurrency:
+      group: desktop-draft-write
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

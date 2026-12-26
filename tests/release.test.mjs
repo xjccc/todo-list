@@ -9,6 +9,15 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { validateVersions, projectVersion, stagePackages, verifyPackages, verifyReleaseReceipt, verifyMacPackages, verifyMacReleaseReceipt, verifyUnsignedPackages, verifyUnsignedReleaseReceipt, windowsSigningMode, releaseNotes, releaseBody } from "../scripts/ci-release.mjs";
 
+async function releaseWorkflow(file) {
+  const yaml = await readFile(join(".github/workflows", file), "utf8");
+  if (file !== "release.yml") return yaml;
+  const entry = "run: bash scripts/prepare-desktop-draft.sh";
+  assert(yaml.includes(entry));
+  return yaml.replace(entry, () => draftScript);
+}
+const draftScript = await readFile("scripts/prepare-desktop-draft.sh", "utf8");
+
 const version = "0.1.0";
 const metadata = {
   pkg: { name:"todo-list", version }, tauri:{version},
@@ -121,7 +130,7 @@ test("both signed workflows validate notes from the verified commit and create d
     ["mac-signing-verification.yml","macos","GITHUB_SHA"],
     ["release.yml","desktop","COMMIT"],
   ]){
-    const text=await readFile(join(process.cwd(),".github/workflows",workflow),"utf8");
+    const text=await releaseWorkflow(workflow);
     assert.match(text,/git cat-file -e .*docs\/release-notes\/.*\.md/);
     assert.match(text,/git diff --exit-code .*docs\/release-notes\/.*\.md/);
     assert(text.includes(`node scripts/ci-release.mjs body "$TAG" ${mode} "$${commit}"`));
@@ -391,7 +400,7 @@ test("unsigned release notes disclose Windows Authenticode status without changi
 });
 
 test("tagged release freezes selected Windows signing policy and never supplies Authenticode secrets to unsigned packaging",async()=>{
-  const workflow=await readFile(".github/workflows/release.yml","utf8");
+  const workflow=await releaseWorkflow("release.yml");
   assert.match(workflow,/tags: \['v\*'\]/);
   assert.match(workflow,/environment: desktop-mac-signing/);
   assert.match(workflow,/WINDOWS_SIGNING_MODE: \${{ vars\.DESKTOP_WINDOWS_SIGNING_MODE \|\| 'unsigned' }}/);
@@ -426,15 +435,15 @@ test("tagged release freezes selected Windows signing policy and never supplies 
 });
 
 test("release workflows reuse one protected environment with separate entry and platform scopes",async()=>{
-  const [workflow,mac,ci]=await Promise.all(["release.yml","mac-signing-verification.yml","ci.yml"].map(name=>readFile(join(".github/workflows",name),"utf8")));
+  const [workflow,mac,ci]=await Promise.all(["release.yml","mac-signing-verification.yml","ci.yml"].map(releaseWorkflow));
   const [preflight,afterPreflight]=workflow.split("\n  sign:\n");
   const [sign,draft]=afterPreflight.split("\n  draft-release:\n");
   assert.match(preflight,/DESKTOP_RELEASE_ENABLED/);
-  assert.match(preflight,/bash scripts\/verify-release-ref\.sh "\$TAG" "\$commit"/);
+  assert.match(preflight,/bash scripts\/verify-release-ref\.sh "\$RELEASE_TAG" "\$COMMIT"/);
   assert.doesNotMatch(preflight,/secrets\.|environment:/);
   assert.match(sign,/needs: preflight\n    #.*\n    environment: desktop-mac-signing\n/);
   assert.equal((workflow.match(/\n    environment:/g)||[]).length,1);
-  const recheck=sign.indexOf('bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"');
+  const recheck=sign.indexOf('bash scripts/verify-release-ref.sh "$RELEASE_TAG" "$COMMIT"');
   assert(recheck>=0 && recheck<sign.indexOf("secrets."));
   assert.match(sign,/COMMIT: \$\{\{ needs\.preflight\.outputs\.commit \}\}/);
   const secretSteps=sign.split("\n      - ").filter(step=>step.includes("secrets."));
@@ -445,8 +454,8 @@ test("release workflows reuse one protected environment with separate entry and 
   for(const step of secretSteps.filter(step=>step.includes("runner.os == 'Windows'"))){
     assert.doesNotMatch(step,/APPLE_/);
   }
-  assert.match(draft,/bash scripts\/verify-release-ref\.sh "\$TAG" "\$COMMIT"/);
-  assert(draft.indexOf('bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"')<draft.indexOf("gh release create"));
+  assert.match(draft,/bash scripts\/verify-release-ref\.sh "\$RELEASE_TAG" "\$COMMIT"/);
+  assert(draft.indexOf('bash scripts/verify-release-ref.sh "$RELEASE_TAG" "$COMMIT"')<draft.indexOf("gh release create"));
   assert.doesNotMatch(draft,/secrets\.|environment:/);
   assert.match(mac,/environment: desktop-mac-signing/);
   assert.match(mac,/test "\$GITHUB_REF" = refs\/heads\/main/);

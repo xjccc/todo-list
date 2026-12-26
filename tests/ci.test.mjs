@@ -69,19 +69,61 @@ test("draft events allocate no jobs and full CI fans out after version, policy a
   assert.match(required, draftGuard);
   assert.match(preflight, /ready_for_review, converted_to_draft/);
   assert.match(preflight, /cancel-in-progress: true/);
-  assert.ok(preflight.includes("group: desktop-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"));
+  assert.ok(preflight.includes("group: desktop-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"));
   assert.match(preflight, /cargo fmt .*--all -- --check/);
   for (const job of [frontend, native]) {
     assert.match(job, /needs: preflight\n    if: needs.preflight.outputs.scope == 'full'/);
     assert.match(job, /uses: .\/.github\/actions\/setup-node-pnpm/);
   }
   assert.match(frontend, /pnpm build[\s\S]+pnpm test:ui/);
-  assert.match(native, /aarch64-apple-darwin[\s\S]+x86_64-pc-windows-msvc/);
+  assert.ok(native.includes("matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}"));
   assert.match(native, /cargo test .*--locked --release --target/);
   assert.match(native, /git diff --exit-code -- pnpm-lock.yaml src-tauri\/Cargo.lock/);
   assert.match(required, /needs: \[preflight, frontend, native\]/);
   assert.match(required, /if: always\(\)/);
   assert.match(required, /name: Desktop verification complete/);
+});
+
+test("only a main dispatch from the release workflow can select internal test platforms", t => {
+  assert.match(preflight, /workflow_dispatch:\n  workflow_call:/);
+  for (const input of ["platform", "version"]) {
+    assert.ok(preflight.includes(`      ${input}:\n        required: true\n        type: string`));
+  }
+  assert.match(preflight, /permissions:\n  contents: read/);
+  assert.doesNotMatch(ci, /contents: write|secrets\.|environment:/);
+  assert.ok(preflight.includes("matrix: ${{ steps.targets.outputs.matrix }}"));
+  const step = preflight.split("id: targets\n")[1].split("run: |\n")[1].split("\n      - ")[0];
+  const output = join(temporaryDirectory(t), "matrix");
+  const run = changes => spawnSync("bash", ["-eo", "pipefail", "-c", step], {
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, GITHUB_OUTPUT: output,
+      GITHUB_REF: "refs/heads/main", GITHUB_EVENT_NAME: "workflow_dispatch",
+      VERSION: "0.6.0", REQUESTED_VERSION: "0.6.0", PLATFORM: "all", ...changes,
+    },
+  });
+  const matrix = changes => {
+    writeFileSync(output, "");
+    const result = run(changes);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const data = readFileSync(output, "utf8");
+    assert.match(data, /^matrix=.+\n$/);
+    return JSON.parse(data.slice("matrix=".length)).include;
+  };
+  const mac = { os: "macos-15", target: "aarch64-apple-darwin", slug: "macos-arm64" };
+  const windows = { os: "windows-2025", target: "x86_64-pc-windows-msvc", slug: "windows-x64" };
+  assert.deepEqual(matrix({}), [mac, windows]);
+  assert.deepEqual(matrix({ PLATFORM: "macos", REQUESTED_VERSION: "v0.6.0" }), [mac]);
+  assert.deepEqual(matrix({ PLATFORM: "windows" }), [windows]);
+  for (const event of ["pull_request", "push"]) {
+    assert.deepEqual(matrix({ GITHUB_EVENT_NAME: event, PLATFORM: "macos" }), [mac, windows]);
+  }
+  assert.deepEqual(matrix({ PLATFORM: "", REQUESTED_VERSION: "", GITHUB_REF: "refs/heads/topic" }), [mac, windows]);
+  for (const changes of [
+    { GITHUB_REF: "refs/heads/topic" }, { GITHUB_REF: "refs/tags/main" },
+    { PLATFORM: "" }, { PLATFORM: "linux" }, { PLATFORM: "macos\nwindows" },
+    { REQUESTED_VERSION: "" }, { REQUESTED_VERSION: "0.7.0" }, { REQUESTED_VERSION: "v0.6.0-rc" },
+  ]) assert.notEqual(run(changes).status, 0, JSON.stringify(changes));
 });
 
 test("version lookup cannot succeed with a missing lockfile or a failed command", t => {
@@ -127,7 +169,8 @@ test("only successful main platform jobs can save Cargo dependencies, never the 
   assert.match(native, /cache-bin: false\n +cache-workspace-crates: false\n +cache-on-failure: false/);
   assert.match(native, /save-if: \$\{\{ github.event_name == 'push' && github.ref == 'refs\/heads\/main' \}\}/);
   for (const name of ["release", "mac-signing-verification"]) {
-    const signed = workflow(name);
+    const signed = workflow(name).replace("run: bash scripts/prepare-desktop-draft.sh",
+      () => readFileSync("scripts/prepare-desktop-draft.sh", "utf8"));
     assert.doesNotMatch(signed, /rust-cache|actions\/cache/);
     const [before, after] = signed.split("environment: desktop-mac-signing");
     assert.match(before, /bash scripts\/verify-main-ci\.sh/);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
-import { reminderHint, sceneIcon, suggestedLead } from "../src/intent.ts";
+import { alarmLabel, reminderHint, sceneIcon, suggestedLead } from "../src/intent.ts";
 import { advanceTime, countdown, focusedTasks, unfinished } from "../src/tasks.ts";
 
 const day = "2026-12-26";
@@ -13,6 +13,9 @@ const old = [1,2,3].map(i => ({...meeting, id:"old"+i, title:"报销"+i, dueDate
 const later = {...meeting, id:"later", dueDate:next, schedule:{planDate:day}};
 const follow = {...meeting, id:"waiting", dueDate:null, dueTime:null, schedule:{waitingUntil:day+" 14:50"}};
 const now = "14:40";
+assert.equal(alarmLabel(day,"15:00",20,day,now),"14:40 提醒");
+assert.equal(alarmLabel(day,"15:00",21,day,now),"14:39 提醒已过");
+assert.equal(alarmLabel(next,"00:05",15,day,now),"23:50 提醒");
 for (const [title,minutes,icon] of [
   ["开会",15,"people"],["线上会议",15,"video"],["去机场",30,"route"],["回电话",5,"phone"],
   ["提交周报",30,"document"],["报销",30,"wallet"],["跑步",15,"activity"],["取快递",5,"box"],
@@ -105,6 +108,10 @@ async function exercise(material,colorScheme,width) {
   await input.fill("下午三点回电话");
   assert.equal(await button("取消建议提醒").count(),0);
   await button("提前5分钟提醒").waitFor();
+  await input.fill("下午三点开会，提前30分钟提醒");
+  await page.getByText("14:30 提醒已过（已关闭）",{exact:true}).waitFor();
+  await button("新任务日期：今天 15:00").waitFor();
+  await shot("past-lead");
   await input.fill("明天下午三点参加项目启动会议讨论第一季度计划，提前15分钟提醒");
   const crossDay = page.locator(".parsed time");
   await page.getByText("明天 14:45 提醒（已关闭）",{exact:true}).waitFor();

@@ -84,7 +84,7 @@ function toggleLead() {
 const draftAlarm = computed(() => {
   const { dueDate, dueTime } = draftDeadline.value;
   if (!draftAdvance.value || !dueDate || !dueTime) return "";
-  return alarmLabel(dueDate, dueTime, draftAdvance.value, today.value);
+  return alarmLabel(dueDate, dueTime, draftAdvance.value, today.value, now.value);
 });
 const composing = ref(false);
 const loaded = ref(false);
@@ -868,11 +868,11 @@ function confirmRestore() {
         <div v-if="parsed" class="parsed" role="status">
           <UiIcon :name="sceneIcon(parsed.title) ?? 'sparkles'" :size="15" />
           <span :title="parsed.title">{{ parsed.title }}</span>
-          <time v-if="draftAlarm && !chosenLead">{{ draftAlarm }} 提醒{{ remindersOn===false ? '（已关闭）' : '' }}</time>
+          <time v-if="draftAlarm && !chosenLead">{{ draftAlarm }}{{ remindersOn===false ? '（已关闭）' : '' }}</time>
           <button v-if="offeredLead" class="suggest" :aria-pressed="!!chosenLead" :disabled="locked"
             :aria-label="chosenLead ? '取消建议提醒' : '提前'+offeredLead+'分钟提醒'" @click="toggleLead">
             <UiIcon :name="chosenLead ? 'check' : 'bell'" :size="14"/>
-            {{ chosenLead ? draftAlarm + (remindersOn===false ? ' 提醒已关闭' : ' 提醒') : '提前'+offeredLead+'分提醒' }}
+            {{ chosenLead ? draftAlarm + (remindersOn===false ? '（已关闭）' : '') : '提前'+offeredLead+'分提醒' }}
           </button>
           <button :disabled="locked" @click="keepOriginal=true; chosenLead=undefined; customDeadline=null; focusInput()">保留原文</button>
         </div>

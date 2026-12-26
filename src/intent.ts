@@ -42,10 +42,12 @@ export function sceneIcon(title: string) {
   return sceneFor(title)?.icon;
 }
 
-export function alarmLabel(day: string, time: string, minutes: number, today: string) {
+export function alarmLabel(day: string, time: string, minutes: number, today: string, now: string) {
   const value = advanceTime(day, time, minutes);
-  if (!value || value.startsWith(today)) return value.slice(11);
-  return shortDateLabel(value.slice(0, 10), today, true, value.slice(11));
+  if (!value) return "";
+  const label = value.startsWith(today) ? value.slice(11)
+    : shortDateLabel(value.slice(0, 10), today, true, value.slice(11));
+  return label + (value < today + " " + now ? " 提醒已过" : " 提醒");
 }
 
 export function suggestedLead(title: string, day: string | null, time: string | null | undefined, today: string, now: string) {

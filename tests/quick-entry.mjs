@@ -627,6 +627,11 @@ try{
     await create(["出发","2026-12-24","09:00"]);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),30);
 
+    await input.fill("今天12:15开会，提前30分钟提醒");
+    await page.getByText("11:45 提醒已过（已关闭）").waitFor();
+    await fitQuickWindow();
+    await create(["开会","2026-12-23","12:15"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),30);
     await input.fill("今天下午三点开会，提前15分钟提醒");
     await page.getByText("14:45 提醒（已关闭）").waitFor();
     assert.equal(await suggestion.count(),0,"原文已指定提前量时不重复建议");

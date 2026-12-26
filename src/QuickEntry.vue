@@ -61,7 +61,7 @@ const remindBefore = computed(() => {
 const alarm = computed(() => {
   const { dueDate, dueTime } = newDeadline.value;
   if (!remindBefore.value || !dueTime || !validDeadline(dueDate, dueTime)) return "";
-  return alarmLabel(dueDate, dueTime, remindBefore.value, today.value);
+  return alarmLabel(dueDate, dueTime, remindBefore.value, today.value, now.value);
 });
 function toggleLead() {
   chosenLead.value = chosenLead.value ? undefined : offeredLead.value;
@@ -440,13 +440,13 @@ onBeforeUnmount(()=>{
         :title="chosenLead ? '取消提前提醒' : '为新待办添加提醒'" @click="toggleLead">
         <UiIcon :name="sceneIcon(newTitle) ?? 'bell'" :size="14" />
         <template v-if="chosenLead">
-          {{ alarm }} 提醒{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}
+          {{ alarm }}{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}
           <UiIcon name="x" :size="13" />
         </template>
         <template v-else>提前{{ offeredLead }}分提醒</template>
       </button>
       <span v-else-if="alarm" class="early">
-        <UiIcon name="bell" :size="14" />{{ alarm }} 提醒{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}
+        <UiIcon name="bell" :size="14" />{{ alarm }}{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}
       </span>
       <button v-if="!manual" type="button" class="cancel" @click="cancelDetection">保留原文</button>
     </div>

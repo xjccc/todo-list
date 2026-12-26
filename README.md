@@ -6,7 +6,7 @@
 
 ## 下载与版本
 
-当前是 **0.6.0 开发版**，新增的[任务安排与提醒](docs/task-planning.md)和[智能录入](docs/smart-entry.md)尚未发布。上一版参见 [v0.5.0 发行说明](docs/release-notes/v0.5.0.md)。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
+[0.6.0 发行说明](docs/release-notes/v0.6.0.md)介绍了[任务安排与提醒](docs/task-planning.md)和[智能录入](docs/smart-entry.md)的变化。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。
 
 **注意：** 下文描述本分支源码，包含快捷搜索、直接修改和可选截止时间。已签名的 0.2.0 草稿基于此前的 [4233810](https://github.com/xjccc/todo-list/commit/423381043fff5d379aba4d23b0fbfe3f1e63717d)，只包含快捷录入，尚无搜索、直接编辑和截止时分。
 

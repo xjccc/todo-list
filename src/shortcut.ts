@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Deadline, NewTask, Task } from "./tasks";
 export interface ShortcutConfig {
   enabled: boolean;
@@ -29,6 +29,9 @@ export interface QuickEditRequest extends Deadline {
 }
 export const shortcutKeys = ["Space", ...Array.from("ABCDEFGHIJKLMNOPRSTUVWXYZ"), "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
 export const shortcutApi = {
+  cycleStatus: (onCycle: () => void) => invoke<ShortcutStatus>("shortcut_status", { cycle: true, onCycle: new Channel<null>(onCycle) }),
+  readCycle: () => invoke<ShortcutStatus>("shortcut_status", { cycle: true }),
+  saveCycle: (enabled: boolean, key: string) => invoke<ShortcutStatus>("save_shortcut", { cycle: true, enabled, key }),
   revision: () => invoke<number>("quick_entry_revision"),
   status: () => invoke<ShortcutStatus>("shortcut_status"),
   save: (enabled: boolean, key: string) => invoke<ShortcutStatus>("save_shortcut", { enabled, key }),

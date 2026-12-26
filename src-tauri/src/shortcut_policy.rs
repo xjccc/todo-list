@@ -24,8 +24,39 @@ pub fn allowed_key(key: &str) -> bool {
         || (key.len() == 1 && key != "Q" && key.as_bytes()[0].is_ascii_uppercase())
 }
 
-pub fn accelerator(key: &str) -> String {
-    format!("CommandOrControl+Shift+{key}")
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShortcutKind {
+    #[default]
+    QuickEntry,
+    Cycle,
+}
+
+impl ShortcutKind {
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::QuickEntry => "quick_entry_shortcut",
+            Self::Cycle => "window_cycle_shortcut",
+        }
+    }
+    pub fn accelerator(self, key: &str) -> String {
+        match self {
+            Self::QuickEntry => format!("CommandOrControl+Shift+{key}"),
+            Self::Cycle => format!("CommandOrControl+Alt+{key}"),
+        }
+    }
+    pub fn default_config(self) -> ShortcutConfig {
+        match self {
+            Self::QuickEntry => ShortcutConfig::default(),
+            Self::Cycle => ShortcutConfig {
+                enabled: false,
+                key: "S".into(),
+            },
+        }
+    }
+    pub fn accepts(self, config: &ShortcutConfig) -> bool {
+        allowed_key(&config.key)
+            || (self == Self::Cycle && !config.enabled && config.key.is_empty())
+    }
 }
 
 pub trait Registration {
@@ -35,12 +66,20 @@ pub trait Registration {
 
 #[derive(Default)]
 pub struct ShortcutPolicy {
+    kind: ShortcutKind,
     pub config: ShortcutConfig,
     pub active: Option<String>,
     registered: BTreeSet<String>,
     pub warning: Option<String>,
 }
 impl ShortcutPolicy {
+    pub fn new(kind: ShortcutKind) -> Self {
+        Self {
+            kind,
+            config: kind.default_config(),
+            ..Default::default()
+        }
+    }
     fn register(&mut self, backend: &mut impl Registration, key: &str) -> Result<(), String> {
         if !self.registered.contains(key) {
             backend.register(key)?;
@@ -80,7 +119,7 @@ impl ShortcutPolicy {
         backend: &mut impl Registration,
         persist: impl FnOnce(&ShortcutConfig) -> Result<(), String>,
     ) -> Result<(), String> {
-        if !allowed_key(&desired.key) {
+        if !self.kind.accepts(&desired) {
             return Err("快捷键不支持此按键；保留系统组合键".into());
         }
         let previous = self.active.clone();
@@ -215,6 +254,45 @@ mod tests {
         assert_eq!(policy.active.as_deref(), Some("Space"));
     }
     #[test]
+    fn cycle_shortcut_defaults_to_local_and_rolls_back_conflicts() {
+        let mut cycle = ShortcutPolicy::new(ShortcutKind::Cycle);
+        let mut backend = Mock::default();
+        assert_eq!(cycle.config, config("S", false));
+        assert_ne!(
+            ShortcutKind::Cycle.setting(),
+            ShortcutKind::QuickEntry.setting()
+        );
+        assert_eq!(
+            ShortcutKind::Cycle.accelerator("S"),
+            "CommandOrControl+Alt+S"
+        );
+        cycle
+            .change(config("K", false), &mut backend, |_| Ok(()))
+            .unwrap();
+        assert_eq!(backend.registers, 0);
+        cycle
+            .change(config("K", true), &mut backend, |_| Ok(()))
+            .unwrap();
+        backend.conflict = Some("S".into());
+        assert!(
+            cycle
+                .change(config("S", true), &mut backend, |_| panic!())
+                .is_err()
+        );
+        assert_eq!(cycle.active.as_deref(), Some("K"));
+        assert!(
+            cycle
+                .change(config("", true), &mut backend, |_| panic!())
+                .is_err()
+        );
+        cycle
+            .change(config("", false), &mut backend, |_| Ok(()))
+            .unwrap();
+        assert!(backend.held.is_empty());
+        assert!(!ShortcutKind::QuickEntry.accepts(&config("", false)));
+    }
+
+    #[test]
     fn arbitrary_system_chords_not_allowed() {
         for key in [
             "Cmd+Space",
@@ -229,6 +307,9 @@ mod tests {
         ] {
             assert!(!allowed_key(key), "{key}");
         }
-        assert_eq!(accelerator("Space"), "CommandOrControl+Shift+Space");
+        assert_eq!(
+            ShortcutKind::QuickEntry.accelerator("Space"),
+            "CommandOrControl+Shift+Space"
+        );
     }
 }

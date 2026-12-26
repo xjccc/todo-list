@@ -8,6 +8,11 @@ const port = Number(process.env.TODO_TEST_PORT || 1436);
 const server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { stdio: "inherit" });
 const base = `http://127.0.0.1:${port}`;
 let browser;
+const blossomPrompt = "粉色樱花从屏幕上方飘落到屏幕底部，半秒后金色星光亮起，持续 3 秒";
+const blossomScene = {effect:"scene",duration:3,layers:[
+  {shape:"petal",motion:"fall",color:"#ff83b5",count:48,size:7,x:50,y:50,spread:100,delay:0},
+  {shape:"spark",motion:"pulse",color:"#ffde86",count:32,size:4,x:50,y:50,spread:90,delay:0.5},
+]};
 
 async function ready() {
   for (let i = 0; i < 50; i++) {
@@ -19,6 +24,43 @@ async function ready() {
 
 async function settled(page) {
   await page.getByText("本机保存 · 无需联网", { exact: true }).waitFor({state:"attached"});
+}
+
+function combo(scope, name) {
+  return scope.getByRole("combobox", {name, exact:true});
+}
+
+async function openCombo(trigger) {
+  const page = trigger.page();
+  const list = page.getByRole("listbox");
+  assert.equal(await page.locator("select").count(), 0, "下拉控件不应保留原生 select");
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+  await trigger.click();
+  await list.waitFor();
+  assert.equal(await trigger.getAttribute("aria-expanded"), "true");
+  assert.ok(await trigger.evaluate(el => document.activeElement === el));
+  const selected = list.getByRole("option", {selected:true});
+  assert.equal(await selected.getAttribute("data-value"), await trigger.getAttribute("value"));
+  return list;
+}
+
+async function assertComboClosed(trigger) {
+  await trigger.page().getByRole("listbox").waitFor({state:"hidden"});
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+}
+
+async function choose(trigger, value) {
+  const list = await openCombo(trigger);
+  await list.locator(`[role="option"][data-value="${value}"]`).click();
+  await assertComboClosed(trigger);
+  assert.equal(await trigger.getAttribute("value"), String(value));
+}
+
+async function choosePreset(trigger, label) {
+  const list = await openCombo(trigger);
+  await list.getByRole("option").filter({hasText:label}).click();
+  await assertComboClosed(trigger);
+  assert.equal(await trigger.locator(".select-title").innerText(), label);
 }
 
 async function add(page, name) {
@@ -72,7 +114,8 @@ function contrastCheck(page, behind) {
 async function testPolishedSurfaces() {
   for (const [width, colorScheme] of [[360,"light"],[320,"dark"],[320,"light"],[360,"dark"]]) {
     const page=await browser.newPage({viewport:{width,height:460},colorScheme,timezoneId:"Asia/Shanghai"});
-    await page.addInitScript(installDesktopFixture,{material:"liquidGlass",tasks:[
+    const profileName = width === 320 ? "项目评审与待办识别专用服务商".repeat(3) : "DeepSeek";
+    await page.addInitScript(installDesktopFixture,{material:"liquidGlass",profileName,tasks:[
       {id:"polish-a",title:"整理设计评审材料",dueDate:"2026-12-22",completed:false,createdOrder:1,priority:"high"},
       {id:"polish-b",title:"准备明天的会议与本周清单",dueDate:"2026-12-23",completed:false,createdOrder:2,priority:"normal"},
       {id:"polish-c",title:"确认旧任务",dueDate:null,completed:true,createdOrder:3,priority:"normal"}
@@ -137,16 +180,42 @@ async function testPolishedSurfaces() {
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
     await capture("polished-settings");
     await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-    await page.getByLabel("当前服务商").waitFor();
-    assert.equal(await page.getByLabel("当前服务商").inputValue(),"legacy");
+    const provider = combo(page, "当前服务商");
+    await provider.waitFor();
+    assert.equal(await provider.getAttribute("value"),"legacy");
     assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
-    const picker = await page.getByLabel("当前服务商").boundingBox();
+    const picker = await provider.boundingBox();
     const remove = await page.getByRole("button",{name:"删除服务商",exact:true}).boundingBox();
     assert.equal(picker.height,remove.height);
     assert.equal(picker.y,remove.y);
     assert.ok(picker.x + picker.width < remove.x);
     await capture("polished-ai");
+    const providerTitle = provider.locator(".select-title");
+    assert.equal(await providerTitle.innerText(), profileName);
+    if (width === 320) {
+      assert.ok(await providerTitle.evaluate(el => el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === "ellipsis"));
+    }
+    const list = await openCombo(provider);
+    assert.equal(await list.evaluate(el => getComputedStyle(el).colorScheme), colorScheme);
+    assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.ok((await list.getByRole("option", {selected:true}).innerText()).includes(profileName));
+    await list.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+    const menu = await list.boundingBox();
+    const anchor = await provider.boundingBox();
+    const gap = Math.max(menu.y - anchor.y - anchor.height, anchor.y - menu.y - menu.height);
+    assert.ok(Math.abs(gap - 6) < 1, "服务商菜单间距应为 6px，实际为 " + gap + "px");
+    assert.ok(Math.abs(menu.x - anchor.x) < 1, "服务商菜单左边缘应对齐触发按钮");
+    assert.ok(menu.x >= 0 && menu.x + menu.width <= width && menu.y >= 0 && menu.y + menu.height <= 460);
+    await capture("select-provider");
+    await page.keyboard.press("Escape");
+    await assertComboClosed(provider);
+    assert.ok(await settings.isVisible());
+    await openCombo(provider);
+    await settings.locator(".panel-scroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await assertComboClosed(provider);
+    assert.equal(await provider.getAttribute("value"), "legacy");
+    assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
     await page.getByRole("button",{name:"关于",exact:true}).click();
     await page.getByText("未配置可信更新公钥").waitFor();
     const scrollArea=settings.locator(".panel-scroll");
@@ -187,6 +256,11 @@ async function testAppearanceLayout() {
     await button("更多设置").click();
     await button("应用设置").click();
     const area = page.locator(".display-scroll");
+    const windows = material === "mica";
+    assert.equal(await page.locator(".mode-grid button").count(),windows ? 4 : 3);
+    assert.equal(await button("仅托盘 按需打开").count(),windows ? 1 : 0);
+    const dock = page.getByRole("checkbox",{name:"仅在菜单栏显示"});
+    assert.equal(await dock.count(),windows ? 0 : 1);
     const theme = () => page.locator(".todo").evaluate(el=>getComputedStyle(el).colorScheme);
     const heading = await page.getByRole("heading",{name:"设置",exact:true}).boundingBox();
     assert.ok(material === "mica" ? heading.x < 45 : heading.x >= 76, "native title bar inset");
@@ -211,6 +285,12 @@ async function testAppearanceLayout() {
       });
     }
     assert.equal(await theme(),"dark");
+    if (!windows) {
+      assert.ok(await dock.isChecked());
+      if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-dock-"+height+".png")});
+      await dock.uncheck();
+      assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.hideDock),true);
+    }
     if (height === 460) {
       assert.equal(await page.locator(".appearance-card").evaluate(el=>getComputedStyle(el).scrollSnapStop),"always");
       await area.press("PageDown");
@@ -230,6 +310,21 @@ async function testAppearanceLayout() {
     await button("放弃并关闭").click();
     assert.equal(await theme(),"dark");
     assert.equal(await page.locator(".todo").getAttribute("data-material"),material);
+    if (!windows) {
+      await button("更多设置").click();
+      await button("应用设置").click();
+      assert.ok(await dock.isChecked());
+      await dock.uncheck();
+      await button("保存窗口设置").click();
+      assert.deepEqual(await page.evaluate(()=>[window.todoFixture.prefs.display.hideDock,window.todoFixture.prefs.display.mode]),[false,"full"]);
+      await button("切换到悬浮窗").click();
+      await button("悬浮窗选项").click();
+      await button("悬浮窗设置").click();
+      assert.equal(await dock.isChecked(),false);
+      await dock.check();
+      await button("保存窗口设置").click();
+      assert.deepEqual(await page.evaluate(()=>[window.todoFixture.prefs.display.hideDock,window.todoFixture.prefs.display.mode]),[true,"compact"]);
+    }
     await page.close();
   }
   console.log("PASS: settings scrolling, footer clearance, native title inset, preview and discard.");
@@ -724,7 +819,7 @@ async function testSettingsRecovery() {
   await page.getByLabel("启用此服务商").check();
   await button("保存 AI 设置").click();
   await page.getByLabel("新 API Key").fill("synthetic-key");
-  for (const action of ["安全保存","删除此密钥"]) {
+  for (const action of ["保存 AI 设置","删除此密钥"]) {
     await page.evaluate(()=>{window.todoFixture.credentialUnknown=true;});
     await button(action).click();
     await page.getByText("密钥状态未知",{exact:true}).waitFor();
@@ -747,6 +842,126 @@ async function testSettingsRecovery() {
   console.log("PASS: snapshot preview, cancel and return focus, retained provider draft, unknown credentials and discard without sending.");
 }
 
+async function testKeyBeforeModel() {
+  const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark"});
+  await page.addInitScript(installDesktopFixture,[]);
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  for(const name of ["更多设置","应用设置","AI 助手"]) await button(name).click();
+  const model=page.getByLabel("模型名称");
+  const key=page.getByLabel("新 API Key");
+  assert.equal(await model.inputValue(),"");
+  await key.fill("synthetic-key");
+  await button("保存 AI 设置").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.equal(await key.inputValue(),"");
+  assert.ok(await model.evaluate(el=>document.activeElement===el));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-key-first.png")});
+  await page.keyboard.type("fixture-model");
+  await page.getByLabel("启用此服务商").check();
+  await button("保存 AI 设置").click();
+  await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+  assert.equal(await model.inputValue(),"fixture-model");
+  assert.equal(await page.evaluate(()=>window.todoFixture.credential),true);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
+  await page.close();
+  console.log("PASS: save key first, focus model and enable provider without sending.");
+}
+
+async function testCombinedAiSettings() {
+  const page=await browser.newPage({viewport:{width:320,height:460},colorScheme:"light"});
+  await page.addInitScript(installDesktopFixture,[]);
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  for(const name of ["更多设置","应用设置","AI 助手"]) await button(name).click();
+  const model=page.getByLabel("模型名称");
+  const address=page.getByLabel("API 基础地址");
+  const key=page.getByLabel("新 API Key");
+  const provider = combo(page, "当前服务商");
+  async function assertProviderCount(expected) {
+    const list = await openCombo(provider);
+    assert.equal(await list.getByRole("option").count(), expected);
+    await page.keyboard.press("Escape");
+    await assertComboClosed(provider);
+  }
+  await page.getByRole("radio",{name:"OpenAI 兼容"}).check();
+  await address.fill("https://example.invalid/v1");
+  await model.fill("fixture");
+  assert.ok(await key.isEditable());
+  await key.fill("temporary-key");
+  await page.evaluate(()=>{window.todoFixture.aiOffline=true;});
+  await button("保存 AI 设置").click();
+  await button("重新读取 AI 设置").waitFor();
+  await page.evaluate(()=>{window.todoFixture.aiOffline=false;});
+  await button("重新读取 AI 设置").click();
+  assert.equal(await model.inputValue(),"fixture");
+  assert.equal(await key.inputValue(),"");
+  assert.equal(await page.evaluate(()=>window.todoFixture.credential),false);
+  await key.fill("synthetic-key");
+  await model.fill("fixture-edited");
+  await address.fill("https://example.invalid/v2");
+  await page.getByLabel("启用此服务商").check();
+  assert.equal(await key.inputValue(),"synthetic-key");
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.revision),0);
+  await key.focus();
+  await key.evaluate(el=>el.scrollIntoView({block:"nearest"}));
+  assert.ok(await key.evaluate(el=>{
+    const box=el.getBoundingClientRect();
+    return document.elementFromPoint(box.x+5,box.bottom-2)===el;
+  }));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-combined.png")});
+  await button("保存 AI 设置").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.equal(await key.inputValue(),"");
+  const saved=await page.evaluate(()=>window.todoFixture.aiConfig);
+  assert.equal(saved.model,"fixture-edited");
+  assert.equal(saved.baseUrl,"https://example.invalid/v2");
+  assert.ok(saved.enabled);
+  assert.equal(JSON.stringify(saved).includes("synthetic-key"),false);
+
+  await address.fill("https://another.invalid/v1");
+  await key.fill("second-key");
+  await button("另存为新服务商").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.notEqual(await provider.getAttribute("value"),"legacy");
+  assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
+  await choose(provider, "legacy");
+  await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
+  assert.equal(await address.inputValue(),saved.baseUrl);
+  assert.ok(await button("删除此密钥").isEnabled());
+
+  await button("新增服务商").click();
+  await address.fill("https://first.invalid/v1");
+  await key.fill("first-draft");
+  await address.fill("https://second.invalid/v1");
+  assert.equal(await key.inputValue(),"");
+  await page.getByText("已切换接口，请重新填写密钥。").waitFor();
+  await key.fill("second-draft");
+  await address.fill("");
+  assert.equal(await key.inputValue(),"");
+  await key.fill("draft-key");
+  await choosePreset(combo(page, "快速选用接口"), "硅基流动");
+  assert.equal(await key.inputValue(),"");
+  await key.fill("test-key");
+  await model.fill("new-model");
+  await page.evaluate(()=>{window.todoFixture.failKeySave=true;});
+  await button("保存新服务商（默认关闭）").click();
+  await page.getByText(/设置已保存.*密钥.*系统凭据库保存失败/).waitFor();
+  assert.equal(await model.inputValue(),"new-model");
+  assert.equal(await key.inputValue(),"");
+  await assertProviderCount(3);
+  await page.evaluate(()=>{window.todoFixture.failKeySave=false;});
+  await key.fill("test-key");
+  await button("保存 AI 设置").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  await assertProviderCount(3);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
+  await page.close();
+  console.log("PASS: edit settings and key together, preserve previous target and recover a partial save.");
+}
+
 async function testProviderDrafts() {
   const page=await browser.newPage({viewport:{width:320,height:460},colorScheme:"dark"});
   await page.addInitScript(installDesktopFixture,[]);
@@ -759,17 +974,25 @@ async function testProviderDrafts() {
   const address=page.getByLabel("API 基础地址");
   const model=page.getByLabel("模型名称");
   const name=page.getByLabel("服务商名称");
-  const prompt=page.getByLabel("自定义场景提示词");
+  const prompt=page.getByLabel("AI 识别规则");
   const enabled=page.getByLabel("启用此服务商");
   await model.fill("deepseek-test");
   await prompt.fill("仅用于第一套");
+  assert.equal(await page.getByLabel("提示词场景").count(),0);
+  await page.getByText(/每次识别都会附带这些规则/).waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-prompt.png")});
   await enabled.check();
   await compatible.check();
   assert.equal(await address.inputValue(),"https://api.openai.com/v1");
   assert.equal(await name.inputValue(),"OpenAI");
-  assert.equal(await page.getByLabel("当前服务商").locator("option:checked").innerText(),"DeepSeek");
+  const provider = combo(page, "当前服务商");
+  assert.equal(await provider.locator(".select-title").innerText(),"DeepSeek");
+  assert.ok(await provider.isDisabled());
   await page.getByText("保存后将「DeepSeek」改名为「OpenAI」").waitFor();
   await page.locator(".panel-scroll").evaluate(el=>el.scrollTop=0);
+  const box = await provider.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await assertComboClosed(provider);
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-provider-draft.png")});
   assert.equal(await model.inputValue(),"");
   assert.equal(await prompt.inputValue(),"");
@@ -788,6 +1011,7 @@ async function testProviderDrafts() {
   assert.equal(await name.inputValue(),"自定义");
   assert.equal(await model.inputValue(),"custom-test");
   await button("取消未保存修改").click();
+  assert.ok(await provider.isEnabled());
   assert.equal(await deepseek.isChecked(),true);
   assert.equal(await model.inputValue(),"");
   await compatible.check();
@@ -797,6 +1021,72 @@ async function testProviderDrafts() {
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
   await page.close();
   console.log("PASS: protocol defaults, independent drafts, cancel and no implicit save or AI request.");
+}
+
+async function testSmartRecognition() {
+  const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark",timezoneId:"Asia/Shanghai"});
+  page.setDefaultTimeout(4000);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await page.addInitScript(installDesktopFixture,["上线","另一个项目"].map((title,i)=>({id:String(i),title,dueDate:null,completed:false,createdOrder:i+1})));
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const draft=page.getByRole("textbox",{name:"添加待办",exact:true});
+  const input=page.getByLabel("待办内容和要求");
+  await page.evaluate(()=>{
+    const f=window.todoFixture;
+    f.credential=true;
+    Object.assign(f.aiConfig,{enabled:true,model:"fixture"});
+    Object.assign(f.aiConfig.prompts,{smart:"保留项目名",plan:"计划专用"});
+    f.smartProposal={summary:"核对新增和拆分",date:null,dueTime:null,actions:[
+      {type:"create",id:"new",title:"测试 BMS",dueDate:"2026-12-23",dueTime:"10:00",priority:"normal"},
+      {type:"split",id:"0",subtasks:[{id:"step",title:"检查发布版本",dueDate:null,dueTime:null,priority:"normal"}]}
+    ]};
+  });
+  const text="明天 10 点测试 BMS，并拆分上线任务";
+  await draft.fill(text);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-entry.png")});
+  await button("AI 识别").click();
+  assert.equal(await input.inputValue(),text);
+  assert.ok(await input.evaluate(el=>el===document.activeElement));
+  assert.equal(await page.getByRole("textbox").count(),1);
+  assert.equal(await page.getByRole("button",{name:/综合识别|今日计划|识别日期|拆分任务|优先级建议/}).count(),0);
+  assert.equal(await page.getByRole("checkbox").count(),0);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-unified.png")});
+  await button("关闭").click();
+  assert.equal(await draft.inputValue(),text);
+  await page.setViewportSize({width:320,height:460});
+  await page.evaluate(()=>{window.todoFixture.material="mica"; window.dispatchEvent(new Event("focus"));});
+  await page.locator(".todo[data-platform=windows]").waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-entry-win.png")});
+  await button("AI 识别").click();
+  await page.getByText("关联已有待办").click();
+  await page.getByRole("checkbox",{name:"上线"}).check();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-smart.png")});
+  await button("预览发送内容").click();
+  await page.getByText(/自定义提示词.*保留项目名/).waitFor();
+  assert.equal(await page.getByText(/计划专用/).count(),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
+  await button("确认发送（可能收费）").click();
+  await button("确认写入 2 项").waitFor();
+  const request=await page.evaluate(()=>window.todoFixture.aiCalls[0].request);
+  assert.equal(request.scenario,"smart");
+  assert.equal(request.instruction,text);
+  assert.deepEqual(request.tasks.map(t=>t.id),["0"]);
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+  assert.equal(await page.getByLabel("标题",{exact:true}).inputValue(),"测试 BMS");
+  assert.equal(await page.getByLabel("截止时间",{exact:true}).first().inputValue(),"10:00");
+  await page.getByLabel("步骤 1").fill("核对版本");
+  await button("确认写入 2 项").click();
+  await page.getByText("已确认写入 AI 建议").waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks.map(t=>t.title)),["上线","另一个项目","测试 BMS","核对版本"]);
+  assert.equal(await draft.inputValue(),"");
+  for(const label of ["更多设置","应用设置","AI 助手"])await button(label).click();
+  assert.equal(await page.getByLabel("AI 识别规则").inputValue(),"保留项目名");
+  await page.getByText("查看旧版提示词（不会发送）").click();
+  await page.getByText(/计划专用/).waitFor();
+  await page.close();
+  console.log("PASS: smart recognition, draft handoff, scoped preview, combined create and split.");
 }
 
 async function testSettingsAndAi() {
@@ -827,7 +1117,7 @@ async function testSettingsAndAi() {
   await page.keyboard.press("Escape");
   assert.ok(await more.evaluate(b=>document.activeElement===b));
   await more.click();
-  await page.getByRole("button",{name:"贴到最近边角"}).click();
+  await page.getByRole("button",{name:"贴到最近的边"}).click();
   assert.equal(await page.evaluate(()=>window.todoFixture.snapCount),1);
   await page.getByRole("button",{name:"切换悬浮排序：最重要"}).click();
   await page.getByRole("button",{name:"今日未完成",exact:true}).click();
@@ -851,82 +1141,101 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
   await page.getByLabel("启用此服务商").check();
   await page.getByLabel("模型名称").fill("fixture-model");
-  await page.getByLabel("自定义场景提示词").fill("第一套提示");
+  await page.getByLabel("AI 识别规则").fill("第一套提示");
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   await page.getByLabel("新 API Key").fill("test-placeholder-not-secret");
-  await page.getByRole("button",{name:"安全保存"}).click();
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("已保存至系统凭据库。").waitFor();
   assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
   const compatible=page.getByRole("radio",{name:"OpenAI 兼容"});
   const deepseek=page.getByRole("radio",{name:"DeepSeek 官方"});
   await compatible.check();
-  await page.getByText("API Key · 仅原配置已保存").waitFor();
-  assert.equal(await page.getByLabel("新 API Key").isDisabled(),true);
+  await page.getByText("API Key · 未保存").waitFor();
+  assert.equal(await page.getByLabel("新 API Key").isEditable(),true);
+  await page.getByLabel("模型名称").fill("fixture-compatible");
+  await page.getByRole("button",{name:"另存为新服务商"}).click();
+  await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+  assert.deepEqual(await page.evaluate(()=>[window.todoFixture.aiConfig.provider,window.todoFixture.credential]),["compatible",false]);
+  const newKey=page.getByLabel("新 API Key");
+  await newKey.fill("invalid key");
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
-  await page.getByText(/请先删除原地址的 API Key/).waitFor();
+  await page.getByText("API Key 格式无效").waitFor();
+  await newKey.scrollIntoViewIfNeeded();
+  assert.ok(await newKey.evaluate(el=>{
+    const box=el.getBoundingClientRect();
+    return document.elementFromPoint(box.left+5,box.bottom-2)===el && box.bottom<=document.querySelector('#ai-actions').getBoundingClientRect().top;
+  }));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-key-error.png")});
+  await newKey.fill("fixture-compatible-key");
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByText("API Key · 已保存").waitFor();
+  const provider = combo(page, "当前服务商");
+  await choose(provider, "legacy");
+  await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.deepEqual(await page.evaluate(()=>[window.todoFixture.aiConfig.provider,window.todoFixture.credential]),["deepseek",true]);
-  await page.getByRole("button",{name:"取消未保存修改"}).click();
   await page.getByRole("button",{name:"新增服务商"}).click();
-  const preset=page.getByLabel("快速选用接口");
-  await preset.selectOption({label:"硅基流动"});
+  const preset = combo(page, "快速选用接口");
+  const presetTitle = preset.locator(".select-title");
+  await choosePreset(preset, "硅基流动");
   await page.getByLabel("模型名称").fill("fixture-second-model");
-  await page.getByLabel("自定义场景提示词").fill("第二套提示");
+  await page.getByLabel("AI 识别规则").fill("第二套提示");
   await deepseek.check();
-  assert.equal(await preset.locator("option:checked").innerText(),"DeepSeek");
+  assert.equal(await presetTitle.innerText(),"DeepSeek");
   assert.equal(await page.getByLabel("模型名称").inputValue(),"");
   await compatible.check();
-  assert.equal(await preset.locator("option:checked").innerText(),"硅基流动");
-  await preset.selectOption({label:"OpenAI"});
+  assert.equal(await presetTitle.innerText(),"硅基流动");
+  await choosePreset(preset, "OpenAI");
   assert.equal(await page.getByLabel("模型名称").inputValue(),"");
   await page.getByLabel("API 基础地址").fill("https://custom.invalid/api");
-  assert.equal(await preset.locator("option:checked").innerText(),"自定义兼容接口");
-  await preset.selectOption({label:"硅基流动"});
-  await preset.selectOption({label:"自定义兼容接口"});
+  assert.equal(await presetTitle.innerText(),"自定义兼容接口");
+  await choosePreset(preset, "硅基流动");
+  await choosePreset(preset, "自定义兼容接口");
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://custom.invalid/api");
-  await preset.selectOption({label:"硅基流动"});
+  await choosePreset(preset, "硅基流动");
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-second-model");
   await page.getByRole("button",{name:"保存新服务商（默认关闭）"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.siliconflow.cn/v1");
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),false);
-  const second=await page.getByLabel("当前服务商").inputValue();
-  await page.getByLabel("当前服务商").selectOption("legacy");
+  const second = await provider.getAttribute("value");
+  assert.ok(second && second !== "legacy");
+  await choose(provider, "legacy");
   await page.getByText("API Key · 已保存").waitFor();
   assert.equal(await deepseek.isChecked(),true);
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.deepseek.com");
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),true);
-  assert.equal(await page.getByLabel("自定义场景提示词").inputValue(),"第一套提示");
-  await page.getByLabel("当前服务商").selectOption(second);
+  assert.equal(await page.getByLabel("AI 识别规则").inputValue(),"第一套提示");
+  await choose(provider, second);
   await page.getByText("API Key · 未保存").waitFor();
   assert.equal(await compatible.isChecked(),true);
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
-  assert.equal(await page.getByLabel("自定义场景提示词").inputValue(),"第二套提示");
+  assert.equal(await page.getByLabel("AI 识别规则").inputValue(),"第二套提示");
   assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-providers.png")});
   await page.getByLabel("启用此服务商").check();
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   await page.getByLabel("新 API Key").fill("synthetic-second-key");
-  await page.getByRole("button",{name:"安全保存"}).click();
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("已保存至系统凭据库。").waitFor();
-  await page.getByLabel("当前服务商").selectOption("legacy");
+  await choose(provider, "legacy");
   await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-model");
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),true);
-  await page.getByLabel("当前服务商").selectOption(second);
+  await choose(provider, second);
   await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-second-model");
   // A keychain that locks immediately before an address change must reject
   // the mutation, preserve the old endpoint, and show an unknown key state.
   await page.getByLabel("API 基础地址").fill("https://example.invalid/v1");
   await page.evaluate(()=>{window.todoFixture.credentialUnknown=true;});
-  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByRole("button",{name:"另存为新服务商"}).click();
   await page.getByText("API Key · 状态未知").waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.baseUrl),"https://api.siliconflow.cn/v1");
   assert.equal(await page.getByRole("button",{name:"删除服务商",exact:true}).isEnabled(),false);
-  assert.equal(await page.getByRole("button",{name:"安全保存"}).isEnabled(),false);
+  assert.equal(await page.getByLabel("新 API Key").isEnabled(),false);
   await page.evaluate(()=>{window.todoFixture.credentialUnknown=false;});
   await page.getByRole("button",{name:"重新读取 AI 设置"}).click();
   await page.getByText("API Key · 已保存").waitFor();
@@ -939,26 +1248,27 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"确认删除服务商"}).click();
   await page.getByText(/已删除密钥，但未能删除服务商/).waitFor();
   await page.getByText("API Key · 未保存").waitFor();
-  assert.equal(await page.getByLabel("当前服务商").inputValue(),second);
+  assert.equal(await provider.getAttribute("value"),second);
   assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.revision),oldRevision+1);
   await page.getByRole("button",{name:"删除服务商",exact:true}).click();
   await page.getByRole("button",{name:"确认删除服务商"}).click();
   await page.getByText("已删除此服务商及其本机凭据。").waitFor();
-  assert.equal(await page.getByLabel("当前服务商").inputValue(),"legacy");
+  assert.equal(await provider.getAttribute("value"),"legacy");
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),true);
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
 
   await page.getByRole("button",{name:"关闭",exact:true}).click();
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-  await page.getByLabel("补充说明").fill("按今天安排");
+  await page.getByLabel("待办内容和要求").fill("按今天安排");
+  await page.getByText("关联已有待办").click();
   await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByText("https://api.deepseek.com/chat/completions",{exact:true}).waitFor();
   await page.getByText(/本地时间 2026-12-22 12:00/).waitFor();
   await page.getByText(/2026-12-24 10:00/).waitFor();
   await page.getByText("查看内置提示词").click();
-  await page.getByText("仅输出待办建议。 安排今日任务。",{exact:true}).waitFor();
+  await page.getByText("仅输出待办建议。 综合识别待办。",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
   await page.getByRole("button",{name:"返回",exact:true}).click();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
@@ -975,6 +1285,9 @@ async function testSettingsAndAi() {
   assert.equal(await time.inputValue(),"14:30");
   await time.fill("15:45");
   await page.getByLabel("标题",{exact:true}).fill("用户编辑后的建议");
+  const priority = combo(page, "优先级");
+  assert.equal(await priority.getAttribute("value"), "high");
+  await choose(priority, "low");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-preview.png")});
   await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
   await page.getByRole("button",{name:"确认写入 1 项"}).click();
@@ -983,12 +1296,13 @@ async function testSettingsAndAi() {
   await page.getByText("已确认写入 AI 建议").waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").dueTime),"15:45");
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").priority),"low");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.filter(t=>t.id==="mock-ai-new").length),1);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),2);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls[0].operationId===window.todoFixture.calls[1].operationId),true);
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-  await page.getByLabel("补充说明").fill("重试场景");
+  await page.getByLabel("待办内容和要求").fill("重试场景");
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
   await page.getByText("建议预览 · 尚未保存").waitFor();
@@ -998,7 +1312,7 @@ async function testSettingsAndAi() {
   assert.equal(await page.getByRole("textbox",{name:"添加待办",exact:true}).isEnabled(),true);
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-  await page.getByLabel("补充说明").fill("放弃结果");
+  await page.getByLabel("待办内容和要求").fill("放弃结果");
   await page.evaluate(()=>{window.todoFixture.delayAi=true;window.todoFixture.rejectAi=false;});
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
@@ -1007,14 +1321,16 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"预览发送内容"}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),3);
   assert.equal(await page.getByText("建议预览 · 尚未保存").count(),0);
-  await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
-  await page.getByRole("button",{name:"识别日期",exact:true}).click();
-  assert.equal(await page.getByRole("checkbox").count(),0);
-  await page.getByLabel("补充说明").fill("后天上午 10 点前交周报");
+  await page.evaluate(()=>{window.todoFixture.smartProposal={summary:"请确认截止日期和时间",date:"2026-12-24",dueTime:"10:00",actions:[]};});
+  await page.getByLabel("待办内容和要求").fill("只提取日期，后天上午 10 点前交周报");
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByText("将发送的待办（0 项）").waitFor();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
   assert.equal(await time.inputValue(),"10:00");
+  const dateOnly=page.getByLabel("日期",{exact:true});
+  await dateOnly.fill("");
+  assert.ok(await time.isDisabled());
+  await dateOnly.fill("2026-12-24");
   await time.fill("09:50");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-time.png")});
   await page.getByRole("button",{name:"使用此日期添加待办"}).click();
@@ -1149,6 +1465,179 @@ async function testCompactScrollbar() {
   console.log("PASS: compact scrollbar clears row controls and preserves layout when expanding completed items.");
 }
 
+
+async function testIdleCollapse() {
+  const page = await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark"});
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.addInitScript(installDesktopFixture, {material:"liquidGlass",tasks:[
+    {id:"a",title:"普通任务",dueDate:null,dueTime:null,completed:false,createdOrder:1},
+    {id:"b",title:"紧急任务",dueDate:null,dueTime:null,priority:"high",completed:false,createdOrder:2},
+  ]});
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const input=page.getByRole("textbox",{name:"添加待办",exact:true});
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(1200);
+  assert.equal(await button("展开待办清单").count(),0,"the default must stay expanded");
+  await button("更多设置").click();
+  await button("应用设置").click();
+  await button("智能收起").click();
+  const dialog=page.getByRole("dialog",{name:"智能收起"});
+  const delay = combo(dialog, "离开多久后生效");
+  const opacity = combo(dialog, "闲置时内容不透明度");
+  await dialog.getByLabel("离开后收起到屏幕边缘").check();
+  assert.equal(await delay.getAttribute("value"), "1000");
+  await openCombo(delay);
+  await page.keyboard.press("ArrowDown");
+  assert.ok(await delay.evaluate(el => document.activeElement === el));
+  assert.equal(await delay.getAttribute("value"), "1000");
+  if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-select-idle-dark.png")});
+  await page.keyboard.press("Escape");
+  await assertComboClosed(delay);
+  assert.ok(await dialog.isVisible());
+  assert.equal(await delay.getAttribute("value"), "1000");
+  await choose(delay, 500);
+  await choose(opacity, 70);
+  await dialog.getByRole("button",{name:"取消",exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.autoHide),false);
+  await button("智能收起").click();
+  await dialog.getByLabel("离开后收起到屏幕边缘").check();
+  assert.equal(await delay.getAttribute("value"), "1000");
+  assert.equal(await opacity.getAttribute("value"), "100");
+  await delay.press("Enter");
+  await page.getByRole("listbox").waitFor();
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await delay.getAttribute("value"), "1000");
+  await page.keyboard.press("Enter");
+  await assertComboClosed(delay);
+  assert.ok(await dialog.isVisible());
+  assert.equal(await delay.getAttribute("value"), "500");
+  await choose(opacity, 70);
+  await dialog.getByRole("button",{name:"确定"}).click();
+  await page.evaluate(()=>{window.todoFixture.failPreferences=true;});
+  await button("保存窗口设置").click();
+  await page.getByText(/窗口设置保存失败/).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.autoHide),false);
+  await page.evaluate(()=>{window.todoFixture.failPreferences=false;});
+  await button("保存窗口设置").click();
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.autoHide),true);
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.hideDelay),500);
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.idleOpacity),70);
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(380);
+  assert.equal(await button("展开待办清单").count(),0);
+  await page.clock.fastForward(150);
+  await button("展开待办清单").waitFor();
+  assert.equal(await page.locator(".todo").evaluate(el=>getComputedStyle(el).opacity),"0.7");
+  assert.match(await page.locator("#idle-count").textContent(),/^2 项未完成/);
+  assert.equal(await page.locator(".idle-tab i").count(),1);
+  await page.locator(".todo").dispatchEvent("pointerenter",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(150);
+  assert.equal(await button("展开待办清单").count(),1);
+  // The native frame can move away from the cursor during hover restoration.
+  await page.evaluate(()=>{window.todoFixture.delayCollapse=true;window.todoFixture.pendingCollapse=[];});
+  await page.clock.fastForward(180);
+  await page.waitForFunction(()=>window.todoFixture.pendingCollapse.some(item=>!item.collapsed));
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.evaluate(()=>{
+    window.todoFixture.delayCollapse=false;
+    window.todoFixture.pendingCollapse[0].resolve();
+  });
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.collapsed),false);
+  await page.clock.fastForward(500);
+  await button("展开待办清单").click();
+  await input.waitFor();
+  async function idleSettings() {
+    await button("更多设置").click();
+    await button("应用设置").click();
+    await button("智能收起").click();
+  }
+  await idleSettings();
+  await dialog.getByLabel("悬停展开").uncheck();
+  await dialog.getByRole("button",{name:"确定"}).click();
+  await button("保存窗口设置").click();
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.hoverExpand),false);
+  const leave = () => page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  const enter = () => page.locator(".todo").dispatchEvent("pointerenter",{pointerType:"mouse",buttons:0});
+  const tab = button("展开待办清单");
+  await leave();
+  await page.clock.fastForward(500);
+  await tab.waitFor();
+  await page.setViewportSize({width:48,height:64});
+  assert.deepEqual(await tab.boundingBox(),{x:0,y:0,width:48,height:64});
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-tab.png")});
+  await enter();
+  await page.clock.fastForward(400);
+  assert.ok(await tab.isVisible());
+  await page.evaluate(()=>{window.todoFixture.failCollapse=true;});
+  await tab.click();
+  const retry=button("重试展开待办清单");
+  await retry.waitFor();
+  assert.deepEqual(await retry.boundingBox(),{x:0,y:0,width:48,height:64});
+  await page.evaluate(()=>{window.todoFixture.failCollapse=false;});
+  await retry.click();
+  await page.setViewportSize({width:360,height:460});
+  await input.waitFor();
+
+  await input.focus();
+  await page.evaluate(()=>{
+    const f=window.todoFixture;
+    f.delayCollapse=true;
+    f.pendingCollapse=[];
+  });
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(500);
+  await page.waitForFunction(()=>window.todoFixture.pendingCollapse?.some(item=>item.collapsed));
+  await input.fill("编辑中没有被打断");
+  await page.evaluate(()=>window.todoFixture.pendingCollapse.find(item=>item.collapsed).resolve());
+  await page.waitForFunction(()=>window.todoFixture.pendingCollapse.some(item=>!item.collapsed));
+  assert.ok(await input.evaluate(el=>document.activeElement===el),"draft focus lost during late fold");
+  await page.evaluate(()=>window.todoFixture.pendingCollapse.find(item=>!item.collapsed).resolve());
+  await page.waitForFunction(()=>window.todoFixture.collapsed===false && window.todoFixture.collapseCalls.includes(false));
+  await input.waitFor();
+  assert.equal(await input.inputValue(),"编辑中没有被打断");
+  assert.ok(await input.evaluate(el=>document.activeElement===el));
+  await input.fill("");
+  await page.evaluate(()=>{window.todoFixture.delayCollapse=false;});
+  await input.fill("编辑中的待办");
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(700);
+  assert.equal(await input.inputValue(),"编辑中的待办");
+  await input.fill("");
+  // Leaving while editing defers folding until the draft is cleared, without another leave.
+  await page.clock.fastForward(550);
+  await tab.click();
+  const date = page.locator(".new-task .date-button");
+  await date.click();
+  await button("明天").click();
+  await leave();
+  await page.clock.fastForward(600);
+  assert.ok(await input.isVisible());
+  await date.click();
+  await button("今天").click();
+  await leave();
+  await page.clock.fastForward(550);
+  await tab.waitFor();
+  await page.evaluate(()=>{window.todoFixture.menuRequested={type:"settings"};window.dispatchEvent(new Event("focus"));});
+  await button("外观与窗口").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.collapsed),false,"tray settings restores the full frame first");
+  await page.keyboard.press("Escape");
+  await input.waitFor();
+  await leave();
+  await page.clock.fastForward(500);
+  await tab.waitFor();
+  await page.keyboard.press("Meta+Alt+KeyS");
+  await button("悬浮窗选项").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.collapsed),false);
+  await page.close();
+  console.log("PASS: idle collapse settings, delay, urgent marker, hover and click restore, draft protection, and tray restoration.");
+}
+
 async function testTrayAndWindowKeys() {
   for (const material of ["liquidGlass", "mica"]) {
     const page = await browser.newPage({ viewport: { width: 320, height: 460 } });
@@ -1187,6 +1676,8 @@ async function testTrayAndWindowKeys() {
     await button("切换到悬浮窗").click();
     await button("悬浮窗选项").waitFor();
     await toggle();
+    await button("贴条选项").waitFor();
+    await toggle();
     await input.waitFor();
     await toggle();
     await button("悬浮窗选项").waitFor();
@@ -1204,6 +1695,81 @@ async function testTrayAndWindowKeys() {
     await settings.waitFor();
     await tray({type:"mode",mode:"full"});
     await input.waitFor();
+    const configure=button("配置窗口循环快捷键");
+    const key=combo(page, "窗口循环按键");
+    const globalSwitch=page.getByLabel("在其他应用中也能切换");
+    const save=button("保存循环快捷键");
+    const chord=material==="mica"?"Control+Alt+KeyK":"Meta+Alt+KeyK";
+    const globalPress=index=>page.evaluate(index=>window.todoFixture.cycleHandler({index,message:null}),index);
+    await tray({type:"settings"});
+    await configure.click();
+    assert.equal(await key.getAttribute("value"),"S");
+    assert.equal(await globalSwitch.isChecked(),false);
+    await choose(key, "K");
+    await page.keyboard.press("Escape");
+    await configure.click();
+    assert.equal(await key.getAttribute("value"),"S");
+    await choose(key, "K");
+    await save.click();
+    await button("关闭").click();
+    await toggle();
+    assert.ok(await input.isVisible());
+    assert.equal(await button("切换到悬浮窗").getAttribute("aria-keyshortcuts"),chord.replace("KeyK","K"));
+    await page.keyboard.press(chord);
+    await button("悬浮窗选项").waitFor();
+    await page.keyboard.press(chord);
+    await button("贴条选项").waitFor();
+    await page.keyboard.press(chord);
+    await input.waitFor();
+    await tray({type:"settings"});
+    await configure.click();
+    await page.evaluate(()=>{ window.todoFixture.occupiedKey="F8"; });
+    await choose(key, "F8");
+    await globalSwitch.check();
+    await save.click();
+    await page.getByText(/快捷键已被占用/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.todoFixture.cycle.config),{enabled:false,key:"K"});
+    await choose(key, "K");
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-cycle-"+material+".png")});
+    await save.click();
+    await globalPress(0);
+    assert.ok(await settings.isVisible());
+    await button("关闭").click();
+    await page.keyboard.press(chord);
+    assert.ok(await input.isVisible());
+    await globalPress(1);
+    await button("悬浮窗选项").waitFor();
+    await globalPress(2);
+    await button("贴条选项").waitFor();
+    await globalPress(3);
+    await input.waitFor();
+    await tray({type:"settings"});
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-modes-"+material+".png")});
+    await configure.click();
+    assert.equal(await key.getAttribute("value"),"K");
+    assert.ok(await globalSwitch.isChecked());
+    await page.evaluate(()=>{window.todoFixture.failRebind=true;});
+    await choose(key, "F9");
+    await save.click();
+    await page.getByText(/无法恢复原快捷键/).waitFor();
+    await page.keyboard.press("Escape");
+    await button("关闭").click();
+    await page.keyboard.press(chord);
+    await button("悬浮窗选项").waitFor();
+    await tray({type:"mode",mode:"full"});
+    await input.waitFor();
+    await page.evaluate(()=>{window.todoFixture.failRebind=false;});
+    await tray({type:"settings"});
+    await configure.click();
+    await choose(key, "");
+    await save.click();
+    await button("关闭").click();
+    await globalPress(4);
+    await page.keyboard.press(chord);
+    await toggle();
+    assert.ok(await input.isVisible());
+    assert.equal(await button("切换到悬浮窗").getAttribute("aria-keyshortcuts"),null);
+    assert.deepEqual(await page.evaluate(()=>window.todoFixture.shortcutSaves),[]);
     await page.close();
   }
   console.log("PASS: tray navigation from settings, discard/cancel, Esc, panel shrink and macOS/Windows key bindings.");
@@ -1294,9 +1860,11 @@ async function testFloatingPreferences() {
     await button("最近截止").click();
     await button(count+" 项").click();
     await page.getByRole("checkbox",{name:/自动吸附/}).check();
-    const corner=page.getByLabel("吸附位置");
+    const corner=combo(page, "吸附位置");
     if (count===3) {
-      await corner.selectOption("topRight");
+      assert.equal(await corner.locator(".select-title").innerText(),"最近的边");
+      await capture("nearest");
+      await choose(corner, "topRight");
       await button("悬浮窗 精简置顶").click();
       assert.equal(await page.locator('.mode-grid [aria-pressed=true]').innerText(),"悬浮窗");
       await capture("mode-choice");
@@ -1366,7 +1934,7 @@ async function testWindowModes() {
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-edge.png")});
  await page.getByRole("button",{name:"贴条选项"}).click();
- await page.getByRole("button",{name:"贴到最近边角"}).click();
+ await page.getByRole("button",{name:"贴到最近的边"}).click();
  assert.equal(await page.evaluate(()=>window.todoFixture.snapCount),1);
  assert.equal(await page.getByRole("dialog",{name:"贴条选项"}).count(),0);
  assert.equal(await page.getByRole("button",{name:"贴条选项"}).evaluate(el=>document.activeElement===el),true);
@@ -1575,8 +2143,33 @@ async function testUpdater() {
   await auto.close();
   console.log("PASS: updater opt-in, offline/no-release/current/unsupported/bad-manifest/downgrade, download confirmation, cancel, signature failure, unsaved draft protection, backup failure, explicit installation ordering (synthetic IPC only).");
 }
+async function testLegacyEffectRecovery() {
+  const page = await browser.newPage({viewport:{width:320,height:460}});
+  await page.addInitScript(installDesktopFixture, []);
+  await page.goto(base);
+  await settled(page);
+  const button = name => page.getByRole("button",{name,exact:true});
+  const stored = () => page.evaluate(async () => (await import("/src/reminders.ts")).loadEffect());
+  for (const previous of [{html:"<span>⏰</span>"}, {effect:"bomb",palette:"rose",duration:3.5,count:28}]) {
+    await page.evaluate(value => {
+      localStorage.removeItem("todo-reminder-library-v1");
+      localStorage.setItem("todo-reminder-effect-v1", JSON.stringify(value));
+    },previous);
+    assert.deepEqual(await stored(),previous);
+    for (const name of ["更多设置","应用设置","提醒","提醒动效","光环","保存动效","关闭"]) await button(name).click();
+    assert.equal((await stored()).effect,"ring");
+    for (const name of ["更多设置","应用设置","提醒","预览旧版动效"]) await button(name).click();
+    assert.equal((await stored()).effect,"ring");
+    await button("保存动效").click();
+    await button("关闭").click();
+    assert.deepEqual(await stored(),previous);
+  }
+  await page.close();
+  console.log("PASS: restore legacy card and particle effects after saving a different selection.");
+}
 async function testReminders() {
-  const page = await browser.newPage({ viewport: { width: 320, height: 340 }, colorScheme: "dark" });
+  const context = await browser.newContext({ viewport: { width: 320, height: 340 }, colorScheme: "dark" });
+  const page = await context.newPage();
   page.setDefaultTimeout(5000);
   await page.addInitScript(installDesktopFixture, []);
   await page.goto(base);
@@ -1585,6 +2178,21 @@ async function testReminders() {
   await button("更多设置").click();
   await button("应用设置").click();
   await button("提醒").click();
+  for (const name of ["JSON", "HTML"]) assert.equal(await button(name).count(),0);
+  {
+    await button("AI 生成").click();
+    await page.getByRole("dialog").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({state:"hidden"});
+    assert.ok(await button("AI 生成").isVisible());
+    assert.equal(await page.locator(".settings-panel :focus-visible").count(), 0);
+  }
+  await button("AI 生成").focus();
+  await page.keyboard.press("Enter");
+  await page.getByLabel("动效描述").waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.ok(await button("AI 生成").evaluate(el=>el===document.activeElement && el.matches(":focus-visible")));
   await page.keyboard.press("Shift+F6");
   await page.keyboard.press("F6");
   assert.equal(await page.evaluate(() => window.todoFixture.visits),1);
@@ -1592,7 +2200,91 @@ async function testReminders() {
   assert.equal(await toggle.isChecked(), false);
   await toggle.check();
   assert.equal(await page.evaluate(() => window.todoFixture.reminders), true);
-  await button("大逼斗").click();
+  const picker = button("提醒动效");
+  const gallery = page.getByRole("dialog", {name:"选择提醒动效"});
+  const choices = gallery.locator(".pick");
+  const chosen = () => picker.getAttribute("title");
+  async function openGroup(name) {
+    await picker.click();
+    await gallery.getByRole("group").getByRole("button",{name}).click();
+  }
+  async function pick(name, group="内置") {
+    await openGroup(group);
+    await gallery.getByRole("button",{name,exact:true}).click();
+  }
+  await picker.focus();
+  await page.keyboard.press("ArrowDown");
+  await gallery.waitFor();
+  assert.equal(await choices.count(),8);
+  assert.equal(await gallery.locator(".pick:focus").getAttribute("aria-label"),"光环");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await gallery.locator(".pick:focus").getAttribute("aria-label"),"炸弹");
+  await page.keyboard.press("Escape");
+  await gallery.waitFor({state:"hidden"});
+  assert.equal(await chosen(),"光环");
+  assert.ok(await picker.evaluate(el=>document.activeElement===el));
+  await page.setViewportSize({width:360,height:500});
+  if(process.env.TODO_SCREENSHOT){
+    await picker.click();
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-picker.png")});
+    await button("关闭动效库").click();
+  }
+  for (const [id,label] of [["nova","超新星"],["blizzard","风雪夜"],["hyperspace","星际跃迁"]]) {
+    await pick(label);
+    assert.equal(await chosen(), label);
+    await button("全屏预览").click();
+    const preset = await page.evaluate(async id => {
+      const {scenePresets} = await import("/src/scenePresets.ts");
+      const {parseEffect} = await import("/src/reminderEffect.ts");
+      return parseEffect(scenePresets.find(item => item.id === id).effect);
+    }, id);
+    assert.equal(preset.effect, "scene");
+    assert.deepEqual(await page.evaluate(() => window.todoFixture.previewEffect), preset, id);
+    if (id === "nova") {
+      await button("保存动效").click();
+      await button("动效已保存").waitFor();
+      await button("关闭").click();
+      await button("更多设置").click();
+      await button("应用设置").click();
+      await button("提醒").click();
+      assert.equal(await chosen(), label);
+      if (process.env.TODO_SCREENSHOT) {
+        await sleep(1650);
+        await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png", "-nova.png")});
+      }
+    }
+  }
+  const tune = page.getByRole("dialog",{name:"动效微调"});
+  const tuneText = tune.getByLabel("粒子文字");
+  await button("微调").click();
+  await tuneText.fill("这条文字实在是太长了根本没法展示");
+  assert.ok(await button("应用到预览").isDisabled());
+  await tuneText.fill("休息一下");
+  await button("冰蓝").click();
+  await tune.getByLabel("粒子密度").press("End");
+  await tune.getByLabel("播放时长").press("End");
+  assert.ok(await tune.evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientHeight<=innerHeight));
+  if (process.env.TODO_SCREENSHOT) {
+    await sleep(160);
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-tune.png")});
+  }
+  await button("应用到预览").click();
+  await button("全屏预览").click();
+  const tuned = await page.evaluate(()=>window.todoFixture.previewEffect);
+  assert.equal(tuned.duration,5);
+  assert.equal(tuned.tuning.text,"休息一下");
+  assert.equal(tuned.tuning.density,150);
+  assert.equal(tuned.tuning.color,"#64dfff");
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),0);
+  await button("保存动效").click();
+  await button("关闭").click();
+  for(const item of ["更多设置","应用设置","提醒","微调"])await button(item).click();
+  assert.equal(await tuneText.inputValue(),"休息一下");
+  await button("重置参数").click();
+  assert.equal(await tuneText.inputValue(),"");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(async()=>(await import("/src/reminders.ts")).loadEffect()),tuned);
+  await pick("大逼斗");
   const sound = page.getByRole("checkbox",{name:"系统提示音"});
   assert.equal(await sound.isChecked(),true);
   await sound.uncheck();
@@ -1604,43 +2296,29 @@ async function testReminders() {
   await button("更多设置").click();
   await button("应用设置").click();
   await button("提醒").click();
-  assert.equal(await button("大逼斗").getAttribute("aria-pressed"), "true");
+  assert.equal(await chosen(),"大逼斗");
   assert.equal(await sound.isChecked(),false);
   await sound.check();
-  await button("JSON").click();
-  assert.equal(JSON.parse(await page.getByLabel("JSON 代码").inputValue()).effect, "slap");
-  await button("取消").click();
-  await button("礼花").click();
+  await pick("礼花");
   await button("关闭").click();
   await button("继续编辑").click();
-  await button("JSON").click();
-  const json = page.getByLabel("JSON 代码");
-  const spec = { effect:"ring", palette:"silver", duration:2, count:40 };
-  for (const invalid of [{...spec,count:101},{...spec,effect:"unknown"},{...spec,duration:0},{...spec,extra:true}]) {
-    await json.fill(JSON.stringify(invalid));
-    await button("预览动效").click();
-    await page.getByRole("alert").waitFor();
-  }
-  await json.fill(JSON.stringify(spec));
-  await button("预览动效").click();
-  await page.getByText("银白 · 2 秒").waitFor();
-  await button("HTML").click();
-  const html = page.getByLabel("HTML 代码");
-  const example = await html.inputValue();
-  for (const invalid of ["<script>throw Error()</script>", "<span onclick='x()'>x</span>", '<span style="background:url(x)">x</span>']) {
-    await html.fill(invalid);
-    await button("预览动效").click();
-    await page.getByRole("alert").waitFor();
-  }
-  await html.fill(example);
-  await button("预览动效").click();
-  await button("保存动效").click();
-  await button("动效已保存").waitFor();
+  await button("还原").click();
+  await button("AI 生成").click();
+  await page.getByText("支持哪些效果？").click();
+  await page.getByText(/可组合花瓣/).waitFor();
+  await button("预览樱花星光示例（不调用 AI）").click();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),blossomScene);
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),0);
+  await button("还原").click();
   await button("关闭").click();
-  await button("更多设置").click();
-  await button("应用设置").click();
-  await button("提醒").click();
-  await page.getByText("自定义 HTML", {exact:true}).waitFor();
+  // Older saved effects still load even though the code editors are gone.
+  await page.evaluate(()=>{
+    localStorage.removeItem("todo-reminder-library-v1");
+    localStorage.setItem("todo-reminder-effect-v1",JSON.stringify({html:"<span>⏰</span>"}));
+  });
+  for(const name of ["更多设置","应用设置","提醒"])await button(name).click();
+  await page.getByText("旧版卡片动效", {exact:true}).waitFor();
   assert.equal(await toggle.isChecked(), true);
   await button("AI 生成").click();
   await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
@@ -1659,17 +2337,123 @@ async function testReminders() {
   await button("检查发送内容").click();
   await button("确认发送").click();
   await page.getByText("玫瑰色 · 3 秒").waitFor();
-  assert.equal(await button("大逼斗").getAttribute("aria-pressed"), "true");
+  assert.equal(await chosen(),"玫瑰色大逼斗");
+  const result = page.getByRole("status").filter({hasText:"AI 已生成"});
+  await result.waitFor();
+  assert.match(await result.innerText(), /大逼斗.*50.*已存入 AI 历史.*尚未启用/s);
+  assert.ok(await button("保存动效").isEnabled());
+  if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-effect-result.png")});
   const requests = await page.evaluate(() => window.todoFixture.effectRequests);
   assert.equal(requests.length,1);
-  assert.deepEqual(Object.keys(requests[0]).sort(), ["approved","config","prompt","requestId"]);
+  assert.deepEqual(Object.keys(requests[0]).sort(), ["allowRepair","approved","config","prompt","requestId"]);
+  assert.equal(requests[0].allowRepair,false);
   assert.equal(requests[0].approved,true);
   assert.equal(requests[0].prompt,"玫瑰色大逼斗");
   await button("还原").click();
-  await page.getByText("自定义 HTML", {exact:true}).waitFor();
-  await page.close();
-
-  const popup = await browser.newPage({viewport:{width:320,height:248}, reducedMotion:"reduce"});
+  assert.equal(await result.count(), 0);
+  await page.getByText("旧版卡片动效", {exact:true}).waitFor();
+  await page.setViewportSize({width:320,height:340});
+  await page.evaluate(()=>{window.todoFixture.rejectEffect=true;});
+  await button("AI 生成").click();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),"玫瑰色大逼斗");
+  await page.getByLabel("动效描述").fill(blossomPrompt);
+  await button("检查发送内容").click();
+  await button("确认发送").click();
+  await page.getByText("模型返回的第 2 层缺少延迟时间").waitFor();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),blossomPrompt);
+  await button("取消").click();
+  assert.equal(await result.count(),0);
+  assert.ok(await button("保存动效").isDisabled());
+  await button("关闭").click();
+  for(const name of ["更多设置","应用设置","提醒","AI 生成"])await button(name).click();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),blossomPrompt);
+  await button("取消").click();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await page.getByText("玫瑰色大逼斗",{exact:true}).waitFor();
+  await button("修改提示词").click();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),"玫瑰色大逼斗");
+  await button("取消").click();
+  await button("重播上次动效").click();
+  await page.getByText("玫瑰色 · 3 秒").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),2);
+  assert.equal(await page.evaluate(async()=>(await import("/src/reminders.ts")).loadEffect().html),"<span>⏰</span>");
+  await button("还原").click();
+  await page.evaluate(()=>{window.todoFixture.rejectEffect=false;});
+  for (const same of [false,true]) {
+    await button("AI 生成").click();
+    await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
+    await button("检查发送内容").click();
+    await button("确认发送").click();
+    await result.waitFor();
+    assert.ok(await result.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return document.elementFromPoint(rect.x+5,rect.bottom-2)===el;
+    }));
+    if (same) {
+      assert.match(await result.innerText(), /已用于提醒/);
+      assert.ok(await button("保存动效").isDisabled());
+      if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-effect-same.png")});
+    } else {
+      await button("保存动效").click();
+      assert.equal(await result.count(),0);
+    }
+  }
+  await page.setViewportSize({width:360,height:460});
+  await page.evaluate(scene=>{window.todoFixture.scene=scene;},blossomScene);
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill(blossomPrompt);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-scene-editor.png")});
+  await button("检查发送内容").click();
+  const repair=page.getByRole("checkbox",{name:"格式错误时让 AI 自动修正一次"});
+  assert.equal(await repair.isChecked(),false);
+  await repair.check();
+  await page.getByText(/最多 2 次请求/).waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-repair.png")});
+  await button("确认发送").click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.at(-1).allowRepair),true);
+  await page.getByText(/AI 已生成自定义动效.*2 层.*尚未启用/s).waitFor();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),blossomScene);
+  const storedEffect=()=>page.evaluate(async()=>(await import("/src/reminders.ts")).loadEffect());
+  assert.equal((await storedEffect()).effect,"slap");
+  await button("收藏动效").click();
+  const nameField=page.getByLabel("动效名称");
+  for (const label of ["樱花星光","风雪夜","星际跃迁","超新星"]) {
+    await nameField.fill(label);
+    await button("确认收藏").click();
+    await page.getByText(/名称已使用/).waitFor();
+  }
+  await nameField.fill("春日花雨");
+  await button("确认收藏").click();
+  assert.equal(await chosen(),"春日花雨");
+  assert.equal((await storedEffect()).effect,"slap");
+  await button("保存动效").click();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await button("关闭").click();
+  for(const name of ["更多设置","应用设置","提醒"])await button(name).click();
+  await page.getByText("自定义全屏 · 3 秒").waitFor();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await page.getByText(blossomPrompt,{exact:true}).waitFor();
+  await button("修改提示词").scrollIntoViewIfNeeded();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-history.png")});
+  await pick("光环");
+  await button("还原").click();
+  await page.getByText("自定义全屏 · 3 秒").waitFor();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  assert.equal(await chosen(),"春日花雨");
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.todoFixture.copied=text;}}});
+  });
+  await button("分享提示词").click();
+  await page.getByText(/已复制提示词/).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.copied),blossomPrompt);
+  await button("删除动效").click();
+  await page.getByText(/删除后将切换为「光环」/).waitFor();
+  await button("取消").click();
+  assert.equal(await chosen(),"春日花雨");
+  const popup = await context.newPage();
+  await popup.setViewportSize({width:320,height:248});
+  await popup.emulateMedia({reducedMotion:"reduce"});
   popup.setDefaultTimeout(5000);
   await popup.addInitScript(() => {
     window.isTauri = true;
@@ -1723,6 +2507,7 @@ async function testReminders() {
   assert.deepEqual(await popup.evaluate(() => window.reminderFixture.dismissed),[firstActions[0]]);
   await popup.evaluate(()=>window.reminderFixture.notify({}));
   assert.deepEqual(await popup.evaluate(()=>window.reminderFixture.plays.map(entry=>entry.occurrence)),["two"]);
+  assert.deepEqual(await popup.evaluate(()=>JSON.parse(window.reminderFixture.plays[0].spec)),blossomScene);
   for (const [id,title] of [["earlier","插队提醒"],["two","下一条提醒"]]) {
     await popup.evaluate(({id,title})=>{
       const state=window.reminderFixture;
@@ -1817,7 +2602,234 @@ async function testReminders() {
     ...beforeSpace, {token:"临时插入的待办",action:"complete"}
   ]);
   await popup.close();
-  console.log("PASS: reminder settings, HTML/JSON validation, AI confirmation, native window event and lost receipt recovery.");
+  await page.bringToFront();
+  await page.evaluate(()=>{window.todoFixture.scene=null;});
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill("第二份效果");
+  await button("检查发送内容").click();
+  assert.equal(await repair.isChecked(),false);
+  await button("确认发送").click();
+  await result.waitFor();
+  await button("收藏动效").click();
+  await nameField.fill("春日花雨");
+  await button("确认收藏").click();
+  await page.getByText(/名称已使用/).waitFor();
+  await nameField.fill("玫瑰色手掌");
+  await button("确认收藏").click();
+  await openGroup("收藏");
+  assert.equal(await choices.count(),2);
+  await button("关闭动效库").click();
+  await button("还原").click();
+  await page.reload(); await settled(page);
+  for(const label of ["更多设置","应用设置","提醒"])await button(label).click();
+  assert.equal(await chosen(),"春日花雨");
+  await openGroup("收藏");
+  assert.equal(await choices.count(),2);
+  await button("关闭动效库").click();
+  await page.emulateMedia({colorScheme:"light"});
+  await openGroup("AI 历史");
+  assert.deepEqual(await choices.evaluateAll(rows=>rows.map(row=>row.title)),["第二份效果",blossomPrompt,"玫瑰色大逼斗"]);
+  assert.ok(await gallery.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-generations.png")});
+  await gallery.getByRole("button",{name:"玫瑰色大逼斗",exact:true}).click();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),{effect:"slap",palette:"rose",duration:3,count:50});
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await button("删除历史记录").click();
+  await button("确认删除").click();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await openGroup("AI 历史");
+  assert.equal(await choices.count(),2);
+  await button("关闭动效库").click();
+  await page.emulateMedia({colorScheme:"dark"});
+  await pick("玫瑰色手掌","收藏");
+  await page.getByText("玫瑰色 · 3 秒").waitFor();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,"clipboard",{configurable:true,value:undefined});
+  });
+  await button("分享提示词").click();
+  await page.getByText(/请展开提示词手动复制/).waitFor();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await page.getByText("第二份效果",{exact:true}).waitFor();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await button("删除动效").click();
+  await button("确认删除").click();
+  assert.equal(await chosen(),"春日花雨");
+  assert.deepEqual(await storedEffect(),blossomScene);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-library.png")});
+  await button("删除动效").click();
+  await page.evaluate(()=>{
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if(key === "todo-reminder-library-v1") throw new DOMException("full","QuotaExceededError");
+      setItem.call(this,key,value);
+    };
+    window.restoreStorage = () => { Storage.prototype.setItem = setItem; };
+  });
+  await button("确认删除").click();
+  await page.getByText(/动效库未能保存/).waitFor();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await page.evaluate(()=>window.restoreStorage());
+  await button("确认删除").click();
+  assert.equal(await chosen(),"光环");
+  assert.deepEqual(await storedEffect(),{effect:"ring",palette:"silver",duration:2,count:24});
+  assert.equal(await button("删除动效").count(),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),0);
+  // Simulate an upgrade with an older active AI result and a newer generation
+  // made from the same prompt. Both must survive switching the active preset.
+  await button("关闭").click();
+  const original = {prompt:"蓝色花雨",effect:blossomScene};
+  const variant = {prompt:original.prompt,effect:{...blossomScene,duration:4}};
+  await page.evaluate(({original,variant})=>{
+    localStorage.removeItem("todo-reminder-generations-v2");
+    localStorage.setItem("todo-reminder-generation-v1",JSON.stringify(variant));
+    localStorage.setItem("todo-reminder-library-v1",JSON.stringify({active:original,favorites:[]}));
+  },{original,variant});
+  for(const label of ["更多设置","应用设置","提醒"])await button(label).click();
+  await pick("光环");
+  await button("保存动效").click();
+  await button("关闭").click();
+  const history = () => page.evaluate(async()=> (await import("/src/reminders.ts")).readGenerations());
+  assert.deepEqual(await history(),[variant,original]);
+  await page.evaluate(async original=>{
+    const {rememberGeneration}=await import("/src/reminders.ts");
+    for(let i=0;i<8;i++) rememberGeneration({...original,prompt:"流星".repeat(990)+i});
+  },original);
+  await page.setViewportSize({width:320,height:340});
+  for(const label of ["更多设置","应用设置","提醒"])await button(label).click();
+  await openGroup("AI 历史");
+  assert.equal(await choices.count(),8);
+  assert.ok(await gallery.evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientHeight<=innerHeight));
+  await button("下一页").click();
+  assert.equal(await choices.count(),2);
+  await choices.last().click();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),original.effect);
+  assert.equal((await storedEffect()).effect,"ring");
+  await button("还原").click();
+  const before = await history();
+  await page.evaluate(()=>{
+    const setItem=Storage.prototype.setItem;
+    Storage.prototype.setItem=function(key,value){
+      if(key==="todo-reminder-generations-v2")throw new DOMException("full","QuotaExceededError");
+      setItem.call(this,key,value);
+    };
+    window.todoFixture.credential=true;
+    Object.assign(window.todoFixture.aiConfig,{enabled:true,model:"fixture"});
+  });
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill("生成但空间不足");
+  await button("检查发送内容").click();
+  await button("确认发送").click();
+  await page.getByText(/未写入 AI 历史/).waitFor();
+  assert.deepEqual(await history(),before);
+  assert.equal((await storedEffect()).effect,"ring");
+  assert.ok(await button("收藏动效").isEnabled());
+  await context.close();
+  console.log("PASS: reminder library persistence, prompt sharing, deletion recovery, AI repair approval and due playback.");
+}
+
+async function testSceneProtocol(page) {
+  const dust = {shape:"dust",motion:"implode",color:"#86CFFF",count:90,size:1,x:50,y:50,spread:100,delay:0,life:1.2};
+  const scene = (...layers) => ({effect:"scene", duration:3, layers});
+  const ring = {...dust, shape:"ring", motion:"shockwave", count:1};
+  const valid = [
+    blossomScene, scene(dust), scene(ring),
+    {...scene({...ring, life:1}), duration:1}, {...scene({...dust, life:5}), duration:5},
+    scene({...dust, motion:"warp"}, {...dust, motion:"vortex"}, blossomScene.layers[0]),
+    scene({...dust, delay:2.5, life:0.5}), scene({...dust, delay:2.5, life:0.5000000005}),
+    scene({...dust, count:100}, ...Array(7).fill({...ring, count:20})),
+  ];
+  const parsed = await page.evaluate(async specs => {
+    const {parseEffect} = await import("/src/reminderEffect.ts");
+    return specs.map(parseEffect);
+  }, valid);
+  assert.deepEqual(parsed, valid);
+
+  const spec = {effect:"ring",palette:"silver",duration:2,count:40};
+  const invalid = [
+    {...spec,count:101}, {...spec,effect:"unknown"}, {...spec,duration:0}, {...spec,extra:true},
+    ...["<script>throw Error()</script>","<span onclick='x()'>x</span>",'<span style="background:url(x)">x</span>'].map(html=>({html})),
+    scene(), scene(...Array(9).fill(ring)), scene(dust, dust, {...dust, count:61}),
+    {...scene(dust), duration:5.1}, {...scene({...ring, life:0.5}), duration:0.9},
+    ...[4, 0.4999999999, null, "1.2", NaN, Infinity].map(life => scene({...dust, life})),
+    ...[{delay:2.5, life:0.500000002}, {motion:"shockwave"}, {count:0}, {count:101},
+      {script:"alert()"}, {color:"url(x)"}].map(change => scene({...dust, ...change})),
+    scene({...blossomScene.layers[0], delay:3}),
+    ...[null,[],{},...[{density:151},{size:49},{glow:151},{dim:71},{text:"x".repeat(13)},
+      {color:"url(x)"},{text:"\u0000"},{text:"\ud800"},{script:"alert()"}].map(change=>
+        ({density:100,size:100,glow:80,dim:35,color:"",text:"",...change}))]
+      .flatMap(tuning=>[{...spec,tuning},{...blossomScene,tuning}]),
+  ];
+  const accepted = await page.evaluate(async specs => {
+    const {parseEffect} = await import("/src/reminderEffect.ts");
+    return specs.filter(item => {
+      try { parseEffect(item); return true; } catch { return false; }
+    });
+  }, invalid);
+  assert.deepEqual(accepted, [], "invalid saved effects accepted");
+}
+
+async function testSceneFrames(page) {
+  await page.evaluate(async legacy => {
+    const {parseEffect} = await import("/src/reminderEffect.ts");
+    const {sceneFrames} = await import("/src/sceneEffects.ts");
+    const canvas = document.createElement("canvas");
+    const {width, height} = canvas;
+    const ctx = canvas.getContext("2d", {willReadFrequently:true});
+    const blank = canvas.toDataURL();
+    function frames(layers) {
+      const animation = sceneFrames(parseEffect({...legacy, layers}));
+      return time => {
+        ctx.clearRect(0, 0, width, height);
+        ctx.save();
+        ctx.translate(width / 2, height / 2);
+        animation.draw(ctx, time, false, width, height);
+        ctx.restore();
+        return canvas.toDataURL();
+      };
+    }
+
+    const dust = {...legacy.layers[1], shape:"dust", motion:"implode", life:1.2};
+    const draw = frames([dust]);
+    if (draw(0.25) !== blank) throw Error("layer visible before delay");
+    const active = draw(1.35);
+    if (active === blank) throw Error("dust missing during its life");
+    if (draw(1.9) !== blank) throw Error("layer still visible after delay + life");
+    if (draw(1.35) !== active || frames([dust])(1.35) !== active) throw Error("scene replay changed");
+
+    const old = frames(legacy.layers);
+    const explicit = frames(legacy.layers.map(layer => ({...layer, life:legacy.duration - layer.delay})));
+    const mixed = frames([...legacy.layers, dust]);
+    const late = old(2.4);
+    if (late === blank || explicit(2.4) !== late) throw Error("legacy layer lifetime changed");
+    if (mixed(1) === old(1) || mixed(2.4) !== late) throw Error("layer lifetimes are not independent");
+    for (const motion of ["vortex", "warp", "implode"]) {
+      const frame = frames([{...dust, motion}]);
+      const first = frame(0.8);
+      const second = frame(1.1);
+      if (first === blank || second === blank || first === second) throw Error("missing motion: " + motion);
+    }
+
+    // Compare the two sides of the ring on its horizontal centerline.
+    function diameter(time, spread, size) {
+      const ring = {...dust, shape:"ring", motion:"shockwave", count:1, spread, size};
+      frames([ring])(time);
+      const row = ctx.getImageData(0, height / 2, width, 1).data;
+      const alpha = row.filter((_, i) => i % 4 === 3);
+      const left = alpha.findIndex(a => a > 0);
+      const right = alpha.findLastIndex(a => a > 0);
+      const span = right - left;
+      if (left < 0 || span <= 0 || Math.abs(left + right + 1 - width) > span * 0.15)
+        throw Error("single shockwave is missing or off center");
+      return span;
+    }
+    const initial = diameter(0.6, 40, 8);
+    const expanded = diameter(1.2, 40, 8);
+    if (initial >= expanded || expanded >= diameter(1.2, 80, 8)) throw Error("shockwave spread ignored");
+    if (initial >= diameter(0.6, 40, 24)) throw Error("shockwave size ignored");
+  }, blossomScene);
 }
 
 async function testFullscreenEffects() {
@@ -1842,6 +2854,8 @@ async function testFullscreenEffects() {
   });
   await page.goto(base);
   await page.waitForFunction(() => !!window.screenFixture.notify);
+  await testSceneProtocol(page);
+  await testSceneFrames(page);
   const start = (id,effect) => page.evaluate(({id,effect}) => {
     const fixture = window.screenFixture;
     fixture.current = {id, spec:{effect,duration:1,palette:"gold",count:56}};
@@ -1850,7 +2864,7 @@ async function testFullscreenEffects() {
   const done = id => page.waitForFunction(id=>window.screenFixture.finished.includes(id),id);
   for (const [id,effect] of ["slap","bomb","confetti","ring"].entries()) {
     await start(id,effect);
-    const canvas = page.locator(".screen-effect canvas");
+    const canvas = page.locator(".screen-effect .reminder-effect");
     await canvas.waitFor();
     assert.deepEqual(await canvas.boundingBox(),{x:0,y:0,...page.viewportSize()});
     if (id===0) {
@@ -1873,6 +2887,40 @@ async function testFullscreenEffects() {
   await done(5);
   assert.equal(await page.evaluate(()=>window.screenFixture.cues.length),5);
   assert.deepEqual(await page.evaluate(()=>window.screenFixture.finished),[0,1,2,3,4,5]);
+  await page.emulateMedia({reducedMotion:"no-preference"});
+  await page.setViewportSize({width:960,height:540});
+  await page.evaluate(spec=>{
+    window.screenFixture.current={id:6,spec};
+    window.screenFixture.notify({});
+  },blossomScene);
+  const sceneCanvas=page.locator(".screen-effect .reminder-effect");
+  await sceneCanvas.waitFor();
+  const pixels=()=>sceneCanvas.evaluate(canvas=>canvas.toDataURL());
+  const initial=await pixels();
+  await page.waitForFunction(first=>document.querySelector(".screen-effect .reminder-effect")?.toDataURL()!==first,initial);
+  if(process.env.TODO_SCREENSHOT){
+    await sleep(900);
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-scene-screen.png")});
+  }
+  await done(6);
+  await sceneCanvas.waitFor({state:"detached"});
+  assert.deepEqual(await page.evaluate(()=>window.screenFixture.cues.filter(c=>c.id===6)),[{id:6,cue:"hit"}]);
+  // Simulate a machine without WebGL2, retaining Canvas text and the finish signal.
+  await page.evaluate(async()=>{
+    const {defaultTuning}=await import("/src/reminderEffect.ts");
+    const get=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(kind,...args){return kind==="webgl2"?null:get.call(this,kind,...args);};
+    window.screenFixture.current={id:7,spec:{effect:"ring",palette:"gold",duration:2,count:40,
+      tuning:{...defaultTuning,text:"休息一下",color:"#65daff"}}};
+    window.screenFixture.notify({});
+  });
+  await sceneCanvas.waitFor();
+  await page.waitForFunction(()=>document.querySelector(".screen-effect .reminder-effect")?.style.filter.includes("drop-shadow"));
+  if(process.env.TODO_SCREENSHOT){
+    await sleep(860);
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-letters.png")});
+  }
+  await done(7);
   assert.deepEqual(errors,[]);
   await page.close();
   console.log("PASS: fullscreen canvas, all four effects, resize, ordered single cues, mute and reduced motion.");
@@ -1885,7 +2933,10 @@ async function run() {
   await testWindowDragging();
   await testFullListScrollbar();
   await testCompactScrollbar();
+  await testLegacyEffectRecovery();
   await testReminders();
+  await testKeyBeforeModel();
+  await testCombinedAiSettings();
   await testProviderDrafts();
   await testPolishedSurfaces();
   await testAppearanceLayout();
@@ -1896,7 +2947,9 @@ async function run() {
   await testShortcutRecorder();
   await testSettingsRecovery();
   await testSettingsAndAi();
+  await testSmartRecognition();
   await testClearCompleted();
+  await testIdleCollapse();
   await testTrayAndWindowKeys();
   await testFloatingPreferences();
   await testWindowModes();

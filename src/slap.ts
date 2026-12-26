@@ -103,7 +103,7 @@ function wind(ctx: Context, width: number, height: number, x: number, y: number,
   ctx.restore();
 }
 
-function impact(ctx: Context, age: number, colors: string[], count: number, size: number, radius: number) {
+function impact(ctx: Context, age: number, colors: string[], count: number, size: number, radius: number, particleScale: number) {
   const progress = 1 - (1 - unit(age / .32)) ** 3;
   ctx.save();
   ctx.scale(size, size);
@@ -116,7 +116,7 @@ function impact(ctx: Context, age: number, colors: string[], count: number, size
   ctx.stroke();
   for (let i = 0; i < count; i++) {
     ctx.rotate(2.4);
-    const length = .08 + (i * 31 % 19) / 64;
+    const length = (.08 + (i * 31 % 19) / 64) * particleScale;
     const start = wave * (.52 + (i * 13 % 23) / 48);
     ctx.fillStyle = colors[i % 3];
     ctx.beginPath();
@@ -128,7 +128,7 @@ function impact(ctx: Context, age: number, colors: string[], count: number, size
   ctx.restore();
 }
 
-export function drawSlap(ctx: Context, t: number, colors: string[], count: number, width: number, height: number) {
+export function drawSlap(ctx: Context, t: number, colors: string[], count: number, width: number, height: number, particleScale = 1) {
   const approach = unit(t / contact);
   const age = Math.max(0, t - contact);
   const size = Math.min(height, width * 1.03);
@@ -142,7 +142,7 @@ export function drawSlap(ctx: Context, t: number, colors: string[], count: numbe
   ctx.save();
   ctx.lineCap = ctx.lineJoin = "round";
   if (age < .08) wind(ctx, width, size, x, y, colors, approach ** 2 * (1 - age / .08));
-  if (age < .32 && t >= contact) impact(ctx, age, colors, count, size, radius);
+  if (age < .32 && t >= contact) impact(ctx, age, colors, count, size, radius, particleScale);
 
   ctx.save();
   ctx.translate(x, y);

@@ -104,13 +104,15 @@ try {
     await app.getByRole("button", { name:"还原", exact:true }).click();
     assert.ok(await autoSend.isChecked());
     await button("新增服务商").click();
-    await page.getByLabel("快速选用接口").selectOption({label:"硅基流动"});
+    await page.getByRole("combobox", { name:"快速选用接口" }).click();
+    await page.getByRole("option", { name:"硅基流动" }).click();
     await page.getByLabel("模型名称").fill("synthetic-2");
     await button("保存新服务商（默认关闭）").click();
     await app.getByText(/硅基流动 · synthetic-2/).waitFor();
     assert.ok(!await autoSend.isChecked());
     assert.ok(await autoSend.isDisabled());
-    await page.getByLabel("当前服务商").selectOption("legacy");
+    await page.getByRole("combobox", { name:"当前服务商" }).click();
+    await page.getByRole("option", { name:/DeepSeek/ }).click();
     await app.getByText(/DeepSeek · synthetic/).waitFor();
     assert.ok(!await autoSend.isChecked(), "switching back to a prior provider requires fresh consent");
     assert.ok(await autoSend.isEnabled());

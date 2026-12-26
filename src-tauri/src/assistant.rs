@@ -1,4 +1,4 @@
-//! Native effects: OS credential storage and one explicit HTTPS request.
+//! Native effects: OS credential storage and approved HTTPS requests.
 use crate::{
     Database,
     assistant_contract::*,
@@ -155,6 +155,14 @@ pub fn delete_ai_profile(database: tauri::State<Database>, revision: u64) -> Res
         settings(&profiles)
     })
 }
+fn validate_key_save(config: &Config, key: &str) -> Result<()> {
+    // The saved provider and URL determine the credential, even before a model is chosen.
+    config.credential_slot()?;
+    if key.trim().is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace()) {
+        return Err("API Key 格式无效".into());
+    }
+    Ok(())
+}
 #[tauri::command]
 pub fn save_ai_key(
     database: tauri::State<Database>,
@@ -165,10 +173,7 @@ pub fn save_ai_key(
         let mut profiles = read_profiles(store)?;
         profiles.check_revision(revision)?;
         let config = profiles.active()?;
-        config.endpoint()?;
-        if key.trim().is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace()) {
-            return Err("API Key 格式无效".into());
-        }
+        validate_key_save(&config, &key)?;
         // Persist revision before changing the credential so a failed storage
         // mutation cannot let an already previewed request use another key.
         profiles.bump()?;
@@ -265,11 +270,32 @@ pub async fn generate_reminder_effect(
     config: Config,
     prompt: String,
     approved: bool,
+    allow_repair: Option<bool>,
 ) -> Result<EffectSpec> {
-    let payload = effect_payload(&config, &prompt)?;
     let _guard = requests.begin(&request_id, approved)?;
-    let text = send_request(&database, &config, &[], payload, None).await?;
-    parse_effect(&text)
+    generate_effect(&config, &prompt, allow_repair.unwrap_or(false), |payload| {
+        send_request(&database, &config, &[], payload, None)
+    })
+    .await
+}
+
+async fn generate_effect<F: Future<Output = Result<String>>>(
+    config: &Config,
+    prompt: &str,
+    allow_repair: bool,
+    mut send: impl FnMut(serde_json::Value) -> F,
+) -> Result<EffectSpec> {
+    let text = send(effect_payload(config, prompt)?).await?;
+    let reason = match parse_generated_effect(&text) {
+        Ok(effect) => return Ok(effect),
+        Err(error) if !allow_repair => return Err(error),
+        Err(error) => error,
+    };
+    // Only local validation messages enter the second request. Never echo model output.
+    let corrected = send(effect_repair_payload(config, prompt, &reason))
+        .await
+        .map_err(|error| format!("格式修正请求失败：{error}"))?;
+    parse_generated_effect(&corrected).map_err(|error| format!("修正一次后仍无法使用：{error}"))
 }
 
 impl Requests {
@@ -379,6 +405,63 @@ async fn send_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn effect_repair_is_opt_in_bounded_and_only_for_invalid_output() {
+        let config = Config {
+            enabled: true,
+            model: "fixture".into(),
+            ..Config::default()
+        };
+        let valid = EFFECT_SYSTEM.lines().nth(1).unwrap();
+        let invalid = r#"{"effect":"scene","layers":[{"unknown":"private-reply"}]}"#;
+        for (allow, first, second, expected_calls, success) in [
+            (false, Ok(invalid), Ok(valid), 1, false),
+            (true, Ok(valid), Ok(invalid), 1, true),
+            (true, Err("超时"), Ok(valid), 1, false),
+            (true, Ok(invalid), Ok(valid), 2, true),
+            (true, Ok(invalid), Ok(invalid), 2, false),
+            (true, Ok(invalid), Err("设置已变更"), 2, false),
+        ] {
+            let mut sent = vec![];
+            let result = generate_effect(&config, "粉色花瓣", allow, |body| {
+                sent.push(body);
+                let reply = if sent.len() == 1 { first } else { second };
+                std::future::ready(reply.map(str::to_owned).map_err(str::to_owned))
+            })
+            .await;
+            assert_eq!(sent.len(), expected_calls);
+            assert_eq!(result.is_ok(), success);
+            if sent.len() == 2 {
+                assert_eq!(sent[1]["messages"][1]["content"], "粉色花瓣");
+                assert!(sent[1].to_string().contains("缺少图形"));
+                assert!(!sent[1].to_string().contains("private-reply"));
+            }
+        }
+    }
+
+    #[test]
+    fn key_can_be_saved_before_choosing_a_model() {
+        let mut config = Config::default();
+        validate_key_save(&config, "fixture-key").unwrap();
+        let slot = config.credential_slot().unwrap();
+        assert!(config.endpoint().is_err());
+        config.enabled = true;
+        assert!(config.validate_settings().is_err());
+        config.model = "fixture-model".into();
+        config.validate_settings().unwrap();
+        assert_eq!(config.credential_slot().unwrap(), slot);
+    }
+
+    #[test]
+    fn key_save_requires_a_valid_key_and_target() {
+        let mut config = Config::default();
+        assert!(validate_key_save(&config, "bad key").is_err());
+        for url in ["", "http://api.deepseek.com", "https://other.invalid"] {
+            config.base_url = url.into();
+            assert!(validate_key_save(&config, "fixture-key").is_err());
+        }
+    }
 
     #[test]
     fn shared_request_guard_requires_approval_and_blocks_overlap_and_replay() {

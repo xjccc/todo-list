@@ -57,7 +57,7 @@ function selectFocus(filter: FocusMode) {
         <button v-if="!edge" data-initial-focus :disabled="locked" @click="close(false); emit('switch','edge')"><UiIcon name="compact" />缩为单项贴条</button>
         <button v-else :disabled="locked" @click="close(false); emit('switch','compact')"><UiIcon name="expand" />展开悬浮窗</button>
         <button :disabled="locked" @click="close(false); emit('switch','full')"><UiIcon name="list" />恢复完整清单</button>
-        <button :disabled="locked" @click="close(true); emit('snap')"><UiIcon name="snap" />贴到最近边角</button>
+        <button :disabled="locked" @click="close(true); emit('snap')"><UiIcon name="snap" />贴到最近的边</button>
         <button :disabled="locked" @click="close(false); emit('settings')"><UiIcon name="settings" />悬浮窗设置</button>
       </div>
     </div>

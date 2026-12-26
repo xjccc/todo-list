@@ -23,6 +23,7 @@ export const desktop = {
   savePreferences: (display: DisplayPreferences, launchAtLogin: boolean | null) => invoke<PreferencesState>("save_preferences", { display, launchAtLogin }),
   settingsWindow: (expanded: boolean) => invoke<void>("settings_window", { expanded }),
   snapWindow:()=>invoke<void>("snap_window"),
+  collapseWindow:(collapsed:boolean)=>invoke<boolean>("set_window_collapsed",{collapsed}),
   dragWindow:()=>invoke<void>("drag_window"),
   menuIntent: () => invoke<TrayAction | null>("menu_intent"),
   aiSettings: () => invoke<AiSettings>("read_ai_settings"),

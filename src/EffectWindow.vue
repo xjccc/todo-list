@@ -2,13 +2,13 @@
 import { onBeforeUnmount, onMounted, shallowRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { parseEffect, type EffectSpec } from "./reminderEffect";
+import { defaultTuning, parseEffect, type ScreenEffect } from "./reminderEffect";
 import { soundEnabled } from "./reminders";
 import ReminderEffect from "./ReminderEffect.vue";
 
 interface Playback {
   id: number;
-  spec: EffectSpec;
+  spec: ScreenEffect;
 }
 
 const playing = shallowRef<Playback | null>(null);
@@ -26,7 +26,7 @@ async function refresh() {
       return;
     }
     const spec = parseEffect(current.spec);
-    if ("html" in spec) throw new Error("全屏仅支持内置动效");
+    if ("html" in spec) throw new Error("HTML 仅支持卡片预览");
     playing.value = { id: current.id, spec };
   } catch {
     if (request === revision) playing.value = null;
@@ -65,7 +65,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div v-if="playing" :key="playing.id" class="screen-effect"
-    :style="{ animationDuration: playing.spec.duration + 's' }" aria-hidden="true">
+    :style="{ animationDuration: playing.spec.duration + 's', '--dim': (playing.spec.tuning ?? defaultTuning).dim / 100 }" aria-hidden="true">
     <ReminderEffect :effect="playing.spec" fullscreen
       @cue="cue(playing.id, $event)" @finished="finish(playing.id)" />
   </div>
@@ -74,7 +74,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .screen-effect {
   position: fixed; inset: 0; pointer-events: none;
-  background: radial-gradient(ellipse at center, rgb(10 11 16 / .12), rgb(5 6 10 / .46));
+  background: radial-gradient(ellipse at center, rgb(10 11 16 / calc(var(--dim) * .69)), rgb(5 6 10 / calc(var(--dim) * 1.31)));
   animation: reveal linear both;
 }
 @keyframes reveal {

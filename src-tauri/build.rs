@@ -16,6 +16,7 @@ fn main() {
             "switch_display",
             "menu_intent",
             "snap_window",
+            "set_window_collapsed",
             "drag_window",
             "settings_window",
             "read_smart_prefs",

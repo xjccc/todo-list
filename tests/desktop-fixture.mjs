@@ -6,8 +6,8 @@ export function installDesktopFixture(data = []) {
   window.isTauri = true;
   const state = window.todoFixture = {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
-    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,snapCorner:"nearest",marqueeTitles:true},launchAtLogin:false},
-    aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
+    prefs: {display:{mode:"full",hideDock:material!=="mica",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,snapCorner:"nearest",marqueeTitles:true,autoHide:false,hideDelay:1000,hoverExpand:true,idleOpacity:100},launchAtLogin:false},
+    aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{smart:"",plan:"",dates:"",split:"",priority:""}},
     reminders:false, effectRequests:[],
     credential:false, aiCalls:[], menuRequested:null, delayAi:false,
     updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,quickEntryBlocked:false,...(Array.isArray(data)?{}:data.update)},
@@ -17,7 +17,9 @@ export function installDesktopFixture(data = []) {
     quickRevision:0, taskReads:0, delayTaskRead:false, readingTasks:false,
     shortcut:{supported:true,modifier:"Ctrl + Shift",config:{enabled:false,key:"Space"},active:false,warning:null},
     shortcutSaves:[], snapshots:[],
+    cycle:{supported:true,modifier:material==="mica"?"Ctrl + Alt":"⌘ + Option",config:{enabled:false,key:"S"},active:false,warning:null},
   };
+  if (data.profileName) state.aiConfig.profileName = data.profileName;
   const profiles=new Map([["legacy",{config:structuredClone(state.aiConfig),credential:false}]]);
   function currentTask(expected) {
     const target = state.tasks.find(item => item.id === expected.id);
@@ -45,7 +47,7 @@ export function installDesktopFixture(data = []) {
     return {
       config:structuredClone(state.aiConfig),credentialSaved:state.credentialUnknown?null:state.credential,credentialSupported:true,
       endpoint:state.aiConfig.model ? state.aiConfig.baseUrl+"/chat/completions" : null,
-      systemPrompt:"仅输出待办建议。",effectSystemPrompt:"仅输出动效配置。",scenarioPrompts:{plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
+      systemPrompt:"仅输出待办建议。",effectSystemPrompt:"仅输出动效配置。",scenarioPrompts:{smart:"综合识别待办。",plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
       profiles:[...profiles.values()].map(p=>({id:p.config.profileId,name:p.config.profileName,model:p.config.model,enabled:p.config.enabled}))
     };
   }
@@ -53,6 +55,7 @@ export function installDesktopFixture(data = []) {
   function assertRevision(revision){if(revision!==state.aiConfig.revision) throw Error("stale settings");}
   window.__TAURI_INTERNALS__ = {
     metadata:{currentWindow:{label:"main"},currentWebview:{label:"main"}},
+    transformCallback(handler) { state.cycleHandler=handler; return 1; },
     invoke: async (command, args) => {
       switch (command) {
         case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
@@ -61,6 +64,8 @@ export function installDesktopFixture(data = []) {
         case "set_reminders": state.reminders=args.enabled; return;
         case "generate_reminder_effect":
           state.effectRequests.push(structuredClone(args));
+          if(state.rejectEffect)throw "模型返回的第 2 层缺少延迟时间";
+          if(state.scene)return structuredClone(state.scene);
           return {effect:"slap",palette:"rose",duration:3,count:50};
         case "window_material": return state.material;
         case "update_status": return structuredClone(state.updateStatus);
@@ -99,10 +104,17 @@ export function installDesktopFixture(data = []) {
         }
         case "read_preferences": return structuredClone(state.prefs);
         case "switch_display": state.prefs=structuredClone({...state.prefs,display:args.display});return structuredClone(state.prefs);
-        case "save_preferences": state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
+        case "save_preferences": if(state.failPreferences)throw Error("窗口设置保存失败");state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
         case "snap_window": state.snapCount=(state.snapCount??0)+1;return null;
         case "drag_window": state.dragCount=(state.dragCount??0)+1;return null;
         case "menu_intent": {const answer=state.menuRequested??null;state.menuRequested=null;return answer;}
+        case "set_window_collapsed": {
+          state.collapseCalls=(state.collapseCalls??[]).concat(args.collapsed);
+          if(state.failCollapse)throw Error("窗口状态更新失败");
+          if(state.delayCollapse)return await new Promise(resolve=>state.pendingCollapse.push({collapsed:args.collapsed,resolve:()=>{state.collapsed=args.collapsed;resolve(args.collapsed);}}));
+          state.collapsed=args.collapsed;
+          return args.collapsed;
+        }
         case "settings_window": return null;
         case "read_ai_settings":
           if(state.aiOffline)throw Error("暂时无法读取配置");
@@ -115,7 +127,10 @@ export function installDesktopFixture(data = []) {
             if(state.credential)throw Error("请先删除原地址的 API Key，再修改服务商地址");
           }
           state.aiConfig=structuredClone(args.config);state.aiConfig.revision++;saveActive();return snapshot();
-        case "save_ai_key": assertRevision(args.revision);state.credential=true;state.aiConfig.revision++;saveActive();return snapshot();
+        case "save_ai_key":
+          assertRevision(args.revision);
+          if(state.failKeySave)throw Error("系统凭据库保存失败");
+          state.credential=true;state.aiConfig.revision++;saveActive();return snapshot();
         case "clear_ai_key": assertRevision(args.revision);state.credential=false;state.aiConfig.revision++;saveActive();return snapshot();
         case "add_ai_profile": {
           assertRevision(args.revision);saveActive();
@@ -140,12 +155,22 @@ export function installDesktopFixture(data = []) {
           if(!args.approved||JSON.stringify(args.request.config)!==JSON.stringify(state.aiConfig))throw Error("stale preview");
           state.aiCalls.push(structuredClone(args));
           if(state.delayAi) await new Promise(resolve=>setTimeout(resolve,300));
-          if(args.request.scenario==="dates")return {summary:"请确认截止日期和时间",date:"2026-12-24",dueTime:"10:00",actions:[]};
+          if(args.request.scenario==="smart" && state.smartProposal)return structuredClone(state.smartProposal);
           return { summary:"建议先完成要紧任务",date:null,dueTime:null,actions:[{type:"create",id:"mock-ai-new",title:"行动建议",dueDate:"2026-12-22",dueTime:"14:30",priority:"high"}] };
         }
         case "quick_entry_revision": return state.quickRevision;
-        case "shortcut_status": return structuredClone(state.shortcut);
+        case "shortcut_status": return structuredClone(args?.cycle ? state.cycle : state.shortcut);
         case "save_shortcut": {
+          if (args.cycle) {
+            if (state.failRebind) {
+              state.cycle.active=false;
+              throw "无法恢复原快捷键";
+            }
+            if (args.enabled && args.key===state.occupiedKey) throw "快捷键已被占用。原设置保留。";
+            state.cycle.config={enabled:args.enabled,key:args.key};
+            state.cycle.active=args.enabled;
+            return structuredClone(state.cycle);
+          }
           state.shortcutSaves.push(structuredClone(args));
           if(args.key===state.occupiedKey){
             state.shortcut.warning="系统无法登记快捷键，可能已被占用。原设置保留。";

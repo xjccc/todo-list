@@ -113,7 +113,7 @@ fn play(app: &AppHandle, spec: EffectSpec, occurrence: Option<String>) -> Result
     // A native timeout also closes the overlay if the webview stops painting.
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs_f64(spec.duration + 1.0)).await;
+        tokio::time::sleep(Duration::from_secs_f64(spec.duration() + 1.0)).await;
         let owner = handle.clone();
         let _ = handle.run_on_main_thread(move || finish(&owner, id));
     });
@@ -208,17 +208,17 @@ impl Active {
             return None;
         }
         match cue {
-            Cue::Wind if self.show.spec.effect == "slap" && !self.wind => {
+            Cue::Wind if self.show.spec.name() == "slap" && !self.wind => {
                 self.wind = true;
                 Some("Blow")
             }
             Cue::Wind => None,
             Cue::Hit => {
                 self.hit = true;
-                Some(match self.show.spec.effect.as_str() {
+                Some(match self.show.spec.name() {
                     "slap" => "Pop",
                     "bomb" => "Poof",
-                    "ring" => "Glass",
+                    "ring" | "scene" => "Glass",
                     "confetti" => "Tink",
                     _ => return None,
                 })
@@ -332,6 +332,21 @@ mod tests {
             assert!(playback.take_sound(42, Cue::Hit).is_some());
             assert!(playback.take_sound(42, Cue::Hit).is_none());
         }
+    }
+
+    #[test]
+    fn generated_scene_uses_the_same_screen_contract_and_one_cue() {
+        let example = crate::assistant_contract::EFFECT_SYSTEM
+            .lines()
+            .nth(1)
+            .unwrap();
+        let spec = screen_spec(example).unwrap();
+        assert_eq!(spec.duration(), 4.0);
+        let mut playback = active("ring");
+        playback.show.spec = spec;
+        assert_eq!(playback.take_sound(42, Cue::Wind), None);
+        assert_eq!(playback.take_sound(42, Cue::Hit), Some("Glass"));
+        assert_eq!(playback.take_sound(42, Cue::Hit), None);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::{
     Database, appearance,
     preferences::{self, DisplayPreferences, Surface, Theme},
     quick_entry_gate::QuickEntryGate,
-    shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
+    shortcut_policy::{Registration, ShortcutConfig, ShortcutKind, ShortcutPolicy},
     storage::{
         Mutation, NewTask, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TIME,
         QUICK_EDIT_INVALID_TITLE, Result, Task,
@@ -16,20 +16,27 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 
-const SETTING: &str = "quick_entry_shortcut";
 const WINDOW: &str = "quick-entry";
 const MAIN: &str = "main";
 
 #[derive(Default)]
 pub struct ShortcutRuntime {
     pub(crate) gate: Arc<QuickEntryGate>,
-    policy: Mutex<ShortcutPolicy>,
-    available: AtomicBool,
+    quick: Binding,
+    cycle: Binding,
+    cycle_events: Mutex<Option<tauri::ipc::Channel<()>>>,
+    available: tokio::sync::watch::Sender<Option<bool>>,
     window_warning: Mutex<Option<String>>,
-    active_id: AtomicU32,
-    pressed: AtomicBool,
     revision: AtomicU32,
 }
+
+#[derive(Default)]
+struct Binding {
+    policy: Mutex<Option<ShortcutPolicy>>,
+    active_id: AtomicU32,
+    pressed: AtomicBool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutStatus {
@@ -40,7 +47,7 @@ pub struct ShortcutStatus {
     pub warning: Option<String>,
 }
 
-struct NativeRegistration<'a>(&'a AppHandle);
+struct NativeRegistration<'a>(&'a AppHandle, ShortcutKind);
 impl Registration for NativeRegistration<'_> {
     fn register(&mut self, key: &str) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -48,7 +55,7 @@ impl Registration for NativeRegistration<'_> {
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
             self.0
                 .global_shortcut()
-                .register(accelerator(key).as_str())
+                .register(self.1.accelerator(key).as_str())
                 .map_err(|_| "系统无法登记快捷键，可能已被占用。原设置保留。".into())
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -63,7 +70,7 @@ impl Registration for NativeRegistration<'_> {
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
             self.0
                 .global_shortcut()
-                .unregister(accelerator(key).as_str())
+                .unregister(self.1.accelerator(key).as_str())
                 .map_err(|_| "系统无法注销快捷键".into())
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -74,18 +81,84 @@ impl Registration for NativeRegistration<'_> {
     }
 }
 impl ShortcutRuntime {
-    fn status(&self) -> Result<ShortcutStatus> {
-        let policy = self.policy.lock().map_err(|_| "快捷键状态暂不可用")?;
+    fn binding(&self, kind: ShortcutKind) -> &Binding {
+        match kind {
+            ShortcutKind::QuickEntry => &self.quick,
+            ShortcutKind::Cycle => &self.cycle,
+        }
+    }
+
+    // WebView2 can send IPC before setup. Do not cache an inactive binding
+    // while the plugin is still being initialized on the UI thread.
+    async fn wait_for_plugin(&self) -> Result<()> {
+        let mut state = self.available.subscribe();
+        state
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "无法读取快捷键支持状态")?;
+        Ok(())
+    }
+
+    // Startup restoration and the webview's first status read may race. The first
+    // caller initializes the binding under its own lock, never in the UI callback.
+    fn configure(
+        &self,
+        app: &AppHandle,
+        kind: ShortcutKind,
+        change: Option<ShortcutConfig>,
+    ) -> Result<ShortcutStatus> {
+        let binding = self.binding(kind);
+        let mut slot = binding.policy.lock().map_err(|_| "快捷键状态暂不可用")?;
+        let supported = self.available.borrow().ok_or("快捷键尚未初始化")?;
+        let mut backend = NativeRegistration(app, kind);
+        if slot.is_none() {
+            let mut policy = ShortcutPolicy::new(kind);
+            if let Some(config) = app
+                .state::<Database>()
+                .with(|store| store.setting::<Option<ShortcutConfig>>(kind.setting()))?
+            {
+                if !kind.accepts(&config) {
+                    return Err("已保存的快捷键无效".into());
+                }
+                policy.config = config.clone();
+                if config.enabled
+                    && supported
+                    && let Err(error) = policy.change(config, &mut backend, |_| Ok(()))
+                {
+                    policy.warning = Some(error);
+                }
+            }
+            binding.publish_active(kind, &policy);
+            *slot = Some(policy);
+        }
+        let policy = slot.as_mut().ok_or("快捷键状态暂不可用")?;
+        if let Some(config) = change {
+            if config.enabled && !supported {
+                return Err("当前系统不支持全局快捷键".into());
+            }
+            binding.active_id.store(0, Ordering::Release);
+            let result = policy.change(config, &mut backend, |config| {
+                app.state::<Database>()
+                    .with(|store| store.save_setting(kind.setting(), config))
+            });
+            binding.publish_active(kind, policy);
+            result?;
+        }
+        let modifier = match (kind, cfg!(target_os = "macos")) {
+            (ShortcutKind::Cycle, true) => "⌘ + Option",
+            (ShortcutKind::Cycle, false) => "Ctrl + Alt",
+            (ShortcutKind::QuickEntry, true) => "⌘ + Shift",
+            (ShortcutKind::QuickEntry, false) => "Ctrl + Shift",
+        };
         Ok(ShortcutStatus {
-            supported: self.available.load(Ordering::Acquire),
-            modifier: if cfg!(target_os = "macos") {
-                "⌘ + Shift"
-            } else {
-                "Ctrl + Shift"
-            },
+            supported,
+            modifier,
             config: policy.config.clone(),
             active: policy.active.is_some(),
             warning: policy.warning.clone().or_else(|| {
+                if kind == ShortcutKind::Cycle {
+                    return None;
+                }
                 self.window_warning
                     .lock()
                     .ok()
@@ -93,19 +166,27 @@ impl ShortcutRuntime {
             }),
         })
     }
-    fn publish_active(&self, policy: &ShortcutPolicy) {
+}
+impl Binding {
+    fn publish_active(&self, kind: ShortcutKind, policy: &ShortcutPolicy) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             use tauri_plugin_global_shortcut::Shortcut;
             let id = policy
                 .active
                 .as_ref()
-                .and_then(|key| accelerator(key).parse::<Shortcut>().ok())
+                .and_then(|key| kind.accelerator(key).parse::<Shortcut>().ok())
                 .map(|shortcut| shortcut.id())
                 .unwrap_or(0);
             self.active_id.store(id, Ordering::Release);
         }
         self.pressed.store(false, Ordering::Release);
+    }
+    fn first_press(&self, id: u32, down: bool) -> bool {
+        id != 0
+            && self.active_id.load(Ordering::Acquire) == id
+            && !self.pressed.swap(down, Ordering::AcqRel)
+            && down
     }
 }
 fn only(window: &WebviewWindow, label: &str) -> Result<()> {
@@ -116,60 +197,68 @@ fn only(window: &WebviewWindow, label: &str) -> Result<()> {
     }
 }
 #[tauri::command]
-pub async fn shortcut_status(app: AppHandle, window: WebviewWindow) -> Result<ShortcutStatus> {
+pub async fn shortcut_status(
+    app: AppHandle,
+    window: WebviewWindow,
+    cycle: Option<bool>,
+    on_cycle: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<ShortcutStatus> {
     only(&window, MAIN)?;
-    app.state::<ShortcutRuntime>().status()
+    let runtime = app.state::<ShortcutRuntime>();
+    runtime.wait_for_plugin().await?;
+    let kind = if cycle == Some(true) {
+        ShortcutKind::Cycle
+    } else {
+        ShortcutKind::QuickEntry
+    };
+    if kind == ShortcutKind::Cycle
+        && let Some(id) = on_cycle
+    {
+        let channel = id.channel_on(window.as_ref().clone());
+        *runtime
+            .cycle_events
+            .lock()
+            .map_err(|_| "无法连接窗口快捷键")? = Some(channel);
+    }
+    runtime.configure(&app, kind, None)
 }
 
-/// Plugin register/unregister dispatch to the UI thread and wait for it;
-/// perform these operations in an asynchronous command, never from a
-/// synchronous window event handler.
+// Native registration waits for the UI thread. Only call from async commands or a worker.
 #[tauri::command]
 pub async fn save_shortcut(
     app: AppHandle,
     window: WebviewWindow,
     enabled: bool,
     key: String,
+    cycle: Option<bool>,
 ) -> Result<ShortcutStatus> {
     only(&window, MAIN)?;
+    let kind = if cycle == Some(true) {
+        ShortcutKind::Cycle
+    } else {
+        ShortcutKind::QuickEntry
+    };
     let runtime = app.state::<ShortcutRuntime>();
-    if enabled && !runtime.available.load(Ordering::Acquire) {
-        return Err("当前系统不支持全局快捷键".into());
-    }
-    {
-        let mut policy = runtime.policy.lock().map_err(|_| "快捷键状态暂不可用")?;
-        runtime.active_id.store(0, Ordering::Release);
-        let result = policy.change(
-            ShortcutConfig { enabled, key },
-            &mut NativeRegistration(&app),
-            |config| {
-                app.state::<Database>()
-                    .with(|store| store.save_setting(SETTING, config))
-            },
-        );
-        runtime.publish_active(&policy);
-        result?;
-    }
-    runtime.status()
+    runtime.wait_for_plugin().await?;
+    runtime.configure(&app, kind, Some(ShortcutConfig { enabled, key }))
 }
 
 /// Initialize the optional plugin on the setup/main thread without allowing
 /// an unavailable native hotkey manager to abort the offline todo app.
 pub fn initialize(app: &AppHandle) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let runtime = app.state::<ShortcutRuntime>();
-        match app.plugin(plugin()) {
-            Ok(()) => runtime.available.store(true, Ordering::Release),
-            Err(error) => {
-                if let Ok(mut policy) = runtime.policy.lock() {
-                    policy.warning = Some(format!("系统快捷键不可用：{error}"));
-                }
-            }
+    let supported = match app.plugin(plugin()) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("系统快捷键不可用：{error}");
+            false
         }
-    }
+    };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = app;
+    let supported = false;
+    app.state::<ShortcutRuntime>()
+        .available
+        .send_replace(Some(supported));
 }
 
 /// Setup starts on the native main thread. Restore after it yields to the
@@ -177,25 +266,10 @@ pub fn initialize(app: &AppHandle) {
 pub fn restore_on_startup(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let runtime = app.state::<ShortcutRuntime>();
-        let Ok(mut policy) = runtime.policy.lock() else {
-            return;
-        };
-        match app
-            .state::<Database>()
-            .with(|store| store.setting::<ShortcutConfig>(SETTING))
-        {
-            Ok(config) => {
-                policy.config = config.clone();
-                if config.enabled && runtime.available.load(Ordering::Acquire) {
-                    if let Err(error) =
-                        policy.change(config, &mut NativeRegistration(&app), |_| Ok(()))
-                    {
-                        policy.warning = Some(error);
-                    }
-                }
-                runtime.publish_active(&policy);
+        for kind in [ShortcutKind::Cycle, ShortcutKind::QuickEntry] {
+            if let Err(error) = runtime.configure(&app, kind, None) {
+                eprintln!("恢复快捷键失败：{error}");
             }
-            Err(error) => policy.warning = Some(format!("读取快捷键设置失败：{error}")),
         }
     });
 }
@@ -206,14 +280,19 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     Builder::new()
         .with_handler(|app, shortcut, event| {
             let runtime = app.state::<ShortcutRuntime>();
-            if runtime.active_id.load(Ordering::Acquire) != shortcut.id() {
+            let down = event.state == ShortcutState::Pressed;
+            if runtime.cycle.first_press(shortcut.id(), down) {
+                let channel = runtime.cycle_events.lock().ok().and_then(|ch| ch.clone());
+                if let Some(main) = app.get_webview_window(MAIN)
+                    && main.is_visible().unwrap_or(false)
+                    && !main.is_minimized().unwrap_or(true)
+                    && let Some(channel) = channel
+                {
+                    let _ = channel.send(());
+                }
                 return;
             }
-            if event.state == ShortcutState::Released {
-                runtime.pressed.store(false, Ordering::Release);
-                return;
-            }
-            if runtime.pressed.swap(true, Ordering::AcqRel) {
+            if !runtime.quick.first_press(shortcut.id(), down) {
                 return;
             }
             let Some(quick) = app.get_webview_window(WINDOW) else {
@@ -540,6 +619,34 @@ pub fn quick_entry_expand(
 mod tests {
     use super::{create_request, quick_create, quick_entry_height};
     use crate::storage::Store;
+
+    #[tokio::test]
+    async fn early_status_waits_for_plugin_success_or_failure() {
+        for supported in [true, false] {
+            let runtime = super::ShortcutRuntime::default();
+            let mut early = std::pin::pin!(runtime.wait_for_plugin());
+            tokio::select! {
+                biased;
+                _ = &mut early => panic!("status resolved before setup"),
+                _ = std::future::ready(()) => {}
+            }
+            runtime.available.send_replace(Some(supported));
+            early.await.unwrap();
+            runtime.wait_for_plugin().await.unwrap();
+            assert_eq!(*runtime.available.borrow(), Some(supported));
+        }
+    }
+
+    #[test]
+    fn cycle_binding_ignores_auto_repeat_and_other_releases() {
+        let binding = super::Binding::default();
+        binding.active_id.store(21, super::Ordering::Release);
+        assert!(binding.first_press(21, true));
+        assert!(!binding.first_press(22, false));
+        assert!(!binding.first_press(21, true));
+        assert!(!binding.first_press(21, false));
+        assert!(binding.first_press(21, true));
+    }
 
     #[test]
     fn quick_create_validates_deadlines_and_retries_the_same_receipt() {

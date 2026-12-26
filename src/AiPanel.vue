@@ -1,21 +1,24 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from "vue";
+import { computed, nextTick, onMounted, ref, shallowRef } from "vue";
 import { useScrollActivity } from "./useScrollActivity";
 import { desktop } from "./desktop";
 import { localDay, localTime, operationId, priorityLabels, shortDateLabel, validDeadline, type Task } from "./tasks";
-import { scenarioLabels, scenarioDescriptions } from "./assistant";
-import type { AiAction, AiSettings, AiProposal, AiRequest, Scenario } from "./assistant";
+import type { AiAction, AiSettings, AiProposal, AiRequest } from "./assistant";
 import UiIcon from "./UiIcon.vue";
+import UiSelect from "./UiSelect.vue";
 
 const { scrolling, onScroll } = useScrollActivity();
-const props = defineProps<{ tasks: Task[]; today: string; now?: string; locked: boolean }>();
-const emit = defineEmits<{ drag: [event: PointerEvent]; close: []; settings: []; apply: [expected: Task[], actions: AiAction[]]; date: [date: string, time: string | null] }>();
-const scenarioIcons = { plan: "calendar", dates: "calendar", split: "layers", priority: "flag" } as const;
+const props = defineProps<{ tasks: Task[]; today: string; now?: string; locked: boolean; initialText: string }>();
+const emit = defineEmits<{ drag: [event: PointerEvent]; close: []; settings: []; apply: [expected: Task[], actions: AiAction[], instruction: string]; date: [date: string, time: string | null] }>();
 const actionLabels = { create: "新增待办", reschedule: "调整截止时间", setPriority: "调整优先级", split: "拆分任务（保留原任务）" };
+const priorityOptions = (["high", "normal", "low"] as const).map(value => ({
+  value, label: priorityLabels[value], icon: value,
+}));
 const settings = shallowRef<AiSettings | null>(null);
 const loading = ref(true);
-const scenario = ref<Scenario>("plan");
-const instruction = ref("");
+const input = ref<HTMLTextAreaElement>();
+const dateOnly = ref(false);
+const instruction = ref(props.initialText);
 const selected = ref<string[]>([]);
 const outgoing = shallowRef<AiRequest | null>(null);
 const proposal = ref<AiProposal | null>(null);
@@ -25,7 +28,7 @@ const discarded = ref(false);
 const issue = ref("");
 const editor = ref<HTMLFormElement>();
 const candidates = computed(() => props.tasks.filter(task => !task.completed));
-const heading = computed(() => outgoing.value ? "确认发送" : proposal.value ? "建议预览 · 尚未保存" : "AI 助手");
+const heading = computed(() => outgoing.value ? "确认发送" : proposal.value ? "建议预览 · 尚未保存" : "AI 识别");
 const unavailable = computed(() => {
   const state = settings.value;
   if (!state) return "无法读取 AI 设置";
@@ -41,32 +44,23 @@ onMounted(async () => {
   try { settings.value = await desktop.aiSettings(); }
   catch { issue.value = "请打开设置重新读取服务商配置。"; }
   finally { loading.value = false; }
+  await nextTick();
+  input.value?.focus();
 });
-
-function changeScenario(next: Scenario) {
-  if (scenario.value === next) return;
-  scenario.value = next;
-  selected.value = [];
-  issue.value = "";
-}
 
 function preview() {
   if (busy.value || unavailable.value || !settings.value) return;
-  const tasks = scenario.value === "dates" ? [] : candidates.value
+  const tasks = candidates.value
     .filter(task => selected.value.includes(task.id))
     .map(task => ({ ...task, priority: task.priority ?? "normal" }));
   if (!instruction.value.trim() && !tasks.length) {
-    issue.value = scenario.value === "dates" ? "请输入需要识别日期的文本。" : "请输入说明或选择相关任务。";
+    issue.value = "请输入待办内容或勾选已有待办。";
     return;
   }
   if (tasks.length > 20) { issue.value = "每次最多选择 20 项任务。"; return; }
-  if ((scenario.value === "split" || scenario.value === "priority") && !tasks.length) {
-    issue.value = "请先选择需要处理的待办。";
-    return;
-  }
   const now = new Date();
   outgoing.value = {
-    scenario: scenario.value, day: localDay(now), localTime: localTime(now),
+    scenario: "smart", day: localDay(now), localTime: localTime(now),
     instruction: instruction.value, tasks, config: settings.value.config,
   };
   issue.value = "";
@@ -81,6 +75,8 @@ async function send() {
   try {
     const response = await desktop.generateAi(operationId(), request);
     if (!discarded.value) {
+      // Keep the date editor open even when the user clears its date field.
+      dateOnly.value = !!response.date && !response.actions.length;
       proposal.value = response;
       expected.value = request.tasks;
     }
@@ -98,9 +94,9 @@ function validAction(action: AiAction) {
 
 function apply() {
   const actions = proposal.value?.actions;
-  if (!actions?.length || busy.value || props.locked || scenario.value === "dates") return;
+  if (!actions?.length || busy.value || props.locked) return;
   if (!actions.every(validAction) || !editor.value?.reportValidity()) return;
-  emit("apply", expected.value, JSON.parse(JSON.stringify(actions)));
+  emit("apply", expected.value, JSON.parse(JSON.stringify(actions)), instruction.value);
   emit("close");
 }
 
@@ -170,8 +166,8 @@ function useDate() {
         </ul>
         <h3>发送内容</h3>
         <div class="message">
-          <p>{{ scenarioLabels[outgoing.scenario] }} · 本地时间 {{ outgoing.day }} {{ outgoing.localTime }}</p>
-          <p v-if="outgoing.instruction">补充说明　{{ outgoing.instruction }}</p>
+          <p>本地时间 {{ outgoing.day }} {{ outgoing.localTime }}</p>
+          <p v-if="outgoing.instruction">本次输入　{{ outgoing.instruction }}</p>
           <p v-if="outgoing.config.prompts[outgoing.scenario]">自定义提示词　{{ outgoing.config.prompts[outgoing.scenario] }}</p>
           <p class="muted">未选任务不会发送。</p>
           <details>
@@ -192,7 +188,7 @@ function useDate() {
     <template v-else-if="proposal">
       <form ref="editor" class="panel-scroll inset-scroll proposal" :class="{ scrolling }" @scroll="onScroll" @submit.prevent>
         <p v-if="proposal.summary">{{ proposal.summary }}</p>
-        <template v-if="scenario==='dates'">
+        <template v-if="dateOnly">
           <h3>{{ proposal.date ? '核对日期和截止时间' : '未识别到明确日期，可手动选择' }}</h3>
           <div class="chips">
             <input type="date" aria-label="日期" min="0001-01-01" max="9999-12-31"
@@ -200,7 +196,7 @@ function useDate() {
             <!-- A partial native time can have an empty value. Reset the control when its date is removed. -->
             <input :key="proposal.date ? 'timed' : 'undated'" type="time" aria-label="截止时间" step="60" :disabled="!proposal.date"
               :value="proposal.dueTime??''" @input="changeTime(proposal,$event)">
-            <button v-if="proposal.dueTime" type="button" aria-label="清除时间" title="清除时间"
+            <button v-if="proposal.dueTime" class="clear-time" type="button" aria-label="清除时间" title="清除时间"
               @click="proposal.dueTime=null"><UiIcon name="x" :size="15" /></button>
           </div>
           <p v-if="!validDeadline(proposal.date,proposal.dueTime)" class="panel-error" role="alert">请检查日期和时间。</p>
@@ -224,15 +220,11 @@ function useDate() {
                     :value="item.dueDate??''" @input="changeDate(item,$event)">
                   <input :key="item.dueDate ? 'timed' : 'undated'" type="time" aria-label="截止时间" step="60" :disabled="!item.dueDate"
                     :value="item.dueTime??''" @input="changeTime(item,$event)">
-                  <button v-if="item.dueTime" type="button" aria-label="清除时间" title="清除时间"
+                  <button v-if="item.dueTime" class="clear-time" type="button" aria-label="清除时间" title="清除时间"
                     @click="item.dueTime=null"><UiIcon name="x" :size="15" /></button>
                 </template>
-                <div v-if="'priority' in item" class="priority" :class="item.priority">
-                  <UiIcon name="flag" :size="15" />
-                  <select v-model="item.priority" :aria-label="action.type==='setPriority'?'新优先级':'优先级'">
-                    <option value="high">高</option><option value="normal">普通</option><option value="low">低</option>
-                  </select>
-                </div>
+                <UiSelect v-if="'priority' in item" v-model="item.priority" class="priority" :class="item.priority"
+                  :label="action.type==='setPriority'?'新优先级':'优先级'" :options="priorityOptions" />
               </div>
             </div>
             <p v-if="!validAction(action)" class="panel-error">请检查标题、日期、时间和步骤，或移除此建议。</p>
@@ -240,11 +232,11 @@ function useDate() {
         </template>
       </form>
       <footer class="assistant-actions">
-        <button @click="proposal=null">放弃建议</button>
-        <template v-if="scenario==='dates'">
+        <button @click="proposal=null">{{ proposal.actions.length || dateOnly ? '放弃建议' : '返回编辑' }}</button>
+        <template v-if="dateOnly">
           <button class="primary use-date" :disabled="locked||!proposal.date||!validDeadline(proposal.date,proposal.dueTime)" @click="useDate">使用此日期添加待办</button>
         </template>
-        <button v-else class="primary" :disabled="locked||!proposal.actions.length||!proposal.actions.every(validAction)" @click="apply">
+        <button v-else-if="proposal.actions.length" class="primary" :disabled="locked||!proposal.actions.every(validAction)" @click="apply">
           确认写入 {{ proposal.actions.length }} 项
         </button>
       </footer>
@@ -252,27 +244,22 @@ function useDate() {
 
     <template v-else>
       <div class="panel-scroll inset-scroll compose" :class="{ scrolling }" @scroll="onScroll">
-        <div class="scenario-grid" role="group" aria-label="智能操作">
-          <button v-for="(label,id) in scenarioLabels" :key="id" :aria-pressed="scenario===id" @click="changeScenario(id)">
-            <UiIcon :name="scenarioIcons[id]" :size="19" />{{ label }}
-          </button>
-        </div>
-        <textarea aria-label="补充说明" rows="2" maxlength="2000" v-model="instruction"
-          :placeholder="scenario==='dates'?'例如，明天上午 10 点前交周报':'补充说明…'"></textarea>
-        <section v-if="scenario!=='dates'" class="task-picker" aria-label="本次允许发送的任务（默认不选）">
-          <h3>本地待办（未完成）<span class="muted">{{ selected.length ? '已选 '+selected.length+' / 20' : '共 '+candidates.length+' 项' }}</span></h3>
-          <p v-if="!candidates.length" class="muted">当前没有未完成的任务。</p>
+        <textarea ref="input" aria-label="待办内容和要求" rows="6" maxlength="2000" v-model="instruction"
+          placeholder="粘贴待办清单，或直接描述要做的事。&#10;&#10;例如，明天上午 10 点测试 BMS，周五上线。帮我把上线任务拆成几步。"
+          @input="issue=''" />
+        <details v-if="candidates.length" class="task-picker" :open="selected.length > 0">
+          <summary>关联已有待办<span class="muted">{{ selected.length ? '已选 '+selected.length+' / 20' : '可选' }}</span></summary>
           <label v-for="task in candidates" :key="task.id" class="checklabel">
             <input type="checkbox" v-model="selected" :aria-label="task.title" :value="task.id"
               :disabled="!selected.includes(task.id)&&selected.length>=20">
             <span>{{ task.title }}</span><small class="muted">{{ shortDateLabel(task.dueDate,today,false,task.dueTime,now) }}</small>
           </label>
-        </section>
+        </details>
       </div>
       <footer>
         <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
         <button class="wide primary" @click="preview">预览发送内容</button>
-        <p class="hint muted"><UiIcon name="info" :size="16" />{{ scenarioDescriptions[scenario] }}</p>
+        <p class="hint muted"><UiIcon name="info" :size="16" />可识别日期、拆分任务、安排今日计划和优先级。已有待办仅发送勾选项。</p>
       </footer>
     </template>
   </section>
@@ -280,7 +267,7 @@ function useDate() {
 <style scoped>
 .assistant-panel { gap: 10px; min-width: 0; font-size: 13px; }
 .assistant-heading h2 { font-size: 18px; font-weight: 650; }
-.assistant-heading button, .suggestion-title button, .suggestion-fields .remove-step, .chips button {
+.assistant-heading button, .suggestion-title button, .suggestion-fields .remove-step, .clear-time {
   display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
   border: 0; background: transparent; color: var(--muted); flex: none;
 }
@@ -315,22 +302,15 @@ function useDate() {
 .assistant-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 .assistant-actions button:not(.primary):hover { background: var(--hover); }
 .assistant-panel .wide { font-size: 14px; min-height: 35px; }
-.scenario-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
-.scenario-grid button[aria-pressed] {
-  display: grid; justify-items: center; align-content: center; gap: 4px; min-height: 52px;
-  border: 1px solid var(--outline); background: var(--field); box-shadow: var(--control-shadow);
-  border-radius: 10px; font-size: 12px; font-weight: 550; padding: 6px 1px;
-}
-.scenario-grid button[aria-pressed="true"] { border-color: var(--tint-line); background: var(--tint); color: var(--accent); font-weight: 650; }
-.scenario-grid button[aria-pressed="false"]:hover { background: var(--hover); }
 .assistant-panel .compose textarea {
-  font-size: 13px; line-height: 1.5; border: 1px solid var(--line); border-radius: 10px; resize: vertical;
+  font-size: 14px; line-height: 1.55; border: 1px solid var(--line); border-radius: 10px; resize: vertical;
+  min-height: 110px; flex: 1 0 auto;
   background: var(--subtle); padding: 8px 10px;
 }
 .compose textarea::placeholder { color: var(--muted); opacity: 1; }
 .task-picker { border-top: 1px solid var(--line); padding-top: 9px; }
-.task-picker h3 { display: flex; justify-content: space-between; gap: 8px; padding-bottom: 5px; }
-.task-picker h3 span { font-weight: 400; }
+.task-picker summary { cursor: pointer; padding: 5px 0; font-weight: 550; }
+.task-picker summary span { float: right; font-weight: 400; }
 .task-picker .checklabel {
   display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 11px;
   min-height: 32px; padding: 6px 2px; line-height: 1.45; cursor: pointer;
@@ -353,9 +333,9 @@ function useDate() {
 .message summary { margin-top: 6px; cursor: pointer; color: var(--accent); font-weight: 550; }
 .message details p { margin-top: 6px; font-size: 12px; }
 .suggestion { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; padding: 9px 0; border-top: 1px solid var(--line); }
-.suggestion-title, .chips, .priority { display: flex; align-items: center; gap: 7px; }
+.suggestion-title, .chips { display: flex; align-items: center; gap: 7px; }
 .suggestion-title { justify-content: space-between; }
-.suggestion-title button:hover, .chips button:hover, .suggestion-fields .remove-step:hover { color: var(--danger); background: var(--error-surface); }
+.suggestion-title button:hover, .clear-time:hover, .suggestion-fields .remove-step:hover { color: var(--danger); background: var(--error-surface); }
 .suggestion-fields { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; align-items: center; }
 .suggestion-fields:has(.remove-step) { grid-template-columns: minmax(0,1fr) auto; }
 .suggestion-fields > input { font-size: 14px; font-weight: 550; border-radius: 9px; }
@@ -364,16 +344,7 @@ function useDate() {
   width: auto; min-height: 31px; border: 0; border-radius: 9px; background: var(--tint); color: var(--accent);
   padding: 5px 7px; font-size: 13px;
 }
-.priority { gap: 0; padding-block: 3px; background: var(--subtle); color: var(--text); }
+.chips .priority { width: 88px; max-width: 100%; padding-block: 3px; background: var(--subtle); color: var(--text); }
 .priority.high { background: var(--error-surface); color: var(--danger); }
 .priority.low { background: var(--soft); color: var(--muted); }
-.priority select { background: transparent; color: inherit; border: 0; padding: 3px; }
-.priority option { background: var(--surface); color: var(--text); }
-@media (max-width: 345px) {
-  .scenario-grid { gap: 4px; }
-  .scenario-grid button[aria-pressed] { font-size: 11px; }
-}
-@media (forced-colors: active) {
-  .scenario-grid button[aria-pressed="true"] { border-color: Highlight; }
-}
 </style>

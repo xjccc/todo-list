@@ -58,3 +58,46 @@ export function previewFullscreen(effect: EffectSpec): Promise<void> {
 export function playDueEffect(effect: EffectSpec, occurrence: string): Promise<void> {
   return invoke("play_due_effect", { spec: JSON.stringify(effect), occurrence });
 }
+
+export type ReminderAction = "dismiss" | "snooze" | "complete";
+
+export interface ReminderEntry {
+  task: import("./tasks").Task;
+  token: string;
+  occurrence: string;
+  fireAt: string;
+  followUp: boolean;
+}
+
+export interface QuietPeriod {
+  enabled: boolean;
+  start: string;
+  end: string;
+}
+
+export interface QuietHours {
+  lunch: QuietPeriod;
+  night: QuietPeriod;
+  passHigh: boolean;
+  pauseUntil: string | null;
+}
+
+export interface CenterState {
+  now: string;
+  enabled: boolean;
+  muted: boolean;
+  hours: QuietHours;
+  entries: ReminderEntry[];
+}
+
+export function readCenter(listing: boolean): Promise<CenterState> {
+  return invoke("reminder_center", { listing });
+}
+
+export function saveQuietHours(hours: QuietHours, pauseMinutes?: number): Promise<void> {
+  return invoke("save_quiet_hours", { hours, pauseMinutes });
+}
+
+export function answerCenter(token: string, action: ReminderAction): Promise<void> {
+  return invoke("answer_center", { token, action });
+}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue";
+import TaskDetails, {detailDraft, toDetails} from "./TaskDetails.vue";
 import RepeatEditor from "./RepeatEditor.vue";
 import UiIcon from "./UiIcon.vue";
 import { suggestedLead } from "./intent";
@@ -10,6 +11,7 @@ const props = defineProps<{ task: Task; today: string; now: string; busy: boolea
 const emit = defineEmits<{ close: []; save: [schedule: Schedule] }>();
 const dialog = ref<HTMLDialogElement>();
 const original = props.task.schedule;
+const details = ref(detailDraft(original));
 const repeat = shallowRef(original?.repeat);
 const plan = ref(original?.planDate ?? "");
 const before = ref<number | "">(original?.remindBefore ?? 0);
@@ -60,7 +62,8 @@ async function enable() {
 function unchanged() {
   const rule = repeat.value;
   const previous = original?.repeat;
-  return plan.value === (original?.planDate ?? "")
+  return JSON.stringify(toDetails(details.value)) === JSON.stringify(toDetails(detailDraft(original)))
+    && plan.value === (original?.planDate ?? "")
     && before.value === (original?.remindBefore ?? 0)
     && followMinute.value === (original?.waitingUntil ?? "")
     && rule?.kind === previous?.kind && rule?.until === previous?.until
@@ -79,7 +82,7 @@ function submit() {
     warning.value = "跟进时间已过，请重新选择。";
     return;
   }
-  const schedule: Schedule = {};
+  const schedule: Schedule = toDetails(details.value);
   if (repeat.value) schedule.repeat = repeat.value;
   if (plan.value) schedule.planDate = plan.value;
   if (before.value) schedule.remindBefore = before.value;
@@ -107,6 +110,7 @@ onMounted(async () => {
         <p id="schedule-subject" :title="task.title">{{ task.title }}</p>
       </header>
       <div class="fields inset-scroll">
+        <TaskDetails v-if="original?.checklist?.length" v-model="details"/>
         <section>
           <label for="plan-date"><UiIcon name="calendar-check" :size="16" />计划执行</label>
           <input id="plan-date" type="date" v-model="plan" min="0001-01-01" max="9999-12-31">
@@ -148,6 +152,7 @@ onMounted(async () => {
           <p v-if="followMinute > nowMinute">等待期间从今天和悬浮窗隐藏{{ original?.focusDate===today ? '，并取消今日重点' : '' }}，到时自动返回。</p>
           <p v-if="follow && reminder && followMinute>=reminder" class="warn">跟进时间不早于原提醒，只提醒跟进。</p>
         </section>
+        <TaskDetails v-if="!original?.checklist?.length" v-model="details"/>
         <RepeatEditor v-model="repeat" :due-date="task.dueDate" />
         <div v-if="enabled===false && (follow || reminder)" class="enable">
           <span>应用提醒已关闭</span>

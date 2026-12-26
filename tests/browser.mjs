@@ -84,7 +84,7 @@ async function testPolishedSurfaces() {
       const rect=button.getBoundingClientRect();
       return [button.title,Math.round(innerWidth-rect.x-rect.width/2),rect.y+rect.height/2];
     }));
-    assert.deepEqual(controls,[["缩为悬浮窗 (⌘⌥S)",94,16],["置顶",60,16],["更多设置",26,16]]);
+    assert.deepEqual(controls,[["提醒中心与免打扰",128,16],["缩为悬浮窗 (⌘⌥S)",94,16],["置顶",60,16],["更多设置",26,16]]);
     const fills=await page.locator(".todo,.tabs .selected,.new-task").evaluateAll(nodes=>
       nodes.map(node=>getComputedStyle(node).backgroundColor.match(/[\d.]+/g).slice(0,3).map(Number)));
     assert.ok(fills.every(([r,g,b])=>r<=g && g<=b && b-r<=30),"cool neutral surfaces, legible controls");

@@ -16,6 +16,7 @@ export type QuickEntryRequest = {
   day: string;
 } & (
   | { items: NewTask[] }
+  | { merge: { expected: Task; item: NewTask } }
   | { id: string; title: string; dueDate: string; dueTime: string | null }
 );
 export interface QuickEditRequest extends Deadline {

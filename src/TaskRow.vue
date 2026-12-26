@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { Deadline, Priority, Task } from "./tasks";
 import { advanceTime, countdown, isCompositionKey, priorityLabels, repeatLabel, shortDateLabel, waiting } from "./tasks";
+import { taskIcon } from "./intent";
 import DateControl from "./DateControl.vue";
 import FocusTitle from "./FocusTitle.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
@@ -48,6 +49,7 @@ const cancelDelete = ref<HTMLButtonElement>();
 const priorities: Priority[] = ["high", "normal", "low"];
 const highlighted = computed(() => props.task.schedule?.focusDate === props.today);
 const canHighlight = computed(() => !props.task.completed && !props.task.schedule?.waitingUntil);
+const scene = computed(() => taskIcon(props.task));
 const summaryIcon = computed(() => {
   const { waitingUntil, remindBefore, repeat } = props.task.schedule ?? {};
   if (waitingUntil) return "follow";
@@ -61,6 +63,8 @@ const summary = computed(() => {
   if (task.completed) return "";
   const { waitingUntil, planDate, remindBefore, repeat } = task.schedule ?? {};
   const details: string[] = [];
+  const steps = task.schedule?.checklist;
+  if (steps?.length) details.push("准备 "+steps.filter(step=>step.done).length+"/"+steps.length);
   if (compact && highlighted.value) details.push("今日重点");
   if (!compact && planDate && planDate !== task.dueDate) details.push("计划 " + shortDateLabel(planDate, today, true));
   if (waitingUntil) {
@@ -200,7 +204,7 @@ function keydown(event: KeyboardEvent) {
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
           @compositionend="composing = false" @blur="save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
-          :aria-label="'修改：' + task.title" @click="startEditing">{{ task.title }}<UiIcon
+          :aria-label="'修改：' + task.title" @click="startEditing"><UiIcon v-if="scene" class="task-scene" :name="scene" :size="15"/>{{ task.title }}<UiIcon
             v-if="task.priority === 'high' || task.priority === 'low'" class="priority-flag"
             :class="task.priority" name="flag" :size="14" /></button>
       </div>
@@ -248,6 +252,7 @@ function keydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+.task-scene { margin-right: 5px; color:var(--brand-ink); vertical-align:-2px; }
 .task-row { position: relative; padding: 8px 0; }
 .task-row::after {
   content: ""; position: absolute; inset: auto 0 0 37px; height: 1px; background: var(--line);

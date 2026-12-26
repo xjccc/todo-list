@@ -10,7 +10,7 @@
     "build": "pnpm typecheck && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:ui": "node tests/browser.mjs && node tests/quick-entry.mjs && node tests/planning.mjs && node --test tests/acl.test.mjs"
+    "test:ui": "node tests/browser.mjs && node tests/quick-entry.mjs && node tests/planning.mjs && node tests/smart-entry.mjs && node tests/smart-settings.mjs && node tests/reminder-center.mjs && node --test tests/acl.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

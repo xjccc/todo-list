@@ -26,7 +26,15 @@ export function repeatLabel(rule: Repeat): string {
   }
 }
 
+export interface ChecklistItem {
+  text: string;
+  done: boolean;
+}
+
 export interface Schedule {
+  icon?: string;
+  hint?: string;
+  checklist?: ChecklistItem[];
   repeat?: Repeat;
   planDate?: string;
   focusDate?: string;
@@ -52,7 +60,7 @@ export interface Task {
 }
 
 export interface Backup {
-  version: 1 | 2 | 3 | 4;
+  version: 1 | 2 | 3 | 4 | 5;
   tasks: Task[];
 }
 
@@ -69,6 +77,7 @@ export type Mutation =
   | { type: "skipOccurrence"; expected: Task }
   | { type: "schedule"; expected: Task; schedule: Schedule }
   | { type: "createBatch"; items: NewTask[] }
+  | { type: "mergeDraft"; expected: Task; item: NewTask }
   | { type: "setPriority"; id: string; priority: Priority }
   | { type: "applyAi"; expected: Task[]; operations: AiAction[] }
   | ({ type: "create"; id: string; title: string } & Deadline)
@@ -80,6 +89,24 @@ export type Mutation =
   | { type: "clearCompleted"; expected: Task[] }
   | { type: "undoClearCompleted"; clearId: string; tasks: Task[] }
   | { type: "restore"; backup: Backup };
+
+// Mirrors the native merge guard. A plain search match can be too broad for a write.
+export function mergeableTitle(a: string, b: string): boolean {
+  const normalize = (text: string) =>
+    Array.from(text.replace(/\p{White_Space}/gu, ""), c => c.toLowerCase()).join("");
+  const left = normalize(a), right = normalize(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const x = Array.from(left), y = Array.from(right);
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  if (short.length < 2 || 2 * short.length < long.length) return false;
+  let i = 0;
+  for (const c of long) {
+    if (short[i] === c) i++;
+    if (i === short.length) return true;
+  }
+  return false;
+}
 
 export function localDay(date = new Date()): string {
   return [String(date.getFullYear()).padStart(4, "0"), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");

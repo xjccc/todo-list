@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { dateLabel, isOverdue, nextDay, shortDateLabel, validCalendarDate, validClockTime, validDeadline, type Deadline } from "./tasks";
 import AnchoredPopover from "./AnchoredPopover.vue";
+import QuickTimes from "./QuickTimes.vue";
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{
@@ -208,12 +209,15 @@ watch([() => props.value, () => props.time], () => {
             <UiIcon name="clock" :size="15" />{{ time || '时间' }}
           </button>
         </div>
+        <QuickTimes v-if="!draft && !completed" class="reschedule" :today="today" :now="now" :time="time"
+          @choose="choose($event.dueDate,$event.dueTime)"/>
       </template>
     </AnchoredPopover>
   </div>
 </template>
 
 <style scoped>
+.reschedule { margin-top:6px; }
 .date-control { display: grid; justify-items: end; min-width: 0; }
 .date-button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;

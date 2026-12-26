@@ -6,6 +6,7 @@ import { generateEffect, loadEffect, previewFullscreen, readReminders, saveEffec
 import { defaultEffect, effectLabels, exampleHtml, parseEffect, type EffectSpec, type ReminderEffect } from "./reminderEffect";
 import ReminderPreview from "./ReminderEffect.vue";
 import UiIcon from "./UiIcon.vue";
+import QuietHours from "./QuietHours.vue";
 
 const emit = defineEmits<{ state: [state: { dirty: boolean; busy: boolean }] }>();
 const colors = { gold: "金色", silver: "银白", rose: "玫瑰色" };
@@ -13,6 +14,7 @@ const editors = { json: "JSON", html: "HTML", ai: "AI 生成" } as const;
 type Editor = keyof typeof editors;
 const enabled = ref<boolean | null>(null);
 const busy = ref(false);
+const quietBusy = ref(false);
 const switchError = ref("");
 const sound = ref(soundEnabled());
 const previewError = ref("");
@@ -65,7 +67,7 @@ watch(outgoing, request => {
 onBeforeUnmount(() => window.clearTimeout(confirmTimer));
 const issue = ref("");
 const feedback = ref<HTMLElement>();
-watch([dirty, busy], () => emit("state", { dirty: dirty.value, busy: busy.value }), { immediate: true });
+watch([dirty, busy, quietBusy], () => emit("state", { dirty: dirty.value, busy: busy.value || quietBusy.value }), { immediate: true });
 watch(issue, () => feedback.value?.scrollIntoView({ block: "nearest" }), { flush: "post" });
 
 async function readSwitch() {
@@ -202,6 +204,7 @@ async function send() {
         {{ switchError }} <button v-if="enabled === null" :disabled="busy" @click="updateSwitch()">重新读取</button>
       </p>
     </div>
+    <QuietHours @busy="quietBusy = $event" />
     <div class="stage" role="group" aria-label="动效预览">
       <ReminderPreview :key="replay" :effect="draft" />
       <button aria-label="重播动效" title="重播动效" @click="replay++"><UiIcon name="refresh" :size="15" /></button>

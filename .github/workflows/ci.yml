@@ -123,12 +123,15 @@ jobs:
     name: Native ${{ matrix.slug }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      RESTORE_TIMEOUT_MINUTES: '3'
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
       - name: Install pinned Rust and target
+        id: toolchain
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -136,7 +139,11 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustc --version
+          echo "cache_start=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: Restore Cargo dependencies for ordinary CI only
+        id: cargo_cache
+        timeout-minutes: ${{ fromJSON(env.RESTORE_TIMEOUT_MINUTES) }}
+        continue-on-error: true
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
@@ -144,7 +151,41 @@ jobs:
           cache-bin: false
           cache-workspace-crates: false
           cache-on-failure: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # Post re-evaluates this input. Never archive interrupted restore paths.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && env.SKIP_CARGO_CACHE_SAVE != 'true' }}
+      - name: Report Cargo cache and isolate interrupted restores
+        shell: bash
+        env:
+          CACHE_START: ${{ steps.toolchain.outputs.cache_start }}
+          CACHE_OUTCOME: ${{ steps.cargo_cache.outcome }}
+          CACHE_HIT: ${{ steps.cargo_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          elapsed=$(( $(date +%s) - CACHE_START ))
+          case "$CACHE_OUTCOME:$CACHE_HIT" in
+            success:true) result="exact hit" ;;
+            success:false) result="no exact hit (partial restore, miss or cache warning)" ;;
+            failure:*|success:*)
+              # Runner reports both timeout and other action failures as failure.
+              if [[ "$CACHE_OUTCOME" == success ]]; then
+                result="missing result"
+              elif (( elapsed >= RESTORE_TIMEOUT_MINUTES * 60 )); then
+                result="restore failed at or beyond timeout threshold"
+              else
+                result="restore failed"
+              fi
+              echo "::warning::Cargo cache $result after ${elapsed}s. Switching to a clean build."
+              mkdir "$RUNNER_TEMP/cargo-cold"
+              if [[ -e src-tauri/target ]]; then
+                mv src-tauri/target "$RUNNER_TEMP/incomplete-target"
+              fi
+              echo "SKIP_CARGO_CACHE_SAVE=true" >> "$GITHUB_ENV"
+              echo "CARGO_HOME=$RUNNER_TEMP/cargo-cold" >> "$GITHUB_ENV"
+              result="$result, clean build"
+              ;;
+            *) echo "::error::Unexpected Cargo cache outcome"; exit 1 ;;
+          esac
+          echo "Cargo cache ($RUNNER_OS, ${elapsed}s) — $result" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Native tests
         shell: bash
         env:

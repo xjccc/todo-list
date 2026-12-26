@@ -28,7 +28,7 @@ const NEXT_EVENT: &str = "
         WHERE fire_at BETWEEN max(?1, strftime('%Y-%m-%d %H:%M', ?2, '-1 day')) AND ?2
         UNION ALL
         -- If the lead was outside the catch-up window, use the deadline once.
-        -- Keep the original key: a dismissal or snooze must suppress both paths.
+        -- Keep the original key so one answer covers both paths.
         SELECT id, due_date || ' ' || due_time || '/' || remind_before,
                due_date || ' ' || due_time, 0
         FROM tasks
@@ -41,6 +41,8 @@ const NEXT_EVENT: &str = "
         WHERE NOT EXISTS (
             SELECT 1 FROM reminder_dismissals d
             WHERE d.deadline=a.deadline AND d.task_id=a.task_id
+              -- An expired snooze outside this window was never acknowledged.
+              AND (d.snooze_at IS NULL OR d.snooze_at >= max(?1, strftime('%Y-%m-%d %H:%M', ?2, '-1 day')))
         )
         UNION ALL
         SELECT * FROM snoozed_alerts
@@ -144,17 +146,137 @@ impl Store {
              ON CONFLICT(deadline,task_id) DO UPDATE SET snooze_at=excluded.snooze_at",
             params![event.key, event.task.id, snooze],
         ))?;
+        if event.follow_up && snooze.is_none() {
+            // Ending an acknowledged wait must not replay the reminder it superseded.
+            // Use the original follow-up minute, even if the card was snoozed.
+            db(tx.execute(
+                "INSERT INTO reminder_dismissals(deadline,task_id)
+                 SELECT due_date || ' ' || due_time || coalesce('/' || remind_before, ''), id
+                 FROM tasks WHERE id=?1 AND alert_at <= waiting_until
+                 ON CONFLICT(deadline,task_id) DO NOTHING",
+                [&event.task.id],
+            ))?;
+        }
         if matches!(action, ReminderAction::Complete) {
             // next_on verified the local minute and the entire task snapshot.
             let day = &now[..10];
-            let operation = Mutation::Complete {
-                id: event.task.id,
-                completed: true,
-            };
-            if apply_mutation(&tx, day, &operation)? {
+            if repeat::complete(&tx, &event.task.id, true, day)? > 0 {
                 record_daily_snapshot(&tx, day)?;
             }
         }
         db(tx.commit())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ReminderAction::{Dismiss, Snooze};
+
+    const DAY: &str = "2026-12-26";
+    const ENABLED: &str = "2026-12-24 12:00";
+    const LEAD: &str = "2026-12-26 14:45";
+    const DUE: &str = "2026-12-26 15:00";
+
+    fn meeting(lead: u32) -> Store {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let item = NewTask {
+            id: "meeting".into(),
+            title: "开会".into(),
+            due_date: Some(DAY.into()),
+            due_time: Some("15:00".into()),
+            schedule: Schedule {
+                remind_before: Some(lead),
+                ..Schedule::default()
+            },
+        };
+        store
+            .apply("add", DAY, &Mutation::CreateBatch { items: vec![item] })
+            .unwrap();
+        store
+    }
+
+    fn follow_at(store: &mut Store, operation: &str, minute: Option<&str>) {
+        let expected = store.tasks().unwrap().remove(0);
+        let schedule = Schedule {
+            waiting_until: minute.map(str::to_owned),
+            ..expected.schedule.clone()
+        };
+        store
+            .apply(operation, DAY, &Mutation::Schedule { expected, schedule })
+            .unwrap();
+    }
+
+    #[test]
+    fn missed_snooze_still_allows_one_deadline_after_reactivation_or_long_sleep() {
+        for (lead, first, since) in [
+            (15, LEAD, "2026-12-26 14:57"),
+            (2880, "2026-12-24 15:00", ENABLED),
+        ] {
+            let mut store = meeting(lead);
+            let card = store.next_event(ENABLED, first).unwrap().unwrap();
+            store
+                .answer_event(ENABLED, first, &card.token, Snooze)
+                .unwrap();
+            assert!(
+                store
+                    .next_event(since, "2026-12-26 14:59")
+                    .unwrap()
+                    .is_none()
+            );
+            let due = store
+                .next_event(since, DUE)
+                .unwrap()
+                .expect("missed snooze must not silence the deadline");
+            assert_eq!(due.fire_at, DUE);
+            store.answer_event(since, DUE, &due.token, Dismiss).unwrap();
+            assert!(store.next_event(since, DUE).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn live_snoozes_and_dismissals_suppress_deadline_fallback() {
+        let mut store = meeting(15);
+        let first = store.next_event(ENABLED, LEAD).unwrap().unwrap();
+        store
+            .answer_event(ENABLED, LEAD, &first.token, Snooze)
+            .unwrap();
+        let since = "2026-12-26 14:55";
+        let card = store.next_event(since, DUE).unwrap().unwrap();
+        assert_eq!(card.fire_at, since);
+        store.answer_event(since, DUE, &card.token, Snooze).unwrap();
+        assert!(store.next_event(since, DUE).unwrap().is_none());
+        let later = "2026-12-26 15:10";
+        let card = store.next_event(since, later).unwrap().unwrap();
+        assert_eq!(card.fire_at, later);
+        store
+            .answer_event(since, later, &card.token, Dismiss)
+            .unwrap();
+        assert!(store.next_event(since, later).unwrap().is_none());
+    }
+
+    #[test]
+    fn ending_acknowledged_wait_does_not_revive_a_superseded_deadline() {
+        for (follow, keep_lead) in [
+            ("2026-12-26 14:40", true),
+            (LEAD, false),
+            ("2026-12-26 14:50", false),
+        ] {
+            let mut store = meeting(15);
+            follow_at(&mut store, "wait", Some(follow));
+            let card = store.next_event(ENABLED, follow).unwrap().unwrap();
+            assert!(card.follow_up);
+            store
+                .answer_event(ENABLED, follow, &card.token, Dismiss)
+                .unwrap();
+            assert!(store.next_event(ENABLED, follow).unwrap().is_none());
+            follow_at(&mut store, "end", None);
+            let next = store.next_event(ENABLED, DUE).unwrap();
+            assert_eq!(
+                next.map(|e| e.fire_at).as_deref(),
+                keep_lead.then_some(LEAD),
+                "{follow}"
+            );
+        }
     }
 }

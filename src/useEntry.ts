@@ -36,7 +36,9 @@ function combine(local: Entry | null, ai: Entry, text: string): Entry {
 export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<boolean>,
                          clock: () => Date, canSend: () => boolean) {
   const prefs = shallowRef<SmartPrefs>();
-  const busy = ref(false), warning = ref(""), reviewing = ref(false);
+  const busy = ref(false), warning = ref("");
+  // A review owns its initial values even when the live suggestion expires.
+  const reviewing = shallowRef<{entry: Entry; day: string; fromAI: boolean}>();
   const generated = shallowRef<Entry>();
   const edited = shallowRef<Entry>();
   const stopped = ref(false);
@@ -60,7 +62,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
   function reset() {
     cancel();
     warning.value = "";
-    reviewing.value = false;
+    reviewing.value = undefined;
     edited.value = generated.value = undefined;
     stopped.value = false;
   }
@@ -82,7 +84,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
   function edit(value: Entry) {
     cancel();
     edited.value = value;
-    reviewing.value = false;
+    reviewing.value = undefined;
     warning.value = "";
   }
   async function recognize(manual: boolean) {
@@ -120,6 +122,10 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
   function suspend() {
     cancel();
     stopped.value = true;
+  }
+  function inspect(value: Entry) {
+    suspend();
+    reviewing.value = {entry: value, day: localDay(clock()), fromAI: !!generated.value && !edited.value};
   }
   function suggest(value: Entry, today: string, now: string) {
     const scene = sceneIcon(value.title);
@@ -164,7 +170,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     window.removeEventListener("focus",refresh);
     window.removeEventListener("blur",cancel);
   });
-  return reactive({prefs, canRequest, entry, reviewing, busy, warning, generated, edited, refresh, skip, edit, recognize, suspend, suggest});
+  return reactive({prefs, canRequest, entry, reviewing, busy, warning, generated, edited, refresh, skip, inspect, edit, recognize, suspend, suggest});
 }
 
 export type EntryState = ReturnType<typeof useEntry>;

@@ -163,13 +163,41 @@ try {
     await input.fill("半小时后提醒我拿快递");
     await btn("发送本条给 AI").click();
     await btn("核对识别结果").waitFor();
+    const dialog=page.getByRole("dialog",{name:"核对识别结果"});
+    const title=dialog.getByLabel("任务名称");
+    await btn("核对识别结果").click();
+    await title.fill("我编辑的快递草稿");
     await page.clock.setFixedTime(new Date("2026-12-26T16:14:00Z"));
-    await page.getByText("日期已变化，请重新核对时间").waitFor();
+    await page.getByText("日期已变化，请重新核对时间").waitFor({state:"attached"});
+    assert.ok(await dialog.isVisible(),"切换日期时应保留核对中的草稿");
+    assert.equal(await title.inputValue(),"我编辑的快递草稿");
+    await dialog.getByRole("alert").filter({hasText:/日期已变化/}).waitFor();
+    await dialog.getByRole("button",{name:"取消"}).click();
     await input.press("Enter");
     await page.waitForFunction(()=> {
       const latest=window.todoFixture.calls.at(-1);
       return (latest?.operation??latest)?.dueTime==="00:44";
     });
+    await input.fill("安排下次拿件");
+    await btn("发送本条给 AI").click();
+    await btn("核对识别结果").click();
+    await title.fill("手改后保存的事项");
+    const requests=(await calls()).length;
+    await page.evaluate(()=>{
+      const prefs=window.todoFixture.preferences;
+      prefs.profileRevision++;
+      prefs.ready=false;
+      window.dispatchEvent(new Event("smart-prefs-changed"));
+    });
+    await dialog.getByRole("alert").filter({hasText:/识别设置/}).waitFor();
+    assert.equal(await title.inputValue(),"手改后保存的事项");
+    await btn("应用到草稿").click();
+    await input.press("Enter");
+    await page.waitForFunction(()=>{
+      const latest=window.todoFixture.calls.at(-1);
+      return (latest?.operation??latest)?.title==="手改后保存的事项";
+    });
+    assert.equal((await calls()).length,requests);
     assert.deepEqual(errors,[]);
     await page.close();
     console.log("PASS smart entry, local fallback, merged draft, preview, exact payload, cache, late response and IME",quick?"quick":"main");

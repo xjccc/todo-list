@@ -5,7 +5,7 @@ import type { Entry } from "./entryRules";
 import TaskDetails, {detailDraft, toDetails} from "./TaskDetails.vue";
 import RepeatEditor from "./RepeatEditor.vue";
 
-const props = defineProps<{entry:Entry}>();
+const props = defineProps<{entry:Entry;notice:string}>();
 const emit = defineEmits<{apply:[Entry];close:[]}>();
 const dialog = ref<HTMLDialogElement>();
 const title = ref(props.entry.title);
@@ -55,7 +55,7 @@ onMounted(()=>dialog.value?.showModal());
         <RepeatEditor v-model="repeat" :due-date="day||null"/>
         <TaskDetails v-model="details" />
       </div>
-      <p v-if="error" role="alert">{{error}}</p>
+      <p v-if="error || notice" role="alert">{{error || notice}}</p>
       <footer><button type="button" @click="emit('close')">取消</button><button class="primary" :disabled="!!error">应用到草稿</button></footer>
     </form>
   </dialog>

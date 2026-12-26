@@ -19,10 +19,13 @@ const summary = computed(()=>{
   return parts.join(" · ");
 });
 const reviewable = computed(()=>props.preview && (summary.value || props.smart.generated || props.smart.edited));
-function inspect(){
-  props.smart.suspend();
-  props.smart.reviewing=true;
-}
+const reviewNotice = computed(() => {
+  const review = props.smart.reviewing;
+  if (!review) return "";
+  if (review.day !== props.today) return "日期已变化，请确认草稿中的日期和时间。";
+  if (review.fromAI && !props.smart.generated) return "识别设置已变化或暂不可用，请核对保留的草稿。";
+  return "";
+});
 </script>
 <template>
   <div v-if="smart.canRequest || smart.busy || duplicate || reviewable || smart.warning" class="smart-strip">
@@ -38,14 +41,13 @@ function inspect(){
     <p v-if="smart.warning" role="alert">{{smart.warning}}</p>
     <template v-if="reviewable && preview">
       <div class="line">
-        <button type="button" class="review" :disabled="disabled" aria-label="核对识别结果" @click="inspect">
+        <button type="button" class="review" :disabled="disabled" aria-label="核对识别结果" @click="smart.inspect(preview)">
           <UiIcon name="orbit" :size="15" /><b>{{smart.edited?'已调整':smart.generated?'AI 建议':'已识别'}}</b>
           <span :title="summary">{{summary || '查看详情'}}</span><UiIcon name="chevron-right" :size="13" />
         </button>
         <button v-if="smart.generated || smart.edited" type="button" :disabled="disabled" @click="smart.skip();emit('focus')">撤回</button>
       </div>
       <p v-if="preview.note" role="status">{{preview.note}}</p>
-      <EntryReview v-if="smart.reviewing" :entry="preview" @apply="emit('apply',$event)" @close="smart.reviewing=false;emit('focus')"/>
     </template>
     <div v-if="duplicate && !smart.busy" class="line duplicate">
       <UiIcon name="layers" :size="14"/>
@@ -55,6 +57,8 @@ function inspect(){
         @click="emit('merge',duplicate)">合并</button>
     </div>
   </div>
+  <EntryReview v-if="smart.reviewing" :entry="smart.reviewing.entry" :notice="reviewNotice"
+    @apply="emit('apply',$event)" @close="smart.reviewing=undefined;emit('focus')"/>
 </template>
 <style scoped>
 .smart-strip{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-width:0;flex:none;color:var(--muted);font-size:12px;line-height:1.45;}

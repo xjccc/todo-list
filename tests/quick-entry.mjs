@@ -22,12 +22,30 @@ for (const input of ["明天的计划", "9:30到10:30会议", "24:00开会", "�
   assert.equal(parseQuickDeadline(input), null, input);
 }
 const saturday = new Date(2026, 11, 26, 23, 45);
+// A Monday distinguishes next Friday from this Friday, including at the year boundary.
+const monday = new Date(2026, 11, 28, 8, 30);
+for (const week of ["周", "星期", "礼拜"]) {
+  for (const prefix of ["下", "下个", "下一个"]) {
+    const when = prefix + week + "五9点";
+    for (const input of [when + "开会", "开会 " + when]) {
+      assert.deepEqual(parseEntry(input,monday), {title:"开会",dueDate:"2027-01-08",dueTime:"09:00"}, input);
+    }
+  }
+  for (const prefix of ["上个", "上一个", "每个", "下下个", "每两", "隔"]) {
+    const input = "开会 " + prefix + week + "一9点";
+    assert.equal(parseEntry(input,monday),null,input);
+  }
+}
 const entries = [
   ["今天下午三点开会，提前15分钟提醒", "开会", "2026-12-26", "15:00", 15],
   ["明天下午三点前交周报", "交周报", "2026-12-27", "15:00"],
   ["明天交周报", "交周报", "2026-12-27", null],
   ["提交材料 明天", "提交材料", "2026-12-27", null],
   ["周五交报告", "交报告", "2027-01-01", null],
+  ["明天九点整开会", "开会", "2026-12-27", "09:00"],
+  ["明天九点整理材料", "整理材料", "2026-12-27", "09:00"],
+  ["下礼拜一九点开会", "开会", "2026-12-28", "09:00"],
+  ["坐2号线 8:30", "坐2号线", "2026-12-26", "08:30"],
   ["下周一9点开会", "开会", "2026-12-28", "09:00"],
   ["下周一九点开会", "开会", "2026-12-28", "09:00"],
   ["星期二八点交作业", "交作业", "2026-12-29", "08:00"],
@@ -50,6 +68,7 @@ for (const [input,title,dueDate,dueTime,remindBefore] of entries) {
     { title, dueDate, dueTime, ...(remindBefore ? {remindBefore} : {}) }, input);
 }
 for (const text of ["明天的计划", "明天和后天开会", "下周开会 9:30", "每周五写报告", "开会 每周五下午三点",
+  "27日去机场 8:30", "15号开会 9:30", "下礼拜一开会 9:30", "9:00 二十七号交材料", "上礼拜三九点开会",
   "明晚开会 19:00", "下个月开会 9:30", "两周后开会 9:00", "9点下月交报告", "10:00 3个星期后取票",
   "下周一25点开会", "周二9点到10点会议", "开会9点周二", "下周一9点开会周二",
   "大后天", "交周报 大后天", "开会 上星期二", "送材料 下下星期二", "收件 下下周一 9 点",

@@ -1,8 +1,8 @@
 import { localDay, localTime, validCalendarDate } from "./tasks.ts";
 
 const digits = "零一二三四五六七八九";
-const dayWord = /今天|今日|明天|明日|后天|(?:下|本|这)?(?:周|星期)[一二三四五六日天]/gu;
-const clock = /(?:(凌晨|早上|上午|中午|下午|晚上)\s*)?(?:(\d{1,2})[:：](\d{2})|([\d零〇一二两三四五六七八九十]{1,3})\s*点(?:\s*(半|整(?=\s|$)|钟|[\d零〇一二三四五六七八九十]{1,3}\s*分))?)/gu;
+const dayWord = /今天|今日|明天|明日|后天|(?:(?:[下这](?:一个?|个)?|本)\s*)?(?:周|星期|礼拜)[一二三四五六日天]/gu;
+const clock = /(?:(凌晨|早上|上午|中午|下午|晚上)\s*)?(?:(\d{1,2})[:：](\d{2})|([\d零〇一二两三四五六七八九十]{1,3})\s*点(?:\s*(半|整(?![理合改顿修装备队治编体形点个])|钟|[\d零〇一二三四五六七八九十]{1,3}\s*分))?)/gu;
 const duration = /(半|[\d零〇一二两三四五六七八九十]{1,5})\s*(分钟|小时|天)/u;
 const relative = new RegExp(duration.source + "后(?:提醒我)?", "gu");
 const advance = new RegExp("提前\\s*" + duration.source + "提醒(?:我)?$", "u");
@@ -49,7 +49,7 @@ function dayOffset(word: string | undefined, now: Date): number {
 function titleOutside(source: string, start: number, end: number): string | null {
   const before = source.slice(0, start);
   const after = source.slice(end).trimStart();
-  if (/每$/.test(before) || /大\s*后天|(?:上|下下|每)\s*(?:周|星期)/.test(source)) return null;
+  if (/每$/.test(before) || /大\s*后天|(?:上|下下|每|隔)\s*[一二两三四五六七八九十\d]*个?\s*(?:周|星期|礼拜)/.test(source)) return null;
   if (before && after && !/^(之前|前)$/.test(after)) return null;
   if (/[\d.:：/+~～—\-零〇一二两三四五六七八九十]$/.test(before)
     || /^[\d.:：/+~～—\-零〇一二两三四五六七八九十点分秒半刻]/.test(after)) return null;
@@ -58,7 +58,8 @@ function titleOutside(source: string, start: number, end: number): string | null
   // An unsupported date left in the title must not turn a trailing clock
   // into a reminder for today (e.g. “两周后开会 9:00”).
   if (!title || /^的/.test(title)
-    || /今天|今日|明天|明日|后天|昨天|前天|[今明昨后][早晨晚]|周[一二三四五六日天末]|星期|[本这上下]个?[周月]|每[天周月]|\d月|\d[-/]\d/.test(title)
+    || /今天|今日|明天|明日|后天|昨天|前天|[今明昨后][早晨晚]|周[一二三四五六日天末]|星期|礼拜|[本这上下]个?[周月]|每[天周月]|\d[-/]\d/.test(title)
+    || /[\d零〇一二两三四五六七八九十廿]\s*(?:月|日|号(?!线|楼|门|车|房))/.test(title)
     || /[\d零〇一二两三四五六七八九十半]\s*(?:个\s*)?[周月]\s*[前后]/.test(title)
     || /凌晨|早上|上午|中午|下午|晚上|提前|小时后|分钟后|下班前/.test(title)) return null;
   return title;

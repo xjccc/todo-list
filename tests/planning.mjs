@@ -26,6 +26,7 @@ for (const [title,minutes,icon] of [
 assert.equal(suggestedLead("开会",day,"14:48",day,now),5);
 assert.equal(suggestedLead("开会",day,"14:45",day,now),undefined);
 for (const title of ["取消开会", "不开会", "禁止通话", "别给客户打电话", "是否去机场", "待确认开会时间",
+  "无须打电话", "回电话待定", "停止通话", "无需回电话",
   "请勿给客户打电话", "切勿回电话", "避免给客户打电话", "切忌打电话", "莫要打电话", "勿忘取消会议"]) {
   assert.equal(sceneIcon(title),undefined,title);
   assert.equal(suggestedLead(title,day,"15:00",day,now),undefined,title);

@@ -72,9 +72,9 @@ export type Mutation =
   | { type: "setPriority"; id: string; priority: Priority }
   | { type: "applyAi"; expected: Task[]; operations: AiAction[] }
   | ({ type: "create"; id: string; title: string } & Deadline)
-  | { type: "rename"; id: string; title: string }
+  | { type: "rename"; id: string; expected: Task; title: string }
   | ({ type: "reschedule"; id: string; expected: Deadline; remindBefore?: number } & Deadline)
-  | { type: "complete"; id: string; completed: boolean }
+  | { type: "complete"; id: string; expected: Task; completed: boolean }
   | { type: "delete"; id: string; expected: Task }
   | { type: "undoDelete"; task: Task }
   | { type: "clearCompleted"; expected: Task[] }

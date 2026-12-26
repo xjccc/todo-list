@@ -31,6 +31,7 @@ interface Pending {
   day: string;
   operation: Mutation;
   done: () => void;
+  onConflict?: () => void;
 }
 
 const available = desktop.available();
@@ -48,6 +49,8 @@ const remindersOn = ref<boolean | null>(null);
 const offerReminders = ref(false);
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
+const renameDialog = ref<HTMLDialogElement>();
+const renameConflict = shallowRef<{ draft: string; current?: Task } | null>(null);
 const clearDialog = ref<HTMLDialogElement>();
 const clearPreview = shallowRef<Task[] | null>(null);
 const undoButton = ref<HTMLButtonElement>();
@@ -364,7 +367,7 @@ const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
 let backupTrigger: HTMLElement | undefined;
 
-const locked = computed(() => clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
+const locked = computed(() => renameConflict.value !== null || clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value || draftDeadline.value.dueTime !== null ||
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
 const visible = computed(() => view.value === "waiting" ? waitingTasks.value : unfinished(tasks.value, today.value, view.value, now.value));
@@ -480,25 +483,50 @@ async function retry() {
       if (!batchRejected) {
         try { tasks.value = await desktop.tasks(); void refreshReminders(); } catch { loaded.value = false; }
       }
+      if (staleTask) request.onConflict?.();
     } else { issue.value = message; }
   } finally {
     busy.value = false;
   }
 }
 
-function mutate(operation: Mutation, done: (id: string) => void = () => {}) {
+function mutate(operation: Mutation, done: (id: string) => void = () => {}, onConflict?: () => void) {
   if (locked.value) return;
   editWarning.value = "";
   mutationGeneration++;
   refreshDay();
   const id = operationId();
   pending.value = {
-    id, day: today.value, operation, done: () => {
+    id, day: today.value, operation, onConflict, done: () => {
       dismissNotice();
       done(id);
     },
   };
   void retry();
+}
+
+function renameTask(expected: Task, title: string, finish?: () => void) {
+  mutate({type: "rename", id: expected.id, expected, title}, finish, () => {
+    // A row can disappear or move between lists during the reload. Keep the
+    // draft above the row and require a fresh decision before another write.
+    finish?.();
+    const current = loaded.value ? tasks.value.find(item => item.id === expected.id) : undefined;
+    if (loaded.value) issue.value = "";
+    if (current?.title === title) return;
+    renameConflict.value = { draft: title, current };
+    nextTick(() => renameDialog.value?.showModal());
+  });
+}
+
+function resolveRename(useDraft: boolean) {
+  const conflict = renameConflict.value;
+  renameDialog.value?.close();
+  renameConflict.value = null;
+  if (useDraft && conflict?.current) renameTask(conflict.current, conflict.draft);
+}
+
+function setCompleted(expected: Task, completed: boolean) {
+  mutate({ type: "complete", id: expected.id, expected, completed });
 }
 
 function create(event?: KeyboardEvent) {
@@ -720,7 +748,7 @@ function confirmRestore() {
         <div v-if="edge" class="edge-row" @pointerdown="dragHeader">
           <template v-for="task in visibleFocusItems" :key="task.id">
             <input type="checkbox" class="task-check" :aria-label="'完成：' + task.title" :disabled="locked"
-              :checked="task.completed" @change="($event.target as HTMLInputElement).checked = false; mutate({ type:'complete', id:task.id, completed:true })">
+              :checked="task.completed" @change="($event.target as HTMLInputElement).checked = false; setCompleted(task, true)">
             <div class="compact-title">
               <FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked"
                 :preview-open="previewId !== null" @preview="openTitlePreview(task, $event)" />
@@ -739,7 +767,7 @@ function confirmRestore() {
             :upcoming="prefs.display.focus==='upcoming'" :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
             @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
             @preview="openTitlePreview(task, $event)" @reschedule="postpone(task, $event)"
-            @complete="mutate({ type:'complete', id:task.id, completed:$event })"
+            @complete="setCompleted(task, $event)"
             @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
         </ul>
         <div v-else class="empty">
@@ -755,7 +783,7 @@ function confirmRestore() {
               compact :marquee-titles="prefs.display.marqueeTitles" :preview-open="previewId !== null"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn" @preview="openTitlePreview(task, $event)"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)" @reschedule="postpone(task, $event)"
-              @complete="mutate({ type:'complete', id:task.id, completed:$event })"
+              @complete="setCompleted(task, $event)"
               @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
           </ul>
         </template>
@@ -764,7 +792,7 @@ function confirmRestore() {
             <li v-for="task in completed" :key="task.id">
               <label>
                 <input type="checkbox" class="task-check" :aria-label="'恢复：' + task.title" :disabled="locked" :checked="task.completed"
-                  @change="($event.target as HTMLInputElement).checked = true; mutate({ type:'complete', id:task.id, completed:false })">
+                  @change="($event.target as HTMLInputElement).checked = true; setCompleted(task, false)">
                 <span>{{ task.title }}</span><UiIcon name="undo" :size="16" />
               </label>
             </li>
@@ -852,8 +880,8 @@ function confirmRestore() {
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
-              @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
-              @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
+              @editing="setRowEditing(task.id,$event)" @rename="renameTask"
+              @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
               @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
           <div v-if="!visible.length && !draft.trim()" class="empty">
@@ -863,8 +891,8 @@ function confirmRestore() {
           <CompletedSection v-if="completed.length" v-model:expanded="showCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
             <ul class="task-list" aria-label="已完成任务">
               <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
-                @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
-                @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
+                @editing="setRowEditing(task.id,$event)" @rename="renameTask"
+                @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
                 @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
             </ul>
           </CompletedSection>
@@ -879,6 +907,18 @@ function confirmRestore() {
       @save="saveSchedule(scheduling,$event)" @close="scheduling=null; refreshReminders()" />
     <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
       @confirm="addBatch" @cancel="batchText=''; issue=''; focusInput()" />
+    <dialog ref="renameDialog" class="clear-dialog" aria-labelledby="rename-heading" @cancel.prevent="resolveRename(false)">
+      <template v-if="renameConflict">
+        <h2 id="rename-heading">{{ renameConflict.current ? '其他窗口已更新这项待办' : '暂时无法保存标题' }}</h2>
+        <p v-if="renameConflict.current">当前标题<strong>{{ renameConflict.current.title }}</strong></p>
+        <p v-else>{{ loaded ? "这项待办已不存在。" : "读取最新待办失败。" }}可以先复制草稿。</p>
+        <p>我的草稿<strong>{{ renameConflict.draft }}</strong></p>
+        <div>
+          <button type="button" autofocus @click="resolveRename(false)">{{ renameConflict.current ? '保留当前标题' : '关闭' }}</button>
+          <button v-if="renameConflict.current" type="button" @click="resolveRename(true)">使用我的草稿</button>
+        </div>
+      </template>
+    </dialog>
     <dialog ref="clearDialog" class="clear-dialog" aria-labelledby="clear-heading" aria-describedby="clear-description"
       @cancel="clearPreview = null" @close="clearPreview = null">
       <h2 id="clear-heading">清空 {{ clearPreview?.length }} 项已完成事项？</h2>
@@ -1012,6 +1052,7 @@ function confirmRestore() {
 .clear-dialog::backdrop { background: rgb(8 14 22 / .35); }
 .clear-dialog h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .clear-dialog p { color: var(--muted); font-size: 13px; line-height: 1.45; margin: 7px 0 15px; }
+.clear-dialog strong { display: block; margin-top: 3px; color: var(--text); font-weight: 500; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22vh; overflow: auto; }
 .clear-dialog div { display: flex; gap: 10px; }
 .clear-dialog button { flex: 1; min-height: 34px; background: var(--subtle); font-size: 14px; font-weight: 500; }
 .clear-dialog .confirm-clear { background: var(--error-surface); color: var(--danger); }

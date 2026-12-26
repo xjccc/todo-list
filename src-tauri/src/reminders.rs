@@ -269,6 +269,7 @@ mod tests {
                 DAY,
                 &Mutation::Rename {
                     id: "edited".into(),
+                    expected: Some(current(&store, NOW).unwrap().unwrap().task),
                     title: "changed".into(),
                 },
             )
@@ -308,6 +309,7 @@ mod tests {
                 DAY,
                 &Mutation::Complete {
                     id: "done".into(),
+                    expected: Some(current(&store, NOW).unwrap().unwrap().task),
                     completed: true,
                 },
             )

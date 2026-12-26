@@ -186,6 +186,11 @@ export function installDesktopFixture(data = []) {
           if(state.rejectAi && operation.type==="applyAi") throw "AI_PLAN_REJECTED: 预览中的任务已发生变化，请重新生成方案";
           if (!state.receipts.has(operationId)) {
             const task = state.tasks.find(({ id }) => id === operation.id);
+            if (operation.type === "rename" || operation.type === "complete") {
+              if (!task || JSON.stringify(task) !== JSON.stringify(operation.expected)) {
+                throw "TASK_CONFLICT: 待办已在其他窗口更新或删除，请核对后再操作。";
+              }
+            }
             switch (operation.type) {
               case "create": state.tasks.push({ id: operation.id, title: operation.title, dueDate: operation.dueDate, dueTime: operation.dueTime, completed: false, createdOrder: state.nextOrder++, priority:"normal" }); break;
               case "createBatch": {

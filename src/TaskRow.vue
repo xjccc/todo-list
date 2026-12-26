@@ -21,7 +21,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   editing: [active: boolean];
-  rename: [title: string, done: () => void];
+  rename: [expected: Task, title: string, finish: () => void];
   reschedule: [deadline: Deadline];
   complete: [completed: boolean];
   remove: [expected: Task];
@@ -32,7 +32,7 @@ const emit = defineEmits<{
   preview: [trigger: HTMLElement];
 }>();
 
-const editing = ref(false);
+const editing = shallowRef<Task | null>(null);
 const saving = ref(false);
 const draft = ref("");
 const editor = ref<HTMLTextAreaElement>();
@@ -134,7 +134,7 @@ watch(() => props.locked, locked => {
 
 async function startEditing() {
   draft.value = props.task.title;
-  editing.value = true;
+  editing.value = props.task;
   emit("editing", true);
   closeMenu();
   await nextTick();
@@ -143,7 +143,7 @@ async function startEditing() {
 }
 
 function finishEditing(focusTitle = false) {
-  editing.value = false;
+  editing.value = null;
   emit("editing", false);
   saving.value = false;
   if (focusTitle) nextTick(() => titleButton.value?.focus());
@@ -157,12 +157,12 @@ onBeforeUnmount(() => {
 function save(focusTitle = false) {
   if (!editing.value || saving.value || composing.value || props.locked) return;
   const title = draft.value.trim();
-  if (!title || title === props.task.title) {
+  if (!title || title === editing.value.title) {
     finishEditing(focusTitle);
     return;
   }
   saving.value = true;
-  emit("rename", title, () => finishEditing(focusTitle));
+  emit("rename", editing.value, title, () => finishEditing(focusTitle));
 }
 
 function complete(event: Event) {

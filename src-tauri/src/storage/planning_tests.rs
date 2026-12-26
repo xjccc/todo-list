@@ -209,7 +209,7 @@ fn focus_limit_applies_to_new_choices_restores_and_undo() {
             },
         )
         .unwrap();
-    store.apply("d", DAY, &fourth).unwrap();
+    let focused = store.apply("d", DAY, &fourth).unwrap();
     let undo = Mutation::UndoDelete { task: first };
     assert!(store.apply("undo", DAY, &undo).is_err());
     let completed = store
@@ -218,6 +218,7 @@ fn focus_limit_applies_to_new_choices_restores_and_undo() {
             DAY,
             &Mutation::Complete {
                 id: "d".into(),
+                expected: Some(focused[2].clone()),
                 completed: true,
             },
         )
@@ -385,6 +386,7 @@ fn lost_confirmation_cannot_affect_another_task_or_an_edited_occurrence() {
     let first = event(&store, EARLY);
     let rename = Mutation::Rename {
         id: "a".into(),
+        expected: Some(first.task.clone()),
         title: "changed".into(),
     };
     store.apply("rename", DAY, &rename).unwrap();
@@ -551,6 +553,7 @@ fn repeat_is_transferred_once_across_receipt_replay_reopening_and_backup_restore
     );
     let done = Mutation::Complete {
         id: current.id.clone(),
+        expected: Some(current.clone()),
         completed: true,
     };
     let result = store.apply("done", DAY, &done).unwrap();
@@ -574,13 +577,26 @@ fn repeat_is_transferred_once_across_receipt_replay_reopening_and_backup_restore
     };
     assert_eq!(store.apply("restore", DAY, &restore).unwrap(), result);
     let reopen = Mutation::Complete {
-        id: current.id,
+        id: current.id.clone(),
+        expected: Some(history.clone()),
         completed: false,
     };
-    store.apply("reopen", DAY, &reopen).unwrap();
-    assert_eq!(store.apply("again", DAY, &done).unwrap(), result);
+    let reopened = store.apply("reopen", DAY, &reopen).unwrap();
+    assert!(
+        store
+            .apply("stale", DAY, &done)
+            .unwrap_err()
+            .starts_with("TASK_CONFLICT:")
+    );
+    let again = Mutation::Complete {
+        id: current.id.clone(),
+        completed: true,
+        expected: Some(reopened[0].clone()),
+    };
+    assert_eq!(store.apply("again", DAY, &again).unwrap(), result);
     let last = Mutation::Complete {
         id: next.id.clone(),
+        expected: Some(next.clone()),
         completed: true,
     };
     let all = store.apply("last", "2026-12-27", &last).unwrap();
@@ -626,9 +642,10 @@ fn skip_has_stale_protection_stops_at_end_and_preserves_the_current_id() {
     );
     assert_eq!(store.tasks().unwrap(), changed);
     let stop = schedule(&changed[0], |s| s.repeat = None);
-    store.apply("stop", DAY, &stop).unwrap();
+    let stopped = store.apply("stop", DAY, &stop).unwrap();
     let done = Mutation::Complete {
-        id: current.id,
+        id: current.id.clone(),
+        expected: Some(stopped[0].clone()),
         completed: true,
     };
     assert_eq!(store.apply("done", DAY, &done).unwrap().len(), 1);
@@ -681,6 +698,7 @@ fn repeat_failure_rolls_back_both_the_completion_and_the_new_task() {
     let expected = recurrent_meeting(&mut store, r#"{"kind":"daily"}"#);
     let done = Mutation::Complete {
         id: expected.id.clone(),
+        expected: Some(expected.clone()),
         completed: true,
     };
     store
@@ -778,4 +796,37 @@ fn invalid_rules_and_deadline_removals_cannot_break_a_series() {
         );
     }
     assert_eq!(store.tasks().unwrap(), [current]);
+}
+
+#[test]
+fn a_quick_edit_invalidates_main_window_rename_and_completion_before_recurrence() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let original = recurrent_meeting(&mut store, r#"{"kind":"daily"}"#);
+    let edit = Mutation::QuickEdit {
+        expected: original.clone(),
+        title: "新会议".into(),
+        due_date: Some("2026-12-27".into()),
+        due_time: Some("08:30".into()),
+        completed: false,
+    };
+    let current = store.apply("edit", DAY, &edit).unwrap();
+    let stale = [
+        serde_json::json!({"type":"rename","id":original.id,"expected":original,"title":"旧草稿"}),
+        serde_json::json!({"type":"complete","id":original.id,"expected":original,"completed":true}),
+    ];
+    for wire in stale {
+        let op: Mutation = serde_json::from_value(wire).unwrap();
+        let error = store.apply("stale", DAY, &op).unwrap_err();
+        assert!(error.starts_with("TASK_CONFLICT:"));
+        assert_eq!(store.tasks().unwrap(), current);
+    }
+    let complete: Mutation = serde_json::from_value(serde_json::json!({
+        "type":"complete","id":original.id,"expected":current[0],"completed":true
+    }))
+    .unwrap();
+    let saved = store.apply("confirmed", DAY, &complete).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1].title, "新会议");
+    assert_eq!(saved[1].due_date.as_deref(), Some("2026-12-28"));
+    assert_eq!(store.apply("confirmed", DAY, &complete).unwrap(), saved);
 }

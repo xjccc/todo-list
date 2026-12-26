@@ -129,6 +129,8 @@ pub enum Mutation {
     Rename {
         id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Task>,
     },
     Reschedule {
         id: String,
@@ -143,6 +145,8 @@ pub enum Mutation {
     Complete {
         id: String,
         completed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Task>,
     },
     Delete {
         id: String,
@@ -850,6 +854,19 @@ fn undo_clear_completed(tx: &Transaction<'_>, clear_id: &str, tasks: &[Task]) ->
     Ok(tasks.len())
 }
 
+// v3 receipts use id-only payloads and are replayed before this check.
+// New writes must match the row that was displayed in the issuing window.
+fn require_current_task(tx: &Transaction<'_>, id: &str, expected: Option<&Task>) -> Result<()> {
+    let Some(task) = expected else {
+        return Err("TASK_CONFLICT: 请刷新后重新操作。".into());
+    };
+    validate_task(task)?;
+    if task.id != id || !task_matches(tx, task)? {
+        return Err("TASK_CONFLICT: 待办已在其他窗口更新或删除，请核对后再操作。".into());
+    }
+    Ok(())
+}
+
 fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool> {
     let changes = match op {
         Mutation::SetPriority { id, priority } => {
@@ -909,8 +926,12 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
                 changed
             }
         }
-        Mutation::Rename { id, title } => {
-            validate_id(id)?;
+        Mutation::Rename {
+            id,
+            title,
+            expected,
+        } => {
+            require_current_task(tx, id, expected.as_ref())?;
             validate_title(title)?;
             db(tx.execute(
                 "UPDATE tasks SET title=?1 WHERE id=?2 AND title<>?1",
@@ -955,8 +976,12 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             }
             update_deadline(tx, id, due_date, due_time, *remind_before)?
         }
-        Mutation::Complete { id, completed } => {
-            validate_id(id)?;
+        Mutation::Complete {
+            id,
+            completed,
+            expected,
+        } => {
+            require_current_task(tx, id, expected.as_ref())?;
             repeat::complete(tx, id, *completed, day)?
         }
         Mutation::Delete { id, expected } => {
@@ -1402,13 +1427,14 @@ mod tests {
         );
         let mut completed = vec![];
         for id in ["a", "b"] {
-            store.apply(id, day, &create(id, "待办", None)).unwrap();
+            let mut latest = store.apply(id, day, &create(id, "待办", None)).unwrap();
             completed = store
                 .apply(
                     &format!("complete-{id}"),
                     day,
                     &Mutation::Complete {
                         id: id.into(),
+                        expected: Some(latest.pop().unwrap()),
                         completed: true,
                     },
                 )
@@ -1446,6 +1472,7 @@ mod tests {
                 day,
                 &Mutation::Complete {
                     id: "a".into(),
+                    expected: Some(current[0].clone()),
                     completed: false,
                 },
             )
@@ -1576,6 +1603,8 @@ mod tests {
             r#"{"type":"create","id":"a","title":"A","dueDate":null}"#.to_owned(),
             r#"{"type":"reschedule","id":"a","dueDate":"2026-12-23"}"#.to_owned(),
             r#"{"type":"delete","id":"a"}"#.to_owned(),
+            r#"{"type":"rename","id":"a","title":"B"}"#.to_owned(),
+            r#"{"type":"complete","id":"a","completed":true}"#.to_owned(),
             format!(
                 r#"{{"type":"quickEdit","expected":{task},"title":"B","dueDate":null,"completed":false}}"#
             ),
@@ -1610,6 +1639,7 @@ mod tests {
                     "2026-12-22",
                     &Mutation::Complete {
                         id: "a".into(),
+                        expected: Some(store.tasks().unwrap().remove(0)),
                         completed: true,
                     },
                 )
@@ -1656,6 +1686,7 @@ mod tests {
                         &format!("2026-12-{day:02}"),
                         &Mutation::Rename {
                             id: "a".into(),
+                            expected: Some(store.tasks().unwrap().remove(0)),
                             title: format!("修改 {day}"),
                         },
                     )

@@ -261,6 +261,59 @@ async function testQuickEntryRefresh() {
   console.log("PASS: revision-only quick entry refresh, preserves unsaved draft and prevents stale snapshot after overlapping main write.");
 }
 
+async function testStaleRowActions() {
+  const page = await browser.newPage({viewport:{width:320,height:460},timezoneId:"Asia/Shanghai"});
+  await page.addInitScript(installDesktopFixture,[{
+    id:"meeting", title:"开会", dueDate:"2026-12-26", dueTime:"15:00",
+    completed:false, createdOrder:1, schedule:{repeat:{kind:"daily"}}
+  }]);
+  await page.goto(base);
+  await settled(page);
+  const button = name => page.getByRole("button",{name,exact:true});
+  const editor = page.getByRole("textbox",{name:"修改任务标题"});
+  const dialog = page.getByRole("dialog",{name:"其他窗口已更新这项待办"});
+  const stored = () => page.evaluate(()=>window.todoFixture.tasks);
+  async function editElsewhere(title) {
+    await page.evaluate(value=>{
+      Object.assign(window.todoFixture.tasks[0],{title:value,dueDate:"2026-12-27"});
+    },title);
+  }
+  await button("修改：开会").click();
+  await editor.fill("我的备注");
+  await editElsewhere("改到明天");
+  await editor.press("Enter");
+  await dialog.getByText("改到明天",{exact:true}).waitFor();
+  await dialog.getByText("我的备注",{exact:true}).waitFor();
+  if (process.env.TODO_SHOTS) await page.screenshot({path:process.env.TODO_SHOTS+"/rename-conflict.png"});
+  assert.equal((await stored())[0].title,"改到明天");
+  // Another edit while comparing versions must invalidate that choice too.
+  await editElsewhere("改为电话会议");
+  await button("使用我的草稿").click();
+  await dialog.getByText("改为电话会议",{exact:true}).waitFor();
+  await button("保留当前标题").click();
+  await button("修改：改为电话会议").click();
+  await editor.fill("我的新草稿");
+  await editElsewhere("最后改期");
+  await editor.press("Enter");
+  await dialog.getByText("最后改期",{exact:true}).waitFor();
+  await button("使用我的草稿").click();
+  await button("修改：我的新草稿").waitFor();
+  assert.equal((await stored())[0].dueDate,"2026-12-27");
+
+  await editElsewhere("会议调整");
+  await page.getByRole("checkbox",{name:"完成：我的新草稿"}).click();
+  await page.getByRole("alert").filter({hasText:"其他窗口"}).waitFor();
+  const current = await stored();
+  assert.equal(current.length,1);
+  assert.equal(current[0].completed,false);
+  assert.equal(await button("重试保存").count(),0);
+  await page.getByRole("checkbox",{name:"完成：会议调整"}).click();
+  await settled(page);
+  assert.equal((await stored()).length,2);
+  await page.close();
+  console.log("PASS: stale rename preserves both versions, explicit retry checks again, stale completion cannot advance recurrence.");
+}
+
 async function testRealWindowFeedback() {
   const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"light",timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,{material:"liquidGlass",tasks:[
@@ -1825,6 +1878,7 @@ async function run() {
   await testPolishedSurfaces();
   await testAppearanceLayout();
   await testQuickEntryRefresh();
+  await testStaleRowActions();
   await testRealWindowFeedback();
   await testDeadlines();
   await testShortcutRecorder();

@@ -2143,6 +2143,30 @@ async function testUpdater() {
   await auto.close();
   console.log("PASS: updater opt-in, offline/no-release/current/unsupported/bad-manifest/downgrade, download confirmation, cancel, signature failure, unsaved draft protection, backup failure, explicit installation ordering (synthetic IPC only).");
 }
+async function testLegacyEffectRecovery() {
+  const page = await browser.newPage({viewport:{width:320,height:460}});
+  await page.addInitScript(installDesktopFixture, []);
+  await page.goto(base);
+  await settled(page);
+  const button = name => page.getByRole("button",{name,exact:true});
+  const stored = () => page.evaluate(async () => (await import("/src/reminders.ts")).loadEffect());
+  for (const previous of [{html:"<span>⏰</span>"}, {effect:"bomb",palette:"rose",duration:3.5,count:28}]) {
+    await page.evaluate(value => {
+      localStorage.removeItem("todo-reminder-library-v1");
+      localStorage.setItem("todo-reminder-effect-v1", JSON.stringify(value));
+    },previous);
+    assert.deepEqual(await stored(),previous);
+    for (const name of ["更多设置","应用设置","提醒","提醒动效","光环","保存动效","关闭"]) await button(name).click();
+    assert.equal((await stored()).effect,"ring");
+    for (const name of ["更多设置","应用设置","提醒","预览旧版动效"]) await button(name).click();
+    assert.equal((await stored()).effect,"ring");
+    await button("保存动效").click();
+    await button("关闭").click();
+    assert.deepEqual(await stored(),previous);
+  }
+  await page.close();
+  console.log("PASS: restore legacy card and particle effects after saving a different selection.");
+}
 async function testReminders() {
   const context = await browser.newContext({ viewport: { width: 320, height: 340 }, colorScheme: "dark" });
   const page = await context.newPage();
@@ -2394,9 +2418,11 @@ async function testReminders() {
   assert.equal((await storedEffect()).effect,"slap");
   await button("收藏动效").click();
   const nameField=page.getByLabel("动效名称");
-  await nameField.fill("樱花星光");
-  await button("确认收藏").click();
-  await page.getByText(/名称已使用/).waitFor();
+  for (const label of ["樱花星光","风雪夜","星际跃迁","超新星"]) {
+    await nameField.fill(label);
+    await button("确认收藏").click();
+    await page.getByText(/名称已使用/).waitFor();
+  }
   await nameField.fill("春日花雨");
   await button("确认收藏").click();
   assert.equal(await chosen(),"春日花雨");
@@ -2907,6 +2933,7 @@ async function run() {
   await testWindowDragging();
   await testFullListScrollbar();
   await testCompactScrollbar();
+  await testLegacyEffectRecovery();
   await testReminders();
   await testKeyBeforeModel();
   await testCombinedAiSettings();

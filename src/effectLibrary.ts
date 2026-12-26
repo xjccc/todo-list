@@ -1,4 +1,5 @@
 import { defaultEffect, effectLabels, parseEffect, type ReminderEffect, type ScreenEffect } from "./reminderEffect";
+import { scenePresets } from "./scenePresets";
 
 const libraryKey = "todo-reminder-library-v1";
 const legacyKey = "todo-reminder-effect-v1";
@@ -11,11 +12,19 @@ export function validPrompt(value: unknown): value is string {
   return typeof value === "string" && value.length <= 2000 && !!value.trim();
 }
 
-export function checkName(name: string, favorites: FavoriteEffect[]) {
+function checkStoredName(name: string, favorites: FavoriteEffect[]) {
   if (!name.trim() || name !== name.trim() || name.length > maxEffectName || /[\x00-\x1f]/.test(name)) {
     throw new Error("请填写 1–40 字的动效名称");
   }
-  if ([...Object.values(effectLabels), "樱花星光", ...favorites.map(item => item.name)].includes(name)) {
+  if (favorites.some(item => item.name === name)) {
+    throw new Error("名称已使用，请换个名称");
+  }
+}
+
+// New built-ins must not invalidate previously saved favorites.
+export function checkName(name: string, favorites: FavoriteEffect[]) {
+  checkStoredName(name, favorites);
+  if (Object.values(effectLabels).some(label => label === name) || scenePresets.some(scene => scene.label === name)) {
     throw new Error("名称已使用，请换个名称");
   }
 }
@@ -28,11 +37,15 @@ function readChoice(value: unknown): EffectChoice {
   return { effect, prompt: value.prompt };
 }
 
+export function readLegacyEffect(): ReminderEffect | undefined {
+  const raw = localStorage.getItem(legacyKey);
+  return raw ? parseEffect(JSON.parse(raw)) : undefined;
+}
+
 export function readLibrary(): EffectLibrary {
   const raw = localStorage.getItem(libraryKey);
   if (raw === null) {
-    const old = localStorage.getItem(legacyKey);
-    return { active: { effect: old ? parseEffect(JSON.parse(old)) : defaultEffect }, favorites: [] };
+    return { active: { effect: readLegacyEffect() ?? defaultEffect }, favorites: [] };
   }
   const data: unknown = JSON.parse(raw);
   if (!data || typeof data !== "object" || !("active" in data && "favorites" in data) || !Array.isArray(data.favorites)) {
@@ -41,7 +54,7 @@ export function readLibrary(): EffectLibrary {
   const favorites: FavoriteEffect[] = [];
   for (const record of data.favorites as unknown[]) {
     if (!record || typeof record !== "object" || !("name" in record) || typeof record.name !== "string") throw new Error("缺少动效名称");
-    checkName(record.name, favorites);
+    checkStoredName(record.name, favorites);
     const { effect, prompt } = readChoice(record);
     if ("html" in effect) throw new Error("收藏的动效格式无效");
     favorites.push({ name: record.name, effect, prompt });

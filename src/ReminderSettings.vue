@@ -8,7 +8,7 @@ import {
 } from "./reminders";
 import { blossom } from "./scenePresets";
 import { blossomPrompt, defaultEffect, effectLabels } from "./reminderEffect";
-import { checkName, maxEffectName, readLibrary, writeLibrary, type EffectChoice, type EffectLibrary } from "./effectLibrary";
+import { checkName, maxEffectName, readLegacyEffect, readLibrary, writeLibrary, type EffectChoice, type EffectLibrary } from "./effectLibrary";
 import EffectTuner from "./EffectTuner.vue";
 import EffectPicker from "./EffectPicker.vue";
 import ReminderPreview from "./ReminderEffect.vue";
@@ -42,6 +42,15 @@ function initialLibrary(): EffectLibrary {
 const library = shallowRef(initialLibrary());
 const selection = shallowRef(library.value.active);
 const draft = computed(() => selection.value.effect);
+const legacyEffect = computed(() => {
+  // A broken legacy entry must not disable a valid newer library.
+  try { return readLegacyEffect(); }
+  catch { return undefined; }
+});
+const legacyPreview = computed(() => {
+  const effect = legacyEffect.value;
+  if (effect && JSON.stringify(effect) !== JSON.stringify(draft.value)) return { effect };
+});
 const dirty = computed(() => {
   const active = library.value.active;
   return active.name !== selection.value.name || active.prompt !== selection.value.prompt
@@ -326,6 +335,7 @@ async function send() {
         :disabled="busy" @choose="showPreview($event)" />
       <button :disabled="busy" @click="openEditor($event)"><UiIcon name="sparkles" :size="15" />AI 生成</button>
     </div>
+    <button v-if="legacyPreview" type="button" :disabled="busy" @click="showPreview(legacyPreview)">预览旧版动效</button>
     <div v-if="selection.name || selection.prompt || ('effect' in draft && (draft.effect === 'scene' || draft.tuning))" class="actions library-actions">
       <button v-if="!selection.name" :disabled="busy || !!libraryError" @click="openManage('add')">收藏动效</button>
       <button v-if="selection.prompt" :disabled="busy" title="复制提示词到剪贴板" @click="sharePrompt">分享提示词</button>

@@ -29,6 +29,28 @@ pub fn clamp_window(bounds: Bounds, monitor: Bounds) -> Bounds {
     }
 }
 
+// Compare the outer frame to the work area before applying the visual inset.
+// On a tie prefer a side, keeping the window at its current height.
+pub fn nearest_edge(bounds: Bounds, area: Bounds, inset: u32) -> Bounds {
+    let frame = clamp_window(bounds, area);
+    let left = frame.x.abs_diff(area.x);
+    let top = frame.y.abs_diff(area.y);
+    let right = area.width - frame.width - left;
+    let bottom = area.height - frame.height - top;
+    let corner = nearest_corner(frame, area, inset);
+    if left.min(right) <= top.min(bottom) {
+        Bounds {
+            x: corner.x,
+            ..frame
+        }
+    } else {
+        Bounds {
+            y: corner.y,
+            ..frame
+        }
+    }
+}
+
 // Coordinates and work-area bounds are physical pixels. Clamp before corner
 // calculations so negative monitor origins and mixed DPI cannot strand a window.
 pub fn nearest_corner(bounds: Bounds, area: Bounds, inset: u32) -> Bounds {

@@ -53,6 +53,7 @@ pub enum SnapCorner {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct DisplayPreferences {
     pub mode: ViewMode,
+    pub hide_dock: bool,
     pub focus: FocusMode,
     pub count: u8,
     pub surface: Surface,
@@ -60,11 +61,16 @@ pub struct DisplayPreferences {
     pub snap_edge: bool,
     pub snap_corner: SnapCorner,
     pub marquee_titles: bool,
+    pub auto_hide: bool,
+    pub hide_delay: u16,
+    pub idle_opacity: u8,
+    pub hover_expand: bool,
 }
 impl Default for DisplayPreferences {
     fn default() -> Self {
         Self {
             mode: ViewMode::Full,
+            hide_dock: cfg!(target_os = "macos"),
             focus: FocusMode::Upcoming,
             count: 3,
             surface: Surface::System,
@@ -72,10 +78,23 @@ impl Default for DisplayPreferences {
             snap_edge: false,
             snap_corner: SnapCorner::Nearest,
             marquee_titles: true,
+            auto_hide: false,
+            hide_delay: 1000,
+            idle_opacity: 100,
+            hover_expand: true,
         }
     }
 }
 impl DisplayPreferences {
+    // Older macOS installs stored Dock visibility as a fourth window mode.
+    pub fn for_platform(mut self) -> Self {
+        if cfg!(target_os = "macos") && self.mode == ViewMode::Menu {
+            self.mode = ViewMode::Full;
+            self.hide_dock = true;
+        }
+        self
+    }
+
     pub fn auto_snap_corner(self) -> Option<SnapCorner> {
         (self.snap_edge && matches!(self.mode, ViewMode::Compact | ViewMode::Edge))
             .then_some(self.snap_corner)
@@ -126,7 +145,9 @@ fn current(app: &AppHandle) -> Option<bool> {
 #[tauri::command]
 pub fn read_preferences(app: AppHandle, database: State<Database>) -> Result<PreferencesState> {
     Ok(PreferencesState {
-        display: database.with(|s| s.setting("display"))?,
+        display: database
+            .with(|s| s.setting::<DisplayPreferences>("display"))?
+            .for_platform(),
         launch_at_login: current(&app),
         warning: app
             .state::<StartupWarning>()
@@ -147,8 +168,17 @@ pub fn save_preferences(
     if !(1..=3).contains(&display.count) {
         return Err("悬浮窗可显示 1–3 项任务".into());
     }
-    let prior: DisplayPreferences = database.with(|s| s.setting("display"))?;
-    let origin = crate::window::floating_origin(&window, prior.mode, display.mode)?;
+    if !matches!(display.hide_delay, 500 | 1000 | 2000 | 5000)
+        || !(40..=100).contains(&display.idle_opacity)
+    {
+        return Err("请检查收起延迟和闲置透明度".into());
+    }
+    crate::window::expand_if_collapsed(&window)?;
+    let display = display.for_platform();
+    let prior = database
+        .with(|s| s.setting::<DisplayPreferences>("display"))?
+        .for_platform();
+    let origin = crate::window::floating_origin(&window, prior.mode, display)?;
     let change_geometry = display.changes_geometry(prior);
     if change_geometry {
         crate::window::persist_geometry(&window);
@@ -179,6 +209,10 @@ pub fn save_preferences(
     let result = applied.and_then(|_| {
         if display.theme != prior.theme {
             apply_theme(&window, display.theme)?;
+        }
+        #[cfg(target_os = "macos")]
+        if display.hide_dock != prior.hide_dock {
+            apply_dock_visibility(&app, display.hide_dock)?;
         }
         if display.mode == ViewMode::Menu {
             window.hide().map_err(|_| "无法隐藏窗口".into())
@@ -230,6 +264,12 @@ fn change_launch(app: &AppHandle, enabled: bool) -> Result<()> {
     };
     result.map_err(|_| "系统无法修改开机启动，请在系统设置中检查权限".into())
 }
+#[cfg(target_os = "macos")]
+pub fn apply_dock_visibility(app: &AppHandle, hidden: bool) -> Result<()> {
+    app.set_dock_visibility(!hidden)
+        .map_err(|_| "无法设置 Dock 图标显示状态".into())
+}
+
 pub fn apply_theme(window: &WebviewWindow, theme: Theme) -> Result<()> {
     let native = match theme {
         Theme::System => None,
@@ -248,7 +288,7 @@ pub fn apply_theme(window: &WebviewWindow, theme: Theme) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn set_window_chrome(window: &WebviewWindow, floating: bool) -> Result<()> {
+pub(crate) fn set_window_chrome(window: &WebviewWindow, floating: bool) -> Result<()> {
     // Transparent title bars still reserve a row above the webview. Restore
     // Overlay after decorations, which resets the native style mask.
     window
@@ -275,11 +315,6 @@ fn apply_mode_at(
 ) -> Result<()> {
     let mode = display.mode;
     crate::window::set_auto_snap(window, false);
-    #[cfg(target_os = "macos")]
-    window
-        .app_handle()
-        .set_dock_visibility(mode != ViewMode::Menu)
-        .map_err(|_| "无法设置菜单栏模式")?;
     #[cfg(target_os = "windows")]
     window
         .set_skip_taskbar(mode == ViewMode::Menu)
@@ -315,6 +350,7 @@ fn apply_mode_at(
 }
 #[tauri::command]
 pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
+    crate::window::expand_if_collapsed(&window)?;
     let pref: DisplayPreferences = window.state::<Database>().with(|s| s.setting("display"))?;
     // Saving preferences already restores the target mode. A subsequent
     // close event must not reapply the target's old position.
@@ -347,10 +383,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dock_defaults_to_hidden_on_macos_and_respects_saved_choices() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let read = || {
+            store
+                .setting::<DisplayPreferences>("display")
+                .unwrap()
+                .for_platform()
+        };
+        assert_eq!(read().hide_dock, cfg!(target_os = "macos"));
+        store
+            .save_setting("display", &serde_json::json!({"mode":"compact"}))
+            .unwrap();
+        assert_eq!(read().hide_dock, cfg!(target_os = "macos"));
+        assert_eq!(read().mode, ViewMode::Compact);
+        for hidden in [false, true] {
+            let mut display = read();
+            display.hide_dock = hidden;
+            store.save_setting("display", &display).unwrap();
+            assert_eq!(read().hide_dock, hidden);
+        }
+    }
+
+    #[test]
+    fn dock_visibility_is_independent_of_window_geometry() {
+        let old: DisplayPreferences = serde_json::from_str(r#"{"mode":"menu","count":2}"#).unwrap();
+        let migrated = old.for_platform();
+        assert_eq!(migrated.count, 2);
+        if cfg!(target_os = "macos") {
+            assert_eq!(migrated.mode, ViewMode::Full);
+            assert!(migrated.hide_dock);
+        } else {
+            assert_eq!(migrated.mode, ViewMode::Menu);
+        }
+        for mode in [ViewMode::Full, ViewMode::Compact, ViewMode::Edge] {
+            let before = DisplayPreferences {
+                mode,
+                hide_dock: false,
+                ..Default::default()
+            };
+            let after = DisplayPreferences {
+                hide_dock: true,
+                ..before
+            };
+            assert!(!after.changes_geometry(before));
+            let saved = serde_json::to_value(after).unwrap();
+            assert_eq!(saved["hideDock"], true);
+            let restored: DisplayPreferences = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.for_platform().mode, mode);
+            assert!(restored.for_platform().hide_dock);
+        }
+    }
+
+    #[test]
     fn snap_corner_accepts_old_preferences_and_validates_new_values() {
         let old: DisplayPreferences =
             serde_json::from_str(r#"{"mode":"compact","snapEdge":true}"#).unwrap();
         assert_eq!(old.auto_snap_corner(), Some(SnapCorner::Nearest));
+        assert!(!old.auto_hide);
+        assert_eq!(old.hide_delay, 1000);
+        assert_eq!(old.idle_opacity, 100);
+        assert!(old.hover_expand);
         for (value, corner) in [
             ("nearest", SnapCorner::Nearest),
             ("topRight", SnapCorner::TopRight),

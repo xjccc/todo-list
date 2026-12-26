@@ -276,10 +276,25 @@ fn main() {
                         eprintln!("恢复窗口失败：{error}");
                     }
                 }
-                let mut display: preferences::DisplayPreferences = app
+                let stored: preferences::DisplayPreferences = app
                     .state::<Database>()
                     .with(|s| s.setting("display"))
                     .unwrap_or_default();
+                let mut display = stored.for_platform();
+                if display.mode != stored.mode {
+                    app.state::<Database>()
+                        .with(|s| s.save_setting("display", &display))?;
+                }
+                #[cfg(target_os = "macos")]
+                if display.hide_dock {
+                    if let Err(error) = preferences::apply_dock_visibility(app.handle(), true) {
+                        eprintln!("{error}");
+                        if let Ok(mut warning) = app.state::<preferences::StartupWarning>().0.lock()
+                        {
+                            *warning = Some(error);
+                        }
+                    }
+                }
                 if let Err(error) = preferences::apply_theme(&main, display.theme) {
                     eprintln!("恢复窗口主题失败：{error}");
                 }
@@ -328,6 +343,7 @@ fn main() {
             preferences::switch_display,
             preferences::menu_intent,
             window::snap_window,
+            window::idle::set_window_collapsed,
             window::drag_window,
             preferences::settings_window,
             assistant::read_smart_prefs,

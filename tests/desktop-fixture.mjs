@@ -6,7 +6,7 @@ export function installDesktopFixture(data = []) {
   window.isTauri = true;
   const state = window.todoFixture = {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
-    prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,snapCorner:"nearest",marqueeTitles:true},launchAtLogin:false},
+    prefs: {display:{mode:"full",hideDock:material!=="mica",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,snapCorner:"nearest",marqueeTitles:true,autoHide:false,hideDelay:1000,hoverExpand:true,idleOpacity:100},launchAtLogin:false},
     aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{smart:"",plan:"",dates:"",split:"",priority:""}},
     reminders:false, effectRequests:[],
     credential:false, aiCalls:[], menuRequested:null, delayAi:false,
@@ -17,6 +17,7 @@ export function installDesktopFixture(data = []) {
     quickRevision:0, taskReads:0, delayTaskRead:false, readingTasks:false,
     shortcut:{supported:true,modifier:"Ctrl + Shift",config:{enabled:false,key:"Space"},active:false,warning:null},
     shortcutSaves:[], snapshots:[],
+    cycle:{supported:true,modifier:material==="mica"?"Ctrl + Alt":"⌘ + Option",config:{enabled:false,key:"S"},active:false,warning:null},
   };
   if (data.profileName) state.aiConfig.profileName = data.profileName;
   const profiles=new Map([["legacy",{config:structuredClone(state.aiConfig),credential:false}]]);
@@ -54,6 +55,7 @@ export function installDesktopFixture(data = []) {
   function assertRevision(revision){if(revision!==state.aiConfig.revision) throw Error("stale settings");}
   window.__TAURI_INTERNALS__ = {
     metadata:{currentWindow:{label:"main"},currentWebview:{label:"main"}},
+    transformCallback(handler) { state.cycleHandler=handler; return 1; },
     invoke: async (command, args) => {
       switch (command) {
         case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
@@ -100,10 +102,17 @@ export function installDesktopFixture(data = []) {
         }
         case "read_preferences": return structuredClone(state.prefs);
         case "switch_display": state.prefs=structuredClone({...state.prefs,display:args.display});return structuredClone(state.prefs);
-        case "save_preferences": state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
+        case "save_preferences": if(state.failPreferences)throw Error("窗口设置保存失败");state.prefs=structuredClone({display:args.display,launchAtLogin:args.launchAtLogin}); return structuredClone(state.prefs);
         case "snap_window": state.snapCount=(state.snapCount??0)+1;return null;
         case "drag_window": state.dragCount=(state.dragCount??0)+1;return null;
         case "menu_intent": {const answer=state.menuRequested??null;state.menuRequested=null;return answer;}
+        case "set_window_collapsed": {
+          state.collapseCalls=(state.collapseCalls??[]).concat(args.collapsed);
+          if(state.failCollapse)throw Error("窗口状态更新失败");
+          if(state.delayCollapse)return await new Promise(resolve=>state.pendingCollapse.push({collapsed:args.collapsed,resolve:()=>{state.collapsed=args.collapsed;resolve(args.collapsed);}}));
+          state.collapsed=args.collapsed;
+          return args.collapsed;
+        }
         case "settings_window": return null;
         case "read_ai_settings":
           if(state.aiOffline)throw Error("暂时无法读取配置");
@@ -148,8 +157,18 @@ export function installDesktopFixture(data = []) {
           return { summary:"建议先完成要紧任务",date:null,dueTime:null,actions:[{type:"create",id:"mock-ai-new",title:"行动建议",dueDate:"2026-12-22",dueTime:"14:30",priority:"high"}] };
         }
         case "quick_entry_revision": return state.quickRevision;
-        case "shortcut_status": return structuredClone(state.shortcut);
+        case "shortcut_status": return structuredClone(args?.cycle ? state.cycle : state.shortcut);
         case "save_shortcut": {
+          if (args.cycle) {
+            if (state.failRebind) {
+              state.cycle.active=false;
+              throw "无法恢复原快捷键";
+            }
+            if (args.enabled && args.key===state.occupiedKey) throw "快捷键已被占用。原设置保留。";
+            state.cycle.config={enabled:args.enabled,key:args.key};
+            state.cycle.active=args.enabled;
+            return structuredClone(state.cycle);
+          }
           state.shortcutSaves.push(structuredClone(args));
           if(args.key===state.occupiedKey){
             state.shortcut.warning="系统无法登记快捷键，可能已被占用。原设置保留。";

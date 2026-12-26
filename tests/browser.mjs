@@ -251,6 +251,11 @@ async function testAppearanceLayout() {
     await button("更多设置").click();
     await button("应用设置").click();
     const area = page.locator(".display-scroll");
+    const windows = material === "mica";
+    assert.equal(await page.locator(".mode-grid button").count(),windows ? 4 : 3);
+    assert.equal(await button("仅托盘 按需打开").count(),windows ? 1 : 0);
+    const dock = page.getByRole("checkbox",{name:"仅在菜单栏显示"});
+    assert.equal(await dock.count(),windows ? 0 : 1);
     const theme = () => page.locator(".todo").evaluate(el=>getComputedStyle(el).colorScheme);
     const heading = await page.getByRole("heading",{name:"设置",exact:true}).boundingBox();
     assert.ok(material === "mica" ? heading.x < 45 : heading.x >= 76, "native title bar inset");
@@ -275,6 +280,12 @@ async function testAppearanceLayout() {
       });
     }
     assert.equal(await theme(),"dark");
+    if (!windows) {
+      assert.ok(await dock.isChecked());
+      if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-dock-"+height+".png")});
+      await dock.uncheck();
+      assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.hideDock),true);
+    }
     if (height === 460) {
       assert.equal(await page.locator(".appearance-card").evaluate(el=>getComputedStyle(el).scrollSnapStop),"always");
       await area.press("PageDown");
@@ -294,6 +305,21 @@ async function testAppearanceLayout() {
     await button("放弃并关闭").click();
     assert.equal(await theme(),"dark");
     assert.equal(await page.locator(".todo").getAttribute("data-material"),material);
+    if (!windows) {
+      await button("更多设置").click();
+      await button("应用设置").click();
+      assert.ok(await dock.isChecked());
+      await dock.uncheck();
+      await button("保存窗口设置").click();
+      assert.deepEqual(await page.evaluate(()=>[window.todoFixture.prefs.display.hideDock,window.todoFixture.prefs.display.mode]),[false,"full"]);
+      await button("切换到悬浮窗").click();
+      await button("悬浮窗选项").click();
+      await button("悬浮窗设置").click();
+      assert.equal(await dock.isChecked(),false);
+      await dock.check();
+      await button("保存窗口设置").click();
+      assert.deepEqual(await page.evaluate(()=>[window.todoFixture.prefs.display.hideDock,window.todoFixture.prefs.display.mode]),[true,"compact"]);
+    }
     await page.close();
   }
   console.log("PASS: settings scrolling, footer clearance, native title inset, preview and discard.");
@@ -1078,7 +1104,7 @@ async function testSettingsAndAi() {
   await page.keyboard.press("Escape");
   assert.ok(await more.evaluate(b=>document.activeElement===b));
   await more.click();
-  await page.getByRole("button",{name:"贴到最近边角"}).click();
+  await page.getByRole("button",{name:"贴到最近的边"}).click();
   assert.equal(await page.evaluate(()=>window.todoFixture.snapCount),1);
   await page.getByRole("button",{name:"切换悬浮排序：最重要"}).click();
   await page.getByRole("button",{name:"今日未完成",exact:true}).click();
@@ -1426,6 +1452,179 @@ async function testCompactScrollbar() {
   console.log("PASS: compact scrollbar clears row controls and preserves layout when expanding completed items.");
 }
 
+
+async function testIdleCollapse() {
+  const page = await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark"});
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.addInitScript(installDesktopFixture, {material:"liquidGlass",tasks:[
+    {id:"a",title:"普通任务",dueDate:null,dueTime:null,completed:false,createdOrder:1},
+    {id:"b",title:"紧急任务",dueDate:null,dueTime:null,priority:"high",completed:false,createdOrder:2},
+  ]});
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const input=page.getByRole("textbox",{name:"添加待办",exact:true});
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(1200);
+  assert.equal(await button("展开待办清单").count(),0,"the default must stay expanded");
+  await button("更多设置").click();
+  await button("应用设置").click();
+  await button("智能收起").click();
+  const dialog=page.getByRole("dialog",{name:"智能收起"});
+  const delay = combo(dialog, "离开多久后生效");
+  const opacity = combo(dialog, "闲置时内容不透明度");
+  await dialog.getByLabel("离开后收起到屏幕边缘").check();
+  assert.equal(await delay.getAttribute("value"), "1000");
+  await openCombo(delay);
+  await page.keyboard.press("ArrowDown");
+  assert.ok(await delay.evaluate(el => document.activeElement === el));
+  assert.equal(await delay.getAttribute("value"), "1000");
+  if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-select-idle-dark.png")});
+  await page.keyboard.press("Escape");
+  await assertComboClosed(delay);
+  assert.ok(await dialog.isVisible());
+  assert.equal(await delay.getAttribute("value"), "1000");
+  await choose(delay, 500);
+  await choose(opacity, 70);
+  await dialog.getByRole("button",{name:"取消",exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.autoHide),false);
+  await button("智能收起").click();
+  await dialog.getByLabel("离开后收起到屏幕边缘").check();
+  assert.equal(await delay.getAttribute("value"), "1000");
+  assert.equal(await opacity.getAttribute("value"), "100");
+  await delay.press("Enter");
+  await page.getByRole("listbox").waitFor();
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await delay.getAttribute("value"), "1000");
+  await page.keyboard.press("Enter");
+  await assertComboClosed(delay);
+  assert.ok(await dialog.isVisible());
+  assert.equal(await delay.getAttribute("value"), "500");
+  await choose(opacity, 70);
+  await dialog.getByRole("button",{name:"确定"}).click();
+  await page.evaluate(()=>{window.todoFixture.failPreferences=true;});
+  await button("保存窗口设置").click();
+  await page.getByText(/窗口设置保存失败/).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.autoHide),false);
+  await page.evaluate(()=>{window.todoFixture.failPreferences=false;});
+  await button("保存窗口设置").click();
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.autoHide),true);
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.hideDelay),500);
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.idleOpacity),70);
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(380);
+  assert.equal(await button("展开待办清单").count(),0);
+  await page.clock.fastForward(150);
+  await button("展开待办清单").waitFor();
+  assert.equal(await page.locator(".todo").evaluate(el=>getComputedStyle(el).opacity),"0.7");
+  assert.match(await page.locator("#idle-count").textContent(),/^2 项未完成/);
+  assert.equal(await page.locator(".idle-tab i").count(),1);
+  await page.locator(".todo").dispatchEvent("pointerenter",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(150);
+  assert.equal(await button("展开待办清单").count(),1);
+  // The native frame can move away from the cursor during hover restoration.
+  await page.evaluate(()=>{window.todoFixture.delayCollapse=true;window.todoFixture.pendingCollapse=[];});
+  await page.clock.fastForward(180);
+  await page.waitForFunction(()=>window.todoFixture.pendingCollapse.some(item=>!item.collapsed));
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.evaluate(()=>{
+    window.todoFixture.delayCollapse=false;
+    window.todoFixture.pendingCollapse[0].resolve();
+  });
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.collapsed),false);
+  await page.clock.fastForward(500);
+  await button("展开待办清单").click();
+  await input.waitFor();
+  async function idleSettings() {
+    await button("更多设置").click();
+    await button("应用设置").click();
+    await button("智能收起").click();
+  }
+  await idleSettings();
+  await dialog.getByLabel("悬停展开").uncheck();
+  await dialog.getByRole("button",{name:"确定"}).click();
+  await button("保存窗口设置").click();
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.hoverExpand),false);
+  const leave = () => page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  const enter = () => page.locator(".todo").dispatchEvent("pointerenter",{pointerType:"mouse",buttons:0});
+  const tab = button("展开待办清单");
+  await leave();
+  await page.clock.fastForward(500);
+  await tab.waitFor();
+  await page.setViewportSize({width:48,height:64});
+  assert.deepEqual(await tab.boundingBox(),{x:0,y:0,width:48,height:64});
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-tab.png")});
+  await enter();
+  await page.clock.fastForward(400);
+  assert.ok(await tab.isVisible());
+  await page.evaluate(()=>{window.todoFixture.failCollapse=true;});
+  await tab.click();
+  const retry=button("重试展开待办清单");
+  await retry.waitFor();
+  assert.deepEqual(await retry.boundingBox(),{x:0,y:0,width:48,height:64});
+  await page.evaluate(()=>{window.todoFixture.failCollapse=false;});
+  await retry.click();
+  await page.setViewportSize({width:360,height:460});
+  await input.waitFor();
+
+  await input.focus();
+  await page.evaluate(()=>{
+    const f=window.todoFixture;
+    f.delayCollapse=true;
+    f.pendingCollapse=[];
+  });
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(500);
+  await page.waitForFunction(()=>window.todoFixture.pendingCollapse?.some(item=>item.collapsed));
+  await input.fill("编辑中没有被打断");
+  await page.evaluate(()=>window.todoFixture.pendingCollapse.find(item=>item.collapsed).resolve());
+  await page.waitForFunction(()=>window.todoFixture.pendingCollapse.some(item=>!item.collapsed));
+  assert.ok(await input.evaluate(el=>document.activeElement===el),"draft focus lost during late fold");
+  await page.evaluate(()=>window.todoFixture.pendingCollapse.find(item=>!item.collapsed).resolve());
+  await page.waitForFunction(()=>window.todoFixture.collapsed===false && window.todoFixture.collapseCalls.includes(false));
+  await input.waitFor();
+  assert.equal(await input.inputValue(),"编辑中没有被打断");
+  assert.ok(await input.evaluate(el=>document.activeElement===el));
+  await input.fill("");
+  await page.evaluate(()=>{window.todoFixture.delayCollapse=false;});
+  await input.fill("编辑中的待办");
+  await page.locator(".todo").dispatchEvent("pointerleave",{pointerType:"mouse",buttons:0});
+  await page.clock.fastForward(700);
+  assert.equal(await input.inputValue(),"编辑中的待办");
+  await input.fill("");
+  // Leaving while editing defers folding until the draft is cleared, without another leave.
+  await page.clock.fastForward(550);
+  await tab.click();
+  const date = page.locator(".new-task .date-button");
+  await date.click();
+  await button("明天").click();
+  await leave();
+  await page.clock.fastForward(600);
+  assert.ok(await input.isVisible());
+  await date.click();
+  await button("今天").click();
+  await leave();
+  await page.clock.fastForward(550);
+  await tab.waitFor();
+  await page.evaluate(()=>{window.todoFixture.menuRequested={type:"settings"};window.dispatchEvent(new Event("focus"));});
+  await button("外观与窗口").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.collapsed),false,"tray settings restores the full frame first");
+  await page.keyboard.press("Escape");
+  await input.waitFor();
+  await leave();
+  await page.clock.fastForward(500);
+  await tab.waitFor();
+  await page.keyboard.press("Meta+Alt+KeyS");
+  await button("悬浮窗选项").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.collapsed),false);
+  await page.close();
+  console.log("PASS: idle collapse settings, delay, urgent marker, hover and click restore, draft protection, and tray restoration.");
+}
+
 async function testTrayAndWindowKeys() {
   for (const material of ["liquidGlass", "mica"]) {
     const page = await browser.newPage({ viewport: { width: 320, height: 460 } });
@@ -1464,6 +1663,8 @@ async function testTrayAndWindowKeys() {
     await button("切换到悬浮窗").click();
     await button("悬浮窗选项").waitFor();
     await toggle();
+    await button("贴条选项").waitFor();
+    await toggle();
     await input.waitFor();
     await toggle();
     await button("悬浮窗选项").waitFor();
@@ -1481,6 +1682,81 @@ async function testTrayAndWindowKeys() {
     await settings.waitFor();
     await tray({type:"mode",mode:"full"});
     await input.waitFor();
+    const configure=button("配置窗口循环快捷键");
+    const key=combo(page, "窗口循环按键");
+    const globalSwitch=page.getByLabel("在其他应用中也能切换");
+    const save=button("保存循环快捷键");
+    const chord=material==="mica"?"Control+Alt+KeyK":"Meta+Alt+KeyK";
+    const globalPress=index=>page.evaluate(index=>window.todoFixture.cycleHandler({index,message:null}),index);
+    await tray({type:"settings"});
+    await configure.click();
+    assert.equal(await key.getAttribute("value"),"S");
+    assert.equal(await globalSwitch.isChecked(),false);
+    await choose(key, "K");
+    await page.keyboard.press("Escape");
+    await configure.click();
+    assert.equal(await key.getAttribute("value"),"S");
+    await choose(key, "K");
+    await save.click();
+    await button("关闭").click();
+    await toggle();
+    assert.ok(await input.isVisible());
+    assert.equal(await button("切换到悬浮窗").getAttribute("aria-keyshortcuts"),chord.replace("KeyK","K"));
+    await page.keyboard.press(chord);
+    await button("悬浮窗选项").waitFor();
+    await page.keyboard.press(chord);
+    await button("贴条选项").waitFor();
+    await page.keyboard.press(chord);
+    await input.waitFor();
+    await tray({type:"settings"});
+    await configure.click();
+    await page.evaluate(()=>{ window.todoFixture.occupiedKey="F8"; });
+    await choose(key, "F8");
+    await globalSwitch.check();
+    await save.click();
+    await page.getByText(/快捷键已被占用/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.todoFixture.cycle.config),{enabled:false,key:"K"});
+    await choose(key, "K");
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-cycle-"+material+".png")});
+    await save.click();
+    await globalPress(0);
+    assert.ok(await settings.isVisible());
+    await button("关闭").click();
+    await page.keyboard.press(chord);
+    assert.ok(await input.isVisible());
+    await globalPress(1);
+    await button("悬浮窗选项").waitFor();
+    await globalPress(2);
+    await button("贴条选项").waitFor();
+    await globalPress(3);
+    await input.waitFor();
+    await tray({type:"settings"});
+    if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-modes-"+material+".png")});
+    await configure.click();
+    assert.equal(await key.getAttribute("value"),"K");
+    assert.ok(await globalSwitch.isChecked());
+    await page.evaluate(()=>{window.todoFixture.failRebind=true;});
+    await choose(key, "F9");
+    await save.click();
+    await page.getByText(/无法恢复原快捷键/).waitFor();
+    await page.keyboard.press("Escape");
+    await button("关闭").click();
+    await page.keyboard.press(chord);
+    await button("悬浮窗选项").waitFor();
+    await tray({type:"mode",mode:"full"});
+    await input.waitFor();
+    await page.evaluate(()=>{window.todoFixture.failRebind=false;});
+    await tray({type:"settings"});
+    await configure.click();
+    await choose(key, "");
+    await save.click();
+    await button("关闭").click();
+    await globalPress(4);
+    await page.keyboard.press(chord);
+    await toggle();
+    assert.ok(await input.isVisible());
+    assert.equal(await button("切换到悬浮窗").getAttribute("aria-keyshortcuts"),null);
+    assert.deepEqual(await page.evaluate(()=>window.todoFixture.shortcutSaves),[]);
     await page.close();
   }
   console.log("PASS: tray navigation from settings, discard/cancel, Esc, panel shrink and macOS/Windows key bindings.");
@@ -1571,9 +1847,11 @@ async function testFloatingPreferences() {
     await button("最近截止").click();
     await button(count+" 项").click();
     await page.getByRole("checkbox",{name:/自动吸附/}).check();
-    const corner=page.getByLabel("吸附位置");
+    const corner=combo(page, "吸附位置");
     if (count===3) {
-      await corner.selectOption("topRight");
+      assert.equal(await corner.locator(".select-title").innerText(),"最近的边");
+      await capture("nearest");
+      await choose(corner, "topRight");
       await button("悬浮窗 精简置顶").click();
       assert.equal(await page.locator('.mode-grid [aria-pressed=true]').innerText(),"悬浮窗");
       await capture("mode-choice");
@@ -1643,7 +1921,7 @@ async function testWindowModes() {
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-edge.png")});
  await page.getByRole("button",{name:"贴条选项"}).click();
- await page.getByRole("button",{name:"贴到最近边角"}).click();
+ await page.getByRole("button",{name:"贴到最近的边"}).click();
  assert.equal(await page.evaluate(()=>window.todoFixture.snapCount),1);
  assert.equal(await page.getByRole("dialog",{name:"贴条选项"}).count(),0);
  assert.equal(await page.getByRole("button",{name:"贴条选项"}).evaluate(el=>document.activeElement===el),true);
@@ -2177,6 +2455,7 @@ async function run() {
   await testSettingsAndAi();
   await testSmartRecognition();
   await testClearCompleted();
+  await testIdleCollapse();
   await testTrayAndWindowKeys();
   await testFloatingPreferences();
   await testWindowModes();

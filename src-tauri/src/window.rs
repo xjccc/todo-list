@@ -4,13 +4,16 @@ use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
 };
 
-use crate::geometry::{Bounds, clamp_window, intersect, nearest_corner};
+use crate::geometry::{Bounds, clamp_window, intersect, nearest_corner, nearest_edge};
 use crate::preferences::{DisplayPreferences, SnapCorner, ViewMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+pub mod idle;
+pub use idle::expand_if_collapsed;
 
 #[derive(Default)]
 pub struct WindowRuntime {
+    folded: std::sync::Mutex<Option<idle::Frame>>,
     settings_expanded: AtomicBool,
     auto_snap: AtomicBool,
     watching_drag: AtomicBool,
@@ -106,7 +109,7 @@ fn snap_on_monitor(
 ) -> tauri::Result<()> {
     let pos = window.outer_position()?;
     let size = window.outer_size()?;
-    let target = corner_target(
+    let target = snap_target(
         Bounds {
             x: pos.x,
             y: pos.y,
@@ -121,10 +124,10 @@ fn snap_on_monitor(
     recover_geometry(window)
 }
 
-fn corner_target(bounds: Bounds, area: Bounds, inset: u32, corner: SnapCorner) -> Bounds {
+fn snap_target(bounds: Bounds, area: Bounds, inset: u32, corner: SnapCorner) -> Bounds {
     // Fixed corners use the same inset and small-screen clamping as nearest.
     let (x, y) = match corner {
-        SnapCorner::Nearest => (bounds.x, bounds.y),
+        SnapCorner::Nearest => return nearest_edge(bounds, area, inset),
         SnapCorner::TopLeft => (area.x, area.y),
         SnapCorner::TopRight => (area.x.saturating_add_unsigned(area.width), area.y),
         SnapCorner::BottomLeft => (area.x, area.y.saturating_add_unsigned(area.height)),
@@ -164,6 +167,7 @@ fn auto_snap_enabled(window: &WebviewWindow) -> bool {
     window.try_state::<WindowRuntime>().is_some_and(|runtime| {
         runtime.auto_snap.load(Ordering::Acquire)
             && !runtime.settings_expanded.load(Ordering::Acquire)
+            && !idle::is_collapsed(window)
     })
 }
 
@@ -266,20 +270,22 @@ impl FloatingGeometry {
     }
 }
 
-// The two floating views are the same window at different sizes. Only
-// startup and entry from a non-floating view use the destination's history.
+// Use the live frame for nearest-edge entry, not an old floating position
+// that may have been saved on another monitor.
 pub fn floating_origin(
     window: &WebviewWindow,
     from: ViewMode,
-    to: ViewMode,
+    display: DisplayPreferences,
 ) -> crate::storage::Result<Option<PhysicalPosition<i32>>> {
-    let (Some(key), Some(_)) = (geometry_key(from), geometry_key(to)) else {
-        return Ok(None);
-    };
-    if from == to {
+    if from == display.mode || geometry_key(display.mode).is_none() {
         return Ok(None);
     }
-    if settings_expanded(window) {
+    if geometry_key(from).is_none() && display.auto_snap_corner() != Some(SnapCorner::Nearest) {
+        return Ok(None);
+    }
+    if settings_expanded(window)
+        && let Some(key) = geometry_key(from)
+    {
         // Opening settings saved the floating frame before expanding it.
         return window
             .state::<Database>()
@@ -388,7 +394,7 @@ fn saved_geometry(window: &WebviewWindow) -> Option<(i32, i32, u32, u32)> {
 }
 
 pub fn persist_geometry(window: &WebviewWindow) {
-    if settings_expanded(window) {
+    if settings_expanded(window) || idle::is_collapsed(window) {
         return;
     }
     let Some((x, y, width, height)) = saved_geometry(window) else {
@@ -446,7 +452,9 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
         if let Err(error) = window.unminimize() {
             eprintln!("解除最小化失败：{error}");
         }
-        if let Err(error) = recover_geometry(&window) {
+        if !idle::is_collapsed(&window)
+            && let Err(error) = recover_geometry(&window)
+        {
             eprintln!("检查窗口位置失败：{error}");
             let _ = window.center();
         }
@@ -488,6 +496,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nearest_snaps_only_the_closest_edge() {
+        let area = Bounds {
+            x: -1440,
+            y: 30,
+            width: 1440,
+            height: 900,
+        };
+        for (x, y, expected_x, expected_y) in [
+            (-340, 270, -328, 270),
+            (-480, 39, -480, 38),
+            (-1430, 390, -1432, 390),
+            (-680, 707, -680, 706),
+            (-319, 33, -328, 33),
+        ] {
+            let start = Bounds {
+                x,
+                y,
+                width: 320,
+                height: 216,
+            };
+            let target = snap_target(start, area, 8, SnapCorner::Nearest);
+            assert_eq!((target.x, target.y), (expected_x, expected_y));
+        }
+    }
+
+    #[test]
     fn fixed_corners_use_work_area_even_when_window_started_in_opposite_corner() {
         let area = Bounds {
             x: -1920,
@@ -502,14 +536,14 @@ mod tests {
             height: 220,
         };
         for (corner, x, y) in [
-            (SnapCorner::Nearest, -1904, 826),
+            (SnapCorner::Nearest, -1830, 826),
             (SnapCorner::TopLeft, -1904, 58),
             (SnapCorner::TopRight, -496, 58),
             (SnapCorner::BottomLeft, -1904, 826),
             (SnapCorner::BottomRight, -496, 826),
         ] {
             assert_eq!(
-                corner_target(start, area, 16, corner),
+                snap_target(start, area, 16, corner),
                 Bounds { x, y, ..start }
             );
         }

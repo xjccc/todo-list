@@ -5,7 +5,11 @@ import ReminderSettings from "./ReminderSettings.vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import SettingsAiProviders from "./SettingsAiProviders.vue";
 import SettingsShortcut from "./SettingsShortcut.vue";
+import WindowShortcut from "./WindowShortcut.vue";
+import WindowIdleSettings from "./WindowIdleSettings.vue";
+import type { ShortcutStatus } from "./shortcut";
 import UiIcon from "./UiIcon.vue";
+import UiSelect from "./UiSelect.vue";
 import type { UpdateStatus } from "./update";
 import { desktop, type WindowMaterial } from "./desktop";
 import { focusLabels, focusModes, snapCorners, type PreferencesState, type Theme, type Surface, type ViewMode } from "./preferences";
@@ -18,10 +22,13 @@ const props = defineProps<{
   backupBusy?: boolean;
   initialTab?: "display" | "ai" | "about" | "backup";
   nativeMaterial: WindowMaterial;
+  cycleStatus: ShortcutStatus | null;
 }>();
 const emit = defineEmits<{
   close: [mode?: ViewMode];
   saved: [preferences: PreferencesState];
+  cycleSaved: [status: ShortcutStatus];
+  retryCycle: [];
   preview: [theme: Theme, surface: Surface];
   drag: [event: PointerEvent];
   update: [status: UpdateStatus];
@@ -79,11 +86,12 @@ const modeBlocked = computed(() => props.hasDraft && display.value.mode !== "ful
 const navigationBlocked = computed(() => busy.value || aiState.value.busy || reminderState.value.busy || shortcutState.value.busy
   || installPending.value || props.updateStatus?.phase === "installing");
 
+const windows = computed(() => props.nativeMaterial === "mica" || navigator.platform.startsWith("Win"));
 const modes = computed(() => [
   { id: "full", label: "完整清单", icon: "list", hint: "全部待办" },
   { id: "compact", label: "悬浮窗", icon: "window", hint: "精简置顶" },
   { id: "edge", label: "边角贴条", icon: "snap", hint: "单项置顶" },
-  { id: "menu", label: props.nativeMaterial === "mica" || navigator.platform.startsWith("Win") ? "仅托盘" : "仅菜单栏", icon: "tray", hint: "按需打开" },
+  ...(windows.value ? [{ id: "menu", label: "仅托盘", icon: "tray", hint: "按需打开" }] as const : []),
 ] as const);
 const saveLabel = computed(() => {
   if (busy.value) return "正在保存…";
@@ -92,6 +100,9 @@ const saveLabel = computed(() => {
   const target = modes.value.find(item => item.id === display.value.mode);
   return target ? "保存并切换到" + target.label : "保存窗口设置";
 });
+const snapOptions = (Object.keys(snapCorners) as (keyof typeof snapCorners)[]).map(value => ({
+  value, label: snapCorners[value], icon: value,
+}));
 const themes = [
   { id: "system", label: "跟随系统", icon: "monitor" },
   { id: "light", label: "浅色", icon: "sun" },
@@ -161,8 +172,12 @@ async function saveDisplay() {
       <div v-show="tab==='display'" class="display-sections" :inert="busy">
         <div ref="windowGroup" class="window-group">
           <section class="setting-card">
-            <h3>窗口模式</h3>
-            <div class="mode-grid" role="group" aria-label="显示方式">
+            <div class="mode-heading">
+              <h3>窗口模式</h3>
+              <WindowShortcut :status="cycleStatus" :windows="windows" :blocked="navigationBlocked"
+                @busy="busy=$event" @saved="emit('cycleSaved',$event)" @retry="emit('retryCycle')" />
+            </div>
+            <div class="mode-grid" :class="{ windows }" role="group" aria-label="显示方式">
               <button v-for="mode in modes" :key="mode.id" type="button" :aria-pressed="display.mode===mode.id"
                 :aria-label="mode.label+' '+mode.hint" :title="mode.hint" @click="display.mode=mode.id">
                 <UiIcon :name="mode.icon" :size="21" />{{ mode.label }}
@@ -171,8 +186,9 @@ async function saveDisplay() {
             </div>
           </section>
           <section class="setting-card">
+            <h3 class="sr-only">悬浮窗显示</h3>
             <div class="focus-header">
-              <h3>悬浮窗显示</h3>
+              <WindowIdleSettings v-model="display" />
               <span v-if="display.mode==='edge'" class="muted">贴条固定显示 1 项</span>
               <div v-else class="segments count" role="group" aria-label="悬浮窗事项数量">
                 <button v-for="count in [1,2,3]" :key="count" :aria-pressed="display.count===count"
@@ -188,9 +204,7 @@ async function saveDisplay() {
             </div>
             <div class="setting-row snap-row" title="进入悬浮窗或贴条、拖动松手时按所选位置吸附">
               <label for="auto-snap"><UiIcon name="magnet" />自动吸附</label>
-              <select v-if="display.snapEdge" v-model="display.snapCorner" aria-label="吸附位置">
-                <option v-for="(label, corner) in snapCorners" :key="corner" :value="corner">{{ label }}</option>
-              </select>
+              <UiSelect v-if="display.snapEdge" v-model="display.snapCorner" label="吸附位置" :options="snapOptions" />
               <input id="auto-snap" class="switch" type="checkbox" v-model="display.snapEdge">
             </div>
             <label class="setting-row checklabel" title="悬停或键盘聚焦时暂停">
@@ -215,6 +229,10 @@ async function saveDisplay() {
             </div>
             <p class="material-note muted">{{ materialName }} · 系统减少透明度时使用实色</p>
           </div>
+          <label v-if="!windows" class="setting-row checklabel">
+            <UiIcon name="tray" /><span>仅在菜单栏显示<small>隐藏 Dock 图标，窗口照常打开</small></span>
+            <input class="switch" type="checkbox" aria-label="仅在菜单栏显示" v-model="display.hideDock">
+          </label>
           <label class="setting-row checklabel">
             <UiIcon name="power" /><span>开机自动启动<small v-if="launch===null">无法读取开机启动状态</small></span>
             <input class="switch" type="checkbox" aria-label="开机自动启动" :checked="launch===true" :disabled="launch===null"
@@ -307,7 +325,10 @@ async function saveDisplay() {
   font-weight: 620; margin: 0 0 8px;
 }
 .setting-card h3 svg { color: var(--brand-ink); }
-.mode-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 5px; }
+.mode-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.setting-card .mode-heading h3 { margin: 0; }
+.mode-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; }
+.mode-grid.windows { grid-template-columns: repeat(4,minmax(0,1fr)); }
 .setting-card .mode-grid button {
   position: relative; display: grid; justify-items: center; align-content: center; gap: 5px;
   min-height: 63px; padding: 5px 1px; white-space: nowrap; border-radius: 11px;
@@ -323,7 +344,6 @@ async function saveDisplay() {
 }
 .mode-check { position: absolute; top: 3px; right: 3px; stroke-width: 2.5; }
 .focus-header { display: flex; align-items: center; justify-content: space-between; min-height: 34px; margin-bottom: 8px; }
-.focus-header h3 { margin: 0; }
 .focus-header .count { width: 52%; }
 .focus-header .count button { padding-inline: 1px; font-variant-numeric: tabular-nums; }
 .setting-card .focus-modes {
@@ -342,7 +362,7 @@ async function saveDisplay() {
 }
 .setting-row > span { flex: 1; }
 .snap-row label { display: flex; align-items: center; gap: 10px; flex: 1; cursor: pointer; }
-.snap-row select { font-size: 13px; min-height: 26px; padding: 2px 6px; cursor: pointer; }
+.snap-row > button { width: 118px; min-width: 0; font-size: 13px; min-height: 26px; padding: 2px 6px; }
 .setting-row svg { color: var(--muted); }
 .setting-row small { display: block; color: var(--muted); font-weight: 400; }
 .setting-card .segments button { font-size: 13px; border-radius: 9px; }
@@ -370,7 +390,6 @@ async function saveDisplay() {
 @media (max-height: 500px) {
   .window-group .setting-card + .setting-card { margin-top: 9px; padding-top: 8px; }
   .setting-card h3 { margin-bottom: 5px; }
-  .focus-header h3 { margin: 0; }
   .focus-header { margin-bottom: 6px; }
   .setting-card .mode-grid button { min-height: 55px; }
   .setting-card .focus-modes { margin-bottom: 6px; }

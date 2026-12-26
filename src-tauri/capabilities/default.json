@@ -21,6 +21,7 @@
     "allow-switch-display",
     "allow-menu-intent",
     "allow-snap-window",
+    "allow-set-window-collapsed",
     "allow-drag-window",
     "allow-settings-window",
     "allow-read-smart-prefs",

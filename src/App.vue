@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useScrollActivity } from "./useScrollActivity";
+import { useWindowIdle } from "./useWindowIdle";
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
 import { defaultDisplay, focusLabels, snapCorners } from "./preferences";
@@ -27,7 +28,7 @@ import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
-import { shortcutApi } from "./shortcut";
+import { shortcutApi, type ShortcutStatus } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
 import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
@@ -249,7 +250,7 @@ async function checkMenu() {
   menuPoll = true;
   try {
     const action = await desktop.menuIntent();
-    if (!action) return;
+    if (!action || !await idle.expand()) return;
     menu.value = false;
     if (action.type === "settings") {
       if (!settingsPanel.value) openSettings();
@@ -364,20 +365,38 @@ async function savedPreferences(value:PreferencesState){
 }
 const nativeMaterial = ref<WindowMaterial>("opaque");
 const windows = computed(() => nativeMaterial.value === "mica" || navigator.platform.startsWith("Win"));
-const windowKeys = computed(() => windows.value ? "Ctrl+Alt+S" : "⌘⌥S");
+const cycleStatus = shallowRef<ShortcutStatus | null>(null);
+const cycleKey = computed(() => cycleStatus.value?.config.key ?? "S");
+const windowKeys = computed(() => cycleKey.value ? (windows.value ? "Ctrl+Alt+" : "⌘⌥") + cycleKey.value : "");
+const windowAriaKeys = computed(() => cycleKey.value ? (windows.value ? "Control+Alt+" : "Meta+Alt+") + cycleKey.value : undefined);
 const shrinkTitle = computed(() => {
   const { snapEdge, snapCorner } = prefs.value.display;
   const target = snapEdge ? " · " + snapCorners[snapCorner] : "";
-  return "缩为悬浮窗" + target + " (" + windowKeys.value + ")";
+  return "缩为悬浮窗" + target + (windowKeys.value ? " (" + windowKeys.value + ")" : "");
 });
+function cycleBlocked() {
+  return settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value
+    || hasDraft.value || !!document.querySelector("dialog[open], .anchored-popover");
+}
+async function cycleWindow() {
+  if (cycleBlocked() || !await idle.expand() || cycleBlocked()) return;
+  await switchDisplay(edge.value ? "full" : compact.value ? "edge" : "compact");
+}
+async function connectCycle() {
+  try {
+    cycleStatus.value = await shortcutApi.cycleStatus(() => {
+      if (cycleStatus.value?.active) cycleWindow();
+    });
+  } catch { issue.value = "无法读取窗口快捷键设置，暂用默认组合键。"; }
+}
 function toggleWindow(event: KeyboardEvent) {
   const primary = windows.value ? event.ctrlKey && !event.metaKey : event.metaKey && !event.ctrlKey;
-  if (!primary || !event.altKey || event.shiftKey || event.code !== "KeyS" || event.defaultPrevented
-    || isCompositionKey(event, composing.value) || event.getModifierState("AltGraph")
-    || settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value || scheduling.value || batchText.value
-    || document.querySelector(".anchored-popover")) return;
+  const key = cycleKey.value;
+  if (!key || !primary || !event.altKey || event.shiftKey || event.code !== (key.length === 1 ? "Key" + key : key)
+    || event.defaultPrevented || isCompositionKey(event, composing.value) || event.getModifierState("AltGraph")) return;
   event.preventDefault();
-  if (!event.repeat) void switchDisplay(compact.value ? "full" : "compact");
+  // A registered OS hotkey may also reach the focused webview.
+  if (!event.repeat && !cycleStatus.value?.active) cycleWindow();
 }
 const preferenceKey = "todo-window-opaque-content-v1";
 const opaqueContent = ref(false);
@@ -416,6 +435,13 @@ const installationBlocked = computed(() => locked.value || showSnapshots.value |
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
 const visible = computed(() => view.value === "waiting" ? waitingTasks.value : unfinished(tasks.value, today.value, view.value, now.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
+const urgent = computed(() => tasks.value.some(task => !task.completed &&
+  (task.priority === "high" || isOverdue(task.dueDate, today.value, task.dueTime, now.value))));
+const idleBlocked = computed(() => locked.value || settingsPanel.value || aiPanel.value || hasDraft.value ||
+  draftDeadline.value.dueDate !== today.value || draftDeadline.value.dueTime !== null ||
+  !!previewId.value || showSnapshots.value || menu.value || !!issue.value);
+const idle = useWindowIdle(() => prefs.value.display, idleBlocked, message => { issue.value = message; });
+const { collapsed, opacity, restoreFailed } = idle;
 const todayCount = computed(() => tasks.value.filter(task => forToday(task, today.value, now.value)).length);
 const completed = computed(() => tasks.value.filter((task) => task.completed));
 watch(() => completed.value.length, count => {
@@ -442,6 +468,7 @@ async function load() {
     try { pinned.value = await desktop.pin(); }
     catch (error) { issue.value = String(error); }
     await readMaterial();
+    await connectCycle();
     try{ prefs.value=await desktop.preferences(); if(prefs.value.warning)issue.value=prefs.value.warning; }catch{/* Older local client or inaccessible preferences: default safely. */}
     void checkMenu();
     void checkQuickEntry();
@@ -477,6 +504,7 @@ function visitReminder(event: KeyboardEvent) {
 }
 
 function onFocus() {
+  idle.cancel();
   refreshDay();
   // A WebView may start before native setup completes; re-read on show/focus.
   void readMaterial();
@@ -486,6 +514,9 @@ function onFocus() {
 }
 
 onMounted(() => {
+  if (available && window.innerWidth < 100) void desktop.collapseWindow(false).catch(() => { collapsed.value = true; });
+  document.addEventListener("keydown", idle.cancel, true);
+  document.addEventListener("pointerdown", idle.cancel, true);
   document.addEventListener("keydown",previewEscape,true);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
@@ -495,6 +526,8 @@ onMounted(() => {
   void load();
 });
 onBeforeUnmount(() => {
+  document.removeEventListener("keydown", idle.cancel, true);
+  document.removeEventListener("pointerdown", idle.cancel, true);
   document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
   window.removeEventListener("keydown", toggleWindow);
@@ -827,8 +860,18 @@ function confirmRestore() {
 <template>
   <main class="todo" :data-material="effectiveMaterial" :data-theme="appearance.theme"
     :data-surface="appearance.surface" :data-platform="windows ? 'windows' : 'mac'"
-    :class="{ compact, edge, panel: settingsPanel || aiPanel }">
-    <SettingsPanel v-if="settingsPanel" ref="settingsView" :preferences="prefs" :native-material="nativeMaterial" :has-draft="hasDraft"
+    :class="{ compact: compact && !collapsed, edge: edge && !collapsed, collapsed, panel: settingsPanel || aiPanel }"
+    :style="{ opacity }" @pointerleave="idle.leave" @pointerenter="idle.enter">
+    <button v-if="restoreFailed" class="idle-retry" aria-label="重试展开待办清单" @click="idle.expand">
+      <UiIcon name="refresh" :size="16" /><span role="alert">重试</span>
+    </button>
+    <button v-if="collapsed" class="idle-tab" :inert="restoreFailed" aria-label="展开待办清单" aria-describedby="idle-count" @click="idle.expand">
+      <UiIcon name="list" :size="18" />{{ allCount > 99 ? '99+' : allCount }}
+      <i v-if="urgent" aria-hidden="true"></i>
+      <span class="sr-only" id="idle-count">{{ allCount }} 项未完成{{ urgent ? '，有逾期或高优先级待办' : '' }}</span>
+    </button>
+    <SettingsPanel v-else-if="settingsPanel" ref="settingsView" :preferences="prefs" :native-material="nativeMaterial" :has-draft="hasDraft"
+      :cycle-status="cycleStatus" @cycle-saved="cycleStatus=$event" @retry-cycle="connectCycle"
       :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked"
       :backup-busy="locked || showSnapshots" @backup="backupAction" @update="updateStatus = $event"
       @saved="savedPreferences" @preview="previewAppearance" @drag="dragHeader" @close="closeSettings" />
@@ -921,7 +964,7 @@ function confirmRestore() {
           </button>
           <button aria-label="切换到悬浮窗" :title="shrinkTitle" :disabled="locked"
             :aria-description="focusLabels[prefs.display.focus] + ' · 最多 ' + prefs.display.count + ' 项'"
-            :aria-keyshortcuts="windows ? 'Control+Alt+S' : 'Meta+Alt+S'" @click="switchDisplay('compact')">
+            :aria-keyshortcuts="windowAriaKeys" @click="switchDisplay('compact')">
             <UiIcon name="compact" :size="18" />
           </button>
           <button class="pin" :class="{ active: pinned }" :aria-pressed="pinned" :disabled="locked"
@@ -948,6 +991,11 @@ function confirmRestore() {
       <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="windows ? 244 : 222" @dismiss="dismissMenu">
         <div class="settings-menu">
           <button data-initial-focus :disabled="locked" @click="openSettings()"><UiIcon name="settings" />应用设置</button>
+          <button :disabled="locked" aria-label="缩为悬浮窗" :aria-keyshortcuts="windowAriaKeys" aria-describedby="compact-summary" @click="dismissMenu(); switchDisplay('compact')">
+            <UiIcon name="compact" />
+            <span>缩为悬浮窗<small id="compact-summary">{{ focusLabels[prefs.display.focus] }} · 最多 {{ prefs.display.count }} 项</small></span>
+            <kbd v-if="windowKeys">{{ windowKeys }}</kbd>
+          </button>
           <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
           <button class="menu-divider" :disabled="locked" @click="openSettings('backup')"><UiIcon name="layers" />备份与恢复</button>
@@ -1045,7 +1093,7 @@ function confirmRestore() {
     <BackupDialog v-if="restorePreview || showSnapshots" :preview="restorePreview" :snapshots="snapshots"
       :busy="busy" :issue="issue"
       @read="backupAction" @close="closeBackup" @restore="confirmRestore" />
-    <template v-else-if="!aiPanel && !previewTask">
+    <template v-else-if="!collapsed && !aiPanel && !previewTask">
       <div v-if="!settingsPanel && updateStatus?.offer && ['available','downloading','ready'].includes(updateStatus.phase)" class="banner update" role="status">
         <span>{{ updateStatus.phase === 'ready' ? '更新已验证' : updateStatus.phase === 'downloading' ? '下载更新中' : '发现新版本' }} {{ updateStatus.offer.version }}</span>
         <button :disabled="locked" @click="openUpdateSettings">查看更新</button>
@@ -1084,6 +1132,14 @@ function confirmRestore() {
 .todo[data-material="mica"] { background: var(--mica); }
 .todo[data-surface="dense"]:not([data-material="opaque"]) { background: color-mix(in srgb, var(--base) 96%, transparent); }
 .todo.panel { gap: 8px; padding: 12px 16px 14px; }
+.todo.collapsed { padding: 0; overflow: hidden; }
+.todo .idle-tab { display: grid; place-items: center; align-content: center; gap: 3px; position: relative; width: 100%; height: 100%; padding: 0; font-size: 16px; font-weight: 650; background: var(--selection-bg); color: var(--selection-fg); outline-offset: -3px; }
+.todo .idle-retry {
+  position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; align-content: center; gap: 4px;
+  color: var(--danger); background: var(--error-surface); outline-offset: -3px; font-size: 12px;
+}
+.idle-tab i { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--warning); }
+@media (prefers-contrast: more), (forced-colors: active) { .todo { opacity: 1 !important; } }
 .todo.panel[data-platform="mac"] { padding-top: 5px; }
 .todo.panel[data-platform="mac"] .panel-heading {
   margin-top: -5px; padding: 5px 0 0 64px; min-height: 35px;
@@ -1118,6 +1174,8 @@ function confirmRestore() {
   .settings-menu button { min-height: 28px; padding-block: 4px; }
 }
 .settings-menu button svg { color: var(--brand-ink); }
+.settings-menu kbd { margin-left: auto; font: 12px system-ui; color: var(--muted); }
+.settings-menu small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .settings-menu .menu-divider { margin-top: 9px; }
 .settings-menu .menu-divider::before {
   content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
@@ -1257,7 +1315,7 @@ function confirmRestore() {
 .title-preview-dialog button { padding: 7px 10px; flex: 1; font-size: 13px; }
 .title-preview-dialog button:not(.primary) { background: var(--subtle); flex: .65; }
 @media (max-height: 380px) {
-  .todo:not(.panel, .compact) { --top-inset: 6px; gap: 9px; padding-bottom: 6px; }
+  .todo:not(.panel, .compact, .collapsed) { --top-inset: 6px; gap: 9px; padding-bottom: 6px; }
   .header { gap: 8px; }
   .heading { margin-top: -10px; }
   .heading h1 { font-size: 21px; }

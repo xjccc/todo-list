@@ -9,7 +9,7 @@ use crate::{
         QUICK_EDIT_INVALID_TITLE, Result, Task,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -349,6 +349,15 @@ fn quick_create(
     }
 }
 
+// Only this payload is allowed to update details through the submit command.
+// The storage transaction also requires a current, matching unfinished task.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickMerge {
+    expected: Task,
+    item: NewTask,
+}
+
 fn create_request(
     day: &str,
     id: Option<String>,
@@ -356,13 +365,16 @@ fn create_request(
     due_date: Option<String>,
     due_time: Option<String>,
     items: Option<Vec<NewTask>>,
+    merge: Option<QuickMerge>,
 ) -> Result<Mutation> {
-    match (items, id, title) {
-        (Some(items), None, None) if due_date.is_none() && due_time.is_none() => {
-            Ok(Mutation::CreateBatch { items })
+    let no_deadline = due_date.is_none() && due_time.is_none();
+    match (merge, items, id, title) {
+        (Some(QuickMerge { expected, item }), None, None, None) if no_deadline => {
+            Ok(Mutation::MergeDraft { expected, item })
         }
-        (None, Some(id), Some(title)) => Ok(quick_create(day, id, title, due_date, due_time)),
-        _ => Err("快速录入内容不完整或混用了批量与单条字段".into()),
+        (None, Some(items), None, None) if no_deadline => Ok(Mutation::CreateBatch { items }),
+        (None, None, Some(id), Some(title)) => Ok(quick_create(day, id, title, due_date, due_time)),
+        _ => Err("快速录入内容不完整或混用了不同操作的字段".into()),
     }
 }
 
@@ -384,6 +396,7 @@ pub fn quick_entry_submit(
     due_date: Option<String>,
     due_time: Option<String>,
     items: Option<Vec<NewTask>>,
+    merge: Option<QuickMerge>,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     let runtime = app.state::<ShortcutRuntime>();
@@ -391,7 +404,7 @@ pub fn quick_entry_submit(
         .gate
         .begin_submit()
         .ok_or("快速输入窗正在处理，请重试原待办")?;
-    let operation = create_request(&day, id, title, due_date, due_time, items)?;
+    let operation = create_request(&day, id, title, due_date, due_time, items, merge)?;
     app.state::<Database>()
         .with(|store| store.apply(&operation_id, &day, &operation).map(|_| ()))?;
     notify_task_change(&app);
@@ -568,7 +581,7 @@ mod tests {
             {"id":"one", "title":"开会","dueDate":day,"dueTime":"15:00","schedule":{"remindBefore":15}},
             {"id":"two", "title":"提交材料","dueDate":"2026-12-26"}
         ])).unwrap();
-        let request = create_request(day, None, None, None, None, Some(items)).unwrap();
+        let request = create_request(day, None, None, None, None, Some(items), None).unwrap();
         let saved = store.apply("tasks", day, &request).unwrap();
         assert_eq!(saved.len(), 2);
         assert_eq!(
@@ -581,7 +594,7 @@ mod tests {
             Some(15)
         );
         assert_eq!(store.apply("tasks", day, &request).unwrap(), saved);
-        assert!(create_request(day, None, None, None, None, None).is_err());
+        assert!(create_request(day, None, None, None, None, None, None).is_err());
         assert!(
             create_request(
                 day,
@@ -589,11 +602,52 @@ mod tests {
                 Some("b".into()),
                 None,
                 None,
-                Some(vec![])
+                Some(vec![]),
+                None
             )
             .is_err()
         );
-        assert!(create_request(day, None, None, Some(day.into()), None, Some(vec![])).is_err());
+        assert!(
+            create_request(day, None, None, Some(day.into()), None, Some(vec![]), None).is_err()
+        );
+    }
+
+    #[test]
+    fn quick_merge_requires_one_explicit_snapshot_and_never_creates_a_duplicate() {
+        let day = "2026-12-25";
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let create = quick_create(
+            day,
+            "id".into(),
+            "交周报".into(),
+            None,
+            Some("16:00".into()),
+        );
+        let task = store.apply("add", day, &create).unwrap().remove(0);
+        let merge = || {
+            serde_json::from_value(serde_json::json!({
+            "expected":task,
+            "item":{"id":"draft","title":"提交周报","dueDate":null,"dueTime":null,"schedule":{"hint":"别忘了附件"}}
+        })).unwrap()
+        };
+        assert!(create_request(day, None, None, None, None, Some(vec![]), Some(merge())).is_err());
+        assert!(
+            create_request(day, None, None, Some(day.into()), None, None, Some(merge())).is_err()
+        );
+        let request = create_request(day, None, None, None, None, None, Some(merge())).unwrap();
+        let saved = store.apply("merge", day, &request).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, task.id);
+        assert_eq!(saved[0].title, task.title);
+        assert_eq!(saved[0].due_time, task.due_time);
+        assert_eq!(saved[0].schedule.hint.as_deref(), Some("别忘了附件"));
+        assert_eq!(store.apply("merge", day, &request).unwrap(), saved);
+        assert!(
+            store
+                .apply("stale", day, &request)
+                .unwrap_err()
+                .starts_with("TASK_CONFLICT:")
+        );
     }
 
     #[test]

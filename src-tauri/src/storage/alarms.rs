@@ -22,7 +22,16 @@ pub enum ReminderAction {
     Complete,
 }
 
-const NEXT_EVENT: &str = "
+/// Window commands may only act on the visible card. The main window can
+/// select another live event, including one already scheduled for later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReminderScope {
+    Front,
+    Important,
+    Center,
+}
+
+const EVENTS: &str = "
     WITH eligible AS (
         SELECT * FROM scheduled_alerts
         WHERE fire_at BETWEEN max(?1, strftime('%Y-%m-%d %H:%M', ?2, '-1 day')) AND ?2
@@ -47,40 +56,62 @@ const NEXT_EVENT: &str = "
         UNION ALL
         SELECT * FROM snoozed_alerts
         WHERE fire_at BETWEEN max(?1, strftime('%Y-%m-%d %H:%M', ?2, '-1 day')) AND ?2
+        UNION ALL
+        SELECT * FROM snoozed_alerts WHERE ?3 AND fire_at > ?2
     )
     SELECT t.*, p.fire_at, p.follow_up, p.deadline
     FROM pending p JOIN tasks t ON t.id=p.task_id
-    ORDER BY p.fire_at, t.created_order, p.follow_up LIMIT 1";
+    WHERE NOT ?4 OR t.priority = 2
+    ORDER BY p.fire_at, t.created_order, p.follow_up LIMIT ?5";
 
-fn next_on(db_conn: &Connection, enabled_at: &str, now: &str) -> Result<Option<ReminderEvent>> {
+fn events_on(
+    db_conn: &Connection,
+    enabled_at: &str,
+    now: &str,
+    scope: ReminderScope,
+) -> Result<Vec<ReminderEvent>> {
     if !schedule::valid_minute(enabled_at) || !schedule::valid_minute(now) {
         return Err("提醒时间无效".into());
     }
-    let mut query = db(db_conn.prepare_cached(NEXT_EVENT))?;
-    let row = db(query
-        .query_row([enabled_at, now], |row| {
-            Ok((
-                read_task(row)?,
-                row.get::<_, String>("fire_at")?,
-                row.get::<_, bool>("follow_up")?,
-                row.get::<_, String>("deadline")?,
-            ))
-        })
-        .optional())?;
-    let Some((task, fire_at, follow_up, key)) = row else {
-        return Ok(None);
-    };
-    // The action must still refer to this exact card after a task edit,
-    // snooze, or another enable interval. Never trust a client-supplied task.
-    let token = serialized_hash(&(&task, &fire_at, &key, enabled_at))?;
-    Ok(Some(ReminderEvent {
-        occurrence: format!("{}|{key}|{fire_at}", task.id),
-        task,
-        token,
-        fire_at,
-        follow_up,
-        key,
-    }))
+    let mut query = db(db_conn.prepare_cached(EVENTS))?;
+    let center = scope == ReminderScope::Center;
+    let mut rows = db(query.query(params![
+        enabled_at,
+        now,
+        center,
+        scope == ReminderScope::Important,
+        if center { -1 } else { 1 }
+    ]))?;
+    let mut events = Vec::new();
+    while let Some(row) = db(rows.next())? {
+        let task = db(read_task(row))?;
+        let fire_at: String = db(row.get("fire_at"))?;
+        let key: String = db(row.get("deadline"))?;
+        // Bind actions to the task, schedule, postponement and activation.
+        let token = serialized_hash(&(&task, &fire_at, &key, enabled_at))?;
+        events.push(ReminderEvent {
+            occurrence: format!("{}|{key}|{fire_at}", task.id),
+            task,
+            token,
+            fire_at,
+            follow_up: db(row.get("follow_up"))?,
+            key,
+        });
+    }
+    Ok(events)
+}
+
+fn selected_event(
+    tx: &Transaction<'_>,
+    enabled_at: &str,
+    now: &str,
+    scope: ReminderScope,
+    token: &str,
+) -> Result<ReminderEvent> {
+    events_on(tx, enabled_at, now, scope)?
+        .into_iter()
+        .find(|event| event.token == token)
+        .ok_or_else(|| "提醒已更新，请查看当前提醒".into())
 }
 
 fn snooze_time(tx: &Transaction<'_>, event: &ReminderEvent, now: &str) -> Result<String> {
@@ -102,8 +133,49 @@ fn snooze_time(tx: &Transaction<'_>, event: &ReminderEvent, now: &str) -> Result
 }
 
 impl Store {
+    pub fn local_after_minutes(&self, duration: u8) -> Result<String> {
+        db(self.connection.query_row(
+            "SELECT strftime('%Y-%m-%d %H:%M', 'now', '+' || ?1 || ' minutes', 'localtime')",
+            [duration],
+            |row| row.get(0),
+        ))
+    }
+
     pub fn next_event(&self, enabled_at: &str, now: &str) -> Result<Option<ReminderEvent>> {
-        next_on(&self.connection, enabled_at, now)
+        Ok(self
+            .reminder_events(enabled_at, now, ReminderScope::Front)?
+            .pop())
+    }
+
+    pub fn reminder_events(
+        &self,
+        enabled_at: &str,
+        now: &str,
+        scope: ReminderScope,
+    ) -> Result<Vec<ReminderEvent>> {
+        events_on(&self.connection, enabled_at, now, scope)
+    }
+
+    pub fn check_reminder_step(
+        &mut self,
+        enabled_at: &str,
+        now: &str,
+        scope: ReminderScope,
+        token: &str,
+        index: usize,
+        done: bool,
+    ) -> Result<()> {
+        if scope == ReminderScope::Center {
+            return Err("请在当前提醒卡片操作".into());
+        }
+        let tx = db(self.connection.transaction())?;
+        let event = selected_event(&tx, enabled_at, now, scope, token)?;
+        let mut next = event.task.schedule.clone();
+        next.checklist.get_mut(index).ok_or("准备事项已变化")?.done = done;
+        if schedule::save(&tx, &now[..10], &event.task, &next)? > 0 {
+            record_daily_snapshot(&tx, &now[..10])?;
+        }
+        db(tx.commit())
     }
 
     pub fn snoozes(&self) -> Result<HashMap<String, String>> {
@@ -127,11 +199,23 @@ impl Store {
         token: &str,
         action: ReminderAction,
     ) -> Result<()> {
+        self.answer_in_scope(enabled_at, now, ReminderScope::Front, token, action)
+    }
+
+    pub fn answer_in_scope(
+        &mut self,
+        enabled_at: &str,
+        now: &str,
+        scope: ReminderScope,
+        token: &str,
+        action: ReminderAction,
+    ) -> Result<()> {
         let tx = db(self.connection.transaction())?;
-        let event = next_on(&tx, enabled_at, now)?
-            .filter(|current| current.token == token)
-            .ok_or("提醒已更新，请查看当前提醒")?;
+        let event = selected_event(&tx, enabled_at, now, scope, token)?;
         let snooze = match action {
+            ReminderAction::Snooze if event.fire_at.as_str() > now => {
+                return Err("已设置稍后提醒".into());
+            }
             ReminderAction::Snooze => Some(snooze_time(&tx, &event, now)?),
             ReminderAction::Dismiss | ReminderAction::Complete => None,
         };
@@ -158,7 +242,7 @@ impl Store {
             ))?;
         }
         if matches!(action, ReminderAction::Complete) {
-            // next_on verified the local minute and the entire task snapshot.
+            // selected_event verified the local minute and the entire task snapshot.
             let day = &now[..10];
             if repeat::complete(&tx, &event.task.id, true, day)? > 0 {
                 record_daily_snapshot(&tx, day)?;
@@ -278,5 +362,109 @@ mod tests {
                 "{follow}"
             );
         }
+    }
+
+    #[test]
+    fn center_can_select_a_specific_pending_or_snoozed_card_without_advancing_others() {
+        let mut store = meeting(15);
+        follow_at(&mut store, "wait", Some("2026-12-26 14:30"));
+        let scope = ReminderScope::Center;
+        let entries = store.reminder_events(ENABLED, LEAD, scope).unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        let second = &entries[1];
+        assert!(first.follow_up && !second.follow_up);
+        assert!(
+            store
+                .answer_event(ENABLED, LEAD, &second.token, Dismiss)
+                .is_err()
+        );
+        store
+            .answer_in_scope(ENABLED, LEAD, scope, &second.token, Snooze)
+            .unwrap();
+        let updated = store.reminder_events(ENABLED, LEAD, scope).unwrap();
+        assert_eq!(updated[0], *first);
+        assert_eq!(updated[1].fire_at, "2026-12-26 14:55");
+        assert!(
+            store
+                .answer_in_scope(ENABLED, LEAD, scope, &second.token, Dismiss)
+                .is_err()
+        );
+        assert!(
+            store
+                .answer_in_scope(ENABLED, LEAD, scope, &updated[1].token, Snooze)
+                .is_err()
+        );
+        store
+            .answer_in_scope(ENABLED, LEAD, scope, &updated[1].token, Dismiss)
+            .unwrap();
+        assert_eq!(
+            store.reminder_events(ENABLED, DUE, scope).unwrap(),
+            vec![first.clone()]
+        );
+        store
+            .answer_event(ENABLED, DUE, &first.token, Dismiss)
+            .unwrap();
+        assert!(
+            store
+                .reminder_events(ENABLED, DUE, scope)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn checking_preparations_invalidates_stale_buttons_without_dismissing_the_card() {
+        let mut store = meeting(15);
+        let expected = store.tasks().unwrap().remove(0);
+        let mut schedule = expected.schedule.clone();
+        schedule.checklist.push(ChecklistItem {
+            text: "带上合同".into(),
+            done: false,
+        });
+        store
+            .apply("items", DAY, &Mutation::Schedule { expected, schedule })
+            .unwrap();
+        let event = store.next_event(ENABLED, LEAD).unwrap().unwrap();
+        let scope = ReminderScope::Front;
+        assert!(
+            store
+                .check_reminder_step(ENABLED, LEAD, scope, &event.token, 1, true)
+                .is_err()
+        );
+        store
+            .check_reminder_step(ENABLED, LEAD, scope, &event.token, 0, true)
+            .unwrap();
+        let updated = store.next_event(ENABLED, LEAD).unwrap().unwrap();
+        assert!(updated.task.schedule.checklist[0].done);
+        assert_eq!(updated.occurrence, event.occurrence);
+        assert_ne!(updated.token, event.token);
+        assert!(
+            store
+                .answer_event(ENABLED, LEAD, &event.token, Dismiss)
+                .is_err()
+        );
+        assert!(
+            store
+                .check_reminder_step(ENABLED, LEAD, scope, &event.token, 0, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .check_reminder_step(
+                    ENABLED,
+                    LEAD,
+                    ReminderScope::Important,
+                    &updated.token,
+                    0,
+                    false
+                )
+                .is_err()
+        );
+        store
+            .answer_event(ENABLED, LEAD, &updated.token, Dismiss)
+            .unwrap();
+        assert!(store.next_event(ENABLED, LEAD).unwrap().is_none());
+        assert!(store.tasks().unwrap()[0].schedule.checklist[0].done);
     }
 }

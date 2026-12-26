@@ -4,6 +4,10 @@ use crate::{
     assistant_contract::*,
     storage::{Result, Task},
 };
+#[path = "smart.rs"]
+mod smart;
+#[path = "smart_usage.rs"]
+mod smart_usage;
 use reqwest::Client;
 use std::{
     collections::HashSet,
@@ -197,6 +201,42 @@ impl Drop for BusyGuard<'_> {
     }
 }
 #[tauri::command]
+pub fn read_smart_prefs(database: tauri::State<Database>) -> Result<smart::Prefs> {
+    database.with(|store| smart::prefs(store))
+}
+
+#[tauri::command]
+pub fn read_smart_settings(database: tauri::State<Database>) -> Result<smart::Settings> {
+    database.with(|store| smart::settings(store))
+}
+
+#[tauri::command]
+pub fn save_smart_settings(
+    database: tauri::State<Database>,
+    policy: smart::Policy,
+) -> Result<smart::Settings> {
+    database.with(|store| smart::save(store, policy))
+}
+
+#[tauri::command]
+pub async fn recognize_entry(
+    database: tauri::State<'_, Database>,
+    requests: tauri::State<'_, Requests>,
+    request_id: String,
+    text: String,
+    approved: bool,
+    revision: u64,
+    profile_revision: u64,
+) -> Result<smart::Recognition> {
+    // prepare checks manual consent or the opt-in bound to the active profile.
+    let (config, policy, payload) = database
+        .with(|store| smart::prepare(store, revision, profile_revision, approved, &text))?;
+    let _guard = requests.begin(&request_id, approved || policy.auto_send)?;
+    let response = send_request(&database, &config, &[], payload, Some(revision)).await?;
+    smart::parse(&response, &text, &policy)
+}
+
+#[tauri::command]
 pub async fn generate_ai(
     database: tauri::State<'_, Database>,
     requests: tauri::State<'_, Requests>,
@@ -211,6 +251,7 @@ pub async fn generate_ai(
         &request.config,
         &request.tasks,
         payload(&request)?,
+        None,
     )
     .await?;
     parse_plan(&text, &request, &request_id)
@@ -227,7 +268,7 @@ pub async fn generate_reminder_effect(
 ) -> Result<EffectSpec> {
     let payload = effect_payload(&config, &prompt)?;
     let _guard = requests.begin(&request_id, approved)?;
-    let text = send_request(&database, &config, &[], payload).await?;
+    let text = send_request(&database, &config, &[], payload, None).await?;
     parse_effect(&text)
 }
 
@@ -259,10 +300,21 @@ async fn send_request(
     approved_config: &Config,
     selected: &[Task],
     payload: serde_json::Value,
+    smart_revision: Option<u64>,
 ) -> Result<String> {
     // Resolve and validate the exact approved profile, current tasks and
     // credential under one database lock. Never use a key from another revision.
-    let (config, key) = database.with(|store| {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(if smart_revision.is_some() {
+            20
+        } else {
+            60
+        }))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "无法初始化 HTTPS 请求")?;
+    let (endpoint, key, reservation) = database.with(|store| {
         let config = read_profiles(store)?.active()?;
         if &config != approved_config {
             return Err("AI 设置发生变化，请重新确认发送内容".into());
@@ -273,17 +325,14 @@ async fn send_request(
                 return Err("待办内容发生变化，请重新确认发送".into());
             }
         }
+        let policy = smart::check(store, smart_revision)?;
+        let endpoint = config.endpoint()?;
         let key = secret::get(&config)?;
-        Ok((config, key))
+        let reservation = smart_usage::reserve(store, &policy.limits, &payload)?;
+        Ok((endpoint, key, reservation))
     })?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(|_| "无法初始化 HTTPS 请求")?;
     let mut response = client
-        .post(config.endpoint()?)
+        .post(endpoint)
         .bearer_auth(key)
         .json(&payload)
         .send()
@@ -308,15 +357,22 @@ async fn send_request(
     }
     let json: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "AI 服务回复格式错误")?;
+    // Charge a reported total even for malformed model content or stale replies.
+    // If transport failed, the reservation remains marked as an estimate.
+    database.with(|store| {
+        reservation.reconcile(store, &json)?;
+        if smart_revision.is_some() {
+            smart::check(store, smart_revision)?;
+        }
+        if &read_profiles(store)?.active()? != approved_config {
+            return Err("AI 服务商或设置已变化，已放弃旧请求结果。已发送请求可能产生费用".into());
+        }
+        Ok(())
+    })?;
     let text = json
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .ok_or("AI 未返回有效内容")?;
-    // A setting/key change after an already confirmed request cannot cancel
-    // its supplier cost, but prevents adopting a now-stale response locally.
-    if &database.with(|store| read_profiles(store)?.active())? != approved_config {
-        return Err("AI 服务商或设置已变化，已放弃旧请求结果；已发送请求可能产生费用".into());
-    }
     Ok(text.to_owned())
 }
 

@@ -64,7 +64,7 @@ fn batch_retries_in_order_and_rejects_partial_or_out_of_scope_writes() {
         ],
         vec![NewTask {
             schedule: Schedule {
-                plan_date: Some(DAY.into()),
+                focus_date: Some(DAY.into()),
                 ..Schedule::default()
             },
             ..meeting("a")
@@ -127,7 +127,7 @@ fn schedule_contract_round_trips_and_rejects_invalid_input() {
     assert_eq!(planned[0].due_time, task.due_time);
     let json = store.backup().unwrap().encode().unwrap();
     assert!(json.contains(r#""schedule":{"planDate":"2026-12-25","remindBefore":15}"#));
-    assert!(Backup::decode(json.replace(r#""version":4"#, r#""version":3"#).as_bytes()).is_err());
+    assert!(Backup::decode(json.replace(r#""version":5"#, r#""version":3"#).as_bytes()).is_err());
     let backup = Backup::decode(json.as_bytes()).unwrap();
     store
         .apply(
@@ -464,7 +464,7 @@ fn v3_migration_preserves_existing_acknowledgements_and_timed_tasks() {
     let store = Store::open(&path).unwrap();
     assert_eq!(event(&store, DUE).task.id, "b");
     let backup = store.backup().unwrap();
-    assert_eq!(backup.version, 4);
+    assert_eq!(backup.version, 5);
     assert_eq!(backup.tasks.len(), 2);
     assert!(!backup.encode().unwrap().contains("schedule"));
     drop(store);

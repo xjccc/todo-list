@@ -266,10 +266,8 @@ pub(crate) fn ensure_endpoint_change_allowed(
     next: &Config,
     presence: impl FnOnce(&Config) -> Result<bool>,
 ) -> Result<()> {
-    if old.slot_version != next.slot_version {
-        if presence(old)? {
-            return Err("请先删除原地址的 API Key，再修改服务商地址".into());
-        }
+    if old.slot_version != next.slot_version && presence(old)? {
+        return Err("请先删除原地址的 API Key，再修改服务商地址".into());
     }
     Ok(())
 }
@@ -405,7 +403,7 @@ pub(crate) fn effect_payload(config: &Config, prompt: &str) -> Result<serde_json
     Ok(chat_payload(config, EFFECT_SYSTEM, prompt))
 }
 
-fn chat_payload(config: &Config, system: &str, user: &str) -> serde_json::Value {
+pub(crate) fn chat_payload(config: &Config, system: &str, user: &str) -> serde_json::Value {
     serde_json::json!({
         "model": config.model,
         "messages": [

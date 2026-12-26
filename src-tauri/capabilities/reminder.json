@@ -5,6 +5,7 @@
   "windows": ["reminder"],
   "permissions": [
     "allow-play-due-effect",
+    "allow-reminder-check",
     "allow-reminder-current",
     "allow-reminder-dismiss",
     "core:event:allow-listen",

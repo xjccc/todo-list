@@ -1,10 +1,10 @@
-//! Only the currently visible occurrence can be acted on. Displaying a
-//! reminder without answering it remains retryable across sleep and restarts.
+//! The popup acts only on its currently visible card. The center may
+//! act on a specific pending occurrence. Silence never acknowledges it.
 use crate::{
     Database,
     appearance::{ReminderMaterial, WindowMaterial},
     preferences::{DisplayPreferences, Surface, Theme},
-    storage::{ReminderAction, ReminderEvent, Result, Store},
+    storage::{ReminderAction, ReminderEvent, ReminderScope, Result, Store, valid_time},
 };
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -25,6 +25,126 @@ pub struct Reminder {
 
 struct Wake(Notify);
 
+const QUIET_HOURS: &str = "quiet_hours";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuietPeriod {
+    enabled: bool,
+    start: String,
+    end: String,
+}
+
+impl QuietPeriod {
+    fn new(start: &str, end: &str) -> Self {
+        Self {
+            enabled: false,
+            start: start.into(),
+            end: end.into(),
+        }
+    }
+
+    fn contains(&self, time: &str) -> bool {
+        let (start, end) = (self.start.as_str(), self.end.as_str());
+        self.enabled
+            && if start > end {
+                time >= start || time < end
+            } else {
+                time >= start && time < end
+            }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuietHours {
+    night: QuietPeriod,
+    lunch: QuietPeriod,
+    pass_high: bool,
+    pause_until: Option<String>,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            night: QuietPeriod::new("22:00", "07:00"),
+            lunch: QuietPeriod::new("12:00", "13:30"),
+            pass_high: false,
+            pause_until: None,
+        }
+    }
+}
+
+impl QuietHours {
+    fn validate(&self) -> Result<()> {
+        for period in [&self.night, &self.lunch] {
+            if !valid_time(&period.start) || !valid_time(&period.end) || period.start == period.end
+            {
+                return Err("请设置不同的开始和结束时间".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn muted(&self, now: &str) -> bool {
+        let time = now.split_once(' ').map(|(_, t)| t).unwrap_or_default();
+        self.night.contains(time)
+            || self.lunch.contains(time)
+            || self.pause_until.as_deref().is_some_and(|until| now < until)
+    }
+
+    /// Filtering happens before selecting the next card. An older silenced
+    /// reminder must never block a high-priority exception.
+    fn scope(&self, now: &str) -> Option<ReminderScope> {
+        if !self.muted(now) {
+            Some(ReminderScope::Front)
+        } else {
+            self.pass_high.then_some(ReminderScope::Important)
+        }
+    }
+}
+
+fn card_scope(store: &Store, now: &str) -> Result<Option<ReminderScope>> {
+    Ok(store.setting::<QuietHours>(QUIET_HOURS)?.scope(now))
+}
+
+fn save_hours(store: &Store, mut hours: QuietHours, pause_minutes: Option<u8>) -> Result<()> {
+    hours.validate()?;
+    hours.pause_until = match pause_minutes {
+        None => store.setting::<QuietHours>(QUIET_HOURS)?.pause_until,
+        Some(0) => None,
+        Some(duration @ (30 | 60 | 120)) => Some(store.local_after_minutes(duration)?),
+        _ => return Err("请选择 30、60 或 120 分钟".into()),
+    };
+    store.save_setting(QUIET_HOURS, &hours)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderCenter {
+    now: String,
+    enabled: bool,
+    muted: bool,
+    hours: QuietHours,
+    entries: Vec<ReminderEvent>,
+}
+
+fn center(store: &Store, now: String, listing: bool) -> Result<ReminderCenter> {
+    let hours: QuietHours = store.setting(QUIET_HOURS)?;
+    let since = enabled_at(store)?;
+    let entries = match since.as_deref() {
+        Some(since) if listing => store.reminder_events(since, &now, ReminderScope::Center)?,
+        _ => Vec::new(),
+    };
+    Ok(ReminderCenter {
+        muted: hours.muted(&now),
+        enabled: since.is_some(),
+        now,
+        hours,
+        entries,
+    })
+}
+
 fn enabled_at(store: &Store) -> Result<Option<String>> {
     store.setting(ENABLED_AT)
 }
@@ -42,20 +162,89 @@ fn set_enabled(store: &Store, enabled: bool, now: &str) -> Result<()> {
 
 pub(crate) fn current(store: &Store, now: &str) -> Result<Option<ReminderEvent>> {
     match enabled_at(store)? {
-        Some(since) => store.next_event(&since, now),
+        Some(since) => current_since(store, &since, now),
         None => Ok(None),
+    }
+}
+
+fn current_since(store: &Store, since: &str, now: &str) -> Result<Option<ReminderEvent>> {
+    match card_scope(store, now)? {
+        None => Ok(None),
+        Some(ReminderScope::Front) => store.next_event(since, now),
+        Some(scope) => Ok(store.reminder_events(since, now, scope)?.pop()),
     }
 }
 
 fn answer(store: &mut Store, now: &str, token: &str, action: ReminderAction) -> Result<()> {
     let since = enabled_at(store)?.ok_or("提醒已关闭")?;
-    store.answer_event(&since, now, token, action)
+    match card_scope(store, now)? {
+        None => Err("提醒已静音".into()),
+        Some(ReminderScope::Front) => store.answer_event(&since, now, token, action),
+        Some(scope) => store.answer_in_scope(&since, now, scope, token, action),
+    }
 }
 
 fn only(window: &WebviewWindow, label: &str) -> Result<()> {
     if window.label() != label {
         return Err("此窗口不允许该操作".into());
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reminder_center(window: WebviewWindow, listing: bool) -> Result<ReminderCenter> {
+    only(&window, "main")?;
+    window
+        .state::<Database>()
+        .with(|store| center(store, store.local_minute()?, listing))
+}
+
+#[tauri::command]
+pub fn save_quiet_hours(
+    window: WebviewWindow,
+    hours: QuietHours,
+    pause_minutes: Option<u8>,
+) -> Result<()> {
+    only(&window, "main")?;
+    window
+        .state::<Database>()
+        .with(|store| save_hours(store, hours, pause_minutes))?;
+    window.state::<Wake>().0.notify_one();
+    Ok(())
+}
+
+fn changed(window: &WebviewWindow) {
+    crate::shortcut::notify_task_change(window.app_handle());
+    window.state::<Wake>().0.notify_one();
+}
+
+#[tauri::command]
+pub fn answer_center(window: WebviewWindow, token: String, action: ReminderAction) -> Result<()> {
+    only(&window, "main")?;
+    window.state::<Database>().with(|store| {
+        let since = enabled_at(store)?.ok_or("提醒已关闭")?;
+        let now = store.local_minute()?;
+        store.answer_in_scope(&since, &now, ReminderScope::Center, &token, action)
+    })?;
+    changed(&window);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reminder_check(
+    window: WebviewWindow,
+    token: String,
+    index: usize,
+    done: bool,
+) -> Result<()> {
+    only(&window, WINDOW)?;
+    window.state::<Database>().with(|store| {
+        let since = enabled_at(store)?.ok_or("提醒已关闭")?;
+        let now = store.local_minute()?;
+        let scope = card_scope(store, &now)?.ok_or("提醒已静音")?;
+        store.check_reminder_step(&since, &now, scope, &token, index, done)
+    })?;
+    changed(&window);
     Ok(())
 }
 
@@ -124,8 +313,7 @@ pub fn reminder_dismiss(
         let now = store.local_minute()?;
         answer(store, &now, &token, action)
     })?;
-    crate::shortcut::notify_task_change(window.app_handle());
-    window.state::<Wake>().0.notify_one();
+    changed(&window);
     Ok(())
 }
 
@@ -182,7 +370,7 @@ pub fn start(app: &AppHandle) {
                 let Some(since) = enabled_at(store)? else {
                     return Ok((false, None));
                 };
-                Ok((true, store.next_event(&since, &store.local_minute()?)?))
+                Ok((true, current_since(store, &since, &store.local_minute()?)?))
             });
             let (enabled, next) = match pending {
                 Ok(result) => {
@@ -397,5 +585,91 @@ mod tests {
         .unwrap();
         assert!(current(&store, final_time).unwrap().is_none());
         assert!(store.tasks().unwrap()[0].completed);
+    }
+
+    #[test]
+    fn quiet_windows_are_half_open_and_interrupt_only_for_high_priority() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut hours = QuietHours::default();
+        hours.night.enabled = true;
+        hours.lunch.enabled = true;
+        for time in ["22:00", "23:59", "00:00", "06:59", "12:00", "13:29"] {
+            assert!(hours.muted(&format!("{DAY} {time}")));
+        }
+        for time in ["21:59", "07:00", "11:59", "13:30"] {
+            assert!(!hours.muted(&format!("{DAY} {time}")));
+        }
+        let now = "2026-12-24 22:15";
+        set_enabled(&store, true, NOW).unwrap();
+        add(&mut store, "first", DAY, Some("22:00"));
+        add(&mut store, "urgent", DAY, Some("22:15"));
+        store
+            .apply(
+                "high",
+                DAY,
+                &Mutation::SetPriority {
+                    id: "urgent".into(),
+                    priority: crate::storage::Priority::High,
+                },
+            )
+            .unwrap();
+        let first = current(&store, now).unwrap().unwrap();
+        save_hours(&store, hours.clone(), None).unwrap();
+        assert!(current(&store, now).unwrap().is_none());
+        assert!(answer(&mut store, now, &first.token, ReminderAction::Dismiss).is_err());
+        let waiting = center(&store, now.into(), true).unwrap();
+        assert!(waiting.muted);
+        assert_eq!(waiting.entries.len(), 2);
+        hours.pass_high = true;
+        save_hours(&store, hours, None).unwrap();
+        let urgent = current(&store, now).unwrap().unwrap();
+        assert_eq!(urgent.task.id, "urgent");
+        answer(&mut store, now, &urgent.token, ReminderAction::Dismiss).unwrap();
+        assert!(current(&store, now).unwrap().is_none());
+        let morning = "2026-12-25 07:00";
+        assert_eq!(current(&store, morning).unwrap(), Some(first.clone()));
+        answer(&mut store, morning, &first.token, ReminderAction::Dismiss).unwrap();
+        assert!(current(&store, morning).unwrap().is_none());
+    }
+
+    #[test]
+    fn meeting_pause_survives_reopen_and_rejects_invalid_edits() {
+        let path = std::env::temp_dir().join(format!(
+            "todo-quiet-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::open(&path).unwrap();
+        let mut hours = QuietHours::default();
+        assert!(save_hours(&store, hours.clone(), Some(31)).is_err());
+        save_hours(&store, hours.clone(), Some(60)).unwrap();
+        hours.night.enabled = true;
+        save_hours(&store, hours.clone(), None).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let state = center(&store, store.local_minute().unwrap(), false).unwrap();
+        assert!(state.muted && state.hours.night.enabled);
+        assert!(state.hours.pause_until.as_deref().unwrap() > state.now.as_str());
+        hours.lunch.start = hours.lunch.end.clone();
+        assert!(save_hours(&store, hours.clone(), Some(0)).is_err());
+        hours.lunch.start = "24:30".into();
+        assert!(save_hours(&store, hours, Some(0)).is_err());
+        assert_eq!(
+            store.setting::<QuietHours>(QUIET_HOURS).unwrap(),
+            state.hours
+        );
+        save_hours(&store, state.hours, Some(0)).unwrap();
+        assert!(
+            store
+                .setting::<QuietHours>(QUIET_HOURS)
+                .unwrap()
+                .pause_until
+                .is_none()
+        );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 }

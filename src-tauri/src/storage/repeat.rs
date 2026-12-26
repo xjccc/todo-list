@@ -121,30 +121,22 @@ pub(super) fn encode(rule: &Option<Repeat>) -> Result<Option<String>> {
         .transpose()
 }
 
-pub(super) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Repeat>> {
-    let index = row.as_ref().column_index("repeat_rule")?;
-    let raw: Option<String> = row.get(index)?;
-    raw.map(|text| {
-        serde_json::from_str(&text).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                index,
-                rusqlite::types::Type::Text,
-                Box::new(e),
-            )
-        })
-    })
-    .transpose()
-}
-
 pub(super) fn current(tx: &Transaction<'_>, id: &str) -> Result<Option<(Repeat, String)>> {
     db(tx
         .query_row(
             "SELECT repeat_rule,due_date FROM tasks WHERE id=?1 AND repeat_rule IS NOT NULL",
             [id],
-            |row| Ok(read(row)?.zip(row.get(1)?)),
+            |row| Ok(read_json_column(row, "repeat_rule")?.zip(row.get(1)?)),
         )
         .optional())
     .map(Option::flatten)
+}
+
+fn next_checklist(mut items: Vec<ChecklistItem>) -> Result<Option<String>> {
+    for item in &mut items {
+        item.done = false;
+    }
+    schedule::encode_checklist(&items)
 }
 
 pub(super) fn complete(
@@ -157,11 +149,16 @@ pub(super) fn complete(
         && let Some((rule, due)) = current(tx, id)?
         && let Some(next) = rule.next(&due, day, false)?
     {
+        let checklist = db(
+            tx.query_row("SELECT checklist FROM tasks WHERE id=?1", [id], |row| {
+                read_json_column(row, "checklist")
+            }),
+        )?;
         db(tx.execute(
-            "INSERT INTO tasks(id,title,due_date,due_time,completed,priority,remind_before,repeat_rule)
-             SELECT lower(hex(randomblob(16))),title,?1,due_time,0,priority,remind_before,repeat_rule
+            "INSERT INTO tasks(id,title,due_date,due_time,completed,priority,remind_before,repeat_rule,icon,hint,checklist)
+             SELECT lower(hex(randomblob(16))),title,?1,due_time,0,priority,remind_before,repeat_rule,icon,hint,?3
              FROM tasks WHERE id=?2",
-            params![next, id],
+            params![next, id, next_checklist(checklist.unwrap_or_default())?],
         ))?;
     }
     db(tx.execute(
@@ -182,8 +179,8 @@ pub(super) fn skip(tx: &Transaction<'_>, expected: &Task, day: &str) -> Result<u
         .next(due, day, true)?
         .ok_or("TASK_CONFLICT: 已是最后一次，请完成本次或停止重复。")?;
     db(tx.execute(
-        "UPDATE tasks SET due_date=?1,plan_date=NULL,focus_date=NULL,waiting_until=NULL WHERE id=?2",
-        params![next, expected.id],
+        "UPDATE tasks SET due_date=?1,plan_date=NULL,focus_date=NULL,waiting_until=NULL,checklist=?3 WHERE id=?2",
+        params![next, expected.id, next_checklist(expected.schedule.checklist.clone())?],
     ))
 }
 

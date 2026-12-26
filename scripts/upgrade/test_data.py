@@ -46,7 +46,7 @@ class MigrationTests(unittest.TestCase):
             data.verify(self.path, baseline, "0.6.0")
         self.migrate(5)
         data.exercise(self.path)
-        self.write("INSERT INTO settings VALUES('window','{}')")
+        self.write("""UPDATE settings SET value='{"alwaysOnTop":true,"width":440}' WHERE name='window'""")
         data.verify(self.path, baseline, "0.6.0")
         data.verify_backup(backup, baseline)
         with self.assertRaisesRegex(ValueError, "found v5"):
@@ -63,6 +63,21 @@ class MigrationTests(unittest.TestCase):
         self.migrate(5)
         with self.assertRaisesRegex(ValueError, "tasks"):
             data.verify(self.path, baseline, "0.6.0")
+
+    def test_upgrade_retains_pin_but_allows_window_geometry_to_change(self):
+        self.migrate(4)
+        self.migrate(5)
+        self.write("""INSERT INTO settings VALUES('window','{"alwaysOnTop":false,"x":0}')""")
+        data.verify_empty(self.path, "0.6.0")
+        baseline = data.seed(self.path, "standard")
+        self.write("""UPDATE settings SET value='{"x":20,"alwaysOnTop":true}' WHERE name='window'""")
+        data.verify(self.path, baseline, "0.6.1")
+        self.write("""UPDATE settings SET value='{"x":20,"alwaysOnTop":false}' WHERE name='window'""")
+        with self.assertRaisesRegex(ValueError, "settings"):
+            data.verify(self.path, baseline, "0.6.1")
+        self.write("DELETE FROM settings WHERE name='window'")
+        with self.assertRaisesRegex(ValueError, "settings"):
+            data.verify_backup(self.path, baseline)
 
     def test_large_current_schema(self):
         self.migrate(4)

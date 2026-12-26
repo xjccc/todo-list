@@ -65,10 +65,18 @@ def _read(db: sqlite3.Connection) -> Baseline:
         "snapshots": "SELECT id,day,kind,content FROM snapshots ORDER BY id",
         "daily_backup_days": "SELECT day FROM daily_backup_days ORDER BY day",
         "reminder_dismissals": f"SELECT deadline,task_id,{snooze} FROM reminder_dismissals ORDER BY 1,2",
-        # Window placement can legitimately change when the app closes.
         "settings": "SELECT name,value FROM settings WHERE name != 'window' ORDER BY name",
     }
-    return Baseline(schema, {table: db.execute(sql).fetchall() for table, sql in queries.items()})
+    rows = {table: db.execute(sql).fetchall() for table, sql in queries.items()}
+    # Native window placement can change on exit. The saved pin is user data.
+    window = db.execute("SELECT value FROM settings WHERE name='window'").fetchone()
+    if window:
+        settings = json.loads(window[0])
+        if not isinstance(settings, dict) or not isinstance(settings.get("alwaysOnTop"), bool):
+            raise ValueError("Invalid window settings")
+        if settings["alwaysOnTop"]:
+            rows["settings"].append(("window", True))
+    return Baseline(schema, rows)
 
 
 def _compare(db: sqlite3.Connection, schema: int, baseline: Baseline | None) -> None:
@@ -125,6 +133,8 @@ def seed(path: Path, scale: str) -> Baseline:
         snapshot = {"version": 3, "tasks": [dict(task, completed=False, priority="normal", createdOrder=1)]}
         db.execute("INSERT INTO snapshots(day,kind,content) VALUES('2024-12-30','daily',?)", (_json(snapshot),))
         db.execute("INSERT INTO daily_backup_days(day) VALUES('2024-12-30')")
+        db.execute("""INSERT INTO settings(name,value) VALUES('window','{"alwaysOnTop":true}')
+                      ON CONFLICT(name) DO UPDATE SET value=excluded.value""")
         settings = {
             "display": dict(mode="full", theme="dark", focus="deadline", count=2, snapCorner="topRight"),
             "ai-profiles-v1": dict(activeId="legacy", revision=1, profiles=[

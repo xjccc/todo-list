@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
@@ -163,11 +163,82 @@ test("the required job rejects failed, missing or unexpected results", () => {
   }
 });
 
+const nativeSteps = native.split("\n      - ");
+const cacheIndex = nativeSteps.findIndex(step => step.includes("uses: Swatinem/rust-cache@"));
+const [install, restore, report, nativeTests] = nativeSteps.slice(cacheIndex - 1, cacheIndex + 3);
+
+test("only a Cargo cache failure may be ignored before native tests", () => {
+  assert.match(native, /timeout-minutes: 40\n/);
+  assert.match(native, /RESTORE_TIMEOUT_MINUTES: '3'/);
+  assert.match(install, /id: toolchain[\s\S]+rustc --version\n +echo "cache_start=\$\(date \+%s\)" >> "\$GITHUB_OUTPUT"/);
+  assert.match(restore, /id: cargo_cache\n/);
+  assert.ok(restore.includes("timeout-minutes: ${{ fromJSON(env.RESTORE_TIMEOUT_MINUTES) }}"));
+  assert.match(restore, /continue-on-error: true\n +uses: Swatinem\/rust-cache@/);
+  assert.doesNotMatch(ci.replace(restore, ""), /continue-on-error/);
+  assert.ok(report.includes("CACHE_START: ${{ steps.toolchain.outputs.cache_start }}"));
+  assert.ok(report.includes("CACHE_OUTCOME: ${{ steps.cargo_cache.outcome }}"));
+  assert.ok(report.includes("CACHE_HIT: ${{ steps.cargo_cache.outputs.cache-hit }}"));
+  assert.doesNotMatch(report + nativeTests, /\bif:|always\(\)|\|\| true/);
+  assert.match(nativeTests, /run: cargo test .*--locked --release --target/);
+  const packaging = nativeSteps.slice(cacheIndex + 3).join("\n");
+  assert.deepEqual(packaging.match(/\bif: .*/g), ["if: runner.os == 'macOS'", "if: runner.os == 'Windows'"]);
+  assert.match(packaging, /pnpm tauri build .*--locked[\s\S]+node scripts\/build-windows.mjs ci/);
+  assert.match(packaging, /git diff --exit-code[\s\S]+ci-release.mjs stage ci[\s\S]+actions\/upload-artifact@/);
+});
+
+test("Cargo cache failures isolate partial files, while exact and partial restores remain usable", t => {
+  const step = report.split("run: |\n")[1];
+  for (const [outcome, hit, seconds, message, expected, blockMove] of [
+    ["success", "true", 23, "exact hit", "keep"],
+    ["success", "false", 8, "no exact hit", "keep"],
+    ["failure", "", 5, "restore failed", "cold"],
+    ["failure", "true", 180, "restore failed at or beyond timeout threshold", "cold"],
+    ["success", "", 2, "missing result", "cold"],
+    ["cancelled", "", 10, "", "stop"],
+    ["skipped", "", 0, "", "stop"],
+    ["failure", "", 181, "", "stop", true],
+  ]) {
+    const cwd = temporaryDirectory(t);
+    const target = join(cwd, "src-tauri", "target");
+    const runner = join(cwd, "runner temp");
+    const envFile = join(cwd, "env");
+    const summary = join(cwd, "summary");
+    mkdirSync(target, { recursive: true });
+    mkdirSync(runner);
+    if (blockMove) writeFileSync(join(runner, "incomplete-target"), "occupied");
+    writeFileSync(join(target, "artifact"), "cached");
+    writeFileSync(envFile, "");
+    const result = spawnSync("bash", ["-eo", "pipefail", "-c", step], {
+      cwd, encoding: "utf8", env: {
+        PATH: process.env.PATH, RUNNER_TEMP: runner, RUNNER_OS: "Windows",
+        GITHUB_ENV: envFile, GITHUB_STEP_SUMMARY: summary, RESTORE_TIMEOUT_MINUTES: "3",
+        CACHE_START: String(Math.floor(Date.now() / 1000) - seconds), CACHE_OUTCOME: outcome, CACHE_HIT: hit,
+      },
+    });
+    if (expected === "stop") {
+      assert.notEqual(result.status, 0);
+      assert.equal(readFileSync(envFile, "utf8"), "");
+      assert.equal(readFileSync(join(target, "artifact"), "utf8"), "cached");
+      continue;
+    }
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(readFileSync(summary, "utf8").includes(`— ${message}`), result.stdout);
+    if (expected === "cold") {
+      assert.equal(readFileSync(envFile, "utf8"), `SKIP_CARGO_CACHE_SAVE=true\nCARGO_HOME=${runner}/cargo-cold\n`);
+      assert.deepEqual(readdirSync(join(runner, "cargo-cold")), []);
+      assert.equal(existsSync(target), false);
+    } else {
+      assert.equal(readFileSync(envFile, "utf8"), "");
+      assert.equal(readFileSync(join(target, "artifact"), "utf8"), "cached");
+    }
+  }
+});
+
 test("only successful main platform jobs can save Cargo dependencies, never the signing workflows", () => {
   assert.match(native, /uses: Swatinem\/rust-cache@[a-f0-9]{40}/);
   assert.match(native, /key: desktop-ci-\$\{\{ matrix.os \}\}-\$\{\{ matrix.target \}\}/);
   assert.match(native, /cache-bin: false\n +cache-workspace-crates: false\n +cache-on-failure: false/);
-  assert.match(native, /save-if: \$\{\{ github.event_name == 'push' && github.ref == 'refs\/heads\/main' \}\}/);
+  assert.ok(restore.includes("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && env.SKIP_CARGO_CACHE_SAVE != 'true' }}"));
   for (const name of ["release", "mac-signing-verification"]) {
     const signed = workflow(name).replace("run: bash scripts/prepare-desktop-draft.sh",
       () => readFileSync("scripts/prepare-desktop-draft.sh", "utf8"));

@@ -26,6 +26,8 @@
 - Ubuntu 先检查四处版本、CI 和发版契约，再用固定版本的 Rust 执行一次 `cargo fmt --check`。通过后，Ubuntu 前端构建与 Chromium 交互回归、macOS Apple Silicon 和 Windows x64 原生测试与打包并行运行。三端均冻结 pnpm 依赖，原生测试使用 `--locked --release` 和各自的目标架构，打包也保留 `--locked`。浏览器用合成 IPC，不调用第三方 AI。
 - 仅当 PR 合并提交的两个父提交与事件中的基线、分支提交完全一致，且只编辑了 [清单](../scripts/desktop-ci-scope.mjs) 内已有的 Markdown 指南时，才可只检查版本和契约。新增、删除、改名、链接、二进制、发版说明、其他路径、无法核实的差异，以及 main 推送和手动运行均执行全套检查。
 - 日常原生任务按平台、目标架构、Rust 环境与 Cargo 依赖缓存下载和编译结果。仅 main 推送中成功的对应平台任务可保存缓存。PR 与手动任务只读取，未命中时照常编译。签名流程独立构建，不读取日常 CI 的 Cargo 缓存或试用包。
+- macOS 和 Windows 各给 Cargo 缓存恢复 3 分钟。Runner 判定步骤失败（含超时）或工具未返回有效结果时，隔离可能未解压完的 `src-tauri/target`，切换到空的 `CARGO_HOME`，再执行原有测试、打包和产物校验。这次构建不回写缓存。隔离失败会停止构建。整个原生任务仍限时 40 分钟，取消任务不会触发重试。
+- Actions 摘要列出各平台的恢复耗时与结果。`exact hit` 表示完整命中。`no exact hit` 可能是部分命中、未命中，或工具仅以警告报告的下载、解压异常。这些情况保留可用缓存，继续执行完整检查。摘要按耗时标注失败时是否达到超时阈值，实际原因以恢复日志为准。
 - 在 GitHub **Actions → Desktop CI** 进入成功运行，下载 Artifacts。Mac 为 arm64 DMG（ad-hoc 签名、**未公证**）；Windows 为 x64 NSIS EXE 和 MSI（**未签名**）。名称明确含 INTERNAL-TEST 和认证状态，包含各自 SHA-256，不作为正式公开版。测试产物保留 7 天。Main 合并后可自动取得本次内部验收包；无 tag 就没有正式发布。
 - 主分支保护可选稳定检查 **Desktop verification complete**。预检必须成功，全量方案要求前端和双端原生都成功，只有已核实的纯指南 PR 才接受两组跳过。无法识别的计划一律失败。手动运行 Desktop CI 用于明确选择分支的验证，不会发布。
 

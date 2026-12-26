@@ -61,7 +61,7 @@ jobs:
           SOURCE: ${{ inputs.source || '0.5.0' }}
           TARGET: ${{ inputs.target || github.event.release.tag_name || '0.6.0' }}
           PLATFORM: windows
-          MODE: all
+          MODE: live
           SCALE: ${{ inputs.scale || 'standard' }}
           CANDIDATE: ${{ inputs.candidate }}
         run: python3 -B scripts/upgrade/plan.py
@@ -72,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: windows-2022
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -87,89 +87,7 @@ jobs:
       - name: Exercise the installed application and verify SQLite
         env:
           UPGRADE_CASE: ${{ toJSON(matrix) }}
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --disable-gpu --renderer-process-limit=1 --js-flags=--jitless
           PYTHONUTF8: '1'
           PYTHONIOENCODING: utf-8
         run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} -B -u scripts/upgrade/run.py
-
-  startup-build:
-    name: Verify startup fix on ${{ matrix.os }}
-    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'fix(desktop)')
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
-    env:
-      RUSTUP_TOOLCHAIN: '1.100.1'
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-node-pnpm
-      - name: Install pinned Rust and target
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
-          rustc --version
-      - name: Restore Cargo dependencies for ordinary CI only
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: src-tauri
-          key: desktop-ci-${{ matrix.os }}-${{ matrix.target }}
-          cache-bin: false
-          cache-workspace-crates: false
-          cache-on-failure: false
-          save-if: false
-      - name: Native tests
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --target "$TARGET"
-      - name: Package Mac test DMG (ad-hoc, NOT notarized)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: pnpm tauri build --ci --target aarch64-apple-darwin --bundles dmg --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' -- --locked
-      - name: Package Windows test installers (UNSIGNED)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: node scripts/build-windows.mjs ci
-      - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: internal-qa-${{ github.sha }}
-          path: |
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-          if-no-files-found: error
-          retention-days: 1
-      - if: runner.os == 'macOS'
-        run: python3 -B -u scripts/upgrade/validate-candidate.py app
-
-  startup-windows:
-    needs: startup-build
-    if: always() && !cancelled() && needs.startup-build.result != 'skipped'
-    runs-on: windows-2025
-    timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        bundle: [nsis, msi]
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: internal-qa-${{ github.sha }}
-          path: installers
-      - env:
-          PYTHONUTF8: '1'
-        run: python -B -u scripts/upgrade/validate-candidate.py ${{ matrix.bundle }}

@@ -1,8 +1,10 @@
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from plan import build_matrix, installers
+from plan import REPO, build_matrix, installers, verify_layout
 from run import candidate, digest
 
 
@@ -54,6 +56,32 @@ class PlanTests(unittest.TestCase):
             self.releases[1]["assets"][-1].update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.matrix()
+
+    def test_public_release_matches_manifest_even_if_all_windows_assets_go_missing(self):
+        current = self.releases[1]
+        archive = "todo-list-0.6.0-macos-universal-notarized.app.tar.gz"
+        platforms = {}
+        for key, filename in [("darwin-aarch64", archive), ("darwin-x86_64", archive),
+                              ("windows-x86_64-nsis", installers("0.6.0", "nsis")[1]),
+                              ("windows-x86_64-msi", installers("0.6.0", "msi")[1])]:
+            platforms[key] = dict(url=f"https://github.com/{REPO}/releases/download/v0.6.0/{filename}",
+                                  signature="signature")
+        def add(name, content):
+            current["assets"].append(dict(name=name, state="uploaded", size=len(content),
+                                          digest="sha256:" + hashlib.sha256(content).hexdigest()))
+
+        raw = json.dumps(dict(version="0.6.0", platforms=platforms)).encode()
+        current["assets"].pop(0)
+        add("latest.json", raw)
+        add(archive, b"sample")
+        for name in {p["url"].split("/")[-1] for p in platforms.values()}:
+            add(name + ".sig", b"signature")
+        verify_layout(current, "0.6.0", raw)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            verify_layout(current, "0.6.0", raw + b" ")
+        current["assets"] = [a for a in current["assets"] if "-windows-" not in a["name"]]
+        with self.assertRaisesRegex(ValueError, "platform set"):
+            verify_layout(current, "0.6.0", raw)
 
     def test_candidate_digest_and_policy(self):
         with tempfile.TemporaryDirectory() as temp:

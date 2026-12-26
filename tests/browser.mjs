@@ -21,6 +21,43 @@ async function settled(page) {
   await page.getByText("本机保存 · 无需联网", { exact: true }).waitFor({state:"attached"});
 }
 
+function combo(scope, name) {
+  return scope.getByRole("combobox", {name, exact:true});
+}
+
+async function openCombo(trigger) {
+  const page = trigger.page();
+  const list = page.getByRole("listbox");
+  assert.equal(await page.locator("select").count(), 0, "下拉控件不应保留原生 select");
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+  await trigger.click();
+  await list.waitFor();
+  assert.equal(await trigger.getAttribute("aria-expanded"), "true");
+  assert.ok(await trigger.evaluate(el => document.activeElement === el));
+  const selected = list.getByRole("option", {selected:true});
+  assert.equal(await selected.getAttribute("data-value"), await trigger.getAttribute("value"));
+  return list;
+}
+
+async function assertComboClosed(trigger) {
+  await trigger.page().getByRole("listbox").waitFor({state:"hidden"});
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+}
+
+async function choose(trigger, value) {
+  const list = await openCombo(trigger);
+  await list.locator(`[role="option"][data-value="${value}"]`).click();
+  await assertComboClosed(trigger);
+  assert.equal(await trigger.getAttribute("value"), String(value));
+}
+
+async function choosePreset(trigger, label) {
+  const list = await openCombo(trigger);
+  await list.getByRole("option").filter({hasText:label}).click();
+  await assertComboClosed(trigger);
+  assert.equal(await trigger.locator(".select-title").innerText(), label);
+}
+
 async function add(page, name) {
   const input = page.getByRole("textbox", { name: "添加待办", exact: true });
   await input.fill(name);
@@ -72,7 +109,8 @@ function contrastCheck(page, behind) {
 async function testPolishedSurfaces() {
   for (const [width, colorScheme] of [[360,"light"],[320,"dark"],[320,"light"],[360,"dark"]]) {
     const page=await browser.newPage({viewport:{width,height:460},colorScheme,timezoneId:"Asia/Shanghai"});
-    await page.addInitScript(installDesktopFixture,{material:"liquidGlass",tasks:[
+    const profileName = width === 320 ? "项目评审与待办识别专用服务商".repeat(3) : "DeepSeek";
+    await page.addInitScript(installDesktopFixture,{material:"liquidGlass",profileName,tasks:[
       {id:"polish-a",title:"整理设计评审材料",dueDate:"2026-12-22",completed:false,createdOrder:1,priority:"high"},
       {id:"polish-b",title:"准备明天的会议与本周清单",dueDate:"2026-12-23",completed:false,createdOrder:2,priority:"normal"},
       {id:"polish-c",title:"确认旧任务",dueDate:null,completed:true,createdOrder:3,priority:"normal"}
@@ -137,16 +175,42 @@ async function testPolishedSurfaces() {
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
     await capture("polished-settings");
     await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-    await page.getByLabel("当前服务商").waitFor();
-    assert.equal(await page.getByLabel("当前服务商").inputValue(),"legacy");
+    const provider = combo(page, "当前服务商");
+    await provider.waitFor();
+    assert.equal(await provider.getAttribute("value"),"legacy");
     assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
-    const picker = await page.getByLabel("当前服务商").boundingBox();
+    const picker = await provider.boundingBox();
     const remove = await page.getByRole("button",{name:"删除服务商",exact:true}).boundingBox();
     assert.equal(picker.height,remove.height);
     assert.equal(picker.y,remove.y);
     assert.ok(picker.x + picker.width < remove.x);
     await capture("polished-ai");
+    const providerTitle = provider.locator(".select-title");
+    assert.equal(await providerTitle.innerText(), profileName);
+    if (width === 320) {
+      assert.ok(await providerTitle.evaluate(el => el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === "ellipsis"));
+    }
+    const list = await openCombo(provider);
+    assert.equal(await list.evaluate(el => getComputedStyle(el).colorScheme), colorScheme);
+    assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.ok((await list.getByRole("option", {selected:true}).innerText()).includes(profileName));
+    await list.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+    const menu = await list.boundingBox();
+    const anchor = await provider.boundingBox();
+    const gap = Math.max(menu.y - anchor.y - anchor.height, anchor.y - menu.y - menu.height);
+    assert.ok(Math.abs(gap - 6) < 1, "服务商菜单间距应为 6px，实际为 " + gap + "px");
+    assert.ok(Math.abs(menu.x - anchor.x) < 1, "服务商菜单左边缘应对齐触发按钮");
+    assert.ok(menu.x >= 0 && menu.x + menu.width <= width && menu.y >= 0 && menu.y + menu.height <= 460);
+    await capture("select-provider");
+    await page.keyboard.press("Escape");
+    await assertComboClosed(provider);
+    assert.ok(await settings.isVisible());
+    await openCombo(provider);
+    await settings.locator(".panel-scroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await assertComboClosed(provider);
+    assert.equal(await provider.getAttribute("value"), "legacy");
+    assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
     await page.getByRole("button",{name:"关于",exact:true}).click();
     await page.getByText("未配置可信更新公钥").waitFor();
     const scrollArea=settings.locator(".panel-scroll");
@@ -724,7 +788,7 @@ async function testSettingsRecovery() {
   await page.getByLabel("启用此服务商").check();
   await button("保存 AI 设置").click();
   await page.getByLabel("新 API Key").fill("synthetic-key");
-  for (const action of ["安全保存","删除此密钥"]) {
+  for (const action of ["保存 AI 设置","删除此密钥"]) {
     await page.evaluate(()=>{window.todoFixture.credentialUnknown=true;});
     await button(action).click();
     await page.getByText("密钥状态未知",{exact:true}).waitFor();
@@ -747,6 +811,118 @@ async function testSettingsRecovery() {
   console.log("PASS: snapshot preview, cancel and return focus, retained provider draft, unknown credentials and discard without sending.");
 }
 
+async function testKeyBeforeModel() {
+  const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark"});
+  await page.addInitScript(installDesktopFixture,[]);
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  for(const name of ["更多设置","应用设置","AI 助手"]) await button(name).click();
+  const model=page.getByLabel("模型名称");
+  const key=page.getByLabel("新 API Key");
+  assert.equal(await model.inputValue(),"");
+  await key.fill("synthetic-key");
+  await button("保存 AI 设置").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.equal(await key.inputValue(),"");
+  assert.ok(await model.evaluate(el=>document.activeElement===el));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-key-first.png")});
+  await page.keyboard.type("fixture-model");
+  await page.getByLabel("启用此服务商").check();
+  await button("保存 AI 设置").click();
+  await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+  assert.equal(await model.inputValue(),"fixture-model");
+  assert.equal(await page.evaluate(()=>window.todoFixture.credential),true);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
+  await page.close();
+  console.log("PASS: save key first, focus model and enable provider without sending.");
+}
+
+async function testCombinedAiSettings() {
+  const page=await browser.newPage({viewport:{width:320,height:460},colorScheme:"light"});
+  await page.addInitScript(installDesktopFixture,[]);
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  for(const name of ["更多设置","应用设置","AI 助手"]) await button(name).click();
+  const model=page.getByLabel("模型名称");
+  const address=page.getByLabel("API 基础地址");
+  const key=page.getByLabel("新 API Key");
+  const provider = combo(page, "当前服务商");
+  async function assertProviderCount(expected) {
+    const list = await openCombo(provider);
+    assert.equal(await list.getByRole("option").count(), expected);
+    await page.keyboard.press("Escape");
+    await assertComboClosed(provider);
+  }
+  await page.getByRole("radio",{name:"OpenAI 兼容"}).check();
+  await address.fill("https://example.invalid/v1");
+  await model.fill("fixture");
+  assert.ok(await key.isEditable());
+  await key.fill("temporary-key");
+  await page.evaluate(()=>{window.todoFixture.aiOffline=true;});
+  await button("保存 AI 设置").click();
+  await button("重新读取 AI 设置").waitFor();
+  await page.evaluate(()=>{window.todoFixture.aiOffline=false;});
+  await button("重新读取 AI 设置").click();
+  assert.equal(await model.inputValue(),"fixture");
+  assert.equal(await key.inputValue(),"");
+  assert.equal(await page.evaluate(()=>window.todoFixture.credential),false);
+  await key.fill("synthetic-key");
+  await model.fill("fixture-edited");
+  await address.fill("https://example.invalid/v2");
+  await page.getByLabel("启用此服务商").check();
+  assert.equal(await key.inputValue(),"synthetic-key");
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.revision),0);
+  await key.focus();
+  await key.evaluate(el=>el.scrollIntoView({block:"nearest"}));
+  assert.ok(await key.evaluate(el=>{
+    const box=el.getBoundingClientRect();
+    return document.elementFromPoint(box.x+5,box.bottom-2)===el;
+  }));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-combined.png")});
+  await button("保存 AI 设置").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.equal(await key.inputValue(),"");
+  const saved=await page.evaluate(()=>window.todoFixture.aiConfig);
+  assert.equal(saved.model,"fixture-edited");
+  assert.equal(saved.baseUrl,"https://example.invalid/v2");
+  assert.ok(saved.enabled);
+  assert.equal(JSON.stringify(saved).includes("synthetic-key"),false);
+
+  await address.fill("https://another.invalid/v1");
+  await key.fill("second-key");
+  await button("另存为新服务商").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  assert.notEqual(await provider.getAttribute("value"),"legacy");
+  assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
+  await choose(provider, "legacy");
+  await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
+  assert.equal(await address.inputValue(),saved.baseUrl);
+  assert.ok(await button("删除此密钥").isEnabled());
+
+  await button("新增服务商").click();
+  await key.fill("draft-key");
+  await choosePreset(combo(page, "快速选用接口"), "硅基流动");
+  assert.equal(await key.inputValue(),"");
+  await key.fill("test-key");
+  await model.fill("new-model");
+  await page.evaluate(()=>{window.todoFixture.failKeySave=true;});
+  await button("保存新服务商（默认关闭）").click();
+  await page.getByText(/设置已保存.*密钥.*系统凭据库保存失败/).waitFor();
+  assert.equal(await model.inputValue(),"new-model");
+  assert.equal(await key.inputValue(),"");
+  await assertProviderCount(3);
+  await page.evaluate(()=>{window.todoFixture.failKeySave=false;});
+  await key.fill("test-key");
+  await button("保存 AI 设置").click();
+  await page.getByText("API Key · 已保存").waitFor();
+  await assertProviderCount(3);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
+  await page.close();
+  console.log("PASS: edit settings and key together, preserve previous target and recover a partial save.");
+}
+
 async function testProviderDrafts() {
   const page=await browser.newPage({viewport:{width:320,height:460},colorScheme:"dark"});
   await page.addInitScript(installDesktopFixture,[]);
@@ -759,17 +935,25 @@ async function testProviderDrafts() {
   const address=page.getByLabel("API 基础地址");
   const model=page.getByLabel("模型名称");
   const name=page.getByLabel("服务商名称");
-  const prompt=page.getByLabel("自定义场景提示词");
+  const prompt=page.getByLabel("AI 识别规则");
   const enabled=page.getByLabel("启用此服务商");
   await model.fill("deepseek-test");
   await prompt.fill("仅用于第一套");
+  assert.equal(await page.getByLabel("提示词场景").count(),0);
+  await page.getByText(/每次识别都会附带这些规则/).waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-prompt.png")});
   await enabled.check();
   await compatible.check();
   assert.equal(await address.inputValue(),"https://api.openai.com/v1");
   assert.equal(await name.inputValue(),"OpenAI");
-  assert.equal(await page.getByLabel("当前服务商").locator("option:checked").innerText(),"DeepSeek");
+  const provider = combo(page, "当前服务商");
+  assert.equal(await provider.locator(".select-title").innerText(),"DeepSeek");
+  assert.ok(await provider.isDisabled());
   await page.getByText("保存后将「DeepSeek」改名为「OpenAI」").waitFor();
   await page.locator(".panel-scroll").evaluate(el=>el.scrollTop=0);
+  const box = await provider.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await assertComboClosed(provider);
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-provider-draft.png")});
   assert.equal(await model.inputValue(),"");
   assert.equal(await prompt.inputValue(),"");
@@ -788,6 +972,7 @@ async function testProviderDrafts() {
   assert.equal(await name.inputValue(),"自定义");
   assert.equal(await model.inputValue(),"custom-test");
   await button("取消未保存修改").click();
+  assert.ok(await provider.isEnabled());
   assert.equal(await deepseek.isChecked(),true);
   assert.equal(await model.inputValue(),"");
   await compatible.check();
@@ -797,6 +982,72 @@ async function testProviderDrafts() {
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.aiCalls),[]);
   await page.close();
   console.log("PASS: protocol defaults, independent drafts, cancel and no implicit save or AI request.");
+}
+
+async function testSmartRecognition() {
+  const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"dark",timezoneId:"Asia/Shanghai"});
+  page.setDefaultTimeout(4000);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await page.addInitScript(installDesktopFixture,["上线","另一个项目"].map((title,i)=>({id:String(i),title,dueDate:null,completed:false,createdOrder:i+1})));
+  await page.goto(base);
+  await settled(page);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const draft=page.getByRole("textbox",{name:"添加待办",exact:true});
+  const input=page.getByLabel("待办内容和要求");
+  await page.evaluate(()=>{
+    const f=window.todoFixture;
+    f.credential=true;
+    Object.assign(f.aiConfig,{enabled:true,model:"fixture"});
+    Object.assign(f.aiConfig.prompts,{smart:"保留项目名",plan:"计划专用"});
+    f.smartProposal={summary:"核对新增和拆分",date:null,dueTime:null,actions:[
+      {type:"create",id:"new",title:"测试 BMS",dueDate:"2026-12-23",dueTime:"10:00",priority:"normal"},
+      {type:"split",id:"0",subtasks:[{id:"step",title:"检查发布版本",dueDate:null,dueTime:null,priority:"normal"}]}
+    ]};
+  });
+  const text="明天 10 点测试 BMS，并拆分上线任务";
+  await draft.fill(text);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-entry.png")});
+  await button("AI 识别").click();
+  assert.equal(await input.inputValue(),text);
+  assert.ok(await input.evaluate(el=>el===document.activeElement));
+  assert.equal(await page.getByRole("textbox").count(),1);
+  assert.equal(await page.getByRole("button",{name:/综合识别|今日计划|识别日期|拆分任务|优先级建议/}).count(),0);
+  assert.equal(await page.getByRole("checkbox").count(),0);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-unified.png")});
+  await button("关闭").click();
+  assert.equal(await draft.inputValue(),text);
+  await page.setViewportSize({width:320,height:460});
+  await page.evaluate(()=>{window.todoFixture.material="mica"; window.dispatchEvent(new Event("focus"));});
+  await page.locator(".todo[data-platform=windows]").waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-entry-win.png")});
+  await button("AI 识别").click();
+  await page.getByText("关联已有待办").click();
+  await page.getByRole("checkbox",{name:"上线"}).check();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-smart.png")});
+  await button("预览发送内容").click();
+  await page.getByText(/自定义提示词.*保留项目名/).waitFor();
+  assert.equal(await page.getByText(/计划专用/).count(),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
+  await button("确认发送（可能收费）").click();
+  await button("确认写入 2 项").waitFor();
+  const request=await page.evaluate(()=>window.todoFixture.aiCalls[0].request);
+  assert.equal(request.scenario,"smart");
+  assert.equal(request.instruction,text);
+  assert.deepEqual(request.tasks.map(t=>t.id),["0"]);
+  assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),0);
+  assert.equal(await page.getByLabel("标题",{exact:true}).inputValue(),"测试 BMS");
+  assert.equal(await page.getByLabel("截止时间",{exact:true}).first().inputValue(),"10:00");
+  await page.getByLabel("步骤 1").fill("核对版本");
+  await button("确认写入 2 项").click();
+  await page.getByText("已确认写入 AI 建议").waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks.map(t=>t.title)),["上线","另一个项目","测试 BMS","核对版本"]);
+  assert.equal(await draft.inputValue(),"");
+  for(const label of ["更多设置","应用设置","AI 助手"])await button(label).click();
+  assert.equal(await page.getByLabel("AI 识别规则").inputValue(),"保留项目名");
+  await page.getByText("查看旧版提示词（不会发送）").click();
+  await page.getByText(/计划专用/).waitFor();
+  await page.close();
+  console.log("PASS: smart recognition, draft handoff, scoped preview, combined create and split.");
 }
 
 async function testSettingsAndAi() {
@@ -851,82 +1102,101 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
   await page.getByLabel("启用此服务商").check();
   await page.getByLabel("模型名称").fill("fixture-model");
-  await page.getByLabel("自定义场景提示词").fill("第一套提示");
+  await page.getByLabel("AI 识别规则").fill("第一套提示");
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   await page.getByLabel("新 API Key").fill("test-placeholder-not-secret");
-  await page.getByRole("button",{name:"安全保存"}).click();
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("已保存至系统凭据库。").waitFor();
   assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
   const compatible=page.getByRole("radio",{name:"OpenAI 兼容"});
   const deepseek=page.getByRole("radio",{name:"DeepSeek 官方"});
   await compatible.check();
-  await page.getByText("API Key · 仅原配置已保存").waitFor();
-  assert.equal(await page.getByLabel("新 API Key").isDisabled(),true);
+  await page.getByText("API Key · 未保存").waitFor();
+  assert.equal(await page.getByLabel("新 API Key").isEditable(),true);
+  await page.getByLabel("模型名称").fill("fixture-compatible");
+  await page.getByRole("button",{name:"另存为新服务商"}).click();
+  await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+  assert.deepEqual(await page.evaluate(()=>[window.todoFixture.aiConfig.provider,window.todoFixture.credential]),["compatible",false]);
+  const newKey=page.getByLabel("新 API Key");
+  await newKey.fill("invalid key");
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
-  await page.getByText(/请先删除原地址的 API Key/).waitFor();
+  await page.getByText("API Key 格式无效").waitFor();
+  await newKey.scrollIntoViewIfNeeded();
+  assert.ok(await newKey.evaluate(el=>{
+    const box=el.getBoundingClientRect();
+    return document.elementFromPoint(box.left+5,box.bottom-2)===el && box.bottom<=document.querySelector('#ai-actions').getBoundingClientRect().top;
+  }));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-key-error.png")});
+  await newKey.fill("fixture-compatible-key");
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByText("API Key · 已保存").waitFor();
+  const provider = combo(page, "当前服务商");
+  await choose(provider, "legacy");
+  await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.deepEqual(await page.evaluate(()=>[window.todoFixture.aiConfig.provider,window.todoFixture.credential]),["deepseek",true]);
-  await page.getByRole("button",{name:"取消未保存修改"}).click();
   await page.getByRole("button",{name:"新增服务商"}).click();
-  const preset=page.getByLabel("快速选用接口");
-  await preset.selectOption({label:"硅基流动"});
+  const preset = combo(page, "快速选用接口");
+  const presetTitle = preset.locator(".select-title");
+  await choosePreset(preset, "硅基流动");
   await page.getByLabel("模型名称").fill("fixture-second-model");
-  await page.getByLabel("自定义场景提示词").fill("第二套提示");
+  await page.getByLabel("AI 识别规则").fill("第二套提示");
   await deepseek.check();
-  assert.equal(await preset.locator("option:checked").innerText(),"DeepSeek");
+  assert.equal(await presetTitle.innerText(),"DeepSeek");
   assert.equal(await page.getByLabel("模型名称").inputValue(),"");
   await compatible.check();
-  assert.equal(await preset.locator("option:checked").innerText(),"硅基流动");
-  await preset.selectOption({label:"OpenAI"});
+  assert.equal(await presetTitle.innerText(),"硅基流动");
+  await choosePreset(preset, "OpenAI");
   assert.equal(await page.getByLabel("模型名称").inputValue(),"");
   await page.getByLabel("API 基础地址").fill("https://custom.invalid/api");
-  assert.equal(await preset.locator("option:checked").innerText(),"自定义兼容接口");
-  await preset.selectOption({label:"硅基流动"});
-  await preset.selectOption({label:"自定义兼容接口"});
+  assert.equal(await presetTitle.innerText(),"自定义兼容接口");
+  await choosePreset(preset, "硅基流动");
+  await choosePreset(preset, "自定义兼容接口");
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://custom.invalid/api");
-  await preset.selectOption({label:"硅基流动"});
+  await choosePreset(preset, "硅基流动");
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-second-model");
   await page.getByRole("button",{name:"保存新服务商（默认关闭）"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.siliconflow.cn/v1");
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),false);
-  const second=await page.getByLabel("当前服务商").inputValue();
-  await page.getByLabel("当前服务商").selectOption("legacy");
+  const second = await provider.getAttribute("value");
+  assert.ok(second && second !== "legacy");
+  await choose(provider, "legacy");
   await page.getByText("API Key · 已保存").waitFor();
   assert.equal(await deepseek.isChecked(),true);
   assert.equal(await page.getByLabel("API 基础地址").inputValue(),"https://api.deepseek.com");
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),true);
-  assert.equal(await page.getByLabel("自定义场景提示词").inputValue(),"第一套提示");
-  await page.getByLabel("当前服务商").selectOption(second);
+  assert.equal(await page.getByLabel("AI 识别规则").inputValue(),"第一套提示");
+  await choose(provider, second);
   await page.getByText("API Key · 未保存").waitFor();
   assert.equal(await compatible.isChecked(),true);
   assert.equal(await page.getByLabel("启用此服务商").isChecked(),false);
-  assert.equal(await page.getByLabel("自定义场景提示词").inputValue(),"第二套提示");
+  assert.equal(await page.getByLabel("AI 识别规则").inputValue(),"第二套提示");
   assert.equal(await page.getByLabel("新 API Key").inputValue(),"");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-providers.png")});
   await page.getByLabel("启用此服务商").check();
   await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
   await page.getByLabel("新 API Key").fill("synthetic-second-key");
-  await page.getByRole("button",{name:"安全保存"}).click();
+  await page.getByRole("button",{name:"保存 AI 设置"}).click();
   await page.getByText("已保存至系统凭据库。").waitFor();
-  await page.getByLabel("当前服务商").selectOption("legacy");
+  await choose(provider, "legacy");
   await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-model");
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),true);
-  await page.getByLabel("当前服务商").selectOption(second);
+  await choose(provider, second);
   await page.getByText("已切换服务商，不会自动发送请求。").waitFor();
   assert.equal(await page.getByLabel("模型名称").inputValue(),"fixture-second-model");
   // A keychain that locks immediately before an address change must reject
   // the mutation, preserve the old endpoint, and show an unknown key state.
   await page.getByLabel("API 基础地址").fill("https://example.invalid/v1");
   await page.evaluate(()=>{window.todoFixture.credentialUnknown=true;});
-  await page.getByRole("button",{name:"保存 AI 设置"}).click();
+  await page.getByRole("button",{name:"另存为新服务商"}).click();
   await page.getByText("API Key · 状态未知").waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.baseUrl),"https://api.siliconflow.cn/v1");
   assert.equal(await page.getByRole("button",{name:"删除服务商",exact:true}).isEnabled(),false);
-  assert.equal(await page.getByRole("button",{name:"安全保存"}).isEnabled(),false);
+  assert.equal(await page.getByLabel("新 API Key").isEnabled(),false);
   await page.evaluate(()=>{window.todoFixture.credentialUnknown=false;});
   await page.getByRole("button",{name:"重新读取 AI 设置"}).click();
   await page.getByText("API Key · 已保存").waitFor();
@@ -939,26 +1209,27 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"确认删除服务商"}).click();
   await page.getByText(/已删除密钥，但未能删除服务商/).waitFor();
   await page.getByText("API Key · 未保存").waitFor();
-  assert.equal(await page.getByLabel("当前服务商").inputValue(),second);
+  assert.equal(await provider.getAttribute("value"),second);
   assert.equal(await page.evaluate(()=>window.todoFixture.aiConfig.revision),oldRevision+1);
   await page.getByRole("button",{name:"删除服务商",exact:true}).click();
   await page.getByRole("button",{name:"确认删除服务商"}).click();
   await page.getByText("已删除此服务商及其本机凭据。").waitFor();
-  assert.equal(await page.getByLabel("当前服务商").inputValue(),"legacy");
+  assert.equal(await provider.getAttribute("value"),"legacy");
   assert.equal(await page.getByRole("button",{name:"删除此密钥"}).isEnabled(),true);
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
 
   await page.getByRole("button",{name:"关闭",exact:true}).click();
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-  await page.getByLabel("补充说明").fill("按今天安排");
+  await page.getByLabel("待办内容和要求").fill("按今天安排");
+  await page.getByText("关联已有待办").click();
   await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByText("https://api.deepseek.com/chat/completions",{exact:true}).waitFor();
   await page.getByText(/本地时间 2026-12-22 12:00/).waitFor();
   await page.getByText(/2026-12-24 10:00/).waitFor();
   await page.getByText("查看内置提示词").click();
-  await page.getByText("仅输出待办建议。 安排今日任务。",{exact:true}).waitFor();
+  await page.getByText("仅输出待办建议。 综合识别待办。",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
   await page.getByRole("button",{name:"返回",exact:true}).click();
   assert.equal(await page.evaluate(()=>window.todoFixture.aiCalls.length),0);
@@ -975,6 +1246,9 @@ async function testSettingsAndAi() {
   assert.equal(await time.inputValue(),"14:30");
   await time.fill("15:45");
   await page.getByLabel("标题",{exact:true}).fill("用户编辑后的建议");
+  const priority = combo(page, "优先级");
+  assert.equal(await priority.getAttribute("value"), "high");
+  await choose(priority, "low");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-preview.png")});
   await page.evaluate(()=>window.todoFixture.failAfterCommit=true);
   await page.getByRole("button",{name:"确认写入 1 项"}).click();
@@ -983,12 +1257,13 @@ async function testSettingsAndAi() {
   await page.getByText("已确认写入 AI 建议").waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").dueTime),"15:45");
+  assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").priority),"low");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.filter(t=>t.id==="mock-ai-new").length),1);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),2);
   assert.equal(await page.evaluate(()=>window.todoFixture.calls[0].operationId===window.todoFixture.calls[1].operationId),true);
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-  await page.getByLabel("补充说明").fill("重试场景");
+  await page.getByLabel("待办内容和要求").fill("重试场景");
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
   await page.getByText("建议预览 · 尚未保存").waitFor();
@@ -998,7 +1273,7 @@ async function testSettingsAndAi() {
   assert.equal(await page.getByRole("textbox",{name:"添加待办",exact:true}).isEnabled(),true);
   await page.getByRole("button",{name:"更多设置"}).click();
   await page.getByRole("button",{name:"AI 助手",exact:true}).click();
-  await page.getByLabel("补充说明").fill("放弃结果");
+  await page.getByLabel("待办内容和要求").fill("放弃结果");
   await page.evaluate(()=>{window.todoFixture.delayAi=true;window.todoFixture.rejectAi=false;});
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
@@ -1007,14 +1282,16 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"预览发送内容"}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),3);
   assert.equal(await page.getByText("建议预览 · 尚未保存").count(),0);
-  await page.getByRole("checkbox",{name:"重要事项",exact:true}).check();
-  await page.getByRole("button",{name:"识别日期",exact:true}).click();
-  assert.equal(await page.getByRole("checkbox").count(),0);
-  await page.getByLabel("补充说明").fill("后天上午 10 点前交周报");
+  await page.evaluate(()=>{window.todoFixture.smartProposal={summary:"请确认截止日期和时间",date:"2026-12-24",dueTime:"10:00",actions:[]};});
+  await page.getByLabel("待办内容和要求").fill("只提取日期，后天上午 10 点前交周报");
   await page.getByRole("button",{name:"预览发送内容"}).click();
   await page.getByText("将发送的待办（0 项）").waitFor();
   await page.getByRole("button",{name:"确认发送（可能收费）"}).click();
   assert.equal(await time.inputValue(),"10:00");
+  const dateOnly=page.getByLabel("日期",{exact:true});
+  await dateOnly.fill("");
+  assert.ok(await time.isDisabled());
+  await dateOnly.fill("2026-12-24");
   await time.fill("09:50");
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-ai-time.png")});
   await page.getByRole("button",{name:"使用此日期添加待办"}).click();
@@ -1886,6 +2163,8 @@ async function run() {
   await testFullListScrollbar();
   await testCompactScrollbar();
   await testReminders();
+  await testKeyBeforeModel();
+  await testCombinedAiSettings();
   await testProviderDrafts();
   await testPolishedSurfaces();
   await testAppearanceLayout();
@@ -1896,6 +2175,7 @@ async function run() {
   await testShortcutRecorder();
   await testSettingsRecovery();
   await testSettingsAndAi();
+  await testSmartRecognition();
   await testClearCompleted();
   await testTrayAndWindowKeys();
   await testFloatingPreferences();

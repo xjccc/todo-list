@@ -233,6 +233,7 @@ async function saveDisplay() {
         @changed="emit('update',$event)" @install-pending="installPending=$event"
         @backup="(kind, trigger) => emit('backup', kind, trigger)" />
     </div>
+    <div v-show="tab==='ai'" id="ai-actions" class="ai-actions"></div>
     <div v-show="tab==='display'" class="settings-footer">
       <div id="shortcut-actions" v-show="atShortcut"></div>
       <div v-show="!atShortcut" class="window-actions">
@@ -280,6 +281,7 @@ async function saveDisplay() {
 }
 .themes button:first-child { flex-grow: 1.25; }
 .settings-panel .panel-scroll { flex: 1; }
+.ai-actions { display: grid; gap: 6px; flex: none; font-size: 13px; padding: 7px 4px 0; border-top: 1px solid var(--line); }
 .settings-panel .panel-scroll:focus-visible { outline-offset: 1px; }
 @media (forced-colors: none) and (prefers-contrast: no-preference) {
   .settings-panel {

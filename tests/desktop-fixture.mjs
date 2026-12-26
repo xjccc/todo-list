@@ -7,7 +7,7 @@ export function installDesktopFixture(data = []) {
   const state = window.todoFixture = {
     tasks: seed.map(task=>({...task,priority:task.priority??"normal"})), receipts: new Map(), calls: [], pin: false, material,
     prefs: {display:{mode:"full",focus:"priority",count:3,surface:"system",theme:"system",snapEdge:false,snapCorner:"nearest",marqueeTitles:true},launchAtLogin:false},
-    aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{plan:"",dates:"",split:"",priority:""}},
+    aiConfig:{enabled:false,profileId:"legacy",profileName:"DeepSeek",revision:0,slotVersion:0,provider:"deepseek",baseUrl:"https://api.deepseek.com",model:"",prompts:{smart:"",plan:"",dates:"",split:"",priority:""}},
     reminders:false, effectRequests:[],
     credential:false, aiCalls:[], menuRequested:null, delayAi:false,
     updateStatus:{currentVersion:"0.1.0",enabled:false,reason:"未配置可信更新公钥",autoCheck:false,phase:"idle",offer:null,received:0,total:null,message:null,backupName:null,quickEntryBlocked:false,...(Array.isArray(data)?{}:data.update)},
@@ -18,6 +18,7 @@ export function installDesktopFixture(data = []) {
     shortcut:{supported:true,modifier:"Ctrl + Shift",config:{enabled:false,key:"Space"},active:false,warning:null},
     shortcutSaves:[], snapshots:[],
   };
+  if (data.profileName) state.aiConfig.profileName = data.profileName;
   const profiles=new Map([["legacy",{config:structuredClone(state.aiConfig),credential:false}]]);
   function currentTask(expected) {
     const target = state.tasks.find(item => item.id === expected.id);
@@ -45,7 +46,7 @@ export function installDesktopFixture(data = []) {
     return {
       config:structuredClone(state.aiConfig),credentialSaved:state.credentialUnknown?null:state.credential,credentialSupported:true,
       endpoint:state.aiConfig.model ? state.aiConfig.baseUrl+"/chat/completions" : null,
-      systemPrompt:"仅输出待办建议。",effectSystemPrompt:"仅输出动效配置。",scenarioPrompts:{plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
+      systemPrompt:"仅输出待办建议。",effectSystemPrompt:"仅输出动效配置。",scenarioPrompts:{smart:"综合识别待办。",plan:"安排今日任务。",dates:"提取日期和可选时分。",split:"拆分任务。",priority:"建议优先级。"},
       profiles:[...profiles.values()].map(p=>({id:p.config.profileId,name:p.config.profileName,model:p.config.model,enabled:p.config.enabled}))
     };
   }
@@ -115,7 +116,10 @@ export function installDesktopFixture(data = []) {
             if(state.credential)throw Error("请先删除原地址的 API Key，再修改服务商地址");
           }
           state.aiConfig=structuredClone(args.config);state.aiConfig.revision++;saveActive();return snapshot();
-        case "save_ai_key": assertRevision(args.revision);state.credential=true;state.aiConfig.revision++;saveActive();return snapshot();
+        case "save_ai_key":
+          assertRevision(args.revision);
+          if(state.failKeySave)throw Error("系统凭据库保存失败");
+          state.credential=true;state.aiConfig.revision++;saveActive();return snapshot();
         case "clear_ai_key": assertRevision(args.revision);state.credential=false;state.aiConfig.revision++;saveActive();return snapshot();
         case "add_ai_profile": {
           assertRevision(args.revision);saveActive();
@@ -140,7 +144,7 @@ export function installDesktopFixture(data = []) {
           if(!args.approved||JSON.stringify(args.request.config)!==JSON.stringify(state.aiConfig))throw Error("stale preview");
           state.aiCalls.push(structuredClone(args));
           if(state.delayAi) await new Promise(resolve=>setTimeout(resolve,300));
-          if(args.request.scenario==="dates")return {summary:"请确认截止日期和时间",date:"2026-12-24",dueTime:"10:00",actions:[]};
+          if(args.request.scenario==="smart" && state.smartProposal)return structuredClone(state.smartProposal);
           return { summary:"建议先完成要紧任务",date:null,dueTime:null,actions:[{type:"create",id:"mock-ai-new",title:"行动建议",dueDate:"2026-12-22",dueTime:"14:30",priority:"high"}] };
         }
         case "quick_entry_revision": return state.quickRevision;

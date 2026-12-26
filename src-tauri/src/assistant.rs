@@ -155,6 +155,14 @@ pub fn delete_ai_profile(database: tauri::State<Database>, revision: u64) -> Res
         settings(&profiles)
     })
 }
+fn validate_key_save(config: &Config, key: &str) -> Result<()> {
+    // The saved provider and URL determine the credential, even before a model is chosen.
+    config.credential_slot()?;
+    if key.trim().is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace()) {
+        return Err("API Key 格式无效".into());
+    }
+    Ok(())
+}
 #[tauri::command]
 pub fn save_ai_key(
     database: tauri::State<Database>,
@@ -165,10 +173,7 @@ pub fn save_ai_key(
         let mut profiles = read_profiles(store)?;
         profiles.check_revision(revision)?;
         let config = profiles.active()?;
-        config.endpoint()?;
-        if key.trim().is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace()) {
-            return Err("API Key 格式无效".into());
-        }
+        validate_key_save(&config, &key)?;
         // Persist revision before changing the credential so a failed storage
         // mutation cannot let an already previewed request use another key.
         profiles.bump()?;
@@ -379,6 +384,29 @@ async fn send_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_can_be_saved_before_choosing_a_model() {
+        let mut config = Config::default();
+        validate_key_save(&config, "fixture-key").unwrap();
+        let slot = config.credential_slot().unwrap();
+        assert!(config.endpoint().is_err());
+        config.enabled = true;
+        assert!(config.validate_settings().is_err());
+        config.model = "fixture-model".into();
+        config.validate_settings().unwrap();
+        assert_eq!(config.credential_slot().unwrap(), slot);
+    }
+
+    #[test]
+    fn key_save_requires_a_valid_key_and_target() {
+        let mut config = Config::default();
+        assert!(validate_key_save(&config, "bad key").is_err());
+        for url in ["", "http://api.deepseek.com", "https://other.invalid"] {
+            config.base_url = url.into();
+            assert!(validate_key_save(&config, "fixture-key").is_err());
+        }
+    }
 
     #[test]
     fn shared_request_guard_requires_approval_and_blocks_overlap_and_replay() {

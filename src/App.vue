@@ -119,6 +119,12 @@ const busy = ref(false);
 const pending = shallowRef<Pending | null>(null);
 const issue = ref("");
 const notice = ref("");
+const aiSavedMessage = "已确认写入 AI 建议";
+watch(notice, (message, _, onCleanup) => {
+  if (message !== aiSavedMessage) return;
+  const timer = window.setTimeout(() => { if (notice.value === message) notice.value = ""; }, 3000);
+  onCleanup(() => window.clearTimeout(timer));
+});
 const editWarning = ref("");
 const undo = shallowRef<Mutation | null>(null);
 const pinned = ref(false);
@@ -310,6 +316,7 @@ function openSettings(tab: SettingsTab = "display") {
     editWarning.value = "请先完成或取消正在编辑的事项";
     return;
   }
+  if (notice.value === aiSavedMessage) dismissNotice();
   settingsTab.value = tab;
   aiPanel.value = false;
   settingsPanel.value = true;
@@ -332,8 +339,13 @@ async function closeSettings(mode?: ViewMode) {
   if (compactMode()) await desktop.settingsWindow(false).catch(error => { issue.value = String(error); });
   else focusInput();
 }
-function applyAi(expected: Task[], operations: AiAction[]) {
-  mutate({type:"applyAi",expected,operations},()=>{notice.value="已确认写入 AI 建议";});
+function applyAi(expected: Task[], operations: AiAction[], instruction: string) {
+  mutate({type:"applyAi",expected,operations},()=>{
+    if (instruction === draft.value && operations.some(action => action.type === "create")) {
+      draft.value = "";
+    }
+    notice.value = aiSavedMessage;
+  });
 }
 function pickAiDate(dueDate: string, dueTime: string | null) {
   if (!validDeadline(dueDate, dueTime)) return;
@@ -820,7 +832,7 @@ function confirmRestore() {
       :initial-tab="settingsTab" :update-status="updateStatus" :installation-blocked="installationBlocked"
       :backup-busy="locked || showSnapshots" @backup="backupAction" @update="updateStatus = $event"
       @saved="savedPreferences" @preview="previewAppearance" @drag="dragHeader" @close="closeSettings" />
-    <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :now="now" :locked="locked"
+    <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :now="now" :locked="locked" :initial-text="draft"
       @drag="dragHeader" @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" />
 
     <template v-else-if="compact">
@@ -922,11 +934,16 @@ function confirmRestore() {
         <div class="heading"><img src="/checklist.png" width="34" height="34" alt="" draggable="false">
           <h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time>
         </div>
-        <nav aria-label="清单视图" class="tabs segments">
-          <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'"><UiIcon name="list" :size="16"/>全部 <span>{{ allCount }}</span></button>
-          <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'"><UiIcon name="calendar-check" :size="16"/>今天 <span>{{ todayCount }}</span></button>
-          <button :class="{ selected: view === 'waiting' }" :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'"><UiIcon name="follow" :size="16"/>跟进 <span>{{ waitingTasks.length }}</span></button>
-        </nav>
+        <div class="list-tools">
+          <nav aria-label="清单视图" class="tabs segments">
+            <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'"><UiIcon name="list" :size="16"/>全部 <span>{{ allCount }}</span></button>
+            <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'"><UiIcon name="calendar-check" :size="16"/>今天 <span>{{ todayCount }}</span></button>
+            <button :class="{ selected: view === 'waiting' }" :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'"><UiIcon name="follow" :size="16"/>跟进 <span>{{ waitingTasks.length }}</span></button>
+          </nav>
+          <button class="recognize" :disabled="locked" @click="openAssistant" title="识别待办和日期，或拆分已有任务">
+            <UiIcon name="sparkles" :size="16" />AI 识别
+          </button>
+        </div>
       </header>
       <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="windows ? 244 : 222" @dismiss="dismissMenu">
         <div class="settings-menu">
@@ -1105,12 +1122,18 @@ function confirmRestore() {
 .settings-menu .menu-divider::before {
   content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
 }
-.tabs { width: 100%; justify-self: stretch; min-width: 0; border-radius: 12px; padding: 3px; }
+.list-tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.recognize { display: flex; align-items: center; gap: 4px; flex: none; padding: 6px 9px; min-height: 32px; border-radius: 10px; color: var(--brand-ink); background: var(--brand-soft); font-size: 13px; font-weight: 600; }
+.tabs { flex: 1; min-width: 0; border-radius: 12px; padding: 3px; }
 .tabs button { min-height: 29px; gap: 6px; font-size: 14px; padding-inline: 3px; }
 .tabs span { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tabs .selected span { padding: 1px 5px; border-radius: 6px; background: var(--brand-soft); }
 .tabs button[aria-pressed=true] { color: var(--brand-ink); }
-@media (max-width: 345px) { .tabs button { gap: 4px; font-size: 13px; } }
+@media (max-width: 390px) {
+  .tabs button { gap: 4px; font-size: 13px; }
+  .tabs button svg { display: none; }
+  .recognize { padding-inline: 6px; }
+}
 .parsed { grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-left: 5px; color: var(--brand-ink); font-size: 12px; }
 .parsed span { flex: 1 1 6em; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .parsed time { flex: none; font-variant-numeric: tabular-nums; }
@@ -1186,7 +1209,8 @@ function confirmRestore() {
 .todo[data-platform="windows"] .heading { grid-area: 1 / 1; margin-block: 0; }
 .todo[data-platform="windows"] .heading time { display: none; }
 .todo[data-platform="windows"] .controls { grid-area: 1 / 2; }
-.todo[data-platform="windows"] .tabs { grid-column: 1 / -1; }
+.todo[data-platform="windows"] .list-tools { grid-column: 1 / -1; }
+.todo[data-platform="windows"] .new-task { border-radius: 12px; }
 .todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
 .todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
 .compact:not(.edge) .compact-header { border-bottom: 1px solid var(--line); padding-bottom: 4px; }

@@ -291,6 +291,7 @@ async function testStaleRowActions() {
   await button("使用我的草稿").click();
   await dialog.getByText("改为电话会议",{exact:true}).waitFor();
   await button("保留当前标题").click();
+  assert.ok(await button("修改：改为电话会议").evaluate(el=>el===document.activeElement));
   await button("修改：改为电话会议").click();
   await editor.fill("我的新草稿");
   await editElsewhere("最后改期");
@@ -298,6 +299,7 @@ async function testStaleRowActions() {
   await dialog.getByText("最后改期",{exact:true}).waitFor();
   await button("使用我的草稿").click();
   await button("修改：我的新草稿").waitFor();
+  assert.ok(await button("修改：我的新草稿").evaluate(el=>el===document.activeElement));
   assert.equal((await stored())[0].dueDate,"2026-12-27");
 
   await editElsewhere("会议调整");
@@ -307,7 +309,17 @@ async function testStaleRowActions() {
   assert.equal(current.length,1);
   assert.equal(current[0].completed,false);
   assert.equal(await button("重试保存").count(),0);
-  await page.getByRole("checkbox",{name:"完成：会议调整"}).click();
+  // A press that spans a refresh must not transfer to the updated task.
+  const check = page.getByRole("checkbox",{name:"完成：会议调整"});
+  await check.hover();
+  await page.mouse.down();
+  await editElsewhere("电话会议");
+  await page.evaluate(()=>{window.todoFixture.quickRevision++;window.dispatchEvent(new Event("focus"));});
+  const updated = page.getByRole("checkbox",{name:"完成：电话会议"});
+  await updated.waitFor();
+  await page.mouse.up();
+  assert.equal((await stored()).length,1,"releasing an old press must not advance a refreshed task");
+  await updated.click();
   await settled(page);
   assert.equal((await stored()).length,2);
   await page.close();

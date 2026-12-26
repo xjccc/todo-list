@@ -32,6 +32,9 @@ const emit = defineEmits<{
   preview: [trigger: HTMLElement];
 }>();
 
+// An in-flight click must not finish the replacement task after a refresh.
+// Key only the checkbox so an open title editor keeps its draft.
+const checkKey = computed(() => JSON.stringify(props.task));
 const editing = shallowRef<Task | null>(null);
 const saving = ref(false);
 const draft = ref("");
@@ -187,7 +190,7 @@ function keydown(event: KeyboardEvent) {
 <template>
   <li class="task-row" :class="{ completed: task.completed, 'focus-row': compact }" :data-task-id="task.id">
     <div class="task-main" :class="{ starable: canHighlight && !compact }">
-      <input type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
+      <input :key="checkKey" type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
         :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
         @change="complete" />
       <div class="title-cell" :class="{ 'compact-title': compact }">

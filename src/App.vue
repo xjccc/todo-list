@@ -158,10 +158,15 @@ async function openFullTask(){
   if(prefs.value.display.mode!=="full")return;
   await closeTitlePreview(false);
   view.value="all";await nextTick();
-  const row=Array.from(document.querySelectorAll<HTMLElement>("[data-task-id]")).find(item=>item.dataset.taskId===id);
+  focusTaskTitle(id);
+}
+
+function focusTaskTitle(id?: string) {
+  const row = Array.from(document.querySelectorAll<HTMLElement>("[data-task-id]")).find(item => item.dataset.taskId === id);
   const title=row?.querySelector<HTMLElement>(".task-title");
   row?.scrollIntoView({block:"nearest"});
-  title?.focus({preventScroll:true});
+  if (title) title.focus({preventScroll:true});
+  else input.value?.focus();
 }
 watch(()=>updateStatus.value?.phase,phase=>{if(phase==="installing")void closeTitlePreview(false);});
 function previewEscape(event:KeyboardEvent){
@@ -522,7 +527,9 @@ function resolveRename(useDraft: boolean) {
   const conflict = renameConflict.value;
   renameDialog.value?.close();
   renameConflict.value = null;
-  if (useDraft && conflict?.current) renameTask(conflict.current, conflict.draft);
+  const restoreFocus = () => { void nextTick(() => focusTaskTitle(conflict?.current?.id)); };
+  if (useDraft && conflict?.current) renameTask(conflict.current, conflict.draft, restoreFocus);
+  else restoreFocus();
 }
 
 function setCompleted(expected: Task, completed: boolean) {
@@ -746,7 +753,7 @@ function confirmRestore() {
         @scroll="onScroll"
         :inert="previewId !== null" aria-label="悬浮待办">
         <div v-if="edge" class="edge-row" @pointerdown="dragHeader">
-          <template v-for="task in visibleFocusItems" :key="task.id">
+          <template v-for="task in visibleFocusItems" :key="JSON.stringify(task)">
             <input type="checkbox" class="task-check" :aria-label="'完成：' + task.title" :disabled="locked"
               :checked="task.completed" @change="($event.target as HTMLInputElement).checked = false; setCompleted(task, true)">
             <div class="compact-title">
@@ -789,7 +796,7 @@ function confirmRestore() {
         </template>
         <CompletedSection v-if="completed.length" v-model:expanded="showCompactCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
           <ul class="task-list finished" aria-label="悬浮窗已完成任务">
-            <li v-for="task in completed" :key="task.id">
+            <li v-for="task in completed" :key="JSON.stringify(task)">
               <label>
                 <input type="checkbox" class="task-check" :aria-label="'恢复：' + task.title" :disabled="locked" :checked="task.completed"
                   @change="($event.target as HTMLInputElement).checked = true; setCompleted(task, false)">

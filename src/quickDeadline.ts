@@ -1,14 +1,18 @@
-// Only one clock expression at the start or end of a task may be removed.
-// A date alone, e.g. “明天的计划”, remains part of the title.
-const clock = /(?:(今天|明天|后天)\s*)?(?:(凌晨|早上|上午|中午|下午|晚上)\s*)?(?:(\d{1,2})[:：](\d{2})|([\d零〇一二两三四五六七八九十]{1,3})点(半|整(?=\s|$)|钟|[\d零〇一二三四五六七八九十]{1,3}分)?)/gu;
+import { localDay, localTime, validCalendarDate } from "./tasks.ts";
+
 const digits = "零一二三四五六七八九";
+const dayWord = /今天|今日|明天|明日|后天|(?:下|本|这)?(?:周|星期)[一二三四五六日天]/gu;
+const clock = /(?:(凌晨|早上|上午|中午|下午|晚上)\s*)?(?:(\d{1,2})[:：](\d{2})|([\d零〇一二两三四五六七八九十]{1,3})\s*点(?:\s*(半|整(?=\s|$)|钟|[\d零〇一二三四五六七八九十]{1,3}\s*分))?)/gu;
+const duration = /(半|[\d零〇一二两三四五六七八九十]{1,5})\s*(分钟|小时|天)/u;
+const relative = new RegExp(duration.source + "后(?:提醒我)?", "gu");
+const advance = new RegExp("提前\\s*" + duration.source + "提醒(?:我)?$", "u");
 
 function numberValue(text: string): number {
-  if (/^\d{1,2}$/.test(text)) return Number(text);
+  if (/^\d+$/.test(text)) return Number(text);
   const value = text.replace("两", "二").replace("〇", "零");
   if (value.length === 1 && digits.includes(value)) return digits.indexOf(value);
   if (/^零[一二三四五六七八九]$/.test(value)) return digits.indexOf(value[1]);
-  const tens = /^([二三四五]?)十([一二三四五六七八九]?)$/.exec(value);
+  const tens = /^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/.exec(value);
   if (!tens) return NaN;
   return (tens[1] ? digits.indexOf(tens[1]) : 1) * 10 + digits.indexOf(tens[2]);
 }
@@ -23,25 +27,116 @@ function hourOfDay(period: string | undefined, hour: number): number {
   return hour >= 1 && hour <= 11 ? hour + 12 : NaN;
 }
 
-export function parseQuickDeadline(text: string) {
-  const source = text.trim();
-  const matches = Array.from(source.matchAll(clock));
-  if (matches.length !== 1) return null;
-  const match = matches[0];
-  const [token, day, period, hours, minutes, chineseHour, tail] = match;
-  const before = source.slice(0, match.index);
-  const after = source.slice(match.index + token.length);
-  if (before && after) return null;
-  // Reject partial times, ranges, numbered references and other date hints.
+function minutesOf(match: RegExpMatchArray): number {
+  const [, value, unit] = match;
+  if (value === "半") return unit === "小时" ? 30 : NaN;
+  return numberValue(value) * (unit === "天" ? 1440 : unit === "小时" ? 60 : 1);
+}
+
+function dayOffset(word: string | undefined, now: Date): number {
+  if (!word || word === "今天" || word === "今日") return 0;
+  if (word === "明天" || word === "明日") return 1;
+  if (word === "后天") return 2;
+  // Weeks start on Monday. A bare weekday denotes its next occurrence, including today.
+  const target = "一二三四五六日".indexOf(word.slice(-1).replace("天", "日"));
+  const offset = target - (now.getDay() + 6) % 7;
+  if (word.startsWith("下")) return 7 + offset;
+  if (word.startsWith("本") || word.startsWith("这")) return offset;
+  return (offset + 7) % 7;
+}
+
+// Never strip a time from the middle, an ambiguous range or a partially matched number.
+function titleOutside(source: string, start: number, end: number): string | null {
+  const before = source.slice(0, start);
+  const after = source.slice(end).trimStart();
+  if (/每$/.test(before) || /大\s*后天|(?:上|下下|每)\s*(?:周|星期)/.test(source)) return null;
+  if (before && after && !/^(之前|前)$/.test(after)) return null;
   if (/[\d.:：/+~～—\-零〇一二两三四五六七八九十]$/.test(before)
-      || /^[\d.:：/+~～—\-零〇一二两三四五六七八九十点分秒半刻]/.test(after)) return null;
-  const title = (before || after).trim();
-  if (!title || /今天|明天|后天|昨天|周[一二三四五六日天]|星期|凌晨|上午|下午|早上|中午|晚上|\d月|\d[-/]\d/.test(title)) return null;
-  if (!day && !period && !tail && chineseHour && !/^\d+$/.test(chineseHour)) return null;
+    || /^[\d.:：/+~～—\-零〇一二两三四五六七八九十点分秒半刻]/.test(after)) return null;
+  const title = (before || after.replace(/^(?:之前|前(?!(?:往|台|线|端|景|期|辈|言|门|天)))/, ""))
+    .replace(/^[\s，,]+|[\s，,]+$/gu, "");
+  if (!title || /^的/.test(title)
+    || /今天|今日|明天|明日|后天|昨天|周[一二三四五六日天末]|星期|下周|本周|这周|凌晨|早上|上午|中午|下午|晚上|今晚|明早|每[天周月]|提前|小时后|分钟后|下班前|\d月|\d[-/]\d/.test(title)) return null;
+  return title;
+}
+
+interface CalendarEntry {
+  title: string;
+  dueTime: string | null;
+  daysAhead: number;
+}
+
+function calendarEntry(source: string, now: Date): CalendarEntry | null {
+  const dates = Array.from(source.matchAll(dayWord));
+  const times = Array.from(source.matchAll(clock));
+  if (dates.length > 1 || times.length > 1 || (!dates.length && !times.length)) return null;
+  const date = dates[0], time = times[0];
+  if (date && time) {
+    const dateEnd = date.index + date[0].length;
+    if (dateEnd > time.index || source.slice(dateEnd, time.index).trim()) return null;
+  }
+  const first = date ?? time, last = time ?? date;
+  const title = titleOutside(source, first.index, last.index + last[0].length);
+  if (!title) return null;
+  const daysAhead = dayOffset(date?.[0], now);
+  if (!time) return { title, dueTime: null, daysAhead };
+  const [, period, hours, minutes, chineseHour, tail] = time;
+  if (!date && !period && !tail && chineseHour && !/^\d+$/.test(chineseHour)) return null;
   const hour = hourOfDay(period, numberValue(hours ?? chineseHour));
   const minute = minutes ? Number(minutes) : tail === "半" ? 30
-    : tail?.endsWith("分") ? numberValue(tail.slice(0, -1)) : 0;
+    : tail?.endsWith("分") ? numberValue(tail.slice(0, -1).trim()) : 0;
   if (!(hour >= 0 && hour < 24 && minute >= 0 && minute < 60)) return null;
   const dueTime = String(hour).padStart(2, "0") + ":" + String(minute).padStart(2, "0");
-  return { title, dueTime, daysAhead: day === "后天" ? 2 : day === "明天" ? 1 : 0 };
+  return { title, dueTime, daysAhead };
+}
+
+// Compatibility for callers that only accept clock expressions, never a date alone.
+export function parseQuickDeadline(text: string) {
+  const result = calendarEntry(text.trim(), new Date());
+  return result?.dueTime ? { ...result, dueTime: result.dueTime } : null;
+}
+
+export interface ParsedEntry {
+  title: string;
+  dueDate: string;
+  dueTime: string | null;
+  remindBefore?: number;
+}
+
+export function parseEntry(text: string, now: Date): ParsedEntry | null {
+  const raw = text.trim();
+  if (!raw || raw.length > 4000 || /[\r\n]/.test(raw)) return null;
+  const lead = raw.match(advance);
+  const remindBefore = lead && minutesOf(lead);
+  if (remindBefore !== null && !(remindBefore >= 1 && remindBefore <= 10080)) return null;
+  const source = lead ? raw.slice(0, lead.index).replace(/[\s，,]+$/u, "") : raw;
+  const offsets = Array.from(source.matchAll(relative));
+  let title: string, dueTime: string | null;
+  const date = new Date(now);
+  if (offsets.length) {
+    if (offsets.length !== 1 || source.match(clock) || source.match(dayWord)) return null;
+    const offset = offsets[0], minutes = minutesOf(offset);
+    const rest = titleOutside(source, offset.index, offset.index + offset[0].length);
+    if (!rest || !(minutes >= 1 && minutes <= 10080)) return null;
+    title = rest;
+    date.setTime(now.getTime() + minutes * 60_000);
+    dueTime = localTime(date);
+  } else {
+    const result = calendarEntry(source, now);
+    if (!result) return null;
+    title = result.title;
+    dueTime = result.dueTime;
+    date.setDate(date.getDate() + result.daysAhead);
+  }
+  const dueDate = localDay(date);
+  if (!validCalendarDate(dueDate) || (lead && !dueTime)) return null;
+  return { title, dueDate, dueTime, ...(remindBefore === null ? {} : { remindBefore }) };
+}
+
+// Browsers silently concatenate lines pasted into a one-line input.
+export function getBatchPaste(event: ClipboardEvent): string | null {
+  const text = event.clipboardData?.getData("text/plain").trim();
+  if (!text || !/[\r\n]/.test(text)) return null;
+  event.preventDefault();
+  return text;
 }

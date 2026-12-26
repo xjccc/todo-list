@@ -8,6 +8,7 @@
   "permissions": [
     "allow-window-material",
     "allow-list-tasks",
+    "allow-read-snoozes",
     "allow-mutate-tasks",
     "allow-read-pin",
     "allow-set-pin",

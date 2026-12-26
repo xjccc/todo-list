@@ -1,10 +1,10 @@
-//! A reminder belongs to one task and one local deadline. Only an explicit
-//! dismissal consumes it; merely displaying the window is retryable.
+//! Only the currently visible occurrence can be acted on. Displaying a
+//! reminder without answering it remains retryable across sleep and restarts.
 use crate::{
     Database,
     appearance::{ReminderMaterial, WindowMaterial},
     preferences::{DisplayPreferences, Surface, Theme},
-    storage::{Result, Store, Task},
+    storage::{ReminderAction, ReminderEvent, Result, Store},
 };
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -15,7 +15,9 @@ const WINDOW: &str = "reminder";
 
 #[derive(serde::Serialize)]
 pub struct Reminder {
-    task: Task,
+    #[serde(flatten)]
+    event: ReminderEvent,
+    now: String,
     theme: Theme,
     surface: Surface,
     material: WindowMaterial,
@@ -27,32 +29,27 @@ fn enabled_at(store: &Store) -> Result<Option<String>> {
     store.setting(ENABLED_AT)
 }
 
+pub(crate) fn reminders_enabled(store: &Store) -> Result<bool> {
+    Ok(enabled_at(store)?.is_some())
+}
+
 fn set_enabled(store: &Store, enabled: bool, now: &str) -> Result<()> {
-    if enabled_at(store)?.is_some() != enabled {
+    if reminders_enabled(store)? != enabled {
         store.save_setting(ENABLED_AT, &enabled.then_some(now))?;
     }
     Ok(())
 }
 
-pub(crate) fn current(store: &Store, now: &str) -> Result<Option<Task>> {
+pub(crate) fn current(store: &Store, now: &str) -> Result<Option<ReminderEvent>> {
     match enabled_at(store)? {
-        Some(since) => store.next_reminder(&since, now),
+        Some(since) => store.next_event(&since, now),
         None => Ok(None),
     }
 }
 
-fn dismiss(store: &mut Store, now: &str, id: &str, date: &str, time: &str) -> Result<()> {
-    // Under Database::with, a task edit or a delayed second click cannot
-    // accidentally consume the next reminder or a rescheduled deadline.
-    let matches = current(store, now)?.is_some_and(|task| {
-        task.id == id
-            && task.due_date.as_deref() == Some(date)
-            && task.due_time.as_deref() == Some(time)
-    });
-    if !matches {
-        return Err("提醒已更新，请查看当前提醒".into());
-    }
-    store.dismiss_reminder(id, &format!("{date} {time}"), now)
+fn answer(store: &mut Store, now: &str, token: &str, action: ReminderAction) -> Result<()> {
+    let since = enabled_at(store)?.ok_or("提醒已关闭")?;
+    store.answer_event(&since, now, token, action)
 }
 
 fn only(window: &WebviewWindow, label: &str) -> Result<()> {
@@ -67,7 +64,7 @@ pub fn read_reminders(window: WebviewWindow) -> Result<bool> {
     only(&window, "main")?;
     window
         .state::<Database>()
-        .with(|store| Ok(enabled_at(store)?.is_some()))
+        .with(|store| reminders_enabled(store))
 }
 
 #[tauri::command]
@@ -101,12 +98,14 @@ pub fn reminder_current(window: WebviewWindow) -> Result<Option<Reminder>> {
         .map(|material| material.0)
         .unwrap_or(WindowMaterial::Opaque);
     window.state::<Database>().with(|store| {
-        let Some(task) = current(store, &store.local_minute()?)? else {
+        let now = store.local_minute()?;
+        let Some(event) = current(store, &now)? else {
             return Ok(None);
         };
         let display: DisplayPreferences = store.setting("display")?;
         Ok(Some(Reminder {
-            task,
+            event,
+            now,
             theme: display.theme,
             surface: display.surface,
             material,
@@ -117,32 +116,32 @@ pub fn reminder_current(window: WebviewWindow) -> Result<Option<Reminder>> {
 #[tauri::command]
 pub fn reminder_dismiss(
     window: WebviewWindow,
-    id: String,
-    due_date: String,
-    due_time: String,
+    token: String,
+    action: ReminderAction,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     window.state::<Database>().with(|store| {
         let now = store.local_minute()?;
-        dismiss(store, &now, &id, &due_date, &due_time)
+        answer(store, &now, &token, action)
     })?;
+    crate::shortcut::notify_task_change(window.app_handle());
     window.state::<Wake>().0.notify_one();
     Ok(())
 }
 
 fn update_window(
     window: &WebviewWindow,
-    previous: &mut Option<Task>,
-    next: Option<Task>,
+    previous: &mut Option<ReminderEvent>,
+    next: Option<ReminderEvent>,
     retry_event: bool,
 ) -> tauri::Result<()> {
     if *previous != next {
-        if let Some(task) = previous.as_ref() {
-            if next.as_ref().is_none_or(|new| {
-                new.id != task.id || new.due_date != task.due_date || new.due_time != task.due_time
-            }) {
-                crate::effect::cancel_due(window.app_handle(), task);
-            }
+        if let Some(event) = previous.as_ref()
+            && next
+                .as_ref()
+                .is_none_or(|new| new.occurrence != event.occurrence)
+        {
+            crate::effect::cancel_due(window.app_handle(), &event.occurrence);
         }
         match (previous.is_some(), next.is_some()) {
             (false, true) => {
@@ -183,7 +182,7 @@ pub fn start(app: &AppHandle) {
                 let Some(since) = enabled_at(store)? else {
                     return Ok((false, None));
                 };
-                Ok((true, store.next_reminder(&since, &store.local_minute()?)?))
+                Ok((true, store.next_event(&since, &store.local_minute()?)?))
             });
             let (enabled, next) = match pending {
                 Ok(result) => {
@@ -247,12 +246,13 @@ mod tests {
         assert_eq!(current(&store, NOW).unwrap(), None);
         set_enabled(&store, true, "2026-12-22 10:00").unwrap();
         set_enabled(&store, true, NOW).unwrap();
-        assert_eq!(current(&store, NOW).unwrap().unwrap().id, "yesterday");
+        assert_eq!(current(&store, NOW).unwrap().unwrap().task.id, "yesterday");
         set_enabled(&store, false, NOW).unwrap();
         assert_eq!(current(&store, NOW).unwrap(), None);
         set_enabled(&store, true, NOW).unwrap();
-        assert_eq!(current(&store, NOW).unwrap().unwrap().id, "today");
-        dismiss(&mut store, NOW, "today", DAY, "10:00").unwrap();
+        let today = current(&store, NOW).unwrap().unwrap();
+        assert_eq!(today.task.id, "today");
+        answer(&mut store, NOW, &today.token, ReminderAction::Dismiss).unwrap();
         assert_eq!(current(&store, NOW).unwrap(), None);
     }
 
@@ -273,7 +273,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(current(&store, NOW).unwrap().unwrap().title, "changed");
+        let edited = current(&store, NOW).unwrap().unwrap();
+        assert_eq!(edited.task.title, "changed");
         store
             .apply(
                 "move",
@@ -282,12 +283,13 @@ mod tests {
                     id: "edited".into(),
                     due_date: Some(DAY.into()),
                     due_time: Some("10:01".into()),
+                    remind_before: None,
                     expected: None,
                 },
             )
             .unwrap();
-        assert!(dismiss(&mut store, NOW, "edited", DAY, "10:00").is_err());
-        let deleted = current(&store, NOW).unwrap().unwrap();
+        assert!(answer(&mut store, NOW, &edited.token, ReminderAction::Complete).is_err());
+        let deleted = current(&store, NOW).unwrap().unwrap().task;
         assert_eq!(deleted.id, "deleted");
         store
             .apply(
@@ -299,7 +301,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(current(&store, NOW).unwrap().unwrap().id, "done");
+        assert_eq!(current(&store, NOW).unwrap().unwrap().task.id, "done");
         store
             .apply(
                 "complete",
@@ -312,9 +314,10 @@ mod tests {
             .unwrap();
         assert_eq!(current(&store, NOW).unwrap(), None);
         let later = "2026-12-24 10:01";
-        assert_eq!(current(&store, later).unwrap().unwrap().id, "edited");
-        assert!(dismiss(&mut store, later, "edited", DAY, "10:00").is_err());
-        dismiss(&mut store, later, "edited", DAY, "10:01").unwrap();
+        let changed = current(&store, later).unwrap().unwrap();
+        assert_eq!(changed.task.id, "edited");
+        assert!(answer(&mut store, later, &edited.token, ReminderAction::Dismiss).is_err());
+        answer(&mut store, later, &changed.token, ReminderAction::Dismiss).unwrap();
         assert_eq!(current(&store, later).unwrap(), None);
     }
 
@@ -329,20 +332,20 @@ mod tests {
                 .as_nanos()
         ));
         let database = Database::new(path.clone());
-        database
+        let first_token = database
             .with(|store| {
                 assert_eq!(store.local_minute()?.len(), 16);
                 set_enabled(store, true, NOW)?;
                 add(store, "one", DAY, Some("10:00"));
                 add(store, "two", DAY, Some("10:00"));
-                Ok(())
+                Ok(current(store, NOW)?.unwrap().token)
             })
             .unwrap();
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
             let attempt = || {
                 start.wait();
-                database.with(|store| dismiss(store, NOW, "one", DAY, "10:00"))
+                database.with(|store| answer(store, NOW, &first_token, ReminderAction::Dismiss))
             };
             let first = scope.spawn(attempt);
             let second = scope.spawn(attempt);
@@ -353,9 +356,44 @@ mod tests {
         });
         drop(database);
         let store = Store::open(&path).unwrap();
-        assert_eq!(current(&store, NOW).unwrap().unwrap().id, "two");
+        assert_eq!(current(&store, NOW).unwrap().unwrap().task.id, "two");
         assert!(store.tasks().unwrap().iter().all(|t| !t.completed));
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn snooze_reissues_only_the_live_occurrence_and_never_changes_its_deadline() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        set_enabled(&store, true, NOW).unwrap();
+        add(&mut store, "meeting", DAY, Some("10:15"));
+        let expected = store.tasks().unwrap().pop().unwrap();
+        let mut schedule = expected.schedule.clone();
+        schedule.remind_before = Some(15);
+        store
+            .apply("lead", DAY, &Mutation::Schedule { expected, schedule })
+            .unwrap();
+        let event = current(&store, NOW).unwrap().unwrap();
+        assert!(!event.follow_up);
+        answer(&mut store, NOW, &event.token, ReminderAction::Snooze).unwrap();
+        let later = "2026-12-24 10:10";
+        assert!(current(&store, "2026-12-24 10:09").unwrap().is_none());
+        let second = current(&store, later).unwrap().unwrap();
+        assert_ne!(second.token, event.token);
+        assert_eq!(second.task.due_time.as_deref(), Some("10:15"));
+        assert!(answer(&mut store, later, &event.token, ReminderAction::Complete).is_err());
+        answer(&mut store, later, &second.token, ReminderAction::Snooze).unwrap();
+        let final_time = "2026-12-24 10:15";
+        let third = current(&store, final_time).unwrap().unwrap();
+        assert_eq!(third.fire_at, final_time);
+        answer(
+            &mut store,
+            final_time,
+            &third.token,
+            ReminderAction::Complete,
+        )
+        .unwrap();
+        assert!(current(&store, final_time).unwrap().is_none());
+        assert!(store.tasks().unwrap()[0].completed);
     }
 }

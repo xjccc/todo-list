@@ -4,14 +4,15 @@ import { useScrollActivity } from "./useScrollActivity";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
-import { parseQuickDeadline } from "./quickDeadline";
-import { isCompositionKey, localDay, localTime, nextDay, operationId, shortDateLabel, validCalendarDate, validDeadline, type Task } from "./tasks";
+import { getBatchPaste, parseEntry } from "./quickDeadline";
+import BatchPreview from "./BatchPreview.vue";
+import { advanceTime, isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type NewTask, type Task } from "./tasks";
 import UiIcon from "./UiIcon.vue";
 
 const { scrolling, onScroll } = useScrollActivity();
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
-type EntryReceipt = { kind:"create"; request:QuickEntryRequest } | { kind:"edit"; request:QuickEditRequest };
+type EntryReceipt = { kind:"create"; request:QuickEntryRequest; keepDraft: boolean } | { kind:"edit"; request:QuickEditRequest };
 const pending=shallowRef<EntryReceipt|null>(null);
 const conflict=ref(false);
 const matches=ref<Task[]>([]), selected=ref(0), searching=ref(false), searchIssue=ref("");
@@ -29,19 +30,29 @@ const editFields = {
 };
 const showingResults=computed(()=>!edit.value&&!pending.value&&!composing.value&&matches.value.length>0);
 const selectedTask=computed(()=>showingResults.value?matches.value[selected.value]:undefined);
-const today = ref(localDay());
-const now = ref(localTime());
+const batchText = ref("");
+const clock = shallowRef(new Date());
+const today = computed(() => localDay(clock.value));
+const now = computed(() => localTime(clock.value));
 const creating = computed(() => !edit.value && !pending.value && !!draft.value.trim());
 const keepOriginal = ref(false);
-const detected = computed(() => keepOriginal.value ? null : parseQuickDeadline(draft.value));
+const detected = computed(() => keepOriginal.value || composing.value ? null : parseEntry(draft.value, clock.value));
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
 const newDeadline = computed(() => {
   if (manual.value) return manual.value;
-  const days = detected.value?.daysAhead;
-  const dueDate = days === 2 ? nextDay(nextDay(today.value)) : days === 1 ? nextDay(today.value) : today.value;
-  return { dueDate, dueTime: detected.value?.dueTime ?? "" };
+  return {
+    dueDate: detected.value?.dueDate ?? today.value,
+    dueTime: detected.value?.dueTime ?? "",
+  };
+});
+const remindBefore = computed(() => newDeadline.value.dueTime ? detected.value?.remindBefore : undefined);
+const alarm = computed(() => {
+  const { dueDate, dueTime } = newDeadline.value;
+  if (!remindBefore.value || !dueTime || !validDeadline(dueDate, dueTime)) return "";
+  const stamp = advanceTime(dueDate, dueTime, remindBefore.value);
+  return stamp.startsWith(today.value) ? stamp.slice(11) : stamp;
 });
 function setDeadline() {
   selected.value = matches.value.length;
@@ -58,8 +69,7 @@ watch(creating, (visible, _, onCleanup) => {
   if (!visible) return;
   function refreshClock() {
     const date = new Date();
-    today.value = localDay(date);
-    now.value = localTime(date);
+    if (localDay(date) !== today.value || localTime(date) !== now.value) clock.value = date;
   }
   refreshClock();
   const timer = window.setInterval(refreshClock, 1000);
@@ -68,6 +78,7 @@ watch(creating, (visible, _, onCleanup) => {
 const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
 const expandedHeight = computed(() => {
+  if (batchText.value) return 366;
   if (edit.value) {
     const editorHeight = stacked.value ? 202 : 218;
     return issue.value ? editorHeight + 90 : editorHeight;
@@ -76,7 +87,8 @@ const expandedHeight = computed(() => {
   // Keep the input and deadline in view while long lists scroll below.
   const fields = manual.value ? (stacked.value ? 48 : 52) : 0;
   const results = showingResults.value ? 51 * (matches.value.length + 1) : 0;
-  return (stacked.value ? 112 : 134) + fields + results + (issue.value || searchIssue.value ? 72 : 0);
+  const reminder = remindBefore.value && stacked.value ? 34 : 0;
+  return (stacked.value ? 112 : 134) + fields + results + reminder + (issue.value || searchIssue.value ? 72 : notice.value ? 40 : 0);
 });
 function updateWidth() { stacked.value = narrow.matches; }
 let querySequence=0;
@@ -93,7 +105,7 @@ function resetSearch(){
 async function search(){
   resetSearch();
   const query=draft.value.trim(), sequence=querySequence;
-  if(!query||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
+  if(!query||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
     await new Promise(resolve=>setTimeout(resolve,100));
@@ -108,6 +120,7 @@ async function search(){
 }
 watch(draft, value => {
   keepOriginal.value = false;
+  notice.value = "";
   if (!value.trim()) {
     manual.value = null;
     if (issue.value === dateError || issue.value === timeError) issue.value = "";
@@ -138,13 +151,20 @@ type QuickAppearance = {
   material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
   theme: "system" | "light" | "dark";
   surface: "system" | "dense" | "opaque";
+  remindersEnabled?: boolean;
 };
 const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
 const appearance=ref<QuickAppearance>(fallbackAppearance);
 let appearanceRequest=0;
 let closed=false;
 const unlisteners:UnlistenFn[]=[];
-function focusInput(){void nextTick(()=>pending.value?submitButton.value?.focus():edit.value?editInput.value?.focus():input.value?.focus());}
+function focusInput() {
+  void nextTick(() => {
+    if (batchText.value && !pending.value) return;
+    const target = pending.value ? submitButton : edit.value ? editInput : input;
+    target.value?.focus();
+  });
+}
 async function refreshAppearance(){
   const sequence=++appearanceRequest;
   try{
@@ -152,7 +172,8 @@ async function refreshAppearance(){
     if(closed||sequence!==appearanceRequest)return;
     const valid=["opaque","liquidGlass","vibrancy","mica"].includes(value?.material)
       && ["system","light","dark"].includes(value?.theme)
-      && ["system","dense","opaque"].includes(value?.surface);
+      && ["system","dense","opaque"].includes(value?.surface)
+      && (value?.remindersEnabled === undefined || typeof value.remindersEnabled === "boolean");
     appearance.value=valid?value:fallbackAppearance;
   }catch{
     if(!closed&&sequence===appearanceRequest)appearance.value={...appearance.value,material:"opaque",surface:"opaque"};
@@ -166,22 +187,43 @@ async function close(){
     await shortcutApi.hide(pending.value!==null);
     // An uncertain write is not a fresh request. Closing may hide it but
     // reopening retains the same operation receipt for a safe retry.
-    if(!pending.value){edit.value=null;resetSearch();draft.value="";issue.value="";notice.value="";}
+    if(!pending.value){batchText.value="";edit.value=null;resetSearch();draft.value="";issue.value="";notice.value="";}
   }catch(error){issue.value=String(error);}
   finally{busy.value=false;}
 }
+function paste(event: ClipboardEvent) {
+  const text = getBatchPaste(event);
+  if (!text || busy.value || pending.value || composing.value) return;
+  resetSearch();
+  issue.value = "";
+  batchText.value = text;
+}
+function cancelBatch() {
+  batchText.value = "";
+  issue.value = "";
+  void search();
+  focusInput();
+}
+async function submitNew(request: QuickEntryRequest) {
+  if (busy.value || pending.value) return;
+  pending.value = { kind: "create", request, keepDraft: !!batchText.value && !!draft.value.trim() };
+  resetSearch();
+  await write();
+}
+function addBatch(items: NewTask[]) {
+  return submitNew({ operationId: operationId(), day: localDay(), items });
+}
 async function add(){
-  if(busy.value||composing.value||pending.value)return;
+  if(busy.value||composing.value||pending.value||batchText.value)return;
+  clock.value = new Date();
   const title=newTitle.value;
   if(!title)return;
   if(Array.from(title).length>2000){issue.value="待办不能超过 2000 个字符";return;}
-  const day = localDay();
-  today.value = day;
   const { dueDate, dueTime } = newDeadline.value;
   if (manual.value && !validateFields(dueDate, dueTime)) return;
-  pending.value={kind:"create",request:{operationId:operationId(),id:operationId(),day,title,dueDate,dueTime:dueTime || null}};
-  resetSearch();
-  await write();
+  const item = { id: operationId(), title, dueDate, dueTime: dueTime || null };
+  if (remindBefore.value) return addBatch([{ ...item, schedule: { remindBefore: remindBefore.value } }]);
+  await submitNew({ operationId: operationId(), day: today.value, ...item });
 }
 function clearTime() {
   if (!deadlineFields.value || busy.value || pending.value || conflict.value) return;
@@ -220,6 +262,12 @@ async function saveEdit(){
   const {expected,title,dueDate,dueTime,completed,query}=edit.value;
   if(!title.trim()||Array.from(title.trim()).length>2000){issue.value=titleError;return;}
   if (!validateFields(dueDate, dueTime)) return;
+  const repeat = expected.schedule?.repeat;
+  if (repeat && (!dueDate || (repeat.until && dueDate > repeat.until))) {
+    issue.value = "请先在清单的「计划与提醒」中调整或停止重复，再更改截止日期。";
+    editDateInput.value?.focus();
+    return;
+  }
   pending.value={kind:"edit",request:{
     operationId:operationId(),day:localDay(),query,expected:{...expected},title:title.trim(),
     dueDate:dueDate||null,dueTime:dueTime||null,completed,
@@ -249,9 +297,27 @@ async function write(){
       }
       if(result!=="saved")throw Error("无法确认编辑回执");
     }
-    pending.value=null;edit.value=null;draft.value="";
+    batchText.value = "";
+    pending.value = null;
+    if (receipt.kind === "create" && receipt.keepDraft) {
+      // A separate batch import must not consume a partially written single task.
+      notice.value = "批量待办已保存，原草稿已保留。";
+      void nextTick(() => { void search(); focusInput(); });
+      return;
+    }
+    edit.value=null;draft.value="";
     notice.value=receipt.kind==="create"?"已加入待办":"已保存待办";
-  }catch(error){issue.value="保存状态未确认；请重试原操作，不会重复保存。"+String(error);return;}
+  }catch(error){
+    const message = String(error);
+    if (receipt.kind === "create" && "items" in receipt.request && message.startsWith("BATCH_REJECTED:")) {
+      pending.value = null;
+      issue.value = message.slice("BATCH_REJECTED:".length).trim();
+    } else {
+      // The immutable pending request is now the only valid retry, even after hiding this window.
+      issue.value = "保存状态未确认；请重试原操作，不会重复保存。" + message;
+    }
+    return;
+  }
   finally{busy.value=false;}
   await close();
 }
@@ -294,13 +360,15 @@ onBeforeUnmount(()=>{
 <template>
   <main class="quick" :class="{ matching: showingResults }" :data-material="appearance.material"
     :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys">
+    <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
+      @cancel="cancelBatch" @confirm="addBatch" />
     <form v-if="!edit" id="quick-create" class="entry" novalidate @submit.prevent="searchIssue?add():activate()">
       <span class="entry-icon"><UiIcon name="check" :size="22" /></span>
       <input id="quick-title" ref="input" v-model="draft" class="title-input" role="combobox" aria-label="今天要做什么？"
         :readonly="busy||!!pending" autocomplete="off" placeholder="快速添加待办…" aria-autocomplete="list"
         :aria-busy="searching" :aria-expanded="showingResults" :aria-controls="showingResults?'quick-results':undefined"
         :aria-activedescendant="showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
-        @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
+        @paste="paste" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
       <div class="hint">
         <template v-if="showingResults">
           <span class="directions"><kbd>↑↓</kbd><span>选择</span></span>
@@ -325,6 +393,7 @@ onBeforeUnmount(()=>{
         {{ detected ? shortDateLabel(newDeadline.dueDate, today, true, newDeadline.dueTime) : '设置时间' }}
       </button>
       <span v-else>新建待办 · 截止时间</span>
+      <span v-if="alarm" class="early">{{ alarm }} 提醒{{ appearance.remindersEnabled===false ? '（已关闭）' : '' }}</span>
       <button v-if="detected || manual" type="button" class="cancel" @click="cancelDetection">
         {{ detected ? '保留原文' : '取消设置' }}
       </button>
@@ -383,7 +452,7 @@ onBeforeUnmount(()=>{
         <span class="result-date">{{shortDateLabel(task.dueDate,today,task.completed,task.dueTime,now)}}</span>
       </button>
     </div>
-    <p v-if="issue||searchIssue" id="quick-info" class="error" :class="{ warning: conflict||pending||searchIssue }" role="alert">
+    <p v-if="(!batchText || pending) && (issue||searchIssue)" id="quick-info" class="error" :class="{ warning: conflict||pending||searchIssue }" role="alert">
       <UiIcon name="circle-alert" :size="18" /><span>{{issue||searchIssue}}</span>
     </p>
     <p v-else-if="notice" id="quick-info" role="status">{{notice}}</p>
@@ -476,11 +545,12 @@ onBeforeUnmount(()=>{
 }
 
 .schedule,.schedule button { display:flex; align-items:center; gap:6px; }
-.schedule { flex-shrink:0; color:var(--muted); font-size:13px; }
+.schedule { flex-wrap:wrap; flex-shrink:0; color:var(--muted); font-size:13px; }
 .schedule button { min-height:30px; padding:3px 9px; border-radius:9px; border:1px solid transparent; }
 .schedule button:hover { background:var(--option-hover); color:var(--accent); }
 .schedule button.detected { background:var(--selection-bg); color:var(--selection-fg); border-color:var(--selection-border); }
 .schedule .cancel { margin-left:auto; }
+.schedule .early { font-size:12px; color:var(--focus); }
 .results {
   display:flex;
   flex-direction:column;

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { validCalendarDate, validClockTime } from "../src/tasks.ts";
-import { parseQuickDeadline } from "../src/quickDeadline.ts";
+import { parseQuickDeadline, parseEntry } from "../src/quickDeadline.ts";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
   assert.equal(validCalendarDate(valid),true,valid);
 }
@@ -20,6 +20,35 @@ const quickDates = new Map([
 for (const [input, expected] of quickDates) assert.deepEqual(parseQuickDeadline(input), {title:expected[0],dueTime:expected[1],daysAhead:expected[2]}, input);
 for (const input of ["明天的计划", "9:30到10:30会议", "24:00开会", "明天和后天安排", "会议 9:30 10:00"]) {
   assert.equal(parseQuickDeadline(input), null, input);
+}
+const saturday = new Date(2026, 11, 26, 23, 45);
+const entries = [
+  ["今天下午三点开会，提前15分钟提醒", "开会", "2026-12-26", "15:00", 15],
+  ["明天下午三点前交周报", "交周报", "2026-12-27", "15:00"],
+  ["明天交周报", "交周报", "2026-12-27", null],
+  ["提交材料 明天", "提交材料", "2026-12-27", null],
+  ["周五交报告", "交报告", "2027-01-01", null],
+  ["检查资料 下周一上午九点半", "检查资料", "2026-12-28", "09:30"],
+  ["下周日 11:20 复诊，提前半小时提醒", "复诊", "2027-01-03", "11:20", 30],
+  ["半小时后回电话", "回电话", "2026-12-27", "00:15"],
+  ["二十分钟后提醒我喝水", "喝水", "2026-12-27", "00:05"],
+  ["取餐 20分钟后", "取餐", "2026-12-27", "00:05"],
+  ["下午三点之前提交代码", "提交代码", "2026-12-26", "15:00"],
+  ["明天上午9点前往医院", "前往医院", "2026-12-27", "09:00"],
+  ["今天 9 点开会", "开会", "2026-12-26", "09:00"],
+  ["明天上午 9 点半交报告", "交报告", "2026-12-27", "09:30"],
+  ["下星期二 9 点 45 分开会", "开会", "2026-12-29", "09:45"],
+  ["取资料 下午三 点", "取资料", "2026-12-26", "15:00"],
+];
+for (const [input,title,dueDate,dueTime,remindBefore] of entries) {
+  assert.deepEqual(parseEntry(input,saturday),
+    { title, dueDate, dueTime, ...(remindBefore ? {remindBefore} : {}) }, input);
+}
+for (const text of ["明天的计划", "明天和后天开会", "下周开会 9:30", "每周五写报告", "开会 每周五下午三点",
+  "大后天", "交周报 大后天", "开会 上星期二", "送材料 下下星期二", "收件 下下周一 9 点",
+  "明天25点开会", "开会 9:30–10:00", "今天下午三点开会 提前8天提醒", "明天开会 提前30分钟提醒",
+  "明天 20分钟后回电话", "两小时后开会 9:30", "明天开会\n下午三点交材料", "今天", "0分钟后联系"]) {
+  assert.equal(parseEntry(text, saturday), null, text);
 }
 const port=Number(process.env.TODO_QUICK_TEST_PORT||1437),base="http://127.0.0.1:"+port;
 const server=spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{stdio:"inherit"});
@@ -72,9 +101,14 @@ function fixture(){
       if(command==="quick_entry_submit"){
         state.calls.push(structuredClone(args));
         if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
+        if(state.rejectBatch && args.items) {
+          state.rejectBatch=false;
+          throw "BATCH_REJECTED: 本次没有保存";
+        }
         if(!state.receipts.has(args.operationId)){
           state.receipts.set(args.operationId,JSON.stringify(args));
-          state.tasks.push({id:args.id,title:args.title,dueDate:args.dueDate??args.day,dueTime:args.dueTime??null,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
+          const items=args.items??[{id:args.id,title:args.title,dueDate:args.dueDate??args.day,dueTime:args.dueTime??null}];
+          for(const item of items)state.tasks.push({...item,completed:false,createdOrder:state.tasks.length+1,priority:"normal"});
           if(state.failAfterCommit){state.failAfterCommit=false;throw "模拟保存后响应丢失，请保留当前记录并重试原待办。".repeat(8);}
         }else if(state.receipts.get(args.operationId)!==JSON.stringify(args))throw "重复请求不同";
         return null;
@@ -472,7 +506,88 @@ try{
     assert.equal(await editTime.inputValue(),"20:00");
     await editTime.fill("21:20");
     await create(["整理","2026-12-25","21:20"]);
+    await page.evaluate(()=>{
+      window.quickFixture.delay=false;
+      window.quickFixture.appearance.remindersEnabled=false;
+      window.quickFixture.emit("quick-entry-focus");
+    });
+    await input.fill("今天下午三点开会，提前15分钟提醒");
+    await page.getByText("14:45 提醒（已关闭）").waitFor();
+    await fitQuickWindow();
+    await page.evaluate(()=>{
+      window.quickFixture.appearance.remindersEnabled=true;
+      window.quickFixture.emit("quick-entry-focus");
+    });
+    await page.getByText("14:45 提醒",{exact:true}).waitFor();
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-lead-"+scheme+"-"+width+".png")});
+    await create(["开会","2026-12-23","15:00"]);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),15);
+    await input.fill("下周一上午九点半核对进度");
+    await create(["核对进度","2026-12-28","09:30"]);
+    await input.fill("明天交周报");
+    await create(["交周报","2026-12-24",null]);
+    await input.fill("半小时后回电话");
+    await create(["回电话","2026-12-23","12:30"]);
+
+    const paste = text => input.evaluate((el, value)=>{
+      const data = new DataTransfer();
+      data.setData("text/plain", value);
+      return el.dispatchEvent(new ClipboardEvent("paste", {clipboardData:data,bubbles:true,cancelable:true}));
+    },text);
+    const preview = page.getByRole("dialog",{name:"批量添加"});
+    const batch = "明天下午三点前交周报，提前15分钟提醒\r\n\r\n半小时后回电话\n整理草稿";
+    const beforeBatch=await page.evaluate(()=>window.quickFixture.tasks.length);
+    await input.fill("未提交的原文");
+    assert.equal(await paste(batch),false);
+    await preview.waitFor();
+    await page.waitForFunction(()=>window.quickFixture.expands.at(-1)?.contentHeight===366);
+    await page.setViewportSize({width,height:366});
+    assert.equal(await preview.getByLabel("第 1 项标题").inputValue(),"交周报");
+    assert.equal(await preview.getByLabel("第 1 项提前分钟").inputValue(),"15");
+    assert.equal(await preview.getByLabel("第 2 项时间").inputValue(),"12:30");
+    assert.ok(await preview.evaluate(el=>el.scrollWidth<=el.clientWidth && el.querySelector(".batch-list").scrollWidth<=el.querySelector(".batch-list").clientWidth));
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-batch-"+scheme+"-"+width+".png")});
+    await page.keyboard.press("Escape");
+    await preview.waitFor({state:"hidden"});
+    assert.equal(await input.inputValue(),"未提交的原文");
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch);
+    await paste(Array(51).fill("检查申请").join("\n"));
+    await preview.getByText(/最多添加 50 项/).waitFor();
+    assert.equal(await preview.getByRole("button",{name:/确认添加/}).count(),0);
+    await preview.getByRole("button",{name:"取消"}).click();
+    await paste(batch);
+    await preview.getByLabel("移除第 3 项").click();
+    await preview.getByLabel("第 2 项标题").fill("");
+    const confirmBatch = preview.getByRole("button",{name:"确认添加 2 项"});
+    assert.ok(await confirmBatch.isDisabled());
+    await preview.getByLabel("第 2 项标题").fill("给家里回电话");
+    await preview.getByLabel("第 1 项提前分钟").fill("10081");
+    assert.ok(await confirmBatch.isDisabled());
+    await preview.getByLabel("第 1 项提前分钟").fill("20");
+    await page.evaluate(()=>window.quickFixture.rejectBatch=true);
+    await confirmBatch.click();
+    await preview.getByText("本次没有保存").waitFor();
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch);
+    assert.equal(await preview.getByLabel("第 2 项标题").inputValue(),"给家里回电话");
+    await page.evaluate(()=>window.quickFixture.failAfterCommit=true);
+    await confirmBatch.click();
+    await page.getByRole("button",{name:"重试原待办"}).waitFor();
+    const firstBatch = await page.evaluate(()=>window.quickFixture.calls.at(-1));
+    assert.deepEqual(firstBatch.items.map(({title,dueDate,dueTime,schedule})=>[title,dueDate,dueTime,schedule?.remindBefore]),
+      [["交周报","2026-12-24","15:00",20],["给家里回电话","2026-12-23","12:30",undefined]]);
+    assert.equal(new Set(firstBatch.items.map(item=>item.id)).size,2);
+    await page.getByRole("button",{name:"重试原待办"}).click();
+    await page.waitForFunction(()=>!document.querySelector(".retry"));
+    assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls.at(-1)),firstBatch);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch+2);
+    assert.equal(await input.inputValue(),"未提交的原文");
+    await input.fill("");
+    await paste("今日安排\n明天再做");
+    await preview.getByRole("button",{name:"确认添加 2 项"}).click();
+    await preview.waitFor({state:"hidden"});
+    assert.equal(await input.inputValue(),"");
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch+4);
     await page.close();
-    console.log("Quick-entry "+scheme+" "+width+"px PASS: material/theme updates, safe fallback, contrast, focus, IME, Escape, repeated Enter, exact retry, close failure, date/time validation and recovery.");
+    console.log("Quick-entry "+scheme+" "+width+"px PASS: theme, contrast, IME, search, editing, date/time, lead preview, batch correction, draft preservation and exact retry.");
   }
 }finally{await browser?.close();server.kill();}

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { Deadline, Priority, Task } from "./tasks";
-import { isCompositionKey, priorityLabels } from "./tasks";
+import { advanceTime, countdown, isCompositionKey, priorityLabels, repeatLabel, shortDateLabel, waiting } from "./tasks";
 import DateControl from "./DateControl.vue";
 import FocusTitle from "./FocusTitle.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
@@ -15,6 +15,9 @@ const props = defineProps<{
   compact?: boolean;
   marqueeTitles?: boolean;
   previewOpen?: boolean;
+  upcoming?: boolean;
+  snooze?: string;
+  remindersOn?: boolean | null;
 }>();
 const emit = defineEmits<{
   editing: [active: boolean];
@@ -23,6 +26,9 @@ const emit = defineEmits<{
   complete: [completed: boolean];
   remove: [expected: Task];
   priority: [priority: Priority];
+  highlight: [];
+  schedule: [];
+  skip: [];
   preview: [trigger: HTMLElement];
 }>();
 
@@ -37,6 +43,31 @@ const deleting = shallowRef<Task | null>(null);
 const menuTrigger = ref<HTMLButtonElement>();
 const cancelDelete = ref<HTMLButtonElement>();
 const priorities: Priority[] = ["high", "normal", "low"];
+const highlighted = computed(() => props.task.schedule?.focusDate === props.today);
+const summary = computed(() => {
+  const { task, today, now, snooze, compact } = props;
+  if (task.completed) return "";
+  const { waitingUntil, planDate, remindBefore, repeat } = task.schedule ?? {};
+  const details: string[] = [];
+  if (highlighted.value) details.push("今日重点");
+  if (!compact && planDate) details.push("计划 " + shortDateLabel(planDate, today, true));
+  if (waitingUntil) {
+    const [date, time] = waitingUntil.split(" ");
+    details.push(waiting(task, today, now) ? shortDateLabel(date, today, true, time) + " 跟进" : "待跟进");
+  }
+  if (props.upcoming) {
+    const remaining = countdown(task, today, now);
+    if (remaining) details.push(remaining);
+  }
+  if (snooze && snooze >= today + " " + now) details.push(snooze.replace(today + " ", "") + " 再提醒");
+  else if (remindBefore && task.dueTime && task.dueDate) {
+    const at = advanceTime(task.dueDate, task.dueTime, remindBefore);
+    if (at && (!waitingUntil || waitingUntil < at)) details.push(at.replace(today + " ", "") + " 提醒");
+  }
+  if (repeat && !compact) details.push(repeatLabel(repeat));
+  if (props.remindersOn === false && (waitingUntil || remindBefore || snooze)) details.push("提醒已关闭");
+  return details.join(" · ");
+});
 
 // Reordering the list after a save can detach the focused button briefly.
 // Restore it only if the write succeeded and focus has not moved elsewhere.
@@ -167,6 +198,8 @@ function keydown(event: KeyboardEvent) {
         :title="(priorityLabels[task.priority] ?? priorityLabels.normal) + '优先级 · 任务操作'"
         :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="20" /></button>
     </div>
+    <button v-if="summary" class="schedule-summary" :title="summary" :disabled="locked" :aria-label="'查看安排：'+task.title"
+      @click="emit('schedule')">{{ summary }}</button>
     <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="deleting ? 246 : 174" @dismiss="closeMenu">
       <div v-if="!deleting" class="task-menu" @keydown="navigateMenu">
         <div class="priority-options" role="group" aria-label="优先级">
@@ -178,6 +211,13 @@ function keydown(event: KeyboardEvent) {
             <UiIcon v-if="task.priority === priority" class="selected-mark" name="check" />
           </button>
         </div>
+        <template v-if="!task.completed">
+          <button v-if="!task.schedule?.waitingUntil" type="button" @click="closeMenu(true); emit('highlight')">
+            <UiIcon name="pin" />{{ highlighted ? '取消今日重点' : '设为今日重点' }}
+          </button>
+          <button type="button" @click="closeMenu(true); emit('schedule')"><UiIcon name="clock" />计划与提醒…</button>
+          <button v-if="task.schedule?.repeat" type="button" @click="closeMenu(true); emit('skip')"><UiIcon name="chevron-right" />跳过本次</button>
+        </template>
         <button class="delete-option" type="button" @click="askDelete"><UiIcon name="trash" />删除任务…</button>
       </div>
       <div v-else class="delete-confirm">
@@ -216,6 +256,16 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
 }
 .more-row[aria-expanded="true"] { background: var(--soft); color: var(--text); }
 .focus-row { padding-block: 6px; }
+.schedule-summary {
+  margin-left: 33px; max-width: calc(100% - 33px); padding: 2px 3px 3px; text-align: left;
+  font-size: 12px; line-height: 1.35; font-variant-numeric: tabular-nums; color: var(--focus);
+  overflow-wrap: anywhere;
+}
+.focus-row:has(.schedule-summary) { padding-block: 0; }
+.focus-row .schedule-summary {
+  display: block; padding-block: 0 2px; line-height: 15px; margin-top: -2px;
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
+}
 .focus-row .title-cell { align-self: center; font-size: 14px; padding-inline: 2px; }
 .priority-flag.high { color: light-dark(#c83c24, #ff9a8b); }
 .priority-flag.normal { color: light-dark(#2458bd, #83b4ff); }

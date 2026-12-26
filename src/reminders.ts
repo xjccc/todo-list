@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AiConfig } from "./assistant";
 import { defaultEffect, parseEffect, type EffectSpec, type ReminderEffect } from "./reminderEffect";
-import { operationId, type Task } from "./tasks";
+import { operationId } from "./tasks";
 
 const effectKey = "todo-reminder-effect-v1";
 
@@ -55,6 +55,6 @@ export function previewFullscreen(effect: EffectSpec): Promise<void> {
   return invoke("preview_effect", { spec: JSON.stringify(effect) });
 }
 
-export function playDueEffect(effect: EffectSpec, {id,dueDate,dueTime}: Task): Promise<void> {
-  return invoke("play_due_effect", { spec: JSON.stringify(effect), deadline: { id, dueDate, dueTime } });
+export function playDueEffect(effect: EffectSpec, occurrence: string): Promise<void> {
+  return invoke("play_due_effect", { spec: JSON.stringify(effect), occurrence });
 }

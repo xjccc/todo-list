@@ -3,6 +3,7 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "window_material",
             "list_tasks",
+            "read_snoozes",
             "mutate_tasks",
             "read_pin",
             "set_pin",

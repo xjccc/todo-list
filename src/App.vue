@@ -9,6 +9,9 @@ import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
+import ScheduleDialog from "./ScheduleDialog.vue";
+import BatchPreview from "./BatchPreview.vue";
+import { getBatchPaste, parseEntry } from "./quickDeadline";
 import CompletedSection from "./CompletedSection.vue";
 import FocusTitle from "./FocusTitle.vue";
 import FocusControls from "./FocusControls.vue";
@@ -16,23 +19,31 @@ import BackupDialog from "./BackupDialog.vue";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
-import { focusReminder } from "./reminders";
+import { focusReminder, readReminders } from "./reminders";
 import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
-import type { Backup, Deadline, Mutation, Snapshot, Task } from "./tasks";
+import { advanceTime, backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
 
 interface Pending {
   id: string;
+  day: string;
   operation: Mutation;
   done: () => void;
 }
 
 const available = desktop.available();
-const tasks = ref<Task[]>([]);
+// Each IPC result replaces the complete snapshot. Keep nested records plain
+// so an expected task can be sent back unchanged for conflict detection.
+const tasks = shallowRef<Task[]>([]);
 const today = ref(localDay());
 const now = ref(localTime());
-const view = ref<"all" | "today">("all");
+const view = ref<ListView>("all");
+const scheduling = shallowRef<Task | null>(null);
+const batchText = ref("");
+const expandedBacklog = ref(false);
+const snoozes = shallowRef(new Map<string, string>());
+const remindersOn = ref<boolean | null>(null);
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
 const clearDialog = ref<HTMLDialogElement>();
@@ -42,7 +53,24 @@ const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
 const customDeadline = ref<Deadline | null>(null);
-const draftDeadline = computed(() => customDeadline.value ?? { dueDate: today.value, dueTime: null });
+const keepOriginal = ref(false);
+watch(draft, value => {
+  keepOriginal.value = false;
+  if (!value.trim()) customDeadline.value = null;
+}, { flush: "sync" });
+const parsed = computed(() => keepOriginal.value || composing.value ? null :
+  parseEntry(draft.value, new Date(today.value + "T" + now.value)));
+const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
+  dueDate: parsed.value?.dueDate ?? today.value,
+  dueTime: parsed.value?.dueTime ?? null,
+});
+const draftAdvance = computed(() => draftDeadline.value.dueTime ? parsed.value?.remindBefore : undefined);
+const draftAlarm = computed(() => {
+  const { dueDate, dueTime } = draftDeadline.value;
+  if (!draftAdvance.value || !dueDate || !dueTime) return "";
+  const alarm = advanceTime(dueDate, dueTime, draftAdvance.value);
+  return alarm.startsWith(today.value) ? alarm.slice(11) : alarm;
+});
 const composing = ref(false);
 const loaded = ref(false);
 const loading = ref(false);
@@ -67,7 +95,7 @@ const updateStatus=ref<UpdateStatus|null>(null);
 const rowEdits=ref(new Set<string>());
 function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
-const hasDraft = computed(() => hasRowEdits.value || !!draft.value.trim() || composing.value);
+const hasDraft = computed(() => hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
 let updatePolling=false;
 let initialUpdateCheck=false;
@@ -94,7 +122,8 @@ const edge = computed(()=>compact.value && prefs.value.display.mode==="edge");
 const modeBusy = ref(false);
 const visibleFocusItems = computed(()=>edge.value?focusItems.value.slice(0,1):focusItems.value);
 const previewId=ref<string|null>(null);
-const previewTask=computed(()=>previewId.value?visibleFocusItems.value.find(task=>task.id===previewId.value):undefined);
+const previewTask=computed(()=>previewId.value ? visibleFocusItems.value.find(task=>task.id===previewId.value)
+  ?? (expandedBacklog.value ? overdueTasks.value.find(task=>task.id===previewId.value) : undefined) : undefined);
 const previewBody=ref<HTMLElement>();
 let previewTrigger:HTMLElement|null=null;
 async function openTitlePreview(task:Task,trigger:HTMLElement){
@@ -151,11 +180,20 @@ function dragHeader(event: PointerEvent) {
 }
 async function snapWindow(){try{await desktop.snapWindow();}catch(error){issue.value=String(error);}}
 
-const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display));
+const focusItems = computed(()=>focusedTasks(tasks.value,today.value,prefs.value.display,now.value));
+function edgeTiming(task: Task) {
+  if (task.schedule?.waitingUntil) return "待跟进";
+  const remaining = prefs.value.display.focus === "upcoming" && countdown(task, today.value, now.value);
+  return remaining || shortDateLabel(task.dueDate, today.value, false, task.dueTime, now.value);
+}
+const overdueTasks = computed(() => prefs.value.display.focus === "upcoming"
+  ? unfinished(tasks.value, today.value, "all").filter(task => backlog(task, today.value, now.value)) : []);
+const highlights = computed(() => tasks.value.filter(t => !t.completed && t.schedule?.focusDate === today.value));
+const waitingTasks = computed(() => unfinished(tasks.value, today.value, "waiting", now.value));
 let menuPoll = false;
 async function checkMenu() {
   if (!available || menuPoll || locked.value || showSnapshots.value || hasRowEdits.value || aiPanel.value || previewId.value
-    || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]")) return;
+    || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]")) return;
   menuPoll = true;
   try {
     const action = await desktop.menuIntent();
@@ -174,6 +212,14 @@ async function checkMenu() {
 let quickEntryPolling = false;
 let lastQuickEntryRevision = 0;
 let mutationGeneration = 0;
+let scheduleRead = 0;
+async function refreshReminders() {
+  const serial = ++scheduleRead;
+  const [delays, enabled] = await Promise.allSettled([desktop.snoozes(), readReminders()]);
+  if (serial !== scheduleRead) return;
+  snoozes.value = new Map(delays.status === "fulfilled" ? Object.entries(delays.value) : []);
+  remindersOn.value = enabled.status === "fulfilled" ? enabled.value : null;
+}
 function canRefreshQuickEntry() {
   return available && loaded.value && !locked.value && !showSnapshots.value && !hasRowEdits.value &&
     !settingsPanel.value && !aiPanel.value && !previewId.value;
@@ -188,6 +234,7 @@ async function checkQuickEntry() {
     const snapshot = await desktop.tasks();
     if (!canRefreshQuickEntry() || mutationGeneration !== generation) return;
     tasks.value = snapshot;
+    void refreshReminders();
     // Advance only after the corresponding task refresh succeeds.
     lastQuickEntryRevision = revision;
   } catch { /* Retain the previous snapshot; the next poll retries. */ }
@@ -214,6 +261,7 @@ function openAssistant() {
 async function closeSettings(mode?: ViewMode) {
   if (updateStatus.value?.phase === "installing") return;
   settingsPanel.value = false;
+  void refreshReminders();
   appearancePreview.value = null;
   // A successful switch also restores the native frame expanded for settings.
   if (mode && mode !== prefs.value.display.mode) await switchDisplay(mode);
@@ -229,6 +277,7 @@ function pickAiDate(dueDate: string, dueTime: string | null) {
   focusInput();
 }
 async function savedPreferences(value:PreferencesState){
+  if (prefs.value.display.mode !== value.display.mode && !undo.value) dismissNotice();
   prefs.value=value;
   if(value.display.surface!=="opaque" && opaqueContent.value) {
     opaqueContent.value=false;
@@ -248,7 +297,7 @@ function toggleWindow(event: KeyboardEvent) {
   const primary = windows.value ? event.ctrlKey && !event.metaKey : event.metaKey && !event.ctrlKey;
   if (!primary || !event.altKey || event.shiftKey || event.code !== "KeyS" || event.defaultPrevented
     || isCompositionKey(event, composing.value) || event.getModifierState("AltGraph")
-    || settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value
+    || settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value || scheduling.value || batchText.value
     || document.querySelector(".anchored-popover")) return;
   event.preventDefault();
   if (!event.repeat) void switchDisplay(compact.value ? "full" : "compact");
@@ -288,9 +337,9 @@ let backupTrigger: HTMLElement | undefined;
 const locked = computed(() => clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value || draftDeadline.value.dueTime !== null ||
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
-const visible = computed(() => unfinished(tasks.value, today.value, view.value));
+const visible = computed(() => view.value === "waiting" ? waitingTasks.value : unfinished(tasks.value, today.value, view.value, now.value));
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
-const todayCount = computed(() => unfinished(tasks.value, today.value, "today").length);
+const todayCount = computed(() => tasks.value.filter(task => forToday(task, today.value, now.value)).length);
 const completed = computed(() => tasks.value.filter((task) => task.completed));
 watch(() => completed.value.length, count => {
   if (!count) showCompleted.value = showCompactCompleted.value = false;
@@ -311,6 +360,7 @@ async function load() {
   issue.value = "";
   try {
     tasks.value = await desktop.tasks();
+    void refreshReminders();
     loaded.value = true;
     try { pinned.value = await desktop.pin(); }
     catch (error) { issue.value = String(error); }
@@ -382,7 +432,8 @@ async function retry() {
   busy.value = true;
   issue.value = "";
   try {
-    tasks.value = await desktop.mutate(request.id, localDay(), request.operation);
+    tasks.value = await desktop.mutate(request.id, request.day, request.operation);
+    void refreshReminders();
     pending.value = null;
     refreshDay();
     request.done();
@@ -390,12 +441,15 @@ async function retry() {
     const message = String(error);
     const stalePlan = request.operation.type === "applyAi" && message.startsWith("AI_PLAN_REJECTED:");
     const staleTask = message.startsWith("TASK_CONFLICT:");
-    if (stalePlan || staleTask) {
+    const batchRejected = request.operation.type === "createBatch" && message.startsWith("BATCH_REJECTED:");
+    if (stalePlan || staleTask || batchRejected) {
       // A conflict rolls back the entire mutation. Other failures keep the original receipt.
       pending.value = null;
       if (staleTask) dismissNotice();
-      issue.value = message.replace("AI_PLAN_REJECTED: ", "AI 草案未写入：").replace("TASK_CONFLICT: ", "");
-      try { tasks.value = await desktop.tasks(); } catch { loaded.value = false; }
+      issue.value = message.replace("AI_PLAN_REJECTED: ", "AI 草案未写入：").replace("TASK_CONFLICT: ", "").replace("BATCH_REJECTED: ", "");
+      if (!batchRejected) {
+        try { tasks.value = await desktop.tasks(); void refreshReminders(); } catch { loaded.value = false; }
+      }
     } else { issue.value = message; }
   } finally {
     busy.value = false;
@@ -404,11 +458,12 @@ async function retry() {
 
 function mutate(operation: Mutation, done: (id: string) => void = () => {}) {
   if (locked.value) return;
+  editWarning.value = "";
   mutationGeneration++;
   refreshDay();
   const id = operationId();
   pending.value = {
-    id, operation, done: () => {
+    id, day: today.value, operation, done: () => {
       dismissNotice();
       done(id);
     },
@@ -419,28 +474,88 @@ function mutate(operation: Mutation, done: (id: string) => void = () => {}) {
 function create(event?: KeyboardEvent) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
-  const title = draft.value.trim();
-  if (!title || locked.value) return;
+  if (!draft.value.trim() || locked.value) return;
   refreshDay();
   // Freeze the displayed deadline with the request until a write is confirmed.
   customDeadline.value = draftDeadline.value;
-  mutate({ type: "create", id: operationId(), title, ...draftDeadline.value }, () => {
+  const task = { id: operationId(), title: parsed.value?.title ?? draft.value.trim(), ...draftDeadline.value };
+  const lead = draftAdvance.value;
+  const operation: Mutation = lead
+    ? { type: "createBatch", items: [{ ...task, schedule: { remindBefore: lead } }] }
+    : { type: "create", ...task };
+  mutate(operation, () => {
     draft.value = "";
     customDeadline.value = null;
+    if (!visible.value.some(item => item.id === task.id)) view.value = "all";
+    if (lead && remindersOn.value === false) notice.value = "待办已保存，请在设置中开启到期提醒";
     focusInput();
+  });
+}
+
+function pasteTasks(event: ClipboardEvent) {
+  if (locked.value || composing.value) return;
+  const text = getBatchPaste(event);
+  if (text) {
+    issue.value = "";
+    batchText.value = text;
+  }
+}
+
+function addBatch(items: NewTask[]) {
+  mutate({ type: "createBatch", items }, () => {
+    batchText.value = "";
+    view.value = "all";
+    notice.value = "已添加 " + items.length + " 项待办";
+    if (remindersOn.value === false && items.some(task => task.schedule?.remindBefore))
+      notice.value += " · 到期提醒已关闭";
+    focusInput();
+  });
+}
+
+function saveSchedule(expected: Task, schedule: Schedule) {
+  scheduling.value = null;
+  mutate({ type: "schedule", expected, schedule }, () => {
+    if (schedule.waitingUntil && !compact.value) notice.value = "跟进时间 " + schedule.waitingUntil;
+  });
+}
+
+function toggleHighlight(task: Task) {
+  refreshDay();
+  const schedule = { ...task.schedule };
+  if (schedule.focusDate === today.value) delete schedule.focusDate;
+  else {
+    if (highlights.value.length >= 3) {
+      editWarning.value = "今日重点已满 3 项，请先取消一项";
+      return;
+    }
+    schedule.focusDate = today.value;
+  }
+  saveSchedule(task, schedule);
+}
+
+function skipOccurrence(expected: Task) {
+  mutate({ type: "skipOccurrence", expected }, () => {
+    const next = tasks.value.find(item => item.id === expected.id);
+    if (next?.dueDate) notice.value = "已跳过本次 · 下次 " + next.dueDate;
   });
 }
 
 function postpone(task: Task, { dueDate, dueTime }: Deadline) {
   if (task.dueDate === dueDate && (task.dueTime ?? null) === dueTime) return;
+  const repeat = task.schedule?.repeat;
+  if (repeat && (!dueDate || (repeat.until && dueDate > repeat.until))) {
+    editWarning.value = "请先在「计划与提醒」中调整或停止重复，再更改截止日期。";
+    return;
+  }
   const previous = { dueDate: task.dueDate, dueTime: task.dueTime ?? null };
   const next = { dueDate, dueTime };
-  const moved = view.value === "today" && (dueDate === null || dueDate > today.value);
+  const moved = view.value === "today" && !forToday({ ...task, ...next }, today.value, now.value);
   mutate({ type: "reschedule", id: task.id, expected: previous, ...next }, () => {
     if (moved && !task.completed) {
       notice.value = dueDate === nextDay(today.value) ? "已移至明天" : dueDate ? `已移至 ${dueDate}` : "已移至无日期";
       if (dueTime) notice.value += " " + dueTime;
-      undo.value = { type: "reschedule", id: task.id, expected: next, ...previous };
+      undo.value = { type: "reschedule", id: task.id, expected: next, ...previous,
+        remindBefore: !next.dueTime && previous.dueTime ? task.schedule?.remindBefore : undefined };
     }
   });
 }
@@ -573,8 +688,8 @@ function confirmRestore() {
             <div class="compact-title">
               <FocusTitle :title="task.title" :enabled="prefs.display.marqueeTitles" :locked="locked"
                 :preview-open="previewId !== null" @preview="openTitlePreview(task, $event)" />
-              <small v-if="task.dueDate || task.priority !== 'normal'" :class="{ overdue: isOverdue(task.dueDate, today, task.dueTime, now) }">
-                {{ shortDateLabel(task.dueDate, today, false, task.dueTime, now) }}<template v-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
+              <small v-if="task.dueDate || task.priority !== 'normal' || task.schedule?.waitingUntil || task.schedule?.focusDate === today" :class="{ overdue: isOverdue(task.dueDate, today, task.dueTime, now) }">
+                {{ edgeTiming(task) }}<template v-if="task.schedule?.focusDate===today"> · 今日重点</template><template v-else-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
               </small>
             </div>
             <button class="edge-check" aria-label="完成当前待办" title="完成当前待办" :disabled="locked"
@@ -587,6 +702,8 @@ function confirmRestore() {
         <ul v-else-if="visibleFocusItems.length" class="task-list">
           <TaskRow v-for="task in visibleFocusItems" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
             compact :marquee-titles="prefs.display.marqueeTitles" :preview-open="previewId !== null"
+            :upcoming="prefs.display.focus==='upcoming'" :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
+            @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
             @preview="openTitlePreview(task, $event)" @reschedule="postpone(task, $event)"
             @complete="mutate({ type:'complete', id:task.id, completed:$event })"
             @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
@@ -595,6 +712,19 @@ function confirmRestore() {
           <UiIcon name="check-square" :size="34" />暂无符合条件的待办。
           <button @click="switchDisplay('full')">展开清单 <UiIcon name="chevron-right" :size="15" /></button>
         </div>
+        <template v-if="!edge && overdueTasks.length">
+          <button class="backlog-toggle" :aria-expanded="expandedBacklog" :disabled="locked" @click="expandedBacklog=!expandedBacklog">
+            <UiIcon :name="expandedBacklog?'chevron-down':'chevron-right'" :size="15"/>已逾期 · {{ overdueTasks.length }} 项
+          </button>
+          <ul v-if="expandedBacklog" class="task-list" aria-label="已逾期">
+            <TaskRow v-for="task in overdueTasks" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              compact :marquee-titles="prefs.display.marqueeTitles" :preview-open="previewId !== null"
+              :snooze="snoozes.get(task.id)" :reminders-on="remindersOn" @preview="openTitlePreview(task, $event)"
+              @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)" @reschedule="postpone(task, $event)"
+              @complete="mutate({ type:'complete', id:task.id, completed:$event })"
+              @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
+          </ul>
+        </template>
         <CompletedSection v-model:expanded="showCompactCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
           <ul class="task-list finished" aria-label="悬浮窗已完成任务">
             <li v-for="task in completed" :key="task.id">
@@ -640,6 +770,7 @@ function confirmRestore() {
         <nav aria-label="清单视图" class="tabs segments">
           <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'">全部 <span>{{ allCount }}</span></button>
           <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'">今天 <span>{{ todayCount }}</span></button>
+          <button :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'">跟进 <span>{{ waitingTasks.length }}</span></button>
         </nav>
       </header>
       <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="windows ? 244 : 222" @dismiss="dismissMenu">
@@ -664,9 +795,13 @@ function confirmRestore() {
       <section class="new-task" aria-label="添加待办">
         <button class="plus" aria-label="添加新任务" :disabled="locked" @click="draft.trim() ? create() : focusInput()"><UiIcon name="plus" :size="22" /></button>
         <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
-          @keydown.enter="create" @compositionstart="composing = true" @compositionend="composing = false" />
+          @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
           :disabled="locked" label="新任务日期" draft @change="customDeadline = $event" />
+        <div v-if="parsed" class="parsed" role="status">
+          <span>{{ parsed.title }}<template v-if="draftAlarm"> · {{ draftAlarm }} 提醒{{ remindersOn===false ? '（已关闭）' : '' }}</template></span>
+          <button :disabled="locked" @click="keepOriginal=true; customDeadline=null; focusInput()">保留原文</button>
+        </div>
       </section>
       <section class="list-area inset-scroll" :class="{ scrolling }" @scroll="onScroll" aria-label="待办任务" :aria-busy="busy || loading">
         <div v-if="loading" role="status" class="loading">
@@ -677,12 +812,14 @@ function confirmRestore() {
           <h2 v-if="windows && visible.length && view === 'today'" class="group-heading">今天 {{ todayCount }}</h2>
           <ul class="task-list">
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
+              @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
               @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
               @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
           <div v-if="!visible.length" class="empty">
-            <UiIcon name="check-square" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : '还没有未完成的待办。' }}
+            <UiIcon name="check-square" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : view==='waiting' ? '在任务菜单的「计划与提醒」中设置跟进时间。' : '还没有未完成的待办。' }}
           </div>
           <CompletedSection v-model:expanded="showCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
             <ul class="task-list" aria-label="已完成任务">
@@ -699,6 +836,10 @@ function confirmRestore() {
       </footer>
     </template>
 
+    <ScheduleDialog v-if="scheduling" :task="scheduling" :today="today" :now="now" :busy="locked"
+      @save="saveSchedule(scheduling,$event)" @close="scheduling=null; refreshReminders()" />
+    <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
+      @confirm="addBatch" @cancel="batchText=''; issue=''; focusInput()" />
     <dialog ref="clearDialog" class="clear-dialog" aria-labelledby="clear-heading" aria-describedby="clear-description"
       @cancel="clearPreview = null" @close="clearPreview = null">
       <h2 id="clear-heading">清空 {{ clearPreview?.length }} 项已完成事项？</h2>
@@ -788,7 +929,11 @@ function confirmRestore() {
   content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
 }
 .tabs { justify-self: start; min-width: 188px; max-width: 100%; }
-.tabs button { flex-basis: auto; min-width: 88px; gap: 6px; font-size: 14px; min-height: 30px; padding-inline: 10px; }
+.tabs button { flex-basis: auto; min-width: 78px; gap: 5px; font-size: 14px; min-height: 30px; padding-inline: 8px; }
+.parsed { grid-column: 1/-1; display: flex; gap: 6px; align-items: center; padding-left: 5px; color: var(--focus); font-size: 12px; }
+.parsed span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.parsed button, .backlog-toggle { min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
+.backlog-toggle { font-size: 13px; display: flex; align-items: center; gap: 4px; }
 .tabs span { font-variant-numeric: tabular-nums; }
 .new-task {
   display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 7px;

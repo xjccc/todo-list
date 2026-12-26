@@ -56,6 +56,11 @@ fn list_tasks(database: State<Database>) -> Result<Vec<Task>> {
 }
 
 #[tauri::command]
+fn read_snoozes(database: State<Database>) -> Result<std::collections::HashMap<String, String>> {
+    database.with(|store| store.snoozes())
+}
+
+#[tauri::command]
 fn mutate_tasks(
     database: State<Database>,
     operation_id: String,
@@ -313,6 +318,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             window_material,
             list_tasks,
+            read_snoozes,
             mutate_tasks,
             read_pin,
             set_pin,

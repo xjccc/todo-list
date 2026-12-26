@@ -1,5 +1,6 @@
 export type ViewMode = "full" | "compact" | "edge" | "menu";
-export type FocusMode = "today" | "priority" | "deadline";
+export const focusModes = ["upcoming", "highlights", "priority", "deadline", "today"] as const;
+export type FocusMode = typeof focusModes[number];
 export type Theme = "system" | "light" | "dark";
 export type Surface = "system" | "dense" | "opaque";
 export const snapCorners = {
@@ -16,5 +17,5 @@ export interface DisplayPreferences {
   marqueeTitles: boolean;
 }
 export interface PreferencesState { display: DisplayPreferences; launchAtLogin: boolean | null; warning?: string | null }
-export const defaultDisplay: DisplayPreferences = { mode: "full", focus: "priority", count: 3, surface: "system", theme: "system", snapEdge: false, snapCorner: "nearest", marqueeTitles: true };
-export const focusLabels: Record<FocusMode, string> = { today: "今日未完成", priority: "最重要", deadline: "最近截止" };
+export const defaultDisplay: DisplayPreferences = { mode: "full", focus: "upcoming", count: 3, surface: "system", theme: "system", snapEdge: false, snapCorner: "nearest", marqueeTitles: true };
+export const focusLabels: Record<FocusMode, string> = { upcoming: "接下来", highlights: "今日重点", today: "今日未完成", priority: "最重要", deadline: "最近截止" };

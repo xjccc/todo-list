@@ -8,7 +8,7 @@ import SettingsShortcut from "./SettingsShortcut.vue";
 import UiIcon from "./UiIcon.vue";
 import type { UpdateStatus } from "./update";
 import { desktop, type WindowMaterial } from "./desktop";
-import { focusLabels, snapCorners, type PreferencesState, type Theme, type Surface, type ViewMode } from "./preferences";
+import { focusLabels, focusModes, snapCorners, type PreferencesState, type Theme, type Surface, type ViewMode } from "./preferences";
 
 const props = defineProps<{
   preferences: PreferencesState;
@@ -78,7 +78,6 @@ const saveLabel = computed(() => {
   const target = modes.value.find(item => item.id === display.value.mode);
   return target ? "保存并切换到" + target.label : "保存窗口设置";
 });
-const focusModes = ["priority", "deadline", "today"] as const;
 const themes = [
   { id: "system", label: "跟随系统", icon: "monitor" },
   { id: "light", label: "浅色", icon: "sun" },
@@ -155,7 +154,7 @@ async function saveDisplay() {
           </section>
           <section class="setting-card">
             <h3>悬浮窗显示</h3>
-            <div class="segments" role="group" aria-label="悬浮窗显示">
+            <div class="segments focus-modes" role="group" aria-label="悬浮窗显示">
               <button v-for="mode in focusModes" :key="mode" :aria-pressed="display.focus===mode"
                 @click="display.focus=mode">{{ focusLabels[mode] }}</button>
             </div>
@@ -294,6 +293,9 @@ async function saveDisplay() {
 .setting-row small { display: block; color: var(--muted); font-weight: 400; }
 .setting-card .segments + .setting-row { margin-top: 8px; }
 .setting-card .count { width: 42%; }
+.setting-card .focus-modes { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.setting-card .focus-modes button { grid-column: span 2; padding-inline: 2px; }
+.setting-card .focus-modes button:nth-child(-n+2) { grid-column: span 3; }
 .settings-panel .segments button { font-size: 13px; }
 .material-note > svg { flex: none; }
 .material-note {

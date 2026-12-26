@@ -5,7 +5,7 @@ use crate::{
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutPolicy, accelerator},
     storage::{
-        Mutation, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TIME,
+        Mutation, NewTask, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TIME,
         QUICK_EDIT_INVALID_TITLE, Result, Task,
     },
 };
@@ -267,14 +267,18 @@ pub struct QuickAppearance {
     material: appearance::WindowMaterial,
     theme: Theme,
     surface: Surface,
+    reminders_enabled: bool,
 }
 
 #[tauri::command]
 pub fn quick_entry_appearance(app: AppHandle, window: WebviewWindow) -> Result<QuickAppearance> {
     only(&window, WINDOW)?;
-    let display: DisplayPreferences = app
-        .state::<Database>()
-        .with(|store| store.setting("display"))?;
+    let (display, reminders_enabled) = app.state::<Database>().with(|store| {
+        Ok((
+            store.setting::<DisplayPreferences>("display")?,
+            crate::reminders::reminders_enabled(store)?,
+        ))
+    })?;
     let material = app
         .try_state::<appearance::QuickMaterial>()
         .map(|material| material.0)
@@ -283,6 +287,7 @@ pub fn quick_entry_appearance(app: AppHandle, window: WebviewWindow) -> Result<Q
         material,
         theme: display.theme,
         surface: display.surface,
+        reminders_enabled,
     })
 }
 
@@ -344,16 +349,41 @@ fn quick_create(
     }
 }
 
+fn create_request(
+    day: &str,
+    id: Option<String>,
+    title: Option<String>,
+    due_date: Option<String>,
+    due_time: Option<String>,
+    items: Option<Vec<NewTask>>,
+) -> Result<Mutation> {
+    match (items, id, title) {
+        (Some(items), None, None) if due_date.is_none() && due_time.is_none() => {
+            Ok(Mutation::CreateBatch { items })
+        }
+        (None, Some(id), Some(title)) => Ok(quick_create(day, id, title, due_date, due_time)),
+        _ => Err("快速录入内容不完整或混用了批量与单条字段".into()),
+    }
+}
+
+/// Other windows notify the main window only after the durable write.
+pub(crate) fn notify_task_change(app: &AppHandle) {
+    app.state::<ShortcutRuntime>()
+        .revision
+        .fetch_add(1, Ordering::AcqRel);
+}
+
 #[tauri::command]
 pub fn quick_entry_submit(
     app: AppHandle,
     window: WebviewWindow,
     operation_id: String,
-    id: String,
+    id: Option<String>,
     day: String,
-    title: String,
+    title: Option<String>,
     due_date: Option<String>,
     due_time: Option<String>,
+    items: Option<Vec<NewTask>>,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     let runtime = app.state::<ShortcutRuntime>();
@@ -361,14 +391,10 @@ pub fn quick_entry_submit(
         .gate
         .begin_submit()
         .ok_or("快速输入窗正在处理，请重试原待办")?;
-    let operation = quick_create(&day, id, title, due_date, due_time);
+    let operation = create_request(&day, id, title, due_date, due_time, items)?;
     app.state::<Database>()
         .with(|store| store.apply(&operation_id, &day, &operation).map(|_| ()))?;
-    // Notify the main window without returning a potentially stale task
-    // snapshot from a second writer. Increment only after commit/receipt.
-    app.state::<ShortcutRuntime>()
-        .revision
-        .fetch_add(1, Ordering::AcqRel);
+    notify_task_change(&app);
     Ok(())
 }
 #[tauri::command]
@@ -442,7 +468,7 @@ pub fn quick_entry_edit(
     });
     match result {
         Ok(()) => {
-            runtime.revision.fetch_add(1, Ordering::AcqRel);
+            notify_task_change(&app);
             Ok(QuickEditResult::Saved)
         }
         Err(error) if error == QUICK_EDIT_CONFLICT => Ok(QuickEditResult::Conflict),
@@ -499,7 +525,7 @@ pub fn quick_entry_expand(
 
 #[cfg(test)]
 mod tests {
-    use super::{quick_create, quick_entry_height};
+    use super::{create_request, quick_create, quick_entry_height};
     use crate::storage::Store;
 
     #[test]
@@ -532,6 +558,42 @@ mod tests {
         let saved = legacy.apply("old", day, &create(None, None)).unwrap();
         assert_eq!(saved[0].due_date.as_deref(), Some(day));
         assert_eq!(saved[0].due_time, None);
+    }
+
+    #[test]
+    fn quick_entry_batch_is_exclusive_and_has_one_receipt() {
+        let day = "2026-12-25";
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let items = serde_json::from_value(serde_json::json!([
+            {"id":"one", "title":"开会","dueDate":day,"dueTime":"15:00","schedule":{"remindBefore":15}},
+            {"id":"two", "title":"提交材料","dueDate":"2026-12-26"}
+        ])).unwrap();
+        let request = create_request(day, None, None, None, None, Some(items)).unwrap();
+        let saved = store.apply("tasks", day, &request).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            saved
+                .iter()
+                .find(|t| t.id == "one")
+                .unwrap()
+                .schedule
+                .remind_before,
+            Some(15)
+        );
+        assert_eq!(store.apply("tasks", day, &request).unwrap(), saved);
+        assert!(create_request(day, None, None, None, None, None).is_err());
+        assert!(
+            create_request(
+                day,
+                Some("a".into()),
+                Some("b".into()),
+                None,
+                None,
+                Some(vec![])
+            )
+            .is_err()
+        );
+        assert!(create_request(day, None, None, Some(day.into()), None, Some(vec![])).is_err());
     }
 
     #[test]

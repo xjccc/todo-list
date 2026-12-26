@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Deadline, Task } from "./tasks";
+import type { Deadline, NewTask, Task } from "./tasks";
 export interface ShortcutConfig {
   enabled: boolean;
   key: string;
@@ -11,14 +11,13 @@ export interface ShortcutStatus {
   active: boolean;
   warning: string | null;
 }
-export interface QuickEntryRequest {
+export type QuickEntryRequest = {
   operationId: string;
-  id: string;
   day: string;
-  title: string;
-  dueDate: string;
-  dueTime: string | null;
-}
+} & (
+  | { items: NewTask[] }
+  | { id: string; title: string; dueDate: string; dueTime: string | null }
+);
 export interface QuickEditRequest extends Deadline {
   operationId: string;
   day: string;

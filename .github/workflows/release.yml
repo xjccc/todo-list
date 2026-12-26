@@ -1,6 +1,26 @@
 name: Prepare desktop release
 
+run-name: ${{ github.event_name == 'push' && github.ref_name || format('{0} · {1} · {2}', inputs.version, inputs.platform, inputs.mode) }}
+
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '当前 main 的版本号，例如 0.6.0'
+        required: true
+        type: string
+      platform:
+        description: '平台（all 双端，macos 仅 Mac，windows 仅 Windows）'
+        type: choice
+        required: true
+        default: all
+        options: [all, macos, windows]
+      mode:
+        description: 'draft 发布草稿（Windows 单端为预发布），internal 内测包'
+        type: choice
+        required: true
+        default: draft
+        options: [draft, internal]
   push:
     tags: ['v*']
 
@@ -8,7 +28,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  # Serialize draft requests and tag pushes for the same frozen main.
+  group: desktop-release-${{ github.sha }}-${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'internal' && 'internal' || 'draft' }}
   cancel-in-progress: false
 
 env:
@@ -19,7 +40,15 @@ jobs:
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      mode: ${{ steps.version.outputs.mode }}
+      platform: ${{ steps.version.outputs.platform }}
+      matrix: ${{ steps.version.outputs.matrix }}
+      tag: ${{ steps.version.outputs.tag }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
       windows_signing_mode: ${{ steps.version.outputs.windows_signing_mode }}
@@ -28,7 +57,27 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Freeze the selected main build or stable tag
+        id: version
+        shell: bash
+        env:
+          REQUEST_VERSION: ${{ inputs.version }}
+          REQUEST_PLATFORM: ${{ inputs.platform }}
+          REQUEST_MODE: ${{ inputs.mode }}
+          WINDOWS_SIGNING_MODE: ${{ vars.DESKTOP_WINDOWS_SIGNING_MODE || 'unsigned' }}
+        run: |
+          node scripts/desktop-release-plan.mjs >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = push ] || [ "$REQUEST_MODE" = draft ]; then
+            signing=$(node scripts/ci-release.mjs windows-signing-mode "$WINDOWS_SIGNING_MODE")
+            echo "windows_signing_mode=$signing" >> "$GITHUB_OUTPUT"
+          fi
       - name: Require explicit release setup
+        if: steps.version.outputs.mode == 'draft'
         env:
           ENABLED: ${{ vars.DESKTOP_RELEASE_ENABLED }}
           PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
@@ -41,65 +90,66 @@ jobs:
             echo "::error::Set the trusted public updater key DESKTOP_UPDATER_PUBLIC_KEY before a release."
             exit 1
           fi
-      - uses: ./.github/actions/setup-node-pnpm
-      - name: Verify tag, current main and version
-        id: version
+      - name: Require successful Desktop CI for this exact main commit
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          WINDOWS_SIGNING_MODE: ${{ vars.DESKTOP_WINDOWS_SIGNING_MODE || 'unsigned' }}
-        run: |
-          set -euo pipefail
-          signing=$(node scripts/ci-release.mjs windows-signing-mode "$WINDOWS_SIGNING_MODE")
-          echo "Windows Authenticode release policy: $signing"
-          echo "windows_signing_mode=$signing" >> "$GITHUB_OUTPUT"
-          version=$(node scripts/ci-release.mjs version "$TAG")
-          commit=$(git rev-parse HEAD)
-          git cat-file -e "$commit:docs/release-notes/$TAG.md"
-          git diff --exit-code "$commit" -- "docs/release-notes/$TAG.md"
-          node scripts/ci-release.mjs notes "$TAG" >/dev/null
-          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$commit"
-          test "$(git rev-parse origin/main)" = "$commit" || { echo "::error::Release tag must be on current main"; exit 1; }
-          bash scripts/verify-release-ref.sh "$TAG" "$commit"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - name: Ensure release tag was not previously used
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: bash scripts/verify-main-ci.sh "$COMMIT"
+      - name: Verify current main, release notes and unused version
+        if: steps.version.outputs.mode == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          COMMIT: ${{ steps.version.outputs.commit }}
         shell: bash
         run: |
-          set -euo pipefail
+          bash scripts/verify-release-ref.sh "$RELEASE_TAG" "$COMMIT"
+          git cat-file -e "$COMMIT:docs/release-notes/$TAG.md"
+          git diff --exit-code "$COMMIT" -- "docs/release-notes/$TAG.md"
+          node scripts/ci-release.mjs notes "$TAG" >/dev/null
           tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
-          if grep -Fxq "$TAG" <<< "$tags"; then
+          if grep -Fxq "$RELEASE_TAG" <<< "$tags"; then
             echo "::error::A release for this tag already exists. Do not overwrite it."
             exit 1
           fi
+      - uses: ./.github/actions/setup-node-pnpm
+        if: steps.version.outputs.mode == 'draft'
       - name: Verify version and artifact guards
-        run: node --test tests/release.test.mjs
+        if: steps.version.outputs.mode == 'draft'
+        run: node --test tests/release.test.mjs tests/online-release.test.mjs tests/windows-draft.test.mjs
       - name: Frontend checks
+        if: steps.version.outputs.mode == 'draft'
         run: pnpm build
       - name: Install locked Chromium
+        if: steps.version.outputs.mode == 'draft'
         run: pnpm exec playwright install --with-deps chromium
       - name: Frontend interaction regression
+        if: steps.version.outputs.mode == 'draft'
         run: pnpm test:ui
 
+  internal:
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'internal'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      platform: ${{ needs.preflight.outputs.platform }}
+      version: ${{ needs.preflight.outputs.version }}
+
   sign:
+    if: needs.preflight.outputs.mode == 'draft'
     needs: preflight
     # Reuse the protected signing environment; each platform maps only the secrets it needs.
     environment: desktop-mac-signing
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - os: macos-15
-            test_target: aarch64-apple-darwin
-            target: universal-apple-darwin
-            slug: macos-universal
-          - os: windows-2025
-            test_target: x86_64-pc-windows-msvc
-            target: x86_64-pc-windows-msvc
-            slug: windows-x64
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     name: Verified ${{ matrix.slug }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
@@ -111,9 +161,12 @@ jobs:
       - name: Recheck frozen main and tag after environment approval
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
           COMMIT: ${{ needs.preflight.outputs.commit }}
-        run: bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/verify-release-ref.sh "$RELEASE_TAG" "$COMMIT"
+          bash scripts/verify-main-ci.sh "$COMMIT"
       - name: Check Mac signing and notarization configuration (no secret values printed)
         if: runner.os == 'macOS'
         shell: bash
@@ -246,9 +299,13 @@ jobs:
     needs: [preflight, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # Only this tag-only, post-verification job may write GitHub releases.
+    # Serialize the final write with the older Mac-only draft entry point.
+    concurrency:
+      group: desktop-draft-write
+      cancel-in-progress: false
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -265,55 +322,13 @@ jobs:
           pattern: release-product-*-${{ needs.preflight.outputs.windows_signing_mode }}-${{ github.run_attempt }}
           path: packages
           merge-multiple: true
-      - name: Verify exact release files and digests
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
-        run: |
-          set -euo pipefail
-          case "$WINDOWS_SIGNING_MODE" in
-            signed) node scripts/ci-release.mjs verify "$TAG" packages ;;
-            unsigned) node scripts/ci-release.mjs verify-unsigned "$TAG" packages ;;
-            *) exit 1 ;;
-          esac
-      - name: Create immutable-by-policy release draft
+      - name: Verify all packages, create the draft and confirm its tag
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
           COMMIT: ${{ needs.preflight.outputs.commit }}
+          PLATFORM: ${{ needs.preflight.outputs.platform }}
           WINDOWS_SIGNING_MODE: ${{ needs.preflight.outputs.windows_signing_mode }}
-        run: |
-          set -euo pipefail
-          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
-          if grep -Fxq "$TAG" <<< "$tags"; then echo "::error::Release already exists"; exit 1; fi
-          test "$(git rev-parse HEAD)" = "$COMMIT"
-          git cat-file -e "$COMMIT:docs/release-notes/$TAG.md"
-          git diff --exit-code "$COMMIT" -- "docs/release-notes/$TAG.md"
-          case "$WINDOWS_SIGNING_MODE" in
-            signed) node scripts/ci-release.mjs body "$TAG" desktop "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md" ;;
-            unsigned) node scripts/ci-release.mjs body "$TAG" desktop-unsigned "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md" ;;
-            *) exit 1 ;;
-          esac
-          # Recheck frozen main and remote tag at write boundary; never retarget or create another tag.
-          bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
-          gh release create "$TAG" packages/*.dmg packages/*.exe packages/*.msi packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \
-            --verify-tag --draft --title "桌面待办清单 $TAG" \
-            --notes-file "$RUNNER_TEMP/desktop-release-notes.md"
-          # Resolve the unique authenticated REST release for an exact asset receipt.
-          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --slurp |
-            jq -er --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
-              if length == 1 then .[0].id else error("Expected a unique release") end')
-          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/desktop-release.json"
-          jq -e --arg tag "$TAG" '
-            .tag_name == $tag and .draft == true and .prerelease == false and
-            (.assets | all(.state == "uploaded"))
-          ' "$RUNNER_TEMP/desktop-release.json" >/dev/null
-          jq '{tagName: .tag_name, isDraft: .draft, assets: [.assets[] | {name, size, digest}]}' \
-            "$RUNNER_TEMP/desktop-release.json" > "$RUNNER_TEMP/desktop-release-receipt.json"
-          case "$WINDOWS_SIGNING_MODE" in
-            signed) node scripts/ci-release.mjs receipt "$TAG" packages "$RUNNER_TEMP/desktop-release-receipt.json" ;;
-            unsigned) node scripts/ci-release.mjs receipt-unsigned "$TAG" packages "$RUNNER_TEMP/desktop-release-receipt.json" ;;
-            *) exit 1 ;;
-          esac
+        run: bash scripts/prepare-desktop-draft.sh

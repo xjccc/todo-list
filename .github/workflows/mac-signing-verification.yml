@@ -60,18 +60,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api --method GET --paginate --slurp \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -f per_page=100 |
-          jq -e --arg sha "$GITHUB_SHA" '
-            [.[].workflow_runs[] |
-              select(.head_sha == $sha and .head_branch == "main" and
-                     .event == "push" and .name == "Desktop CI")] |
-            sort_by(.created_at, .id) | last |
-            . != null and .status == "completed" and .conclusion == "success"
-          ' >/dev/null
+        run: bash scripts/verify-main-ci.sh "$GITHUB_SHA"
       - uses: ./.github/actions/setup-node-pnpm
       - name: Verify version and release contract
         run: |
@@ -105,6 +94,9 @@ jobs:
   sign-mac:
     needs: preflight
     environment: desktop-mac-signing
+    permissions:
+      contents: read
+      actions: read
     runs-on: macos-15
     timeout-minutes: 100
     steps:
@@ -114,11 +106,14 @@ jobs:
           persist-credentials: false
       - name: Recheck current main after environment approval
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote origin refs/heads/main | cut -f 1)" = "$GITHUB_SHA"
+          bash scripts/verify-main-ci.sh "$GITHUB_SHA"
       - name: Check Mac signing and notarization configuration (no secret values printed)
         shell: bash
         env:
@@ -210,10 +205,14 @@ jobs:
     name: Prepare verified Mac-only release draft (not public)
     if: inputs.prepare_release_draft
     needs: [preflight, sign-mac]
+    concurrency:
+      group: desktop-draft-write
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -252,6 +251,8 @@ jobs:
           git cat-file -e "$GITHUB_SHA:docs/release-notes/$TAG.md"
           git diff --exit-code "$GITHUB_SHA" -- "docs/release-notes/$TAG.md"
           node scripts/ci-release.mjs body "$TAG" macos "$GITHUB_SHA" > "$RUNNER_TEMP/mac-release-notes.md"
+          bash scripts/verify-main-ci.sh "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/main | cut -f 1)" = "$GITHUB_SHA"
           # A draft can be prepared for an exact commit without creating a separate tag first.
           gh release create "$TAG" packages/*.dmg packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \
             --draft --target "$GITHUB_SHA" --title "桌面待办清单 $TAG（Mac）" \

@@ -7,12 +7,22 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-ci-${{ github.event.pull_request.number || github.ref }}
+  # Reusable runs inherit the caller's workflow name and event. Keep them
+  # separate from direct dispatches and the main push required for signing.
+  group: desktop-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -20,24 +30,80 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  frontend:
+  preflight:
     # GitHub still records a workflow event for Draft PRs; no job runs.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 8
     outputs:
+      scope: ${{ steps.plan.outputs.scope }}
       version: ${{ steps.version.outputs.version }}
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Select checks from the tested merge
+        id: plan
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/desktop-ci-scope.mjs >> "$GITHUB_OUTPUT"
+      - name: Check consistent version
+        id: version
+        shell: bash
+        run: |
+          version=$(node scripts/ci-release.mjs version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Select internal test installers
+        id: targets
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Only the reusable entry passes inputs on a manual run.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || ( -z "$PLATFORM" && -z "$REQUESTED_VERSION" ) ]]; then
+            PLATFORM=all
+          else
+            test "$GITHUB_REF" = refs/heads/main
+            test "${REQUESTED_VERSION#v}" = "$VERSION"
+          fi
+          macos='{"os":"macos-15","target":"aarch64-apple-darwin","slug":"macos-arm64"}'
+          windows='{"os":"windows-2025","target":"x86_64-pc-windows-msvc","slug":"windows-x64"}'
+          case "$PLATFORM" in
+            all) targets="$macos,$windows" ;;
+            macos) targets="$macos" ;;
+            windows) targets="$windows" ;;
+            *) echo "::error::Expected all, macos or windows"; exit 1 ;;
+          esac
+          printf 'matrix={"include":[%s]}\n' "$targets" >> "$GITHUB_OUTPUT"
+      - name: Verify CI, release guards and artifact contract
+        run: node --test tests/ci.test.mjs tests/release.test.mjs tests/online-release.test.mjs tests/windows-draft.test.mjs
+      - name: Check Rust formatting before starting platform jobs
+        if: steps.plan.outputs.scope == 'full'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+  frontend:
+    needs: preflight
+    if: needs.preflight.outputs.scope == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - name: Check consistent version
-        id: version
-        shell: bash
-        run: echo "version=$(node scripts/ci-release.mjs version)" >> "$GITHUB_OUTPUT"
-      - name: Verify release guard and artifact contract
-        run: node --test tests/release.test.mjs
       - name: Typecheck and build
         run: pnpm build
       - name: Install locked Chromium
@@ -46,18 +112,11 @@ jobs:
         run: pnpm test:ui
 
   native:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    needs: frontend
+    needs: preflight
+    if: needs.preflight.outputs.scope == 'full'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            slug: macos-arm64
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            slug: windows-x64
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     name: Native ${{ matrix.slug }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -72,16 +131,22 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --target "$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustc --version
-      - name: Native format and test
+      - name: Restore Cargo dependencies for ordinary CI only
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: desktop-ci-${{ matrix.os }}-${{ matrix.target }}
+          cache-bin: false
+          cache-workspace-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Native tests
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-          cargo test --manifest-path src-tauri/Cargo.toml --locked --release --target "$TARGET"
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --target "$TARGET"
       - name: Package Mac test DMG (ad-hoc, NOT notarized)
         if: runner.os == 'macOS'
         shell: bash
@@ -100,7 +165,7 @@ jobs:
         run: node scripts/ci-release.mjs stage ci "$TARGET" packages
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: INTERNAL-TEST-${{ matrix.slug }}-${{ needs.frontend.outputs.version }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          name: INTERNAL-TEST-${{ matrix.slug }}-${{ needs.preflight.outputs.version }}-${{ github.sha }}-attempt${{ github.run_attempt }}
           path: packages/*
           if-no-files-found: error
           retention-days: 7
@@ -108,14 +173,23 @@ jobs:
 
   required:
     name: Desktop verification complete
-    needs: [frontend, native]
+    needs: [preflight, frontend, native]
     # A single stable branch-protection check. Draft has no runner/job.
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require each preceding job to succeed
+      - name: Require exactly the planned results
+        shell: bash
         env:
+          PREFLIGHT: ${{ needs.preflight.result }}
+          SCOPE: ${{ needs.preflight.outputs.scope }}
           FRONTEND: ${{ needs.frontend.result }}
           NATIVE: ${{ needs.native.result }}
-        run: test "$FRONTEND" = success && test "$NATIVE" = success
+        run: |
+          test "$PREFLIGHT" = success
+          case "$SCOPE" in
+            full) test "$FRONTEND" = success && test "$NATIVE" = success ;;
+            docs) test "$GITHUB_EVENT_NAME" = pull_request && test "$FRONTEND" = skipped && test "$NATIVE" = skipped ;;
+            *) exit 1 ;;
+          esac

@@ -46,9 +46,20 @@ class Desktop:
     def start(self, version: str) -> None:
         if self.pid:
             raise RuntimeError("Test application is already running")
-        env = dict(os.environ, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--force-renderer-accessibility")
-        self.pid = subprocess.Popen([str(self.exe)], env=env).pid
-        self._drive("ready", version)
+        process = subprocess.Popen([str(self.exe)])
+        self.pid = process.pid
+        try:
+            self._drive("ready", version)
+        except subprocess.SubprocessError:
+            code = process.poll()
+            reason = f"0x{code:08X}" if code is not None else "still running"
+            print(f"App {self.pid} {reason}, database present: {self.db.is_file()}", flush=True)
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                            "Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000,1001;"
+                            "StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction SilentlyContinue | "
+                            "Where-Object Message -match 'todo-list|msedgewebview2' | "
+                            "Select-Object -First 3 -ExpandProperty Message"], timeout=30)
+            raise
 
     def stop(self) -> None:
         if self.pid:

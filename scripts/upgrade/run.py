@@ -61,7 +61,7 @@ def check_backup(db, source, target, baseline, record):
     record("Restored the updater's backup independently and verified all sample rows")
 
 
-def verify_case(case, desktop, temp, record):
+def verify_case(case, desktop, temp, record, warn):
     target, bundle, mode = case["target"], case["bundle"], case["mode"]
     db = desktop.db
     if db.parent.exists() or db.parent.is_symlink():
@@ -89,7 +89,7 @@ def verify_case(case, desktop, temp, record):
     desktop.install(download(temp, case["old"], source, bundle), source)
     if bundle in ("msi", "nsis") and source in ("0.5.0", "0.6.0"):
         # These releases can crash when WebView2 calls IPC before Tauri setup.
-        # Test an existing profile in one real launch. Never retry a failed start.
+        # Use an existing profile without depending on a separate first launch.
         data.create_profile(db, source)
         record("Created an isolated existing-user database from the historical schema")
     else:
@@ -98,7 +98,12 @@ def verify_case(case, desktop, temp, record):
     data.verify_empty(db, source)
     baseline = data.seed(db, case["scale"])
     record(f"Installed {source}, seeded {baseline.count} tasks on SQLite v{baseline.schema}")
-    desktop.start(source)
+    if (bundle in ("msi", "nsis") and mode in ("overlay", "live")
+            and source == "0.6.0" and target == "0.6.1"):
+        desktop.start_060_source(lambda: data.verify(db, baseline, source), warn)
+        record("Windows 0.6.0 source UI ready before upgrade")
+    else:
+        desktop.start(source)
     if mode == "live":
         # Only the real updater may start the new process during this transition.
         try:
@@ -149,12 +154,16 @@ def main():
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as report:
             print(message, file=report)
 
+    def warn(message):
+        print(f"::warning::{message}", flush=True)
+        log(f"- ⚠️ {message}")
+
     log(f"### {heading}\n")
     try:
         with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
             temp = Path(folder)
             desktop = Desktop(case["bundle"], temp)
-            verify_case(case, desktop, temp, lambda step: log(f"- ✅ {step}"))
+            verify_case(case, desktop, temp, lambda step: log(f"- ✅ {step}"), warn)
     except Exception:
         log("- ❌ Verification incomplete. See the failing step in the job log.")
         raise

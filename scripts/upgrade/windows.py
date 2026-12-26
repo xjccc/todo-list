@@ -3,6 +3,14 @@
 import os
 from pathlib import Path
 import subprocess
+from tempfile import NamedTemporaryFile
+
+
+DATABASE_PANIC = "state() called before manage() for todo_list::database::Database"
+
+
+class LegacyDatabaseRace(RuntimeError):
+    """The installed 0.6.0 process aborted before the first window was ready."""
 
 
 class Desktop:
@@ -48,19 +56,38 @@ class Desktop:
             raise RuntimeError("Test application is already running")
         # GUI executables have no console. Supply explicit standard handles to
         # retain startup diagnostics while keeping the runner's checkout untouched.
-        trace = self.temp / "app.log"
-        with trace.open("wb") as output:
+        with NamedTemporaryFile(dir=self.temp, suffix=".log", delete=False) as output:
+            trace = Path(output.name)
             process = subprocess.Popen([str(self.exe)], stdout=output, stderr=output,
                                        stdin=subprocess.DEVNULL, env=dict(os.environ, RUST_BACKTRACE="1"))
         self.pid = process.pid
         try:
             self._drive("ready", version)
-        except subprocess.SubprocessError:
+        except subprocess.SubprocessError as error:
             code = process.poll()
             reason = f"0x{code:08X}" if code is not None else "still running"
             print(f"App {self.pid} {reason}, database present: {self.db.is_file()}", flush=True)
-            print(trace.read_text(encoding="utf-8", errors="replace")[:4096])
+            with trace.open(encoding="utf-8", errors="replace") as stream:
+                diagnostic = stream.read(4096)
+            print(diagnostic, flush=True)
+            if (version == "0.6.0" and isinstance(error, subprocess.CalledProcessError)
+                    and code == 0xC0000409 and DATABASE_PANIC in diagnostic.splitlines()):
+                self.pid = 0
+                raise LegacyDatabaseRace(f"Windows 0.6.0 PID {process.pid} {reason}: {DATABASE_PANIC}") from error
             raise
+
+    def start_060_source(self, verify_data, warn) -> None:
+        # Never wrap update(), the installed target or the persistence relaunch.
+        limit = 4
+        for attempt in range(1, limit + 1):
+            try:
+                return self.start("0.6.0")
+            except LegacyDatabaseRace as error:
+                warn(f"Source launch {attempt}/{limit} failed: {error}")
+                self._drive("installed", "0.6.0")  # Same version, no running instance.
+                verify_data()
+                if attempt == limit:
+                    raise
 
     def stop(self) -> None:
         if self.pid:

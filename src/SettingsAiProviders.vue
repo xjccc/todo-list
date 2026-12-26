@@ -106,11 +106,34 @@ function newProfile(){
   adding.value=true;notice.value="";issue.value="";
   config.value={...clone(defaultAiConfig),profileId:operationId(),profileName:"新服务商",provider:"compatible",baseUrl:"",revision:ai.value.config.revision};
 }
-function switchProvider(selection:Protocol|Preset){
+function clearPendingKey(){
   if(editingKey.value){
     key.value="";
     notice.value="已切换接口，请重新填写密钥。";
   }
+}
+function serviceOrigin(address:string){
+  try {
+    const url=new URL(address);
+    if(url.protocol==="https:" && !url.username && !url.password && !url.search && !url.hash) return url.origin;
+  } catch {
+    // An incomplete address has no confirmed service.
+  }
+  return null;
+}
+const serviceAddress=computed({
+  get:()=>config.value.baseUrl,
+  set:(address:string)=>{
+    const prior=config.value.baseUrl;
+    config.value.baseUrl=address;
+    notice.value=issue.value="";
+    if(!editingKey.value)return;
+    const origin=serviceOrigin(address);
+    if(!origin || origin!==serviceOrigin(prior))clearPendingKey();
+  },
+});
+function switchProvider(selection:Protocol|Preset){
+  clearPendingKey();
   const current=config.value;
   const currentPreset=providerPresets[presetIndex.value];
   // Radios restore the last draft for a protocol, presets restore a specific service.
@@ -279,7 +302,7 @@ function deleteProfile(){return run(async()=>{
         </div>
         <label class="provider-row">
           <span>服务地址</span>
-          <input v-model="config.baseUrl" type="url" aria-label="API 基础地址" placeholder="https://服务商地址/v1" autocomplete="off" :disabled="busy">
+          <input v-model="serviceAddress" @input.stop type="url" aria-label="API 基础地址" placeholder="https://服务商地址/v1" autocomplete="off" :disabled="busy">
         </label>
         <label class="provider-row">
           <span>模型</span>

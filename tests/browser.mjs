@@ -933,6 +933,14 @@ async function testCombinedAiSettings() {
   assert.ok(await button("删除此密钥").isEnabled());
 
   await button("新增服务商").click();
+  await address.fill("https://first.invalid/v1");
+  await key.fill("first-draft");
+  await address.fill("https://second.invalid/v1");
+  assert.equal(await key.inputValue(),"");
+  await page.getByText("已切换接口，请重新填写密钥。").waitFor();
+  await key.fill("second-draft");
+  await address.fill("");
+  assert.equal(await key.inputValue(),"");
   await key.fill("draft-key");
   await choosePreset(combo(page, "快速选用接口"), "硅基流动");
   assert.equal(await key.inputValue(),"");

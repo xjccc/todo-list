@@ -160,7 +160,7 @@ async fn export_backup(app: AppHandle) -> Result<bool> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Err(error) = window::show(app) {
                 eprintln!("显示窗口失败：{error}");
@@ -172,16 +172,14 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .manage(shortcut::ShortcutRuntime::default())
+        .manage(preferences::MenuIntent::default())
+        .manage(window::WindowRuntime::default())
+        .manage(preferences::StartupWarning::default())
+        .manage(assistant::Requests::default())
+        .manage(effect::Playback::default())
         .setup(|app| {
-            let data_directory = app.path().app_data_dir()?;
-            app.manage(Database::new(data_directory.join("tasks.sqlite3")));
-            app.manage(shortcut::ShortcutRuntime::default());
             shortcut::initialize(app.handle());
-            app.manage(updater::Updates::new(app.handle()));
-            app.manage(preferences::MenuIntent::default());
-            app.manage(window::WindowRuntime::default());
-            app.manage(preferences::StartupWarning::default());
-            app.manage(assistant::Requests::default());
             let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "显示待办清单", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -268,6 +266,7 @@ fn main() {
                 .map(appearance::apply)
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(appearance::ReminderMaterial(reminder_material));
+            reminders::start(app.handle());
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -306,8 +305,6 @@ fn main() {
                 }
             }
             shortcut::refresh_appearance(app.handle());
-            app.manage(effect::Playback::default());
-            reminders::start(app.handle());
             shortcut::restore_on_startup(app.handle().clone());
             Ok(())
         })
@@ -377,27 +374,33 @@ fn main() {
             shortcut::quick_entry_revision
         ])
         .build(tauri::generate_context!())
-        .expect("无法启动待办清单")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested {
-                code: None, api, ..
-            } = &event
-            {
-                if app.state::<Database>().installing() {
-                    api.prevent_exit();
-                    return;
-                }
-                if let Some(window) = app.get_webview_window("main") {
-                    window::persist_geometry(&window);
-                }
+        .expect("无法启动待办清单");
+
+    // Tauri creates configured windows before setup. WebView2 can dispatch IPC
+    // from the first window while the remaining windows are still being built.
+    let data_directory = app.path().app_data_dir().expect("无法定位待办清单数据目录");
+    app.manage(Database::new(data_directory.join("tasks.sqlite3")));
+    app.manage(updater::Updates::new(app.handle()));
+    app.run(|app, event| {
+        if let tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } = &event
+        {
+            if app.state::<Database>().installing() {
+                api.prevent_exit();
+                return;
             }
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Err(error) = window::show(app) {
-                    eprintln!("显示窗口失败：{error}");
-                }
+            if let Some(window) = app.get_webview_window("main") {
+                window::persist_geometry(&window);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
-        });
+        }
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            if let Err(error) = window::show(app) {
+                eprintln!("显示窗口失败：{error}");
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app, event);
+    });
 }

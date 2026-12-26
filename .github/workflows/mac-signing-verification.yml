@@ -201,10 +201,21 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  upgrade:
+    if: inputs.prepare_release_draft
+    needs: [preflight, sign-mac]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/upgrade.yml
+    with:
+      target: ${{ needs.preflight.outputs.tag }}
+      platform: macos
+      candidate: legacy-mac
+
   draft-release:
     name: Prepare verified Mac-only release draft (not public)
     if: inputs.prepare_release_draft
-    needs: [preflight, sign-mac]
+    needs: [preflight, sign-mac, upgrade]
     concurrency:
       group: desktop-draft-write
       cancel-in-progress: false

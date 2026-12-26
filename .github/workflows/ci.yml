@@ -87,6 +87,9 @@ jobs:
           printf 'matrix={"include":[%s]}\n' "$targets" >> "$GITHUB_OUTPUT"
       - name: Verify CI, release guards and artifact contract
         run: node --test tests/ci.test.mjs tests/release.test.mjs tests/online-release.test.mjs tests/windows-draft.test.mjs
+      - name: Verify desktop upgrade contracts and SQLite migrations
+        if: steps.plan.outputs.scope == 'full'
+        run: python3 -B -m unittest discover -s scripts/upgrade
       - name: Check Rust formatting before starting platform jobs
         if: steps.plan.outputs.scope == 'full'
         shell: bash

@@ -294,9 +294,20 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  upgrade:
+    if: needs.preflight.outputs.mode == 'draft'
+    needs: [preflight, sign]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/upgrade.yml
+    with:
+      target: ${{ needs.preflight.outputs.version }}
+      platform: ${{ needs.preflight.outputs.platform }}
+      candidate: ${{ needs.preflight.outputs.windows_signing_mode }}
+
   draft-release:
     name: Prepare release draft (not public yet)
-    needs: [preflight, sign]
+    needs: [preflight, sign, upgrade]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Serialize the final write with the older Mac-only draft entry point.

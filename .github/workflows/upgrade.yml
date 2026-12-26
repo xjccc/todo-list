@@ -1,0 +1,90 @@
+name: Desktop Upgrade Verification
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: '旧版，留空按平台选择上一个正式版'
+        type: string
+      target:
+        description: '目标版本，例如 0.6.0'
+        required: true
+        type: string
+      platform:
+        description: '验收平台'
+        type: choice
+        options: [all, macos, windows]
+        default: all
+      mode:
+        description: '全新安装、覆盖升级、应用内更新或全部'
+        type: choice
+        options: [all, fresh, overlay, live]
+        default: all
+      scale:
+        description: '合成数据量'
+        type: choice
+        options: [standard, large]
+        default: standard
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      platform:
+        required: true
+        type: string
+      candidate:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ inputs.target || github.event.release.tag_name }}
+          PLATFORM: ${{ inputs.platform || 'all' }}
+          MODE: ${{ inputs.candidate && 'overlay' || inputs.mode || 'live' }}
+          SCALE: ${{ inputs.scale || 'standard' }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: python3 -B scripts/upgrade/plan.py
+
+  verify:
+    name: ${{ matrix.runner }} · ${{ matrix.bundle }} · ${{ matrix.mode }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Fetch this run's exact signed-workflow output
+        if: matrix.artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ matrix.artifact == 'legacy-mac' && format('MAC-SIGNED-RELEASE-{0}-attempt{1}', github.sha, github.run_attempt) || format('release-product-{0}-{1}-{2}', matrix.bundle == 'app' && 'macos-universal' || 'windows-x64', matrix.artifact, github.run_attempt) }}
+          path: packages
+      - name: Exercise the installed application and verify SQLite
+        env:
+          UPGRADE_CASE: ${{ toJSON(matrix) }}
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} -B -u scripts/upgrade/run.py

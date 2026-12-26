@@ -21,7 +21,7 @@ test("the dispatch keeps internal builds isolated and only the verified draft jo
   assert.doesNotMatch(internal, /secrets|environment:|write/);
   assert.match(sign, /mode == 'draft'/);
   assert.match(sign, /matrix: .*fromJSON\(needs.preflight.outputs.matrix\)/);
-  assert.match(draft, /needs: \[preflight, sign\][\s\S]*contents: write/);
+  assert.match(draft, /needs: \[preflight, sign, upgrade\][\s\S]*contents: write/);
   assert.equal(workflow.match(/contents: write/g).length, 1);
   assert.match(draft, /group: desktop-draft-write/);
   assert.match(read(".github/workflows/mac-signing-verification.yml"), /group: desktop-draft-write/);

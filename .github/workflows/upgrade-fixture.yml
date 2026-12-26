@@ -1,0 +1,55 @@
+name: Verify reusable desktop gate on public installers
+
+on:
+  push:
+    branches: [ci/desktop-upgrade-acceptance]
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Restage v0.6.0 public installers in the existing release artifact layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: scripts/upgrade
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from plan import api, installers, public_asset
+          from run import download, digest
+          release = api('releases/tags/v0.6.0')
+          for bundle in ('app', 'nsis', 'msi'):
+              folder = Path('mac' if bundle == 'app' else 'windows')
+              folder.mkdir(exist_ok=True)
+              asset = public_asset(release, installers('0.6.0', bundle))
+              package = download(folder, asset, '0.6.0', bundle)
+              (folder / (package.name + '.sha256')).write_text(f'{digest(package)}  {package.name}\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-product-macos-universal-unsigned-${{ github.run_attempt }}
+          path: mac/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-product-windows-x64-unsigned-${{ github.run_attempt }}
+          path: windows/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+  upgrade:
+    needs: stage
+    uses: ./.github/workflows/upgrade.yml
+    with:
+      target: '0.6.0'
+      platform: all
+      candidate: unsigned

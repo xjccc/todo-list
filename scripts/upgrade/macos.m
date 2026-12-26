@@ -87,14 +87,14 @@ static void control(pid_t pid, NSString *name, BOOL press, int timeout) {
     fail([@"UI unavailable or control not ready: " stringByAppendingString:name]);
 }
 
-static pid_t waitForWindow(NSString *path, pid_t previous, BOOL requireUI) {
+static pid_t waitForWindow(NSString *path, pid_t previous) {
     NSDate *end = [NSDate dateWithTimeIntervalSinceNow:90];
     while (end.timeIntervalSinceNow > 0) {
         @autoreleasepool {
             NSRunningApplication *app = running(path);
             pid_t pid = app.processIdentifier;
             if (pid > 0 && pid != previous && exited(previous) && app.finishedLaunching && hasWindow(pid)) {
-                if (requireUI) control(pid, @"更多设置", NO, 30);
+                control(pid, @"更多设置", NO, 30);
                 return pid;
             }
             waitForEvents();
@@ -109,8 +109,9 @@ int main(int argc, const char *argv[]) {
         if (argc != 5) fail(@"Unexpected driver arguments");
         NSString *action = @(argv[1]), *path = @(argv[2]);
         pid_t pid = atoi(argv[3]);
+        if (!AXIsProcessTrusted()) fail(@"Accessibility unavailable, main UI not verified");
         if ([action isEqual:@"ready"]) {
-            pid = waitForWindow(path, 0, NO);
+            pid = waitForWindow(path, 0);
         } else {
             NSRunningApplication *app = running(path);
             if (pid <= 0 || app.processIdentifier != pid) fail(@"The expected app is not running");
@@ -121,13 +122,12 @@ int main(int argc, const char *argv[]) {
                 if (!exited(pid)) fail(@"App did not quit");
                 pid = 0;
             } else if ([action isEqual:@"update"]) {
-                if (!AXIsProcessTrusted()) fail(@"Accessibility unavailable, update not verified");
                 for (NSString *button in @[@"更多设置", @"应用设置", @"关于", @"检查更新"])
                     control(pid, button, YES, 15);
                 control(pid, [@"发现新版本 " stringByAppendingString:@(argv[4])], NO, 35);
                 control(pid, @"确认下载", YES, 15);
                 control(pid, @"确认备份、安装并重启", YES, 310);
-                pid = waitForWindow(path, pid, YES);
+                pid = waitForWindow(path, pid);
             } else {
                 fail(@"Unknown action");
             }

@@ -14,17 +14,34 @@ const success = result => assert.equal(result.status, 0, result.stdout + result.
 const failure = result => assert.notEqual(result.status, 0, result.stdout + result.stderr);
 
 test("the dispatch keeps internal builds isolated and only the verified draft job has write access", () => {
-  const [preflight, internal, sign, draft] = workflow.split(/^  (?:internal|sign|draft-release):$/m);
+  const [preflight, internal, sign, upgrade, draft] = workflow.split(/^  (?:internal|sign|upgrade|draft-release):$/m);
   assert.match(preflight, /workflow_dispatch:[\s\S]+options: \[all, macos, windows\][\s\S]+options: \[draft, internal\]/);
   assert.match(preflight, /node scripts\/desktop-release-plan.mjs >> "\$GITHUB_OUTPUT"/);
   assert.match(internal, /mode == 'internal'[\s\S]*uses: \.\/\.github\/workflows\/ci.yml/);
   assert.doesNotMatch(internal, /secrets|environment:|write/);
   assert.match(sign, /mode == 'draft'/);
   assert.match(sign, /matrix: .*fromJSON\(needs.preflight.outputs.matrix\)/);
+  assert.match(upgrade, /needs: \[preflight, sign\]/);
+  assert.match(upgrade, /uses: \.\/\.github\/workflows\/upgrade\.yml/);
+  assert.doesNotMatch(upgrade, /secrets|environment:|write/);
   assert.match(draft, /needs: \[preflight, sign, upgrade\][\s\S]*contents: write/);
   assert.equal(workflow.match(/contents: write/g).length, 1);
   assert.match(draft, /group: desktop-draft-write/);
   assert.match(read(".github/workflows/mac-signing-verification.yml"), /group: desktop-draft-write/);
+});
+
+test("desktop installation checks are read-only and gate both draft writers", () => {
+  const mac = read(".github/workflows/mac-signing-verification.yml");
+  assert.match(mac, /upgrade:\n    if: inputs.prepare_release_draft[\s\S]*candidate: legacy-mac/);
+  assert.match(mac, /draft-release:[\s\S]*needs: \[preflight, sign-mac, upgrade\]/);
+  const check = read(".github/workflows/upgrade.yml");
+  assert.match(check, /release:\n    types: \[published\]/);
+  assert.match(check, /!github.event.release.prerelease/);
+  assert.match(check, /workflow_call:/);
+  assert.match(check, /workflow_dispatch:/);
+  assert.match(check, /github.run_attempt/);
+  assert.match(check, /contents: read/);
+  assert.doesNotMatch(check, /pull_request:|push:|contents: write|environment:|secrets\.|continue-on-error|cargo |pnpm /);
 });
 
 // Simulate only GitHub's API. The job scripts, Git repository, tags and asset digests are real.

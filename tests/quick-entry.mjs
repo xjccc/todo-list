@@ -498,6 +498,31 @@ try{
     await page.getByRole("option",{name:/新建/}).click();
     await page.waitForFunction(n=>window.quickFixture.tasks.length===n+1,before);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    // Closing the native window must clear an obsolete conflict along with the editor.
+    await page.evaluate(()=>window.quickFixture.tasks.push({
+      id:"close-conflict",title:"关闭冲突检查",dueDate:null,completed:false,createdOrder:11,priority:"normal"
+    }));
+    await input.fill("关闭冲突检查");
+    await page.getByRole("option",{name:/关闭冲突检查/}).click();
+    await page.getByRole("textbox",{name:"标题"}).fill("冲突后关闭");
+    await page.evaluate(()=>{
+      const state=window.quickFixture;
+      state.tasks=state.tasks.filter(task=>task.id!=="close-conflict");
+    });
+    await saveEdit.click();
+    await alert.waitFor();
+    assert.ok(await saveEdit.isDisabled());
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-close-requested"));
+    await input.waitFor();
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+    await input.fill("新任务手动设置时间");
+    await page.getByRole("button",{name:"设置时间"}).click();
+    assert.ok(await editDate.isEditable(),"冲突关闭后应允许设置新任务日期");
+    await editDate.fill("2026-12-26");
+    assert.ok(await editTime.isEditable(),"冲突关闭后应允许设置新任务时间");
+    await input.press("Escape");
+    await page.waitForFunction(()=>document.querySelector("#quick-title").value==="");
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     // All inclusive limits and clearing the optional date really save.
     await page.evaluate(()=>{window.quickFixture.tasks.push({id:"date-edge",title:"日期边界验证",dueDate:null,completed:false,createdOrder:10,priority:"normal"});});
     for(const [boundary,expectedTime] of [["0001-01-01","00:00"],["9999-12-31","23:59"],["",null]]){

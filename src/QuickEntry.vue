@@ -217,7 +217,15 @@ async function close(){
     await shortcutApi.hide(pending.value!==null);
     // An uncertain write is not a fresh request. Closing may hide it but
     // reopening retains the same operation receipt for a safe retry.
-    if(!pending.value){batchText.value="";edit.value=null;resetSearch();draft.value="";issue.value="";notice.value="";}
+    if (!pending.value) {
+      batchText.value = "";
+      edit.value = null;
+      conflict.value = false;
+      resetSearch();
+      draft.value = "";
+      issue.value = "";
+      notice.value = "";
+    }
   }catch(error){issue.value=String(error);}
   finally{busy.value=false;}
 }

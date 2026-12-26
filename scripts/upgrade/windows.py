@@ -70,8 +70,10 @@ class Desktop:
             with trace.open(encoding="utf-8", errors="replace") as stream:
                 diagnostic = stream.read(4096)
             print(diagnostic, flush=True)
+            # The last fragment may have been cut off by the diagnostic limit.
+            complete_lines = diagnostic.split("\n")[:-1]
             if (version == "0.6.0" and isinstance(error, subprocess.CalledProcessError)
-                    and code == 0xC0000409 and DATABASE_PANIC in diagnostic.splitlines()):
+                    and code == 0xC0000409 and DATABASE_PANIC in complete_lines):
                 self.pid = 0
                 raise LegacyDatabaseRace(f"Windows 0.6.0 PID {process.pid} {reason}: {DATABASE_PANIC}") from error
             raise

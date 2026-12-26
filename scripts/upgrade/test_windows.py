@@ -70,11 +70,13 @@ class WindowsSourceTests(unittest.TestCase):
 
     def test_no_retry_on_timeout_different_exit_wrong_message_or_target(self):
         error = subprocess.CalledProcessError(1, "ready")
+        truncated = "\n" * (4096 - len("panic\n") - len(windows.DATABASE_PANIC)) + windows.DATABASE_PANIC + "Other"
         for version, process, problem in [
             ("0.6.0", self.process(), subprocess.TimeoutExpired("ready", 65)),
             ("0.6.0", self.process(code=None), error),
             ("0.6.0", self.process(code=1), error),
             ("0.6.0", self.process(windows.DATABASE_PANIC + "Other"), error),
+            ("0.6.0", self.process(truncated), error),
             ("0.6.1", self.process(), error),
         ]:
             with self.subTest(version=version, problem=problem):

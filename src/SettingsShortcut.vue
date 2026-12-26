@@ -114,7 +114,7 @@ async function save() {
     status.value = await shortcutApi.save(enabled.value, key.value);
     lastSaveError.value = "";
     restoreSaved();
-    notice.value = status.value.active ? "已向系统登记快捷键，可在其他应用中试按。" : "快捷键已禁用。";
+    notice.value = status.value.active ? "可在其他应用中试按。" : "快捷键已禁用。";
   } catch (error) {
     issue.value = String(error);
     lastSaveError.value = issue.value;
@@ -145,7 +145,7 @@ async function save() {
           <template v-if="recording">请按组合键</template>
           <template v-else>
             <span class="keycaps"><kbd v-for="cap in keycaps" :key="cap">{{ cap }}</kbd></span>
-            <span class="edit-label">点击修改快捷键</span>
+            <span class="edit-label"><UiIcon name="edit" :size="14" />修改</span>
           </template>
         </button>
         <div v-if="recording" class="keycaps example">
@@ -153,15 +153,15 @@ async function save() {
           或
           <span class="keycaps"><kbd>{{ keycaps[0] }}</kbd><kbd>{{ keycaps[1] }}</kbd><kbd>K</kbd></span>
         </div>
-        <div class="shortcut-links">
-          <button type="button" title="恢复默认快捷键，保留启用状态" :disabled="busy||key==='Space'" @click="resetDefault">
+        <div v-if="key!=='Space' || dirty || recording" class="shortcut-links">
+          <button v-if="key!=='Space'" type="button" title="恢复默认快捷键，保留启用状态" :disabled="busy" @click="resetDefault">
             <UiIcon name="undo" :size="15" />恢复默认
           </button>
           <button v-if="recording" type="button" aria-label="取消录制" @pointerdown.prevent @click="cancelRecording"><kbd>Esc</kbd> 取消录制</button>
-          <button v-else type="button" :disabled="busy||!dirty" @click="restoreSaved">还原已保存</button>
+          <button v-else-if="dirty" type="button" :disabled="busy" @click="restoreSaved">还原已保存</button>
         </div>
         <p v-show="!recording || !issue" id="shortcut-hint" class="muted">
-          {{ recording ? "支持空格、字母（Q 除外）或 F6–F12。" : "启用并保存后登记，退出应用后失效。快捷录入不使用 AI。" }}
+          {{ recording ? "支持空格、字母（Q 除外）或 F6–F12。" : "仅在应用运行时有效，录入不调用 AI。" }}
         </p>
         <p id="shortcut-status" class="muted" role="status">
           {{ status.active ? '已登记 ' + status.modifier + ' + ' + status.config.key : '未登记' }}<span v-if="dirty"> · 尚未保存</span>
@@ -183,16 +183,17 @@ async function save() {
 
 <style scoped>
 .shortcut-settings { display: flex; flex-direction: column; flex: 1; gap: 9px; min-width: 0; }
-.shortcut-settings .shortcut-switch { gap: 10px; align-items: center; padding: 6px 3px; font-size: 13px; font-weight: 550; }
+.shortcut-settings .shortcut-switch { gap: 9px; align-items: center; padding: 7px 1px; font-size: 14px; font-weight: 500; }
+.shortcut-switch svg { color: var(--brand-ink); }
 .shortcut-switch span { flex: 1; }
 .shortcut-settings .recorder {
-  display: flex; align-items: center; justify-content: space-around; flex-wrap: wrap; gap: 9px;
-  padding: 10px 8px; min-height: 52px; border-radius: 13px;
-  border: 1px solid var(--outline); background: var(--field);
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 9px;
+  padding: 12px; min-height: 56px; border-radius: 11px;
+  border: 1px solid var(--hairline); background: var(--field);
 }
 .shortcut-settings .recorder:hover:enabled, .shortcut-links button:hover:enabled { background: var(--hover); }
 .shortcut-settings .recorder[aria-pressed="true"] {
-  color: var(--accent); border-color: var(--focus); background: var(--tint);
+  justify-content: center; color: var(--brand-ink); border-color: var(--focus); background: var(--brand-soft);
   box-shadow: inset 0 0 0 1px var(--focus); font-size: 16px; font-weight: 550;
 }
 .keycaps { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; }
@@ -202,10 +203,11 @@ async function save() {
   display: inline-block; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--subtle); box-shadow: 0 1px 1px rgb(10 28 37 / .12); font-family: inherit; font-size: 13px; line-height: 1.15; font-weight: 550;
 }
-.edit-label { padding-left: 12px; border-left: 1px solid var(--line); color: var(--accent); font-size: 12px; }
+.edit-label { display: flex; align-items: center; gap: 5px; color: var(--brand-ink); font-size: 13px; }
 .shortcut-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
 .shortcut-links button { display: flex; align-items: center; gap: 5px; padding: 3px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
 .shortcut-settings p { margin: 0; overflow-wrap: anywhere; line-height: 1.55; }
+#shortcut-status { font-variant-numeric: tabular-nums; color: var(--brand-ink); }
 .shortcut-settings .shortcut-alert {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px; font-size: 12px;
   border-radius: 10px; color: var(--warning); background: var(--warning-surface);

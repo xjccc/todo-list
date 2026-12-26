@@ -25,6 +25,15 @@ const requested = ref<UpdateRequest | null>(null);
 const cancelling = ref(false);
 const issue = ref("");
 const updateHeading = ref<HTMLElement>();
+const backupArea = ref<HTMLElement>();
+
+function focusBackup() {
+  const area = backupArea.value;
+  if (!area) return;
+  area.scrollIntoView({ block: "start" });
+  area.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+}
+defineExpose({ focusBackup });
 const quickEntryWarning = "请先处理快速录入窗，再安装更新";
 const busy = computed(() => requested.value !== null || cancelling.value || updateBusy(props.status));
 const canCancel = computed(() => ["checking", "downloading", "available", "ready"].includes(props.status?.phase ?? "idle"));
@@ -130,8 +139,8 @@ function install() {
         <button type="button" :disabled="cancelling || installing" @click="cancel">取消更新</button>
       </div>
     </section>
-    <header v-else class="about-heading">
-      <img src="/checklist.svg" width="72" height="72" alt="">
+    <header v-else class="about-heading app-identity">
+      <img src="/checklist.png" width="52" height="52" alt="">
       <h3>待办清单</h3>
       <p class="muted">当前版本 {{ status?.currentVersion ?? '未读取' }}</p>
     </header>
@@ -144,7 +153,7 @@ function install() {
     <div class="about-details">
       <details>
         <summary class="about-row"><UiIcon name="info" />关于待办清单<UiIcon name="chevron-right" :size="16" /></summary>
-        <p class="muted">正式版通过 GitHub Releases 发布。检查更新时不会上传待办、API 密钥或本机文件。</p>
+        <p class="muted">正式版发布在 GitHub Releases。检查更新不会上传待办、密钥或本机文件。</p>
       </details>
       <label v-if="status" class="about-row checklabel update-switch">
         <UiIcon name="refresh" />每次启动时后台检查更新
@@ -163,7 +172,7 @@ function install() {
       </button>
     </template>
 
-    <section class="backup-section" aria-label="备份与恢复">
+    <section ref="backupArea" class="backup-section" aria-label="备份与恢复">
       <h3>备份与恢复</h3>
       <button v-for="action in backupActions" :key="action.id" class="about-row" type="button"
         :disabled="backupBusy || installing" @click="emit('backup', action.id, $event.currentTarget as HTMLButtonElement)">
@@ -177,10 +186,14 @@ function install() {
 .about-update, .update-flow { display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .about-update { flex: none; padding: 2px 4px 8px; }
 .about-heading { display: grid; justify-items: center; text-align: center; gap: 3px; padding: 8px 0 5px; }
-.about-heading img { filter: hue-rotate(218deg) saturate(1.6) brightness(1.16); }
+.app-identity {
+  grid-template-columns: auto minmax(0, 1fr); align-items: center; justify-items: start;
+  text-align: left; column-gap: 12px; row-gap: 0; padding-inline: 5px;
+}
+.app-identity img { grid-row: span 2; }
 .about-heading h3 { font-size: 19px; font-weight: 650; }
 .about-heading p { font-size: 13px; font-variant-numeric: tabular-nums; }
-.about-details, .backup-section { border-top: 1px solid var(--line); }
+.about-details, .backup-section { border-top: 1px solid var(--hairline); }
 .about-update .about-row { display: flex; align-items: center; gap: 10px; padding: 10px 6px; min-height: 44px; font-size: 14px; font-weight: 500; }
 .about-row > :last-child { margin-left: auto; }
 .about-row > svg { color: var(--muted); }
@@ -198,31 +211,34 @@ details p.muted { padding: 0 12px 12px 34px; line-height: 1.6; text-wrap: pretty
 .check-update, .update-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); box-shadow: var(--control-shadow); }
 .check-update:enabled:hover, .update-actions button:not(.primary):enabled:hover { background: var(--hover); border-color: var(--tint-line); }
 .about-update .check-update { margin-top: -5px; }
-.backup-section { margin-top: 6px; padding-top: 12px; }
-.backup-section h3 { margin-bottom: 5px; }
-.about-update .backup-section button { width: 100%; background: transparent; border: none; text-align: left; }
+.backup-section { margin-top: 3px; padding-top: 12px; }
+.backup-section h3 { margin: 0 0 7px 5px; font-size: 15px; font-weight: 620; }
+.about-update .backup-section button {
+  width: 100%; background: transparent; border: 0; border-radius: 10px; text-align: left;
+}
+.backup-section .about-row > svg:first-child { color: var(--brand-ink); }
+.about-update .backup-section button:focus-visible { outline-offset: -2px; background: var(--brand-soft); }
 .about-update .backup-section button:hover:not(:disabled) { background: var(--hover); }
-.backup-section .about-row + .about-row { border-top: 1px solid var(--line); border-radius: 0; }
 
 .update-flow { min-height: min(310px, 65vh); padding-bottom: 6px; }
 .update-flow .about-heading { gap: 4px; }
-.update-icon { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 6px; border-radius: 16px; color: var(--accent); background: var(--tint); border: 1px solid var(--tint-line); box-shadow: var(--control-shadow); }
+.update-icon { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 6px; border-radius: 16px; color: var(--brand-ink); background: var(--brand-soft); border: 1px solid var(--hairline); box-shadow: var(--control-shadow); }
 .update-icon.round { border-radius: 50%; }
-.verified-icon { color: var(--accent); }
+.verified-icon { color: var(--brand-ink); }
 .update-note { padding: 11px 12px; background: var(--subtle); border: 1px solid var(--outline); border-radius: 12px; }
 .update-notes { padding-inline-end: 10px; margin-top: 6px; white-space: pre-wrap; max-height: 22vh; overflow-y: auto; scrollbar-width: thin; }
 .update-hint { display: flex; align-items: center; gap: 9px; }
 .update-hint button { flex: none; margin-left: auto; }
 .percentage { margin-left: .35em; font-variant-numeric: tabular-nums; }
-.update-hint:not(.panel-error) svg { color: var(--accent); }
+.update-hint:not(.panel-error) svg { color: var(--brand-ink); }
 .update-progress { display: grid; gap: 6px; text-align: center; font-variant-numeric: tabular-nums; }
 .update-progress progress { width: 100%; height: 16px; accent-color: var(--accent-fill); border-radius: 20px; }
 @media (forced-colors: none) {
   .update-progress progress { appearance: none; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
   progress::-webkit-progress-bar { background: transparent; }
-  progress::-webkit-progress-value { border-radius: 20px; background: linear-gradient(90deg, light-dark(#303030, #bcbcbc), light-dark(#666666, #f2f2f2)); }
+  progress::-webkit-progress-value { border-radius: 20px; background: var(--brand); }
   .update-progress progress:indeterminate {
-    background-image: linear-gradient(90deg, transparent 25%, light-dark(#505050, #ededed) 50%, transparent 75%);
+    background-image: linear-gradient(90deg, transparent 25%, var(--brand) 50%, transparent 75%);
     background-position: 50% 0;
   }
 }

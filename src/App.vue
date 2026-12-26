@@ -12,6 +12,7 @@ import TaskRow from "./TaskRow.vue";
 import ScheduleDialog from "./ScheduleDialog.vue";
 import BatchPreview from "./BatchPreview.vue";
 import { getBatchPaste, parseEntry } from "./quickDeadline";
+import { alarmLabel, sceneIcon, suggestedLead } from "./intent";
 import CompletedSection from "./CompletedSection.vue";
 import FocusTitle from "./FocusTitle.vue";
 import FocusControls from "./FocusControls.vue";
@@ -19,11 +20,11 @@ import BackupDialog from "./BackupDialog.vue";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
-import { focusReminder, readReminders } from "./reminders";
+import { focusReminder, readReminders, setReminders } from "./reminders";
 import { shortcutApi } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
-import { advanceTime, backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
+import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
 
 interface Pending {
   id: string;
@@ -44,6 +45,7 @@ const batchText = ref("");
 const expandedBacklog = ref(false);
 const snoozes = shallowRef(new Map<string, string>());
 const remindersOn = ref<boolean | null>(null);
+const offerReminders = ref(false);
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
 const clearDialog = ref<HTMLDialogElement>();
@@ -54,8 +56,10 @@ const input = ref<HTMLInputElement>();
 const draft = ref("");
 const customDeadline = ref<Deadline | null>(null);
 const keepOriginal = ref(false);
+const chosenLead = ref<number>();
 watch(draft, value => {
   keepOriginal.value = false;
+  chosenLead.value = undefined;
   if (!value.trim()) customDeadline.value = null;
 }, { flush: "sync" });
 const parsed = computed(() => keepOriginal.value || composing.value ? null :
@@ -64,12 +68,20 @@ const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
   dueDate: parsed.value?.dueDate ?? today.value,
   dueTime: parsed.value?.dueTime ?? null,
 });
-const draftAdvance = computed(() => draftDeadline.value.dueTime ? parsed.value?.remindBefore : undefined);
+const offeredLead = computed(() => {
+  const entry = parsed.value;
+  if (!entry?.dueTime || entry.remindBefore || customDeadline.value) return;
+  return chosenLead.value ?? suggestedLead(entry.title, entry.dueDate, entry.dueTime, today.value, now.value);
+});
+const draftAdvance = computed(() => draftDeadline.value.dueTime ? parsed.value?.remindBefore ?? chosenLead.value : undefined);
+function toggleLead() {
+  chosenLead.value = chosenLead.value ? undefined : offeredLead.value;
+  focusInput();
+}
 const draftAlarm = computed(() => {
   const { dueDate, dueTime } = draftDeadline.value;
   if (!draftAdvance.value || !dueDate || !dueTime) return "";
-  const alarm = advanceTime(dueDate, dueTime, draftAdvance.value);
-  return alarm.startsWith(today.value) ? alarm.slice(11) : alarm;
+  return alarmLabel(dueDate, dueTime, draftAdvance.value, today.value);
 });
 const composing = ref(false);
 const loaded = ref(false);
@@ -89,7 +101,7 @@ const appearance = computed(() => appearancePreview.value ?? prefs.value.display
 function previewAppearance(theme: Theme, surface: Surface) {
   appearancePreview.value = { theme, surface };
 }
-type SettingsTab = "display" | "ai" | "about";
+type SettingsTab = "display" | "ai" | "about" | "backup";
 const settingsTab = ref<SettingsTab>("display");
 const updateStatus=ref<UpdateStatus|null>(null);
 const rowEdits=ref(new Set<string>());
@@ -219,6 +231,23 @@ async function refreshReminders() {
   if (serial !== scheduleRead) return;
   snoozes.value = new Map(delays.status === "fulfilled" ? Object.entries(delays.value) : []);
   remindersOn.value = enabled.status === "fulfilled" ? enabled.value : null;
+  if (remindersOn.value && offerReminders.value) dismissNotice();
+}
+async function enableReminders() {
+  if (locked.value || !offerReminders.value) return;
+  busy.value = true;
+  try {
+    await setReminders(true);
+    ++scheduleRead;
+    remindersOn.value = true;
+    dismissNotice();
+    notice.value = "已开启到期和跟进提醒";
+    void refreshReminders();
+  } catch {
+    issue.value = "未能开启提醒，请重试";
+  } finally {
+    busy.value = false;
+  }
 }
 function canRefreshQuickEntry() {
   return available && loaded.value && !locked.value && !showSnapshots.value && !hasRowEdits.value &&
@@ -273,6 +302,7 @@ function applyAi(expected: Task[], operations: AiAction[]) {
 }
 function pickAiDate(dueDate: string, dueTime: string | null) {
   if (!validDeadline(dueDate, dueTime)) return;
+  chosenLead.value = undefined;
   customDeadline.value = { dueDate, dueTime };
   focusInput();
 }
@@ -487,7 +517,10 @@ function create(event?: KeyboardEvent) {
     draft.value = "";
     customDeadline.value = null;
     if (!visible.value.some(item => item.id === task.id)) view.value = "all";
-    if (lead && remindersOn.value === false) notice.value = "待办已保存，请在设置中开启到期提醒";
+    if (lead && remindersOn.value === false) {
+      offerReminders.value = true;
+      notice.value = "已保存，提醒未开启";
+    }
     focusInput();
   });
 }
@@ -506,8 +539,10 @@ function addBatch(items: NewTask[]) {
     batchText.value = "";
     view.value = "all";
     notice.value = "已添加 " + items.length + " 项待办";
-    if (remindersOn.value === false && items.some(task => task.schedule?.remindBefore))
+    if (remindersOn.value === false && items.some(task => task.schedule?.remindBefore)) {
+      offerReminders.value = true;
       notice.value += " · 到期提醒已关闭";
+    }
     focusInput();
   });
 }
@@ -586,6 +621,7 @@ function confirmClearCompleted() {
 }
 
 function dismissNotice() {
+  offerReminders.value = false;
   notice.value = "";
   undo.value = null;
 }
@@ -692,8 +728,6 @@ function confirmRestore() {
                 {{ edgeTiming(task) }}<template v-if="task.schedule?.focusDate===today"> · 今日重点</template><template v-else-if="task.priority !== 'normal'"> · {{ priorityLabels[task.priority] }}优先级</template>
               </small>
             </div>
-            <button class="edge-check" aria-label="完成当前待办" title="完成当前待办" :disabled="locked"
-              @click="mutate({ type:'complete', id:task.id, completed:true })"><UiIcon name="check" /></button>
           </template>
           <span v-if="!visibleFocusItems.length" class="edge-empty">暂无符合条件的待办。<button @click="switchDisplay('full')">展开清单</button></span>
           <FocusControls edge :focus="prefs.display.focus" :locked="locked"
@@ -725,7 +759,7 @@ function confirmRestore() {
               @priority="mutate({ type:'setPriority', id:task.id, priority:$event })" @remove="remove" />
           </ul>
         </template>
-        <CompletedSection v-model:expanded="showCompactCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
+        <CompletedSection v-if="completed.length" v-model:expanded="showCompactCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
           <ul class="task-list finished" aria-label="悬浮窗已完成任务">
             <li v-for="task in completed" :key="task.id">
               <label>
@@ -756,6 +790,7 @@ function confirmRestore() {
       <header class="header" @pointerdown="dragHeader">
         <div class="controls">
           <button aria-label="切换到悬浮窗" :title="shrinkTitle" :disabled="locked"
+            :aria-description="focusLabels[prefs.display.focus] + ' · 最多 ' + prefs.display.count + ' 项'"
             :aria-keyshortcuts="windows ? 'Control+Alt+S' : 'Meta+Alt+S'" @click="switchDisplay('compact')">
             <UiIcon name="compact" :size="18" />
           </button>
@@ -766,41 +801,45 @@ function confirmRestore() {
           <button ref="menuTrigger" aria-label="更多设置" title="更多设置" aria-haspopup="dialog"
             :aria-expanded="menu" :disabled="locked" @click="menu = !menu"><UiIcon name="ellipsis" :size="20" /></button>
         </div>
-        <div class="heading" :class="{ 'sr-only': windows }"><h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time></div>
+        <div class="heading"><img src="/checklist.png" width="34" height="34" alt="" draggable="false">
+          <h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time>
+        </div>
         <nav aria-label="清单视图" class="tabs segments">
-          <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'">全部 <span>{{ allCount }}</span></button>
-          <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'">今天 <span>{{ todayCount }}</span></button>
-          <button :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'">跟进 <span>{{ waitingTasks.length }}</span></button>
+          <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'"><UiIcon name="list" :size="16"/>全部 <span>{{ allCount }}</span></button>
+          <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'"><UiIcon name="calendar-check" :size="16"/>今天 <span>{{ todayCount }}</span></button>
+          <button :class="{ selected: view === 'waiting' }" :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'"><UiIcon name="follow" :size="16"/>跟进 <span>{{ waitingTasks.length }}</span></button>
         </nav>
       </header>
       <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="更多设置" :width="windows ? 244 : 222" @dismiss="dismissMenu">
         <div class="settings-menu">
           <button data-initial-focus :disabled="locked" @click="openSettings()"><UiIcon name="settings" />应用设置</button>
-          <button :disabled="locked" aria-label="缩为悬浮窗" :aria-keyshortcuts="windows ? 'Control+Alt+S' : 'Meta+Alt+S'" aria-describedby="compact-summary" @click="dismissMenu(); switchDisplay('compact')">
-            <UiIcon name="compact" />
-            <span>缩为悬浮窗<small id="compact-summary">{{ focusLabels[prefs.display.focus] }} · 最多 {{ prefs.display.count }} 项</small></span>
-            <kbd>{{ windowKeys }}</kbd>
-          </button>
           <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
-          <button class="menu-divider" :disabled="locked" @click="backupAction('export')"><UiIcon name="download" />导出备份</button>
-          <button :disabled="locked" @click="backupAction('pick')"><UiIcon name="upload" />从文件恢复</button>
-          <button :disabled="locked" @click="backupAction('snapshots')"><UiIcon name="layers" />本机快照</button>
-          <button v-if="nativeMaterial !== 'opaque'" class="menu-divider" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
+          <button class="menu-divider" :disabled="locked" @click="openSettings('backup')"><UiIcon name="layers" />备份与恢复</button>
+          <button v-if="nativeMaterial !== 'opaque'" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
             <UiIcon name="window" />{{ opaqueContent ? '使用系统材质' : '不透明内容' }}
           </button>
         </div>
       </AnchoredPopover>
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
       <section class="new-task" aria-label="添加待办">
-        <button class="plus" aria-label="添加新任务" :disabled="locked" @click="draft.trim() ? create() : focusInput()"><UiIcon name="plus" :size="22" /></button>
+        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked" @click="draft.trim() ? create() : focusInput()">
+          <UiIcon :name="draft.trim() ? 'arrow-return' : 'plus'" :size="18" />
+        </button>
         <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
           @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
-          :disabled="locked" label="新任务日期" draft @change="customDeadline = $event" />
+          :disabled="locked" label="新任务日期" draft @change="chosenLead=undefined; customDeadline = $event" />
         <div v-if="parsed" class="parsed" role="status">
-          <span>{{ parsed.title }}<template v-if="draftAlarm"> · {{ draftAlarm }} 提醒{{ remindersOn===false ? '（已关闭）' : '' }}</template></span>
-          <button :disabled="locked" @click="keepOriginal=true; customDeadline=null; focusInput()">保留原文</button>
+          <UiIcon :name="sceneIcon(parsed.title) ?? 'sparkles'" :size="15" />
+          <span :title="parsed.title">{{ parsed.title }}</span>
+          <time v-if="draftAlarm && !chosenLead">{{ draftAlarm }} 提醒{{ remindersOn===false ? '（已关闭）' : '' }}</time>
+          <button v-if="offeredLead" class="suggest" :aria-pressed="!!chosenLead" :disabled="locked"
+            :aria-label="chosenLead ? '取消建议提醒' : '提前'+offeredLead+'分钟提醒'" @click="toggleLead">
+            <UiIcon :name="chosenLead ? 'check' : 'bell'" :size="14"/>
+            {{ chosenLead ? draftAlarm + (remindersOn===false ? ' 提醒已关闭' : ' 提醒') : '提前'+offeredLead+'分提醒' }}
+          </button>
+          <button :disabled="locked" @click="keepOriginal=true; chosenLead=undefined; customDeadline=null; focusInput()">保留原文</button>
         </div>
       </section>
       <section class="list-area inset-scroll" :class="{ scrolling }" @scroll="onScroll" aria-label="待办任务" :aria-busy="busy || loading">
@@ -809,7 +848,6 @@ function confirmRestore() {
           <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
         </div>
         <template v-else-if="loaded">
-          <h2 v-if="windows && visible.length && view === 'today'" class="group-heading">今天 {{ todayCount }}</h2>
           <ul class="task-list">
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
@@ -818,10 +856,11 @@ function confirmRestore() {
               @reschedule="postpone(task, $event)" @complete="mutate({ type: 'complete', id: task.id, completed: $event })"
               @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
-          <div v-if="!visible.length" class="empty">
-            <UiIcon name="check-square" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : view==='waiting' ? '在任务菜单的「计划与提醒」中设置跟进时间。' : '还没有未完成的待办。' }}
+          <div v-if="!visible.length && !draft.trim()" class="empty">
+            <UiIcon :name="view==='waiting' ? 'follow' : 'orbit'" :size="36" />{{ view === 'today' ? '今天没有未完成的待办。' : view==='waiting' ? '在任务菜单的「计划与提醒」中设置跟进时间。' : '还没有未完成的待办。' }}
+            <small v-if="view==='all' && !completed.length">试试输入「明天下午三点开会」或粘贴多行清单</small>
           </div>
-          <CompletedSection v-model:expanded="showCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
+          <CompletedSection v-if="completed.length" v-model:expanded="showCompleted" :count="completed.length" :locked="locked" @clear="askClearCompleted">
             <ul class="task-list" aria-label="已完成任务">
               <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
                 @editing="setRowEditing(task.id,$event)" @rename="(title, done) => mutate({ type: 'rename', id: task.id, title }, done)"
@@ -867,8 +906,9 @@ function confirmRestore() {
         <UiIcon name="alert" /><span>{{ editWarning }}</span>
         <button aria-label="关闭提示" @click="editWarning = ''"><UiIcon name="x" :size="16" /></button>
       </div>
-      <div v-else-if="notice" class="banner notice" role="status">
+      <div v-else-if="notice && !(offerReminders && (settingsPanel || scheduling))" class="banner notice" role="status">
         <UiIcon name="check" /><span>{{ notice }}</span>
+        <button v-if="offerReminders && remindersOn===false" :disabled="locked" @click="enableReminders">开启全部提醒</button>
         <button v-if="undo" ref="undoButton" :disabled="locked" @click="undoLast">撤销</button>
         <button aria-label="关闭提示" @click="dismissNotice"><UiIcon name="x" :size="16" /></button>
       </div>
@@ -879,7 +919,7 @@ function confirmRestore() {
 <style src="./theme.css"></style>
 <style>
 .todo {
-  display: flex; flex-direction: column; gap: 15px; height: 100vh; min-height: 0; min-width: 0;
+  display: flex; flex-direction: column; gap: 11px; height: 100vh; min-height: 0; min-width: 0;
   --inset: clamp(16px, 5.6vw, 26px);
   --top-inset: 10px;
   padding: var(--top-inset) var(--inset) 14px;
@@ -903,17 +943,18 @@ function confirmRestore() {
 }
 .todo[data-platform="mac"]:not(.compact) { --title-inset: 32px; }
 .todo[data-platform="mac"]:not(.compact) .banner.update { order: 0; }
-.header { flex: none; display: grid; gap: 14px; }
+.header { flex: none; display: grid; gap: 10px; }
 .controls { display: flex; align-items: center; gap: 4px; justify-self: end; margin-right: calc(11px - var(--inset)); }
 /* Align the 30px controls with the native title bar, including short windows. */
 .todo[data-platform="mac"] .header .controls { position: relative; top: calc(1px - var(--top-inset)); }
 .controls button {
   display: grid; place-items: center; width: 30px; height: 30px; color: var(--muted); padding: 0;
 }
-.controls .active, .controls button[aria-expanded="true"] { color: var(--accent); background: var(--tint); }
-.heading:not(.sr-only) { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin: -10px 2px 4px; }
-.heading h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
-.heading time { color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
+.controls .active, .controls button[aria-expanded="true"] { color: var(--brand-ink); background: var(--brand-soft); }
+.heading { display: flex; align-items: center; gap: 7px; margin: -12px 0 0 -3px; }
+.heading img { pointer-events: none; }
+.heading h1 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
+.heading time { margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
 .settings-menu { display: flex; flex-direction: column; }
 .settings-menu button {
   display: flex; align-items: center; gap: 12px; padding: 7px 10px; text-align: left;
@@ -922,29 +963,37 @@ function confirmRestore() {
 @media (max-height: 390px) {
   .settings-menu button { min-height: 28px; padding-block: 4px; }
 }
-.settings-menu kbd { margin-left: auto; font: 12px system-ui; color: var(--muted); }
-.settings-menu small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.settings-menu button svg { color: var(--brand-ink); }
 .settings-menu .menu-divider { margin-top: 9px; }
 .settings-menu .menu-divider::before {
   content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
 }
-.tabs { justify-self: start; min-width: 188px; max-width: 100%; }
-.tabs button { flex-basis: auto; min-width: 78px; gap: 5px; font-size: 14px; min-height: 30px; padding-inline: 8px; }
-.parsed { grid-column: 1/-1; display: flex; gap: 6px; align-items: center; padding-left: 5px; color: var(--focus); font-size: 12px; }
-.parsed span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.parsed button, .backlog-toggle { min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
+.tabs { width: 100%; justify-self: stretch; min-width: 0; border-radius: 12px; padding: 3px; }
+.tabs button { min-height: 29px; gap: 6px; font-size: 14px; padding-inline: 3px; }
+.tabs span { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tabs .selected span { padding: 1px 5px; border-radius: 6px; background: var(--brand-soft); }
+.tabs button[aria-pressed=true] { color: var(--brand-ink); }
+@media (max-width: 345px) { .tabs button { gap: 4px; font-size: 13px; } }
+.parsed { grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-left: 5px; color: var(--brand-ink); font-size: 12px; }
+.parsed span { flex: 1 1 2em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.parsed time { flex: none; font-variant-numeric: tabular-nums; }
+.parsed button:last-child { margin-left: auto; }
+.parsed button, .backlog-toggle { flex: none; min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
+.parsed .suggest { display: inline-flex; align-items: center; gap: 3px; color: var(--brand-ink); background: var(--brand-soft); }
+.parsed .suggest[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--brand); }
 .backlog-toggle { font-size: 13px; display: flex; align-items: center; gap: 4px; }
-.tabs span { font-variant-numeric: tabular-nums; }
 .new-task {
-  display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 7px;
-  min-height: 45px; padding: 6px 5px 6px 9px; align-items: center; flex: none;
-  border-radius: 12px; background: var(--field); border: 1px solid var(--outline);
+  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 6px 8px;
+  min-height: 46px; padding: 7px 7px 7px 9px; align-items: center; flex: none;
+  border-radius: 14px; background: var(--field); border: 1px solid var(--outline);
   box-shadow: var(--control-shadow);
 }
-.plus { color: var(--focus); display: grid; place-items: center; padding: 0; height: 28px; }
+.plus { color: var(--brand-ink); background: var(--brand-soft); display: grid; place-items: center; padding: 0; height: 28px; border-radius: 50%; }
+.plus.ready { background: var(--accent-fill); color: var(--accent-text); }
+.plus .ui-icon { stroke-width: 2.25; }
 .new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 15px; caret-color: var(--focus); }
 @supports selector(:has(*)) {
-  .new-task:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 11%, transparent); }
   .new-task input:focus-visible { outline: none; }
 }
 .list-area, .compact-scroll {
@@ -972,7 +1021,8 @@ function confirmRestore() {
   .clear-dialog p { margin: 4px 0 8px; }
 }
 .empty { display: grid; justify-items: center; gap: 10px; padding: 30px 0; font-size: 14px; font-weight: 550; }
-.empty > svg { color: var(--focus); }
+.empty > svg { color: var(--brand); }
+.empty small { text-align: center; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.5; }
 .loading { padding: 12px 3px; font-size: 13px; color: var(--muted); }
 .skeleton { display: flex; gap: 12px; align-items: center; height: 42px; }
 .skeleton::before, .skeleton::after { content: ""; background: var(--subtle); border-radius: 20px; }
@@ -994,11 +1044,11 @@ function confirmRestore() {
 .notice button:last-child { color: var(--muted); }
 .banner.update { order: -1; }
 .panel .notice, .panel .error { order: 1; }
-.todo[data-platform="windows"] .header { display: flex; flex-direction: row-reverse; justify-content: space-between; align-items: center; gap: 4px; flex-wrap: wrap; }
-.todo[data-platform="windows"] .tabs { min-width: 156px; }
-.todo[data-platform="windows"] .tabs button { min-width: 68px; }
-.todo[data-platform="windows"] .new-task { border-radius: 12px; }
-.group-heading { margin: 10px 0 4px; font-size: 16px; }
+.todo[data-platform="windows"] .header { grid-template-columns: 1fr auto; align-items: center; gap: 10px 4px; }
+.todo[data-platform="windows"] .heading { grid-area: 1 / 1; margin-block: 0; }
+.todo[data-platform="windows"] .heading time { display: none; }
+.todo[data-platform="windows"] .controls { grid-area: 1 / 2; }
+.todo[data-platform="windows"] .tabs { grid-column: 1 / -1; }
 .todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
 .todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
 .compact:not(.edge) .compact-header { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
@@ -1027,8 +1077,8 @@ function confirmRestore() {
 .edge-row .compact-title { min-width: 0; flex: 1; line-height: 1.45; font-size: 15px; font-weight: 550; }
 .edge-row small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-weight: 450; }
 .edge-row .overdue { color: var(--danger); }
-.edge-check { display: grid; place-items: center; width: 34px; height: 28px; background: var(--tint); border: 1px solid var(--outline); color: var(--accent); }
-.edge-check svg { stroke-width: 2.5; }
+.edge .edge-row:only-child { border: 0; min-height: 100%; }
+.edge-row .task-check { width: 23px; height: 23px; }
 .edge .finished, .edge .banner { margin-inline: 15px; }
 .edge-empty { flex: 1; font-size: 13px; }
 .title-preview-backdrop { position: fixed; inset: 0; background: rgb(10 22 35 / .28); display: flex; padding: 7px; z-index: 10; }
@@ -1047,7 +1097,7 @@ function confirmRestore() {
 @media (max-height: 380px) {
   .todo:not(.panel, .compact) { --top-inset: 6px; gap: 9px; padding-bottom: 6px; }
   .header { gap: 8px; }
-  .heading:not(.sr-only) { margin-top: -6px; }
+  .heading { margin-top: -10px; }
   .heading h1 { font-size: 21px; }
 }
 @media (max-height: 189px) {

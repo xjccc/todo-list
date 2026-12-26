@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue";
 import RepeatEditor from "./RepeatEditor.vue";
+import UiIcon from "./UiIcon.vue";
+import { suggestedLead } from "./intent";
 import { advanceTime, localDay, localTime, nextDay, shortDateLabel, validCalendarDate, validDeadline, type Schedule, type Task } from "./tasks";
 import { readReminders, setReminders } from "./reminders";
 
@@ -13,6 +15,16 @@ const plan = ref(original?.planDate ?? "");
 const before = ref<number | "">(original?.remindBefore ?? 0);
 const follow = ref(original?.waitingUntil?.replace(" ", "T") ?? "");
 const followMinute = computed(() => follow.value.replace("T", " "));
+const tomorrow = computed(() => nextDay(props.today));
+const nowMinute = computed(() => props.today + " " + props.now);
+const suggestion = computed(() => {
+  const { title, dueDate, dueTime } = props.task;
+  return suggestedLead(title, dueDate, dueTime, props.today, props.now);
+});
+const reminderOptions = computed(() => {
+  const minutes = suggestion.value;
+  return minutes && minutes < 15 ? [0, minutes, 15, 30, 60] : [0, 15, 30, 60];
+});
 const reminder = computed(() => {
   const { dueDate, dueTime } = props.task;
   if (!dueDate || !dueTime || !Number.isInteger(before.value)) return "";
@@ -27,7 +39,7 @@ const error = computed(() => {
   if (follow.value) {
     const [day, time] = followMinute.value.split(" ");
     if (!time || !validDeadline(day, time)) return "跟进时间无效";
-    if (followMinute.value !== original?.waitingUntil && followMinute.value <= props.today + " " + props.now) {
+    if (followMinute.value !== original?.waitingUntil && followMinute.value <= nowMinute.value) {
       return "请选择将来的跟进时间";
     }
   }
@@ -45,8 +57,22 @@ async function enable() {
   } catch { warning.value = "未能开启提醒，请到应用设置重试。"; }
   finally { updating.value = false; }
 }
+function unchanged() {
+  const rule = repeat.value;
+  const previous = original?.repeat;
+  return plan.value === (original?.planDate ?? "")
+    && before.value === (original?.remindBefore ?? 0)
+    && followMinute.value === (original?.waitingUntil ?? "")
+    && rule?.kind === previous?.kind && rule?.until === previous?.until
+    && rule?.day === previous?.day && rule?.every === previous?.every
+    && rule?.weekdays?.slice().sort().join() === previous?.weekdays?.slice().sort().join();
+}
 function submit() {
   if (props.busy || updating.value || error.value) return;
+  if (unchanged()) {
+    emit("close");
+    return;
+  }
   const current = new Date();
   if (follow.value && followMinute.value !== original?.waitingUntil &&
       followMinute.value <= localDay(current) + " " + localTime(current)) {
@@ -69,44 +95,63 @@ onMounted(async () => {
 </script>
 
 <template>
-  <dialog ref="dialog" aria-labelledby="schedule-heading" @cancel.prevent="!updating && emit('close')" @keydown.stop>
+  <dialog ref="dialog" aria-labelledby="schedule-heading" aria-describedby="schedule-subject"
+    @cancel.prevent="!busy && !updating && emit('close')" @keydown.stop>
     <form @submit.prevent="submit">
-      <h2 id="schedule-heading">安排任务</h2>
-      <p class="subject">{{ task.title }}</p>
+      <header>
+        <h2 id="schedule-heading">安排任务</h2>
+        <span class="deadline">
+          <UiIcon name="clock" :size="14" />
+          {{ task.dueDate ? shortDateLabel(task.dueDate, today, true, task.dueTime) + ' 截止' : '无截止日期' }}
+        </span>
+        <p id="schedule-subject" :title="task.title">{{ task.title }}</p>
+      </header>
       <div class="fields inset-scroll">
         <section>
-          <label for="plan-date">计划执行</label>
+          <label for="plan-date"><UiIcon name="calendar-check" :size="16" />计划执行</label>
           <input id="plan-date" type="date" v-model="plan" min="0001-01-01" max="9999-12-31">
-          <div class="presets">
-            <button type="button" @click="plan=today">今天</button>
-            <button type="button" @click="plan=nextDay(today)">明天</button>
-            <button type="button" @click="plan=''">清除计划</button>
+          <div class="presets" role="group" aria-label="快捷计划">
+            <button type="button" :aria-pressed="plan===today" @click="plan=today">今天</button>
+            <button type="button" :aria-pressed="plan===tomorrow" @click="plan=tomorrow">明天</button>
+            <button v-if="plan" type="button" class="clear" @click="plan=''">清除计划</button>
           </div>
-          <p>截止日期保持不变 · {{ shortDateLabel(task.dueDate, today, true, task.dueTime) }}</p>
         </section>
         <section v-if="task.dueTime">
-          <label for="before">提前提醒（分钟）</label>
-          <input id="before" v-model.number="before" type="number" min="0" max="10080" step="1" required>
-          <div class="presets">
-            <button v-for="m in [0,15,30,60]" :key="m" type="button" :aria-pressed="before===m" @click="before=m">{{ m ? m+' 分' : '到期' }}</button>
+          <label for="before"><UiIcon name="bell" :size="16" />提前提醒<span class="sr-only">（分钟）</span></label>
+          <div class="minutes">
+            <input id="before" v-model.number="before" type="number" min="0" max="10080" step="1" required>
+            <span aria-hidden="true">分钟</span>
           </div>
-          <p v-if="reminder && !error">{{ reminder }} 提醒{{ reminder < today+' '+now ? ' · 提醒时间已过' : '' }}</p>
+          <div class="presets lead" role="group" aria-label="快捷提醒">
+            <button v-for="minutes in reminderOptions" :key="minutes" type="button"
+              :title="minutes === suggestion ? '建议提前 ' + minutes + ' 分钟' : undefined"
+              :aria-pressed="before === minutes" @click="before=minutes">
+              <UiIcon v-if="minutes === suggestion" name="sparkles" :size="13" />
+              {{ minutes ? minutes + ' 分' : '到期' }}
+            </button>
+          </div>
+          <p v-if="reminder && (before || reminder < nowMinute)" :class="{warn:reminder < nowMinute}">
+            {{ shortDateLabel(reminder.slice(0,10), today, true, reminder.slice(11)) }} 提醒{{ reminder < nowMinute ? ' · 提醒时间已过' : '' }}
+          </p>
         </section>
-        <p v-else>在清单中点日期设置截止时分后，可选择提前提醒。</p>
+        <section v-else>
+          <span class="topic"><UiIcon name="bell" :size="16" />提前提醒</span>
+          <span class="unavailable">先在清单设置截止时间</span>
+        </section>
         <section>
-          <label for="follow">等待跟进</label>
-          <input id="follow" v-model="follow" type="datetime-local" min="0001-01-01T00:00" max="9999-12-31T23:59">
-          <div class="presets">
-            <button type="button" @click="follow=nextDay(today)+'T09:00'">明早 9 点</button>
-            <button type="button" @click="follow=''">结束等待</button>
+          <label for="follow"><UiIcon name="follow" :size="16" />等待跟进</label>
+          <div class="follow-actions">
+            <button type="button" @click="follow=tomorrow+'T09:00'">明早 9 点</button>
+            <button v-if="follow" type="button" class="clear" @click="follow=''">结束等待</button>
           </div>
-          <p v-if="follow">等待期间暂离今日清单和悬浮窗{{ original?.focusDate===today ? '，同时取消今日重点' : '' }}。到时自动回到今天。</p>
-          <p v-if="follow && reminder && followMinute>=reminder" class="warn">跟进时间不早于原提醒，届时只提醒跟进。</p>
+          <input id="follow" v-model="follow" type="datetime-local" min="0001-01-01T00:00" max="9999-12-31T23:59">
+          <p v-if="followMinute > nowMinute">等待期间从今天和悬浮窗隐藏{{ original?.focusDate===today ? '，并取消今日重点' : '' }}，到时自动返回。</p>
+          <p v-if="follow && reminder && followMinute>=reminder" class="warn">跟进时间不早于原提醒，只提醒跟进。</p>
         </section>
         <RepeatEditor v-model="repeat" :due-date="task.dueDate" />
         <div v-if="enabled===false && (follow || reminder)" class="enable">
           <span>应用提醒已关闭</span>
-          <button type="button" :disabled="updating" @click="enable">开启全部提醒</button>
+          <button type="button" :disabled="updating || busy" @click="enable">开启全部提醒</button>
         </div>
         <p v-if="warning" role="alert">{{ warning }}</p>
       </div>
@@ -120,28 +165,77 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-dialog { border: 1px solid var(--outline); border-radius: 18px; background: var(--surface); color: var(--text);
-  width: min(338px, 94vw); padding: 0; box-shadow: var(--shadow); max-height: 96vh; }
-dialog::backdrop { background: rgb(10 15 25 / .32); }
-form { padding: 14px; max-height: calc(100vh - var(--title-inset, 0px) - 18px); display: flex; flex-direction: column; gap: 6px; }
-h2 { font-size: 17px; margin: 0; }
-p { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.45; }
-.subject { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; flex-shrink: 0; }
-.fields { min-height: 34px; display: flex; flex-direction: column; gap: 9px; }
-section { display: grid; grid-template-columns: auto minmax(0,1fr); column-gap: 8px; row-gap: 6px; align-items: center;
-  border-top: 1px solid var(--line); padding-top: 8px; }
-label { font-size: 13px; font-weight: 550; }
-input { background: var(--field); border: 1px solid var(--outline); width: 100%; padding: 4px 6px; min-height: 30px; font-size: 13px; }
-#follow, section p, .presets { grid-column: 1/-1; }
-.presets, footer, .enable { display: flex; gap: 6px; align-items: center; font-size: 12px; }
-.presets button, footer button, .enable button { min-height: 29px; flex: 1; padding: 4px; }
-button:not(.primary) { background: var(--soft); }
-.presets [aria-pressed=true], .enable button { background: var(--selection-bg); color: var(--selection-fg); }
+dialog {
+  inset-block-start: var(--title-inset, 0px);
+  width: min(366px, calc(100vw - 16px)); max-width: none; max-height: none; padding: 0;
+  background: var(--surface); color: var(--text); border: 1px solid var(--outline);
+  border-radius: 18px; box-shadow: var(--shadow);
+}
+dialog::backdrop { background: rgb(11 28 55 / .27); }
+form {
+  display: flex; flex-direction: column; max-height: calc(100vh - var(--title-inset, 0px) - 18px);
+  padding: 14px 16px;
+}
+header, section { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px 10px; }
+header { padding-bottom: 10px; }
+h2 { margin: 0; font-size: 17px; }
+.deadline, .minutes, .unavailable, .follow-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 5px;
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+p { grid-column: 1/-1; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+#schedule-subject { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fields {
+  min-height: 0; border-block: 1px solid var(--hairline); padding-inline: 3px;
+  margin-inline-start: -3px; scroll-padding-block: 8px;
+}
+section { padding-block: 9px; }
+section + section, .enable { border-top: 1px solid var(--hairline); }
+.fields :deep(label), .topic {
+  display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600;
+}
+.fields :deep(label .ui-icon), .topic .ui-icon { color: var(--brand-ink); }
+.fields :deep(input), .fields :deep(select) {
+  width: 100%; min-width: 0; min-height: 32px; padding: 4px 7px; color: var(--text);
+  border: 1px solid var(--outline); border-radius: 9px; font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.fields :deep(input) { background: var(--field); }
+.fields :deep(:focus-visible) { outline-offset: 0; }
+#before { width: 80px; }
+#follow, .presets { grid-column: 1/-1; }
+.presets, .enable, footer { display: flex; align-items: center; gap: 6px; }
+.presets button, .follow-actions button, .enable button {
+  padding: 3px 7px; min-height: 27px; font-size: 12px; font-weight: 550; color: var(--brand-ink);
+}
+.presets button { flex: 1; }
+.lead { gap: 4px; }
+.lead button {
+  display: flex; justify-content: center; align-items: center; gap: 2px; padding-inline: 1px; white-space: nowrap;
+}
+.lead .ui-icon { color: var(--brand-ink); }
+.presets [aria-pressed="false"]:not(:hover) { color: var(--muted); background: var(--soft); }
+.presets [aria-pressed="true"], .enable button:not(:hover) { background: var(--brand-soft); }
+button.clear { color: var(--muted); }
 .warn, .enable { color: var(--warning); }
-[role=alert] { color: var(--danger); }
-footer button { min-height: 33px; font-size: 14px; }
-@media (max-height: 220px) {
-  form { padding: 8px 11px; gap: 3px; }
-  h2, .subject { display: none; }
+.enable { padding-block: 7px; justify-content: space-between; font-size: 12px; }
+[role=alert] { color: var(--danger); padding-top: 6px; }
+footer { gap: 9px; padding-top: 10px; }
+footer button { min-height: 35px; flex: 1; font-size: 14px; }
+footer button:first-child { flex: .62; }
+footer button:first-child:not(:hover) { background: var(--soft); }
+@media (max-height: 480px) {
+  form { padding-block: 11px; }
+  header { padding-bottom: 7px; }
+  section { row-gap: 4px; padding-block: 7px; }
+  footer { padding-top: 8px; }
+}
+@media (max-width: 340px) {
+  form { padding-inline: 13px; }
+  .follow-actions { gap: 2px; }
+  .follow-actions button { padding-inline: 4px; }
+}
+@media (max-height: 235px) {
+  form { padding-block: 7px; }
+  header { display: none; }
 }
 </style>

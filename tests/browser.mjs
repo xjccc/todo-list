@@ -60,7 +60,7 @@ function contrastCheck(page, behind) {
       return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
     };
     const results = {};
-    for (const selector of ["h1", ".tabs .selected", ".tabs button:not(.selected)", ".new-task input", ".new-task .date-button", ".task-title", ".date-button.overdue", ".footer", ".completed-toggle"]) {
+    for (const selector of ["h1", ".tabs .selected", ".tabs button:not(.selected)", ".new-task input", ".new-task .date-button", ".task-title", ".date-button.overdue", ".footer", ".heading time", ".completed-toggle"]) {
       const element = node.querySelector(selector);
       results[selector] = contrast(rgba(getComputedStyle(element, selector === ".new-task input" ? "::placeholder" : null).color), background(element));
     }
@@ -87,7 +87,8 @@ async function testPolishedSurfaces() {
     assert.deepEqual(controls,[["缩为悬浮窗 (⌘⌥S)",94,16],["置顶",60,16],["更多设置",26,16]]);
     const fills=await page.locator(".todo,.tabs .selected,.new-task").evaluateAll(nodes=>
       nodes.map(node=>getComputedStyle(node).backgroundColor.match(/[\d.]+/g).slice(0,3).map(Number)));
-    assert.ok(fills.every(([r,g,b])=>r===g && g===b),"neutral window surface and selection");
+    assert.ok(fills.every(([r,g,b])=>r<=g && g<=b && b-r<=30),"cool neutral surfaces, legible controls");
+    assert.ok(await page.locator(".heading img").evaluate(img => img.complete && img.naturalWidth >= 128));
     const title=page.getByRole("button",{name:"修改：整理设计评审材料",exact:true});
     const before=await title.evaluate(node=>({background:getComputedStyle(node).backgroundColor,color:getComputedStyle(node).color,width:node.getBoundingClientRect().width}));
     await title.hover();
@@ -314,7 +315,7 @@ async function testRealWindowFeedback() {
   await panel.waitFor({state:"detached"});
   await page.getByRole("button",{name:"更多设置"}).click();await page.getByRole("button",{name:"应用设置"}).click();
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-settings.png")});
-  await page.getByRole("heading",{name:"外观",exact:true}).scrollIntoViewIfNeeded();
+  await page.getByRole("heading",{name:"主题",exact:true}).scrollIntoViewIfNeeded();
   await page.getByRole("button",{name:"深色",exact:true}).click();
   await page.getByRole("button",{name:"保存窗口设置"}).click();await settled(page);
   assert.equal(await page.locator(".todo").getAttribute("data-theme"),"dark");
@@ -327,8 +328,7 @@ async function testRealWindowFeedback() {
   await page.emulateMedia({colorScheme:"dark"});
   const dark=await page.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor);
   assert.notEqual(light,dark);
-  await page.getByRole("button",{name:"更多设置",exact:true}).click();
-  await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+  await page.getByRole("button",{name:"切换到悬浮窗"}).click();
   await page.getByRole("button",{name:"悬浮窗选项",exact:true}).click();
   await page.getByRole("button",{name:"缩为单项贴条"}).click();
   await page.setViewportSize({width:320,height:148});
@@ -344,7 +344,7 @@ async function testRealWindowFeedback() {
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-edge-completed.png")});
   await page.getByRole("checkbox",{name:"恢复：整理旅行照片"}).click();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="c").completed),false);
-  await page.getByRole("button",{name:"已完成 0",exact:true}).waitFor();
+  await page.locator(".completed-toggle").waitFor({state:"detached"});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
   await page.close();
   console.log("PASS: date calendar fixed layer/no row expansion/month nav, Escape/focus/outside; delete confirmation; explicit and live system theme; true 320x148 edge completed disclosure/restore.");
@@ -519,8 +519,7 @@ async function testDeadlines() {
   const [first,replayed] = await page.evaluate(()=>window.todoFixture.calls.slice(-2));
   assert.deepEqual(first,replayed);
   assert.equal(first.operation.dueTime,"00:00");
-  await page.getByRole("button",{name:"更多设置",exact:true}).click();
-  await button("缩为悬浮窗").click();
+  await button("切换到悬浮窗").click();
   await page.setViewportSize({width:320,height:240});
   await button("调整日期 提交周报：逾期 00:00").waitFor();
   await deadline.click();
@@ -628,13 +627,13 @@ async function testSettingsRecovery() {
   await page.goto(base);
   await settled(page);
   await button("更多设置").click();
+  await button("备份与恢复").click();
+  await button("导出备份").waitFor();
+  assert.ok(await button("导出备份").evaluate(el=>document.activeElement===el));
   await button("本机快照").click();
   await page.getByText("还没有快照。").waitFor();
   await page.keyboard.press("Escape");
-  assert.ok(await button("更多设置").evaluate(el=>document.activeElement===el));
-  await button("更多设置").click();
-  await button("应用设置").click();
-  await button("关于").click();
+  assert.ok(await button("本机快照").evaluate(el=>document.activeElement===el));
   await page.evaluate(()=>{
     const f=window.todoFixture;
     f.snapshots=[{id:42,day:"2026-12-22",kind:"daily"}];
@@ -768,7 +767,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"切换悬浮排序：最重要"}).click();
   await page.getByRole("button",{name:"今日未完成",exact:true}).click();
   await page.getByRole("button",{name:"切换悬浮排序：今日未完成"}).waitFor();
-  assert.match(await page.locator(".compact-header").innerText(),/待办\s*·\s*今天/);
+  assert.match(await page.locator(".compact-header").innerText(),/今日未完成/);
   assert.deepEqual(await page.locator(".compact-title").allTextContents(),["普通事项","最近事项"]);
   await page.getByRole("button",{name:"悬浮窗选项",exact:true}).click();
   await page.getByRole("button",{name:"悬浮窗设置"}).click();
@@ -1057,8 +1056,7 @@ async function testCompactScrollbar() {
   await page.goto(base);
   await settled(page);
   const button = name => page.getByRole("button",{name,exact:true});
-  await button("更多设置").click();
-  await button("缩为悬浮窗").click();
+  await button("切换到悬浮窗").click();
   const list = page.locator(".compact-scroll");
   const more = list.locator(".more-row").first();
   const before = await more.boundingBox();
@@ -1158,8 +1156,8 @@ async function testClearCompleted() {
     await settled(page);
     const button=name=>page.getByRole("button",{name,exact:true});
     if (mode!=="full") {
-      await button("更多设置").click();
-      await button(mode==="compact"?"缩为悬浮窗":"缩为边角贴条").click();
+      if (mode==="edge") await button("更多设置").click();
+      await button(mode==="compact"?"切换到悬浮窗":"缩为边角贴条").click();
       await page.setViewportSize({width:320,height:148});
     }
     const clear=button("清空已完成事项");
@@ -1197,7 +1195,7 @@ async function testClearCompleted() {
       assert.equal(ids[0],ids[1]);
     }
     await button("撤销").waitFor();
-    assert.ok(await button("已完成 0").isDisabled());
+    assert.equal(await page.locator(".completed-toggle").count(),0);
     assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks),[seed[0]]);
     await button("撤销").click();
     await clear.waitFor();
@@ -1240,10 +1238,9 @@ async function testFloatingPreferences() {
       await button("保存并切换到悬浮窗").click();
     } else {
       await button("保存窗口设置").click();
-      await button("更多设置").click();
-      await page.getByText("最近截止 · 最多 "+count+" 项").waitFor();
-      if (count===2) await capture("menu");
-      await button("缩为悬浮窗").click();
+      assert.equal(await button("切换到悬浮窗").getAttribute("aria-description"),"最近截止 · 最多 "+count+" 项");
+      if (count===2) await capture("compact-action");
+      await button("切换到悬浮窗").click();
     }
     await page.setViewportSize({width:320,height});
     await button("切换悬浮排序：最近截止").waitFor();
@@ -1277,8 +1274,7 @@ async function testWindowModes() {
  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
  await page.goto(base);await settled(page);
  await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("行内输入未提交");
- await page.getByRole("button",{name:"更多设置",exact:true}).click();
- await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+ await page.getByRole("button",{name:"切换到悬浮窗"}).click();
  await page.getByText("请先保存或取消待办草稿，再切换窗口").waitFor();
  await page.getByRole("button",{name:"更多设置"}).click();
  await page.getByRole("button",{name:"应用设置"}).click();
@@ -1290,8 +1286,7 @@ async function testWindowModes() {
  assert.equal(await page.evaluate(()=>window.todoFixture.prefs.display.mode),"full");
  assert.equal(await page.getByRole("textbox",{name:"添加待办",exact:true}).inputValue(),"行内输入未提交");
  await page.getByRole("textbox",{name:"添加待办",exact:true}).fill("");
- await page.getByRole("button",{name:"更多设置",exact:true}).click();
- await page.getByRole("button",{name:"缩为悬浮窗"}).click();
+ await page.getByRole("button",{name:"切换到悬浮窗"}).click();
  await page.getByText("专注待办", {exact:true}).waitFor({state:"attached"});
  await page.setViewportSize({width:320,height:180});
  assert.equal(await page.locator(".compact-title").count(),2);
@@ -1341,8 +1336,7 @@ async function testLongTitles(){
  ],material:"liquidGlass"});
  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
  await page.goto(base);await settled(page);
- await page.getByRole("button",{name:"更多设置",exact:true}).click();
- await page.getByRole("button",{name:"缩为悬浮窗"}).click();await page.getByText("专注待办",{exact:true}).waitFor({state:"attached"});
+ await page.getByRole("button",{name:"切换到悬浮窗"}).click();await page.getByText("专注待办",{exact:true}).waitFor({state:"attached"});
  await page.setViewportSize({width:320,height:240});
  const title=page.locator(".focus-task-name").first();
  await page.waitForFunction(()=>document.querySelector(".focus-task-name")?.dataset.running==="true");
@@ -1654,7 +1648,7 @@ async function testReminders() {
   const background = () => popup.locator(".reminder-window").evaluate(node => getComputedStyle(node).backgroundColor);
   assert.match(await background(), /^rgba/);
   await popup.emulateMedia({ contrast:"more" });
-  assert.equal(await background(), "rgb(16, 16, 16)");
+  assert.equal(await background(), "rgb(17, 24, 34)");
   assert.equal(await popup.evaluate(()=>window.reminderFixture.plays.length),0);
   await popup.emulateMedia({reducedMotion:"no-preference"});
   const dismiss = popup.getByRole("button",{name:"知道了"});
@@ -1692,6 +1686,8 @@ async function testReminders() {
   const caption = popup.locator(".caption");
   await caption.getByText("今天 14:30 截止").waitFor();
   assert.match(await caption.innerText(), /还有 15 分钟/);
+  assert.equal(await popup.locator(".scene").getAttribute("aria-label"),"会议");
+  assert.match(await popup.locator(".message p").innerText(),/议程/);
   const snooze = popup.getByRole("button",{name:"10 分钟后再提醒"});
   const complete = popup.getByRole("button",{name:"完成", exact:true});
   for (const button of [dismiss,snooze,complete]) {
@@ -1724,6 +1720,7 @@ async function testReminders() {
     state.notify({});
   });
   await popup.getByText("今天 14:40 跟进").waitFor();
+  assert.equal(await popup.locator(".scene").getAttribute("aria-label"),"跟进");
   assert.match(await caption.innerText(), /跟进提醒/);
   await snooze.click();
   await popup.getByRole("heading").waitFor({state:"detached"});
@@ -1849,7 +1846,7 @@ async function run() {
   await page.getByRole("button", { name: "更多设置" }).click();
   await page.getByRole("button", { name: "不透明内容", exact: true }).click();
   await page.locator(".todo[data-material='opaque']").waitFor();
-  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(248, 248, 245)");
+  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(248, 250, 252)");
   await page.reload();
   await settled(page);
   await page.locator(".todo[data-material='opaque']").waitFor();
@@ -1936,22 +1933,23 @@ async function run() {
   await page.getByRole("button", { name: "已置顶", exact: true }).waitFor();
   await page.evaluate(() => { window.todoFixture.rejectBackup = true; });
   await page.getByRole("button", { name: "更多设置" }).click();
+  await page.getByRole("button", {name:"备份与恢复"}).click();
   await page.getByRole("button", { name: "从文件恢复" }).click();
   await page.getByRole("alert").waitFor();
   assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 4);
-  await page.getByRole("button", { name: "关闭", exact: true }).first().click();
+  await page.getByRole("alert").getByRole("button",{name:"关闭",exact:true}).click();
   await page.evaluate(() => {
     window.todoFixture.rejectBackup = false;
     window.todoFixture.nextBackup = { version: 1, tasks: [{ id: "restore-id", title: "非常长的待办标题".repeat(10), dueDate: "2026-12-22", completed: false, createdOrder: 42 }] };
   });
-  await page.getByRole("button", { name: "更多设置" }).click();
   await page.getByRole("button", { name: "从文件恢复" }).click();
   await page.getByText("恢复 1 条任务？", { exact: true }).waitFor();
   await page.getByRole("button", { name: "取消", exact: true }).click();
   assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 4);
-  await page.getByRole("button", { name: "更多设置" }).click();
   await page.getByRole("button", { name: "从文件恢复" }).click();
   await page.getByRole("button", { name: "确认替换", exact: true }).click();
+  await page.getByText("已恢复，原清单已存入本机快照").waitFor();
+  await page.getByRole("region",{name:"应用设置"}).getByRole("button",{name:"关闭",exact:true}).click();
   await settled(page);
   await page.setViewportSize({ width: 320, height: 460 });
   const layout = await page.locator(".task-row").evaluate((row) => {
@@ -1993,7 +1991,8 @@ async function run() {
   const titles = ["确认周五会议", "整理电子资料", "阅读新文章", "提交差旅报销", "下班取快递", "计划周末活动", "挑选书架", "整理项目文件", "更新采购清单", "练习外语"];
   const ten = ["2026-12-22", null, "2026-12-25", "2026-12-21", "2026-12-22", "2026-12-25", null, "2026-12-23", "2026-12-25", null]
     .map((dueDate, index) => ({ id: `seed-${index}`, title: titles[index], dueDate, completed: false, createdOrder: index + 1 }));
-  await countsPage.addInitScript(installDesktopFixture, ten);
+  const finished = {id:"finished",title:"已处理的事项",dueDate:"2026-12-22",completed:true,createdOrder:11};
+  await countsPage.addInitScript(installDesktopFixture, [...ten,finished]);
   await countsPage.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
   await countsPage.goto(base);
   await settled(countsPage);
@@ -2006,12 +2005,12 @@ async function run() {
   assert.ok(Object.values(lightContrast.text).every(value => value >= 4.5) && lightContrast.checkbox >= 3, JSON.stringify(lightContrast));
   if (process.env.TODO_SCREENSHOT) await countsPage.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-counts.png") });
   await countsPage.emulateMedia({ contrast: "more" });
-  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(248, 248, 245)");
+  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(248, 250, 252)");
   await countsPage.close();
 
   const dark = await browser.newPage({ viewport: { width: 320, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "dark" });
   const longTasks = ten.map(task => task.id === "seed-0" ? { ...task, title: "确认周五会议时间并整理需要提前准备的材料" } : task);
-  await dark.addInitScript(installDesktopFixture, { tasks: longTasks, material: "liquidGlass" });
+  await dark.addInitScript(installDesktopFixture, { tasks: [...longTasks,finished], material: "liquidGlass" });
   await dark.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
   await dark.goto(base);
   await settled(dark);
@@ -2027,7 +2026,7 @@ async function run() {
   }));
   if (process.env.TODO_SCREENSHOT) await dark.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-dark.png") });
   await dark.emulateMedia({ contrast: "more" });
-  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(16, 16, 16)");
+  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(17, 24, 34)");
   await dark.emulateMedia({ forcedColors: "active" });
   assert.equal(await dark.locator(".task-check").first().evaluate(node => getComputedStyle(node).appearance), "auto");
   await dark.close();
@@ -2041,7 +2040,7 @@ async function run() {
     await fallback.locator(`.todo[data-material='${expected}']`).waitFor();
     if (expected === "opaque") {
       const actual=await fallback.locator(".todo").evaluate(node=>({background:getComputedStyle(node).backgroundColor,opacity:getComputedStyle(node).opacity}));
-      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(16, 16, 16)":"rgb(248, 248, 245)",opacity:"1"});
+      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(17, 24, 34)":"rgb(248, 250, 252)",opacity:"1"});
     }
     if (material === "unknown") {
       await fallback.evaluate(() => {

@@ -221,7 +221,9 @@ watch([() => props.value, () => props.time], () => {
   color: var(--muted); white-space: nowrap; font-size: 13px; font-weight: 450;
   font-variant-numeric: tabular-nums;
 }
-.date-button.with-icon { padding-inline: 7px; font-size: 14px; border-radius: 12px; }
+.date-button.with-icon { padding-inline: 8px; font-size: 13px; border-radius: 9px; background: var(--brand-soft); color: var(--brand-ink); }
+.date-button.with-icon:enabled:hover { box-shadow: inset 0 0 0 1px var(--brand); }
+.date-button.today:not(.with-icon, .overdue) { color: var(--brand-ink); }
 .date-button[aria-expanded="true"] { background: var(--soft); box-shadow: inset 0 0 0 1px var(--line); }
 .date-button.overdue { color: var(--danger); font-weight: 550; }
 .calendar-header, .custom-date header { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }

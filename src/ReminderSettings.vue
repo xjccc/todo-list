@@ -193,11 +193,11 @@ async function send() {
   <section class="reminders" aria-label="提醒设置">
     <div>
       <label class="checklabel">
-        <UiIcon name="clock" /><strong>到期提醒</strong>
+        <UiIcon name="bell" /><strong>到期提醒</strong>
         <input class="switch" type="checkbox" aria-label="到期提醒" :checked="enabled === true"
           :disabled="enabled === null || busy" @change="updateSwitch(($event.target as HTMLInputElement).checked)">
       </label>
-      <p class="muted">内置动效到期时全屏播放。在主窗按 F6 可切到提醒卡片，按回车确认。</p>
+      <p class="muted key-hint">内置动效全屏播放。主窗按 <kbd>F6</kbd> 切到提醒，回车确认。</p>
       <p v-if="switchError" role="alert" class="panel-error">
         {{ switchError }} <button v-if="enabled === null" :disabled="busy" @click="updateSwitch()">重新读取</button>
       </p>
@@ -267,26 +267,30 @@ async function send() {
 
 <style scoped>
 .reminders, .editor, .content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.reminders { flex: none; min-width: 0; padding: 4px; font-size: 13px; }
+.reminders { flex: none; min-width: 0; padding: 4px; gap: 8px; font-size: 13px; }
+.key-hint { font-size: 12px; }
+.key-hint kbd { font: inherit; font-weight: 600; color: var(--brand-ink); }
 .checklabel { font-size: 15px; margin-bottom: 5px; }
-.checklabel strong { flex: 1; }
+.checklabel strong { flex: 1; font-weight: 620; }
+.checklabel svg, .playback button svg, .actions button svg { color: var(--brand-ink); }
 .playback, .playback button { display: flex; align-items: center; gap: 7px; }
 .playback { justify-content: space-between; }
 .playback .checklabel { font-size: 13px; margin: 0; gap: 10px; }
 .playback button { min-height: 30px; }
 .stage {
-  position: relative; height: 112px; overflow: hidden; border-radius: 15px;
-  background: var(--field); border: 1px solid var(--outline); box-shadow: var(--control-shadow);
+  position: relative; height: clamp(88px, 21vh, 116px); overflow: hidden; border-radius: 14px;
+  background: radial-gradient(ellipse at 50% 30%, var(--brand-soft), var(--field));
+  border: 1px solid var(--hairline);
 }
 .stage button {
   position: absolute; top: 6px; right: 6px; padding: 0; width: 27px; height: 27px;
-  border-radius: 50%; display: grid; place-items: center;
+  border-radius: 9px; display: grid; place-items: center; color: var(--brand-ink);
 }
 .stage span { position: absolute; bottom: 7px; left: 10px; font-size: 11px; }
 .actions { display: flex; gap: 7px; }
-.actions button { display: flex; gap: 5px; justify-content: center; align-items: center; flex: 1; min-height: 34px; }
+.actions button { display: flex; gap: 5px; justify-content: center; align-items: center; flex: 1; min-height: 33px; border-radius: 10px; }
 .actions button.primary { flex: 2; }
-.save { padding-top: 9px; border-top: 1px solid var(--line); }
+.save { padding-top: 8px; border-top: 1px solid var(--hairline); }
 .save button { font-size: 14px; min-height: 36px; }
 dialog { width: min(340px, 92%); border: 1px solid var(--outline); background: var(--surface);
   border-radius: 17px; box-shadow: var(--shadow); color: var(--text); padding: 0; }
@@ -301,6 +305,6 @@ summary { cursor: pointer; }
 .prompt { white-space: pre-wrap; user-select: text; }
 @media (max-height: 450px) {
   .reminders { gap: 7px; }
-  .stage { height: 98px; }
+  .stage { height: 88px; }
 }
 </style>

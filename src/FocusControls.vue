@@ -31,7 +31,10 @@ function selectFocus(filter: FocusMode) {
     :aria-label="edge ? '贴条选项' : '切换悬浮排序：' + focusLabels[focus]" :title="edge ? '贴条选项' : '切换悬浮排序'"
     :aria-expanded="open==='filters'" aria-haspopup="dialog" @click="open = open==='filters' ? null : 'filters'">
     <UiIcon v-if="edge" name="chevron-down" :size="16" />
-    <template v-else><strong>待办</strong> · {{ focus==='today' ? '今天' : focusLabels[focus] }}</template>
+    <template v-else>
+      <UiIcon :name="focus==='upcoming' ? 'orbit' : focus==='highlights' ? 'star' : focus==='deadline' ? 'timer' : focus==='priority' ? 'flag' : 'calendar-check'" :size="17" />
+      <strong>{{ focusLabels[focus] }}</strong><UiIcon name="chevron-down" :size="13"/>
+    </template>
   </button>
   <div v-if="!edge" class="controls">
     <button ref="more" aria-label="悬浮窗选项" title="悬浮窗选项" :disabled="locked" aria-haspopup="dialog"
@@ -66,7 +69,8 @@ function selectFocus(filter: FocusMode) {
 .filter.compact-label {
   gap: 5px; margin-left: -5px; font-size: 14px; font-weight: 500; color: var(--muted);
 }
-.filter strong { color: var(--text); font-weight: 650; }
+.filter.compact-label { color: var(--brand-ink); }
+.filter strong { font-weight: 650; }
 .options button {
   display: flex; width: 100%; align-items: center; gap: 8px;
   font-size: 13px; min-height: 31px; padding: 6px 10px;

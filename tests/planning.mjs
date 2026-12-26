@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { reminderHint, suggestedLead } from "../src/intent.ts";
 import { advanceTime, countdown, focusedTasks, unfinished } from "../src/tasks.ts";
 
 const day = "2026-12-26";
@@ -12,6 +13,23 @@ const old = [1,2,3].map(i => ({...meeting, id:"old"+i, title:"报销"+i, dueDate
 const later = {...meeting, id:"later", dueDate:next, schedule:{planDate:day}};
 const follow = {...meeting, id:"waiting", dueDate:null, dueTime:null, schedule:{waitingUntil:day+" 14:50"}};
 const now = "14:40";
+for (const [title,minutes,icon] of [
+  ["开会",15,"people"],["线上会议",15,"video"],["去机场",30,"route"],["回电话",5,"phone"],
+  ["提交周报",30,"document"],["报销",30,"wallet"],["跑步",15,"activity"],["取快递",5,"box"],
+]) {
+  assert.equal(suggestedLead(title,next,"09:00",day,now),minutes);
+  assert.equal(reminderHint({...meeting,title},15,false).icon,icon);
+}
+assert.equal(suggestedLead("开会",day,"14:48",day,now),5);
+assert.equal(suggestedLead("开会",day,"14:45",day,now),undefined);
+for (const title of ["取消开会", "不开会", "禁止通话", "别给客户打电话", "是否去机场", "待确认开会时间"]) {
+  assert.equal(suggestedLead(title,day,"15:00",day,now),undefined);
+  assert.equal(reminderHint({...meeting,title},0,false).icon,"bell");
+}
+assert.equal(suggestedLead("别忘了回电话",day,"15:00",day,now),5);
+assert.equal(suggestedLead("开会",next,null,day,now),undefined);
+assert.equal(reminderHint(meeting,0,true).icon,"follow");
+assert.equal(reminderHint(meeting,-8,false).icon,"timer");
 const items = [...old,meeting,later,follow];
 assert.deepEqual(focusedTasks(items,day,{focus:"upcoming",count:3},now),[meeting,later]);
 assert.deepEqual(focusedTasks(items,day,{focus:"deadline",count:3},now),old);
@@ -51,8 +69,7 @@ async function exercise(material,colorScheme,width) {
     if (process.env.TODO_SHOTS) await page.screenshot({path:process.env.TODO_SHOTS+"/"+material+"-"+state+".png"});
   }
   async function setFocus(title) {
-    await click("任务操作："+title);
-    await click("设为今日重点");
+    await click("设为今日重点："+title);
     await saved();
   }
   async function paste(lines) {
@@ -73,13 +90,38 @@ async function exercise(material,colorScheme,width) {
   await input.fill("明天交周报");
   await click("保留原文");
   await button("新任务日期：今天").waitFor();
+  await input.fill("今天下午三点开会");
+  await click("提前15分钟提醒");
+  await page.locator(".suggest").filter({hasText:"14:45"}).waitFor();
+  await shot("suggestion");
+  await click("取消建议提醒");
+  await click("提前15分钟提醒");
+  await input.fill("下午三点回电话");
+  assert.equal(await button("取消建议提醒").count(),0);
+  await button("提前5分钟提醒").waitFor();
+  await input.fill("明天下午三点参加项目启动会议讨论第一季度计划，提前15分钟提醒");
+  const crossDay = page.locator(".parsed time");
+  await page.getByText("明天 14:45 提醒（已关闭）",{exact:true}).waitFor();
+  await fit(crossDay);
+  await fit(page.locator(".parsed"));
   await input.fill(example);
+  assert.equal(await page.locator(".suggest").count(),0);
   await page.locator(".parsed").getByText(/14:45/).waitFor();
   await shot("entry");
   await input.press("Enter");
   await saved();
   const created=(await data()).find(t=>t.title==="开会");
   assert.deepEqual([created.dueDate,created.dueTime,created.schedule.remindBefore],[day,"15:00",15]);
+  const offNotice = page.getByText("已保存，提醒未开启");
+  await offNotice.waitFor();
+  await click("查看安排：开会");
+  await click("开启全部提醒");
+  await page.getByText("应用提醒已关闭").waitFor({state:"detached"});
+  await click("取消");
+  await page.getByRole("dialog",{name:"安排任务"}).waitFor({state:"detached"});
+  await offNotice.waitFor({state:"detached"});
+  assert.equal(await page.evaluate(()=>window.todoFixture.reminders),true);
+  await page.evaluate(()=>{window.todoFixture.reminders=false;});
   await input.fill("未提交草稿");
   await paste("明天交周报\n半小时后回电话\n下午四点发邮件");
   await click("取消");
@@ -100,6 +142,12 @@ async function exercise(material,colorScheme,width) {
   assert.equal((await data()).find(t=>t.title==="回电话").dueTime,"15:10");
   await click("任务操作：交周报");
   await click("计划与提醒…");
+  const writes=()=>page.evaluate(()=>window.todoFixture.calls.length);
+  const initial=await writes();
+  await click("保存安排");
+  assert.equal(await writes(),initial);
+  await click("任务操作：交周报");
+  await click("计划与提醒…");
   await page.getByLabel("计划执行").fill(day);
   await fit(page.getByRole("dialog"));
   await shot("schedule");
@@ -113,7 +161,8 @@ async function exercise(material,colorScheme,width) {
   await setFocus("回电话");
   await page.getByText(/今日重点已满/).waitFor();
   assert.equal((await data()).filter(t=>t.schedule?.focusDate===day).length,3);
-  await click("查看安排：发送邮件");
+  await click("任务操作：发送邮件");
+  await click("计划与提醒…");
   const date=page.getByLabel("等待跟进",{exact:true});
   await date.fill(day+"T14:20");
   assert.equal(await button("保存安排").isDisabled(),true);
@@ -153,6 +202,8 @@ async function exercise(material,colorScheme,width) {
   await click("贴条选项");
   await click("接下来");
   await page.getByText("20 分钟后",{exact:false}).waitFor();
+  assert.equal(await page.locator(".edge-row input[type=checkbox]").count(),1);
+  assert.equal(await button("完成当前待办").count(),0);
   await shot("edge");
   await click("贴条选项");
   await click("恢复完整清单");
@@ -168,7 +219,8 @@ async function exercise(material,colorScheme,width) {
   await button("跟进 0").waitFor();
   await shot("full");
   await click("全部 7");
-  await click("查看安排：开会");
+  await click("任务操作：开会");
+  await click("计划与提醒…");
   const lead=page.locator("#before");
   await lead.fill("999999999999");
   assert.ok(await button("保存安排").isDisabled());
@@ -204,6 +256,11 @@ async function exercise(material,colorScheme,width) {
   await click("保存安排");
   await saved();
   assert.equal((await meetingData()).schedule.repeat,undefined);
+  await input.fill("明天上午九点出发");
+  await click("提前30分钟提醒");
+  await input.press("Enter");
+  await saved();
+  assert.equal((await data()).find(t=>t.title==="出发").schedule.remindBefore,30);
   assert.deepEqual(errors,[]);
   await page.close();
   console.log("PASS: daily planning, batch retry, focus, follow-up, countdown & recurrence",material,colorScheme,width);

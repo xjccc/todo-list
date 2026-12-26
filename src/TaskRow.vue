@@ -44,13 +44,22 @@ const menuTrigger = ref<HTMLButtonElement>();
 const cancelDelete = ref<HTMLButtonElement>();
 const priorities: Priority[] = ["high", "normal", "low"];
 const highlighted = computed(() => props.task.schedule?.focusDate === props.today);
+const canHighlight = computed(() => !props.task.completed && !props.task.schedule?.waitingUntil);
+const summaryIcon = computed(() => {
+  const { waitingUntil, remindBefore, repeat } = props.task.schedule ?? {};
+  if (waitingUntil) return "follow";
+  if (props.upcoming && countdown(props.task, props.today, props.now)) return "timer";
+  if (props.snooze || remindBefore) return "bell";
+  if (repeat) return "repeat";
+  return "calendar-check";
+});
 const summary = computed(() => {
   const { task, today, now, snooze, compact } = props;
   if (task.completed) return "";
   const { waitingUntil, planDate, remindBefore, repeat } = task.schedule ?? {};
   const details: string[] = [];
-  if (highlighted.value) details.push("今日重点");
-  if (!compact && planDate) details.push("计划 " + shortDateLabel(planDate, today, true));
+  if (compact && highlighted.value) details.push("今日重点");
+  if (!compact && planDate && planDate !== task.dueDate) details.push("计划 " + shortDateLabel(planDate, today, true));
   if (waitingUntil) {
     const [date, time] = waitingUntil.split(" ");
     details.push(waiting(task, today, now) ? shortDateLabel(date, today, true, time) + " 跟进" : "待跟进");
@@ -62,7 +71,7 @@ const summary = computed(() => {
   if (snooze && snooze >= today + " " + now) details.push(snooze.replace(today + " ", "") + " 再提醒");
   else if (remindBefore && task.dueTime && task.dueDate) {
     const at = advanceTime(task.dueDate, task.dueTime, remindBefore);
-    if (at && (!waitingUntil || waitingUntil < at)) details.push(at.replace(today + " ", "") + " 提醒");
+    if (at && at >= today + " " + now && (!waitingUntil || waitingUntil < at)) details.push(at.replace(today + " ", "") + " 提醒");
   }
   if (repeat && !compact) details.push(repeatLabel(repeat));
   if (props.remindersOn === false && (waitingUntil || remindBefore || snooze)) details.push("提醒已关闭");
@@ -177,7 +186,7 @@ function keydown(event: KeyboardEvent) {
 
 <template>
   <li class="task-row" :class="{ completed: task.completed, 'focus-row': compact }" :data-task-id="task.id">
-    <div class="task-main">
+    <div class="task-main" :class="{ starable: canHighlight && !compact }">
       <input type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
         :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
         @change="complete" />
@@ -194,29 +203,33 @@ function keydown(event: KeyboardEvent) {
       </div>
       <DateControl :value="task.dueDate" :time="task.dueTime" :today="today" :now="now" :completed="task.completed" :disabled="locked"
         :label="'调整日期 ' + task.title" @change="reschedule" />
+      <button v-if="canHighlight && !compact" class="star-task" type="button"
+        :aria-label="(highlighted ? '取消今日重点：' : '设为今日重点：') + task.title" :aria-pressed="highlighted"
+        :title="highlighted ? '取消今日重点' : '设为今日重点（最多三项）'" :disabled="locked" @click="emit('highlight')">
+        <UiIcon name="star" :size="17" />
+      </button>
       <button ref="menuTrigger" class="more-row" type="button" :aria-label="'任务操作：' + task.title" aria-haspopup="dialog" :aria-expanded="menu"
         :title="(priorityLabels[task.priority] ?? priorityLabels.normal) + '优先级 · 任务操作'"
         :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="20" /></button>
     </div>
     <button v-if="summary" class="schedule-summary" :title="summary" :disabled="locked" :aria-label="'查看安排：'+task.title"
-      @click="emit('schedule')">{{ summary }}</button>
-    <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="deleting ? 246 : 174" @dismiss="closeMenu">
+      @click="emit('schedule')"><UiIcon :name="summaryIcon" :size="13"/>{{ summary }}</button>
+    <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="deleting ? 246 : 222" @dismiss="closeMenu">
       <div v-if="!deleting" class="task-menu" @keydown="navigateMenu">
         <div class="priority-options" role="group" aria-label="优先级">
           <button v-for="priority in priorities" :key="priority" type="button"
             :data-initial-focus="task.priority === priority ? '' : undefined"
             :aria-label="'优先级：' + priorityLabels[priority]" :aria-pressed="task.priority === priority" @click="changePriority(priority)">
-            <UiIcon name="flag" class="priority-flag" :class="priority" />
-            {{ priority === 'normal' ? '普通' : priorityLabels[priority] + '优先级' }}
-            <UiIcon v-if="task.priority === priority" class="selected-mark" name="check" />
+            <UiIcon name="flag" class="priority-flag" :class="priority" :size="14" />
+            {{ priorityLabels[priority] }}
           </button>
         </div>
         <template v-if="!task.completed">
-          <button v-if="!task.schedule?.waitingUntil" type="button" @click="closeMenu(true); emit('highlight')">
-            <UiIcon name="pin" />{{ highlighted ? '取消今日重点' : '设为今日重点' }}
+          <button v-if="compact && canHighlight" type="button" @click="closeMenu(true); emit('highlight')">
+            <UiIcon name="star" />{{ highlighted ? '取消今日重点' : '设为今日重点' }}
           </button>
-          <button type="button" @click="closeMenu(true); emit('schedule')"><UiIcon name="clock" />计划与提醒…</button>
-          <button v-if="task.schedule?.repeat" type="button" @click="closeMenu(true); emit('skip')"><UiIcon name="chevron-right" />跳过本次</button>
+          <button type="button" @click="closeMenu(true); emit('schedule')"><UiIcon name="calendar-check" />计划与提醒…</button>
+          <button v-if="task.schedule?.repeat" type="button" @click="closeMenu(true); emit('skip')"><UiIcon name="repeat" />跳过本次</button>
         </template>
         <button class="delete-option" type="button" @click="askDelete"><UiIcon name="trash" />删除任务…</button>
       </div>
@@ -239,7 +252,14 @@ function keydown(event: KeyboardEvent) {
 .task-row:last-child::after { left: 0; }
 .task-main {
   display: grid; grid-template-columns: 27px minmax(0, 1fr) auto 26px;
-  gap: 7px; align-items: start;
+  gap: 5px; align-items: start;
+}
+.task-main.starable { grid-template-columns: 27px minmax(0, 1fr) auto 23px 26px; gap: 4px; }
+.star-task { height: 30px; padding: 0; display: grid; place-items: center; color: var(--control-border); }
+.star-task[aria-pressed=true] { color: light-dark(#a15d00, #ffc653); }
+.star-task[aria-pressed=true] svg { fill: light-dark(#ffc547, #ffc653); }
+@media (hover: hover) {
+  .star-task[aria-pressed=false]:hover { color: var(--brand); }
 }
 .task-main .task-check { justify-self: center; margin: 5px 0 0; }
 .title-cell { min-width: 0; font-size: 15px; font-weight: 450; line-height: 1.45; }
@@ -256,8 +276,9 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
 }
 .more-row[aria-expanded="true"] { background: var(--soft); color: var(--text); }
 .focus-row { padding-block: 6px; }
+.schedule-summary .ui-icon { margin-inline-end: 4px; vertical-align: -2px; }
 .schedule-summary {
-  margin-left: 33px; max-width: calc(100% - 33px); padding: 2px 3px 3px; text-align: left;
+  margin-left: 30px; max-width: calc(100% - 33px); padding: 2px 3px 3px; text-align: left;
   font-size: 12px; line-height: 1.35; font-variant-numeric: tabular-nums; color: var(--focus);
   overflow-wrap: anywhere;
 }
@@ -275,9 +296,12 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
   display: flex; align-items: center; gap: 11px; width: 100%; min-height: 33px;
   padding: 6px 9px; font-size: 14px; text-align: left; border-radius: 9px;
 }
-.priority-options { padding-bottom: 5px; margin-bottom: 5px; border-bottom: 1px solid var(--line); }
+.priority-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 3px;
+  padding: 3px; margin-bottom: 5px; border-radius: 10px; background: var(--soft); }
+.priority-options button { justify-content: center; padding: 4px 0; min-height: 30px; font-size: 13px; gap: 3px; }
+.task-menu button:not(.delete-option) > svg:not(.priority-flag) { color: var(--brand-ink); }
 .priority-options button[aria-pressed="true"] { background: var(--tint); font-weight: 550; }
-.selected-mark { margin-left: auto; color: var(--accent); }
+
 .delete-option { color: var(--danger); }
 .delete-confirm { padding: 9px 5px 5px; }
 .delete-question { display: block; font-size: 16px; text-align: center; margin-bottom: 16px; }
@@ -293,6 +317,7 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
 .delete-actions button:not(:disabled):hover { border-color: currentColor; }
 @media (max-width: 339px) {
   .task-main { gap: 5px; grid-template-columns: 24px minmax(0, 1fr) auto 24px; }
+  .task-main.starable { grid-template-columns: 24px minmax(0, 1fr) auto 22px 24px; gap: 3px; }
   .task-row:not(:last-child)::after { left: 31px; }
 }
 </style>

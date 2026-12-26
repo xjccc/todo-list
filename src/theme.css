@@ -11,36 +11,40 @@ html, body, #app { width: 100%; min-width: 0; height: 100%; margin: 0; backgroun
    independent of the desktop, including when an OS effect is unavailable. */
 :where(.todo, .quick, .reminder-window) {
   color-scheme: light;
-  --base: light-dark(#f8f8f5, #101010);
-  --glass: light-dark(rgb(255 255 255 / .82), rgb(14 14 14 / .92));
-  --vibrant: light-dark(rgb(255 255 255 / .84), rgb(14 14 14 / .93));
-  --mica: light-dark(rgb(250 250 250 / .9), rgb(15 15 15 / .95));
-  --surface: light-dark(#f7f7f7, #242424);
-  --text: light-dark(#1d1d1f, #f3f3f5);
-  --muted: light-dark(#505056, #c1c1c7);
-  --selection-bg: light-dark(#dcebff, #304b6c);
-  --selection-fg: light-dark(#123f77, #f1f7ff);
-  --selection-border: light-dark(#76a6df, #7ab2f6);
-  --option-hover: light-dark(rgb(26 112 218 / .055), rgb(113 178 255 / .09));
-  --accent: light-dark(#101010, #fafafa);
-  --accent-fill: light-dark(#282828, #f1f1f1);
-  --accent-text: light-dark(white, #161616);
-  --tint: light-dark(rgb(255 255 255 / .9), rgb(255 255 255 / .115));
-  --tint-line: light-dark(rgb(0 0 0 / .23), rgb(255 255 255 / .34));
-  --line: light-dark(rgb(0 0 0 / .11), rgb(255 255 255 / .12));
-  --outline: light-dark(rgb(0 0 0 / .12), rgb(255 255 255 / .16));
-  --field: light-dark(rgb(255 255 255 / .46), rgb(255 255 255 / .075));
-  --soft: light-dark(rgb(0 0 0 / .065), rgb(255 255 255 / .065));
-  --subtle: light-dark(rgb(0 0 0 / .055), rgb(255 255 255 / .095));
-  --hover: light-dark(rgb(0 0 0 / .09), rgb(255 255 255 / .10));
-  --focus: light-dark(#065ec0, #85baff);
-  --control-border: light-dark(#66666a, #ababaf);
-  --danger: light-dark(#871f14, #ffb09f);
-  --error-surface: light-dark(#fbe1df, #512f34);
-  --warning: light-dark(#572900, #ffd28b);
-  --warning-surface: light-dark(#fff0d9, #453b34);
-  --shadow: 0 9px 26px rgb(0 0 0 / .22), 0 2px 5px rgb(0 0 0 / .06);
-  --control-shadow: 0 1px 3px rgb(0 0 0 / .07), inset 0 1px rgb(255 255 255 / .08);
+  --brand: light-dark(#0963d2, #81bfff);
+  --brand-ink: light-dark(#0751af, #a3d3ff);
+  --brand-soft: light-dark(#e5f0ff, #213d60);
+  --hairline: light-dark(rgb(49 76 116 / .13), rgb(164 193 231 / .17));
+  --base: light-dark(#f8fafc, #111822);
+  --glass: light-dark(rgb(249 252 255 / .91), rgb(15 23 37 / .94));
+  --vibrant: light-dark(rgb(249 252 255 / .92), rgb(15 23 37 / .95));
+  --mica: light-dark(rgb(248 251 255 / .94), rgb(17 25 38 / .96));
+  --surface: light-dark(#fcfdff, #1c283a);
+  --text: light-dark(#142339, #f1f6ff);
+  --muted: light-dark(#41536b, #b4c3d7);
+  --selection-bg: var(--brand-soft);
+  --selection-fg: var(--brand-ink);
+  --selection-border: light-dark(#77a9eb, #70b9ff);
+  --option-hover: light-dark(rgb(26 112 218 / .065), rgb(113 178 255 / .1));
+  --accent: var(--brand-ink);
+  --accent-fill: light-dark(#0c64d3, #8cc8ff);
+  --accent-text: light-dark(white, #0d233e);
+  --tint: light-dark(rgb(255 255 255 / .94), rgb(139 181 239 / .15));
+  --tint-line: light-dark(rgb(28 81 156 / .22), rgb(142 197 255 / .32));
+  --line: var(--hairline);
+  --outline: light-dark(rgb(46 84 144 / .16), rgb(152 190 237 / .22));
+  --field: light-dark(rgb(255 255 255 / .9), rgb(157 172 186 / .105));
+  --soft: light-dark(rgb(26 78 147 / .075), rgb(168 205 255 / .09));
+  --subtle: light-dark(rgb(14 75 153 / .05), rgb(154 197 255 / .08));
+  --hover: light-dark(rgb(12 85 178 / .1), rgb(137 188 255 / .14));
+  --focus: light-dark(#0756b9, #88c6ff);
+  --control-border: light-dark(#627990, #9bb3cb);
+  --danger: light-dark(#a02c25, #ffad9d);
+  --error-surface: light-dark(#ffe9e7, #4c2c32);
+  --warning: light-dark(#754200, #ffcf7d);
+  --warning-surface: light-dark(#fff2db, #403325);
+  --shadow: 0 12px 35px rgb(8 31 74 / .18), 0 2px 7px rgb(8 24 67 / .09);
+  --control-shadow: 0 2px 5px rgb(16 50 95 / .055), inset 0 1px rgb(237 247 255 / .11);
   accent-color: var(--accent-fill);
   scrollbar-width: thin;
 }
@@ -59,12 +63,12 @@ button:disabled, input:disabled, textarea:disabled, select:disabled { cursor: de
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 select { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 7px; }
 button.primary {
-  color: white; background-color: light-dark(#0663cb, #175bb2);
+  color: white; background-color: light-dark(#0961d1, #1562c1);
   border: 1px solid var(--tint-line); box-shadow: var(--control-shadow);
   font-weight: 600; border-radius: 11px; padding: 8px 12px;
 }
 button.primary:enabled:hover {
-  background-color: light-dark(#0058bb, #1c68c8);
+  background-color: light-dark(#004fad, #1764c2);
 }
 button.primary:enabled:active { filter: brightness(.88); }
 .wide { width: 100%; padding: 9px; flex-shrink: 0; }
@@ -82,8 +86,8 @@ button.primary:enabled:active { filter: brightness(.88); }
   white-space: nowrap; font-size: 13px; font-weight: 500; line-height: 1.2;
 }
 .segments button:hover:enabled { color: var(--text); }
-.segments button[aria-pressed="true"] { color: var(--text); background: light-dark(white, #555555); box-shadow: 0 1px 3px rgb(0 0 0 / .18); font-weight: 600; }
-.segments button[aria-pressed="true"]:hover:enabled { background-color: light-dark(#fafafa, #5e5e61); }
+.segments button[aria-pressed="true"] { color: var(--brand-ink); background: light-dark(white, #384655); box-shadow: 0 1px 3px rgb(0 0 0 / .18); font-weight: 600; }
+.segments button[aria-pressed="true"]:hover:enabled { background-color: light-dark(#fcfeff, #394f6c); }
 .segments button:focus-visible { outline-offset: 0; }
 input.switch {
   flex: none; appearance: none; width: 36px; height: 21px; margin: 0;
@@ -94,7 +98,7 @@ input.switch {
   content: ""; display: block; width: 17px; height: 17px; border-radius: 50%;
   background: white; box-shadow: 0 1px 3px rgb(0 0 0 / .25);
 }
-.switch:checked { background: light-dark(#0663cb, #2878d7); }
+.switch:checked { background: light-dark(#0961d1, #2878d7); }
 .switch:checked::before { transform: translateX(15px); }
 input.task-check {
   flex: none; appearance: none; display: grid; place-content: center; margin: 0;
@@ -107,7 +111,7 @@ input.task-check {
   content: ""; width: 8px; height: 4px; transform: translateY(-1px) rotate(-45deg);
   border-left: 2px solid var(--accent-text); border-bottom: 2px solid var(--accent-text);
 }
-[data-platform="windows"] .task-check { border-radius: 5px; }
+[data-platform="windows"] .task-check { border-radius: 6px; }
 
 .overlay-panel { display: flex; flex-direction: column; min-height: 0; flex: 1; gap: 10px; }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

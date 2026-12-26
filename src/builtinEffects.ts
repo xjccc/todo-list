@@ -93,7 +93,9 @@ function wave(ctx: Context, radius: number, color: string, line: number) {
 }
 
 export function builtInFrames(spec: EffectSpec, fullscreen: boolean) {
-  const colors = palettes[spec.palette];
+  // Cool light on the silver halo echoes the mark on the app icon.
+  const colors = spec.effect === "ring" && spec.palette === "silver"
+    ? ["#a0ecff", "#4ebcfa", "#296de8"] : palettes[spec.palette];
   const points = Array.from({ length: spec.effect === "slap" ? 0 : spec.count }, (_, i) => ({
     angle: i * 2.4,
     speed: .48 + ((i + Math.random()) / spec.count) * .62,
@@ -113,7 +115,17 @@ export function builtInFrames(spec: EffectSpec, fullscreen: boolean) {
     }
     ctx.globalAlpha = opacity * (1 - t);
     bloom(ctx, 34 + t * 32, colors[1], .76);
-    circle(ctx, 5 - t * 3, colors[0]);
+    ctx.save();
+    ctx.scale(1 - t * .55, 1 - t * .55);
+    ctx.beginPath();
+    ctx.moveTo(0, -15);
+    for (let i = 0; i < 4; i++) {
+      ctx.bezierCurveTo(1.6, -4, 4, -1.6, 15, 0);
+      ctx.rotate(turn / 4);
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.restore();
     for (const p of points) {
       const radius = 5 + (1 - (1 - t) ** 2) * reach * p.speed;
       const angle = p.angle + t * p.spin * .12;

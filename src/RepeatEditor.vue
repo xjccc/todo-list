@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { Repeat } from "./tasks";
+import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{ dueDate: string | null }>();
 const repeat = defineModel<Repeat>();
@@ -57,13 +58,12 @@ function setUntil(event: Event) {
 
 <template>
   <section class="repeat-editor">
-    <label for="repeat-kind">重复</label>
+    <label for="repeat-kind"><UiIcon name="repeat" :size="16" />重复</label>
     <select id="repeat-kind" v-model="kind" :disabled="!dueDate">
-      <option value="">不重复</option>
+      <option value="">{{ dueDate ? '不重复' : '先设置截止日期' }}</option>
       <option v-for="(label,value) in labels" :key="value" :value="value">{{ label }}</option>
     </select>
-    <p v-if="!dueDate">请先在清单中设置截止日期，再选择重复方式。</p>
-    <template v-else-if="repeat">
+    <template v-if="dueDate && repeat">
       <div v-if="kind==='weekly'" class="week" role="group" aria-label="每周重复日期">
         <button v-for="(label,index) in weekdays" :key="label" type="button" :aria-label="'周' + label"
           :aria-pressed="repeat.weekdays?.includes(index+1)"
@@ -74,13 +74,13 @@ function setUntil(event: Event) {
         <label for="repeat-day">每月几号</label>
         <input id="repeat-day" type="number" min="1" max="31" step="1" required
           :value="repeat.day" @input="updateNumber($event,'day')">
-        <p>当月没有这一天时，安排在当月最后一天。</p>
+        <p v-if="repeat.day && repeat.day > 28">月份较短时，按当月最后一天安排。</p>
       </template>
       <template v-if="kind==='interval' || kind==='afterCompletion'">
         <label for="repeat-every">间隔天数</label>
         <input id="repeat-every" type="number" min="1" max="365" step="1" required
           :value="repeat.every" @input="updateNumber($event,'every')">
-        <p>{{ kind==='interval' ? '从本次截止日期起算' : '从实际完成日期起算' }}，可填 1–365 天。</p>
+        <p>从{{ kind==='interval' ? '截止日' : '完成日' }}起算，可填 1–365 天。</p>
       </template>
       <label for="repeat-until">结束日期</label>
       <input id="repeat-until" type="date" :min="dueDate" max="9999-12-31"
@@ -94,22 +94,18 @@ function setUntil(event: Event) {
 </template>
 
 <style scoped>
-.repeat-editor {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 6px 8px;
-  align-items: center;
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
-}
-label { font-size: 13px; font-weight: 550; }
-input, select { width: 100%; padding: 4px 6px; min-height: 30px; font-size: 13px; border: 1px solid var(--outline); }
-input { background: var(--field); }
+.repeat-editor select:disabled { opacity: 1; color: var(--muted); }
+.repeat-editor label:not(:first-child) { padding-left: 22px; font-weight: 500; color: var(--muted); }
 p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 p, .week, .repeat-end { grid-column: 1/-1; }
-.week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
-button { background: var(--soft); min-height: 30px; font-size: 13px; }
-.week button[aria-pressed="true"] { background: var(--selection-bg); color: var(--selection-fg); font-weight: 600; }
+.week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; padding-block: 2px; }
+button { min-height: 30px; font-size: 13px; }
+.week button:not(:hover) { background: var(--soft); }
+.week button[aria-pressed="true"] {
+  color: var(--brand-ink); background: var(--brand-soft); font-weight: 650;
+  box-shadow: inset 0 0 0 1px var(--selection-border);
+}
+.week button[aria-disabled="true"] { cursor: default; }
 .repeat-end { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.repeat-end button { padding: 4px 9px; color: var(--danger); }
+.repeat-end button { padding: 3px 7px; color: var(--danger); font-size: 12px; }
 </style>

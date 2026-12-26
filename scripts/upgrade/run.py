@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +52,15 @@ def candidate(folder, version, bundle, policy):
     return package
 
 
+def check_backup(db, source, target, baseline, record):
+    folder = db.parent / "pre-update-backups"
+    backups = list(folder.glob(f"pre-update-v{source}-to-v{target}-*.sqlite3"))
+    if len(backups) != 1:
+        raise ValueError(f"Expected one upgrade backup, found {len(backups)}")
+    data.verify_backup(backups[0], baseline)
+    record("Restored the updater's backup independently and verified all sample rows")
+
+
 def verify_case(case, desktop, temp, record):
     target, bundle, mode = case["target"], case["bundle"], case["mode"]
     db = desktop.db
@@ -77,21 +87,33 @@ def verify_case(case, desktop, temp, record):
 
     source = case["source"]
     desktop.install(download(temp, case["old"], source, bundle), source)
-    desktop.start(source)
-    desktop.stop()
+    if bundle in ("msi", "nsis") and source in ("0.5.0", "0.6.0"):
+        # These releases can crash when WebView2 calls IPC before Tauri setup.
+        # Test an existing profile in one real launch. Never retry a failed start.
+        data.create_profile(db, source)
+        record("Created an isolated existing-user database from the historical schema")
+    else:
+        desktop.start(source)
+        desktop.stop()
     data.verify_empty(db, source)
     baseline = data.seed(db, case["scale"])
     record(f"Installed {source}, seeded {baseline.count} tasks on SQLite v{baseline.schema}")
     desktop.start(source)
     if mode == "live":
         # Only the real updater may start the new process during this transition.
-        desktop.update(target)
+        try:
+            desktop.update(target)
+        except Exception:
+            # A completed backup is independently testable even if restart failed.
+            if (db.parent / "pre-update-backups").is_dir():
+                try:
+                    check_backup(db, source, target, baseline, record)
+                except (ValueError, OSError, sqlite3.Error) as error:
+                    print(f"Backup verification also failed: {error}", flush=True)
+            raise
         record(f"UI update and automatic restart into {target}")
         desktop.stop()
-        backups = db.parent / "pre-update-backups"
-        backup, = backups.glob(f"pre-update-v{source}-to-v{target}-*.sqlite3")
-        data.verify_backup(backup, baseline)
-        record("Restored the updater's backup independently and verified all sample rows")
+        check_backup(db, source, target, baseline, record)
     else:
         desktop.stop()
         data.verify(db, baseline, source)

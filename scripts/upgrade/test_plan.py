@@ -66,6 +66,7 @@ class PlanTests(unittest.TestCase):
                               ("windows-x86_64-msi", installers("0.6.0", "msi")[1])]:
             platforms[key] = dict(url=f"https://github.com/{REPO}/releases/download/v0.6.0/{filename}",
                                   signature="signature")
+
         def add(name, content):
             current["assets"].append(dict(name=name, state="uploaded", size=len(content),
                                           digest="sha256:" + hashlib.sha256(content).hexdigest()))

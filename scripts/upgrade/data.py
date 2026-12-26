@@ -33,6 +33,17 @@ def _schema(version: str) -> int:
     return 3 if tuple(map(int, version.split("."))) < (0, 6, 0) else 5
 
 
+def create_profile(path: Path, version: str) -> None:
+    """Model a returning Windows user without a disposable first launch."""
+    migrations = Path(__file__).resolve().parents[2] / "src-tauri" / "src" / "storage"
+    scripts = [Path(__file__).with_name("v3.sql")]
+    scripts.extend(migrations / f"v{number}.sql" for number in range(4, _schema(version) + 1))
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as db:
+        for script in scripts:
+            db.executescript(script.read_text(encoding="utf-8"))
+
+
 def _read(db: sqlite3.Connection) -> Baseline:
     schema, = db.execute("PRAGMA user_version").fetchone()
     if schema not in (3, 4, 5):

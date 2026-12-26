@@ -24,7 +24,7 @@ function Wait-Control($App, [string]$Name, [int]$Seconds = 30) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     while ([DateTime]::UtcNow -lt $deadline) {
         $App.Refresh()
-        if ($App.HasExited) { throw "Process exited before UI showed '$Name'" }
+        if ($App.HasExited) { throw "PID $($App.Id) exited before UI showed '$Name'" }
         if ($App.MainWindowHandle -ne 0) {
             try {
                 $window = [System.Windows.Automation.AutomationElement]::FromHandle($App.MainWindowHandle)
@@ -96,6 +96,9 @@ if ($Action -eq 'update') {
     $app = $instances[0]
 }
 Confirm-Version
+if ($Action -eq 'update') {
+    [Console]::Error.WriteLine("Installed $Version, observed automatic restart PID $ProcessId -> $($app.Id)")
+}
 $null = Wait-Control $app '更多设置'
 [Console]::Error.WriteLine("Verified visible Todo List $Version, PID $($app.Id)")
 return $app.Id

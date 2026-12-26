@@ -637,9 +637,21 @@ try{
       window.quickFixture.emit("quick-entry-focus");
     });
     const suggestion = page.getByRole("button",{name:"提前15分钟提醒",exact:true});
-    await input.fill("今天下午三点开会");
-    await suggestion.waitFor();
-    await fitQuickWindow();
+    // The preview and the search results each request their own window size.
+    // Keep the result from arriving between reading the height and applying it.
+    async function fitReminderPreview(text, preview) {
+      await page.evaluate(()=>{window.quickFixture.holdNextSearch=true;});
+      await input.fill(text);
+      await preview.waitFor();
+      await page.waitForFunction(()=>typeof window.quickFixture.finishSearch==="function");
+      const height=await fitQuickWindow();
+      await page.evaluate(()=>window.quickFixture.finishSearch(false));
+      await results.waitFor();
+      await page.waitForFunction(h=>window.quickFixture.expands.at(-1).contentHeight>h,height);
+      return height;
+    }
+    const previewHeight=await fitReminderPreview("今天下午三点开会",suggestion);
+    assert.ok(await fitQuickWindow()>previewHeight,"显示候选后按新高度检查提醒和结果");
     assert.equal(await suggestion.getAttribute("aria-pressed"),"false");
     await create(["开会","2026-12-23","15:00"]);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule),undefined,"未选择的建议不能写入");
@@ -671,15 +683,13 @@ try{
     await create(["出发","2026-12-24","09:00"]);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),30);
 
-    await input.fill("今天12:15开会，提前30分钟提醒");
-    await page.getByText("11:45 提醒已过（已关闭）").waitFor();
-    await fitQuickWindow();
+    await fitReminderPreview("今天12:15开会，提前30分钟提醒",page.getByText("11:45 提醒已过（已关闭）"));
     await create(["开会","2026-12-23","12:15"]);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),30);
-    await input.fill("今天下午三点开会，提前15分钟提醒");
-    await page.getByText("14:45 提醒（已关闭）").waitFor();
+    await fitReminderPreview("今天下午三点开会，提前15分钟提醒",page.getByText("14:45 提醒（已关闭）"));
     assert.equal(await suggestion.count(),0,"原文已指定提前量时不重复建议");
-    await fitQuickWindow();
+    await page.setViewportSize({width,height:366});
+    assert.ok(await quick.evaluate(node=>node.clientWidth>=node.scrollWidth));
     await page.evaluate(()=>{
       window.quickFixture.appearance.remindersEnabled=true;
       window.quickFixture.emit("quick-entry-focus");

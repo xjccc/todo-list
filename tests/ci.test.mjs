@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import test from "node:test";
+
+const workflow = name => readFileSync(".github/workflows/" + name + ".yml", "utf8");
+const ci = workflow("ci");
+const [preflight, frontend, native, required] = ci.split(/^  (?:frontend|native|required):$/m);
+
+function temporaryDirectory(t) {
+  const dir = mkdtempSync(join(tmpdir(), "desktop-ci-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("only text edits to existing guides in the tested PR merge select docs", t => {
+  const cwd = temporaryDirectory(t);
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(cwd, "empty") };
+  const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+  git("init", "--initial-branch=main");
+  git("config", "user.name", "CI fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  const blob = text => execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd, env, input: text, encoding: "utf8" }).trim();
+  const put = (path, text, mode = "100644") => git("update-index", "--add", "--cacheinfo", [mode, blob(text), path].join(","));
+  put("README.md", "before");
+  put("docs/verification.md", "before");
+  put("docs/release-notes/v1.0.0.md", "before");
+  const base = git("commit-tree", git("write-tree"), "-m", "base");
+  const plan = (override = {}) => {
+    const tree = git("write-tree");
+    const head = git("commit-tree", tree, "-p", base, "-m", "branch");
+    const merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge");
+    git("update-ref", "HEAD", merge);
+    return execFileSync(process.execPath, [resolve("scripts/desktop-ci-scope.mjs")], {
+      cwd, encoding: "utf8",
+      env: { ...env, GITHUB_EVENT_NAME: "pull_request", BASE_SHA: base, HEAD_SHA: head, ...override },
+    }).trim();
+  };
+  assert.equal(plan(), "scope=full");
+  put("README.md", "after");
+  put("docs/verification.md", "after");
+  assert.equal(plan(), "scope=docs");
+  for (const override of [{ BASE_SHA: "" }, { HEAD_SHA: base }, { BASE_SHA: "f".repeat(40) },
+    { GITHUB_EVENT_NAME: "push" }, { GITHUB_EVENT_NAME: "workflow_dispatch" }]) {
+    assert.equal(plan(override), "scope=full");
+  }
+  put("README.md", "binary\0data");
+  assert.equal(plan(), "scope=full");
+  put("README.md", "target", "120000");
+  assert.equal(plan(), "scope=full");
+  git("update-index", "--force-remove", "README.md");
+  assert.equal(plan(), "scope=full");
+  put("docs/new.md", "before");
+  assert.equal(plan(), "scope=full");
+  git("read-tree", base);
+  put("docs/release-notes/v1.0.0.md", "after");
+  assert.equal(plan(), "scope=full");
+  git("read-tree", base);
+  put("README.md", "after");
+  put("src/file\nREADME.md", "code");
+  assert.equal(plan(), "scope=full");
+});
+
+test("draft events allocate no jobs and full CI fans out after version, policy and format checks", () => {
+  const draftGuard = /github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft == false/;
+  assert.match(preflight, draftGuard);
+  assert.match(required, draftGuard);
+  assert.match(preflight, /ready_for_review, converted_to_draft/);
+  assert.match(preflight, /cancel-in-progress: true/);
+  assert.ok(preflight.includes("group: desktop-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"));
+  assert.match(preflight, /cargo fmt .*--all -- --check/);
+  for (const job of [frontend, native]) {
+    assert.match(job, /needs: preflight\n    if: needs.preflight.outputs.scope == 'full'/);
+    assert.match(job, /uses: .\/.github\/actions\/setup-node-pnpm/);
+  }
+  assert.match(frontend, /pnpm build[\s\S]+pnpm test:ui/);
+  assert.match(native, /aarch64-apple-darwin[\s\S]+x86_64-pc-windows-msvc/);
+  assert.match(native, /cargo test .*--locked --release --target/);
+  assert.match(native, /git diff --exit-code -- pnpm-lock.yaml src-tauri\/Cargo.lock/);
+  assert.match(required, /needs: \[preflight, frontend, native\]/);
+  assert.match(required, /if: always\(\)/);
+  assert.match(required, /name: Desktop verification complete/);
+});
+
+test("version lookup cannot succeed with a missing lockfile or a failed command", t => {
+  const cwd = temporaryDirectory(t);
+  mkdirSync(join(cwd, "scripts"));
+  mkdirSync(join(cwd, "src-tauri"));
+  for (const path of ["scripts/ci-release.mjs", "package.json", "src-tauri/Cargo.toml", "src-tauri/tauri.conf.json"]) {
+    copyFileSync(path, join(cwd, path));
+  }
+  const step = preflight.split("id: version\n")[1].split("run: |\n")[1].split("\n      - ")[0];
+  const env = { ...process.env, GITHUB_OUTPUT: join(cwd, "output") };
+  const run = () => spawnSync("bash", ["-eo", "pipefail", "-c", step], { cwd, env, encoding: "utf8" });
+  const missing = run();
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /Cargo\.lock/);
+  copyFileSync("src-tauri/Cargo.lock", join(cwd, "src-tauri/Cargo.lock"));
+  assert.equal(run().status, 0);
+  assert.match(readFileSync(env.GITHUB_OUTPUT, "utf8"), /^version=\d+\.\d+\.\d+\n$/);
+});
+
+test("the required job rejects failed, missing or unexpected results", () => {
+  const gate = required.split("run: |\n")[1];
+  const accepts = changes => spawnSync("bash", ["-eo", "pipefail", "-c", gate], {
+    env: { GITHUB_EVENT_NAME: "pull_request", PREFLIGHT: "success", SCOPE: "full", FRONTEND: "success", NATIVE: "success", ...changes },
+  }).status === 0;
+  assert(accepts({}));
+  for (const job of ["PREFLIGHT", "FRONTEND", "NATIVE"]) {
+    for (const result of ["", "skipped", "cancelled", "failure"]) assert(!accepts({ [job]: result }));
+  }
+  assert(!accepts({ SCOPE: "" }));
+  assert(!accepts({ SCOPE: "unknown" }));
+  const docs = { SCOPE: "docs", FRONTEND: "skipped", NATIVE: "skipped" };
+  assert(accepts(docs));
+  for (const changes of [{ PREFLIGHT: "failure" }, { NATIVE: "failure" }, { FRONTEND: "cancelled" },
+    { GITHUB_EVENT_NAME: "push" }, { GITHUB_EVENT_NAME: "workflow_dispatch" }]) {
+    assert(!accepts({ ...docs, ...changes }));
+  }
+});
+
+test("only successful main platform jobs can save Cargo dependencies, never the signing workflows", () => {
+  assert.match(native, /uses: Swatinem\/rust-cache@[a-f0-9]{40}/);
+  assert.match(native, /key: desktop-ci-\$\{\{ matrix.os \}\}-\$\{\{ matrix.target \}\}/);
+  assert.match(native, /cache-bin: false\n +cache-workspace-crates: false\n +cache-on-failure: false/);
+  assert.match(native, /save-if: \$\{\{ github.event_name == 'push' && github.ref == 'refs\/heads\/main' \}\}/);
+  for (const name of ["release", "mac-signing-verification"]) {
+    const signed = workflow(name);
+    assert.doesNotMatch(signed, /rust-cache|actions\/cache/);
+    const [before, after] = signed.split("environment: desktop-mac-signing");
+    assert.match(before, /bash scripts\/verify-main-ci\.sh/);
+    assert.match(after.split("secrets.")[0], /bash scripts\/verify-main-ci\.sh/);
+    assert.match(signed, /pnpm test:ui/);
+    const draft = signed.split("  draft-release:")[1].split("gh release create")[0];
+    assert.match(draft, /actions: read/);
+    assert.match(draft, /bash scripts\/verify-main-ci\.sh/);
+  }
+});
+
+test("release requires the latest exact main push across pages, including after approval", t => {
+  const cwd = temporaryDirectory(t);
+  writeFileSync(join(cwd, "gh"), '#!/bin/bash\nprintf "%s" "$RESPONSE"\nexit "$API_STATUS"\n', { mode: 0o755 });
+  const sha = "b".repeat(40);
+  const ok = {
+    id: 1, created_at: "2026-12-26T00:00:00Z", head_sha: sha, head_branch: "main",
+    event: "push", name: "Desktop CI", status: "completed", conclusion: "success",
+  };
+  const accepts = (runs, apiStatus = 0, totals = []) => spawnSync("bash", ["scripts/verify-main-ci.sh", sha], {
+    env: {
+      PATH: cwd + delimiter + process.env.PATH, GITHUB_REPOSITORY: "local/fixture",
+      RESPONSE: JSON.stringify(runs.map((run, i) => ({ total_count: totals[i] ?? runs.length, workflow_runs: [run] }))), API_STATUS: String(apiStatus),
+    },
+  }).status === 0;
+  assert(accepts([ok]));
+  assert(!accepts([]));
+  assert(!accepts([ok], 1));
+  assert(!accepts([ok], 0, [2]), "truncated response");
+  assert(!accepts([ok, { ...ok, id: 2 }], 0, [2, 3]), "page counts disagree");
+  assert(!accepts([{ ...ok, conclusion: "failure" }, ok]), "duplicate run ID");
+  assert(!accepts([{ ...ok, id: 2, created_at: "", conclusion: "failure" }, ok]), "invalid ordering");
+  assert(accepts([ok, { ...ok, id: 2, created_at: "2026-12-25T23:59:59Z", conclusion: "failure" }]));
+  for (const change of [
+    { status: "in_progress", conclusion: null }, { status: "queued", conclusion: null },
+    { conclusion: "failure" }, { conclusion: "skipped" }, { conclusion: "cancelled" },
+    { event: "pull_request" }, { event: "workflow_dispatch" }, { head_branch: "feature" },
+    { head_sha: "a".repeat(40) }, { name: "Other CI" }, { id: null }, { id: -2 }, { id: 1.1 }, { created_at: "2026-14-99" },
+  ]) assert(!accepts([{ ...ok, id: 2, ...change }, ok]), JSON.stringify(change));
+});

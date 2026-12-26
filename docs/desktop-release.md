@@ -3,17 +3,21 @@
 运行 `node scripts/ci-release.mjs version` 检查四处版本是否一致。公开版本和安装包以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 为准。
 
 ## 日常 CI
-- 普通 Draft PR 的打开/同步事件只形成跳过的检查；转 Ready、非草稿同步/重开、合并到 main 后运行正式检查。转回 Draft 会取消同 PR 在途检查。不用 `pull_request_target`，不接触发布凭据、没有 repo 写权限。
-- Ubuntu 运行冻结 pnpm lock 的安装、版本/产物契约单测、Vue 构建和 Chromium 交互验证；后者只用合成 IPC，不调用第三方 AI。随后 macOS Apple Silicon（macos-15）和 Windows x64（windows-2025）运行 pinned Rust 格式检查及 locked native test、Tauri 打包。所有 Rust build 都传递 `--locked`；使用 release profile 的原生 test 以复用该次打包编译产物，不额外跑 Intel PR runner。
+- 普通 Draft PR 的打开/同步事件只形成跳过的检查；转 Ready、非草稿同步/重开、合并到 main 后运行正式检查。转回 Draft 会取消同 PR 在途检查。手动检查与主线推送分别排队，互不取消。不用 `pull_request_target`，不接触发布凭据、没有 repo 写权限。
+- Ubuntu 先检查四处版本、CI 和发版契约，再用固定版本的 Rust 执行一次 `cargo fmt --check`。通过后，Ubuntu 前端构建与 Chromium 交互回归、macOS Apple Silicon 和 Windows x64 原生测试与打包并行运行。三端均冻结 pnpm 依赖，原生测试使用 `--locked --release` 和各自的目标架构，打包也保留 `--locked`。浏览器用合成 IPC，不调用第三方 AI。
+- 仅当 PR 合并提交的两个父提交与事件中的基线、分支提交完全一致，且只编辑了 [清单](../scripts/desktop-ci-scope.mjs) 内已有的 Markdown 指南时，才可只检查版本和契约。新增、删除、改名、链接、二进制、发版说明、其他路径、无法核实的差异，以及 main 推送和手动运行均执行全套检查。
+- 日常原生任务按平台、目标架构、Rust 环境与 Cargo 依赖缓存下载和编译结果。仅 main 推送中成功的对应平台任务可保存缓存。PR 与手动任务只读取，未命中时照常编译。签名流程独立构建，不读取日常 CI 的 Cargo 缓存或试用包。
 - 在 GitHub **Actions → Desktop CI** 进入成功运行，下载 Artifacts。Mac 为 arm64 DMG（ad-hoc 签名、**未公证**）；Windows 为 x64 NSIS EXE 和 MSI（**未签名**）。名称明确含 INTERNAL-TEST 和认证状态，包含各自 SHA-256，不作为正式公开版。测试产物保留 7 天。Main 合并后可自动取得本次内部验收包；无 tag 就没有正式发布。
-- 主分支保护可选稳定检查 **Desktop verification complete**（全部前置 job 成功才通过）。手动运行 Desktop CI 用于明确选择分支的验证，不会发布。
+- 主分支保护可选稳定检查 **Desktop verification complete**。预检必须成功，全量方案要求前端和双端原生都成功，只有已核实的纯指南 PR 才接受两组跳过。无法识别的计划一律失败。手动运行 Desktop CI 用于明确选择分支的验证，不会发布。
+
+正式发版和仅 Mac 签名验收都会在预检、审批后以及写入发布草稿前重新核对同一提交的主线 CI。查询缺页、运行 ID 重复、时间格式异常或最新运行未成功都会阻止继续。并行验证时，单个平台的内部包可能先于其他任务完成，请以整次验证通过为准。
 
 ## 仅 Mac 正式签名验收与可选发布草稿（默认不发布）
 
 如需先验证 Mac 的 Developer ID 签名和公证而暂不需要正式 Windows 安装包，使用独立 **Verify signed Mac installer** 手动工作流。默认仅生成验收包，不需要创建版本 tag；显式勾选 `prepare_release_draft` 可准备仅 Mac 的 GitHub Release 草稿。
 
 1. 管理员先配置受保护的 `desktop-mac-signing` environment，分支规则只允许 `main`，并配置必要的 required reviewers（如方案支持）。双平台发布复用同一环境，另外仅允许经批准的具体 release tag（见下节）；Mac-only 工作流本身仍严格要求 `refs/heads/main`。若仅有一位管理员，禁止 self-review 会导致无法审批，不应强制启用该设置。确认保护真实生效后，再仅在该受保护 environment 中配置下文 macOS 三项代码签名 secret 和一套完整公证认证凭据，以及匹配的 `TAURI_SIGNING_PRIVATE_KEY`、可选密码 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；不要将这些凭据配置成仓库级 secret，也不要依赖自动创建的无保护 environment。可信更新公钥仍使用 repo `DESKTOP_UPDATER_PUBLIC_KEY`，不要生成临时替代密钥或关闭验签。确认保护和凭据全部就绪后才将 repo Variable `DESKTOP_MAC_SIGNING_ENABLED` 设为 `true`；本路径不启用正式双平台 `DESKTOP_RELEASE_ENABLED`。
-2. 管理员在最新 `main` 上选择 **Run workflow**，填写当时完整 40 位十六进制提交 SHA。工作流在进入签名环境前核对当前主线，并要求该 SHA 最新匹配的 main push **Desktop CI** 已完成且通过（未找到、失败、跳过、进行中或查询失败均停止）；环境审批后再次核实当前主线。SHA、分支、配置或测试不满足即停止。密钥仅供获批的受保护签名路径使用，普通 PR/CI 不读。
+2. 管理员在最新 `main` 上选择 **Run workflow**，填写当时完整 40 位十六进制提交 SHA。工作流在进入签名环境前核对当前主线，并要求该 SHA 最新匹配的 main push **Desktop CI** 已完成且通过（未找到、失败、跳过、进行中或查询失败均停止）；环境审批后再次核实当前主线及对应 CI 结果。SHA、分支、配置或测试不满足即停止。密钥仅供获批的受保护签名路径使用，普通 PR/CI 不读。
 3. 复用正式 Mac 脚本进行 Developer ID Application 签名、公证、实际 DMG 内 app 签名及双架构、更新包签名/版本校验；上传 `MAC-SIGNED-VERIFICATION-*` 的公证 DMG 与对应 SHA-256，保留 14 天。它是从 Actions 下载用于 Intel/Apple Silicon 真机安装的签名候选，不是公开 Release，也不表示已完成真机验收。
 4. 默认不勾选 `prepare_release_draft`：只走上述验收路径，不生成 `latest.json`、不创建 tag 或 GitHub Release、不上传更新包。两种模式都不执行 Windows 签名、不启用 `DESKTOP_RELEASE_ENABLED`、不变更正式双平台发布门禁；原内部试用包不会因此自动启用 updater。
 5. 明确要准备仅 Mac 正式发布时，勾选 `prepare_release_draft`：签名前核验四处版本、release notes、没有现有同版本 tag 和可见的 release；签名成功后另上传同一 workflow run/attempt 的公证 DMG、通用更新包、签名和对应 SHA-256（`MAC-SIGNED-RELEASE-*`）。后置任务只从该精确 artifact 读取，重新核对签名文件集合与哈希，生成仅含 `darwin-aarch64`、`darwin-x86_64` 的 `latest.json` 和 `SHA256SUMS.txt`。不纳入或声称支持 Windows 更新。
@@ -44,10 +48,12 @@
    - Tauri 更新验签：repo Variables 设置 `DESKTOP_UPDATER_PUBLIC_KEY`（真实公钥内容），受保护的 desktop-mac-signing environment secrets 配置与其匹配的 `TAURI_SIGNING_PRIVATE_KEY`；如有密码配 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。密钥由管理员按官方 Tauri signer 在自己的可信设备生成和保管，私钥不要进入 git、日志或聊天。缺少公钥或密钥即停止正式构建。不受保护的 PR 不读取任何私钥。
    - 在 repo Variables 配置 `DESKTOP_RELEASE_ENABLED=true`，只有所选发行策略要求的签名材料（Mac 和 Tauri 更新签名必需，Windows Authenticode 仅 signed 策略需要）和审批保护就绪时才开启。缺少该策略要求的材料时，tag 流程会失败，**不会产生正式 Release**。可继续用日常 CI 内部包做验收。
 3. 新版本同步修改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的 package.version，并由 Cargo 更新锁文件里的本项目版本；同时新增该版本的 `docs/release-notes/vX.Y.Z.md`（首行 `# vX.Y.Z`，可加 ` · 标题`，正文不能为空）。不接受不一致或 prerelease/带前导零的 tag。执行 `node scripts/ci-release.mjs version vX.Y.Z` 和 CI。经代码审查合并，确认 main 的正式检查全部通过后，**手动在 main 当前提交创建并推送唯一稳定 tag**（版本示例 `v0.2.0`，这不是本次指令）。
-4. 手动推送版本 tag 才启动 **Prepare desktop release**。再次核对 tag 指向当时 main HEAD、四处版本、无既有 release，运行前端和双平台原生检查。环境审批后、读取签名配置前再次核对被冻结的远端 main 和 tag，任何漂移均停止；再用受保护环境的凭据构建 Mac universal 安装包及 Windows x64 EXE/MSI；Windows 默认 `unsigned`，只使用更新签名配置，不传 `--no-sign`（该参数会禁用 Tauri 更新签名）；明确选择 `signed` 时仍要求 Windows Authenticode 签名。签名/公证有失败直接停止，无 unsigned fallback。只有通过精确安装包、更新包、签名、清单及 SHA-256 校验的后置 job 拥有 release 写权限；草稿写入前再次核对被冻结的远端 main 和 tag，不接受已漂移的构建，然后创建 **GitHub Release 草稿**，不会自动公开、不会覆盖已有 tag/release，也不发布到商店。创建后回读确认 tag、草稿状态和资产名/大小（unsigned 双端策略必须完整匹配远端 SHA-256；传统 signed 策略保持原有可用时校验）；若上传中断，可能存在未完成的私有草稿，不得将失败当作发布成功。
+4. 手动推送版本 tag 才启动 **Prepare desktop release**。核对 tag 指向当前 main、四处版本一致、无既有 release，并核实该 SHA 最新一次 main 推送的 **Desktop CI** 已成功。环境审批后、读取签名配置前再次核对远端 main、tag 和 CI 结果。引用漂移、结果缺失、未通过、尚在运行或查询失败均停止。发布仍独立执行前端和双平台原生检查，再用受保护环境的凭据构建 Mac universal 安装包及 Windows x64 EXE/MSI；Windows 默认 `unsigned`，只使用更新签名配置，不传 `--no-sign`（该参数会禁用 Tauri 更新签名）；明确选择 `signed` 时仍要求 Windows Authenticode 签名。签名/公证有失败直接停止，无 unsigned fallback。只有通过精确安装包、更新包、签名、清单及 SHA-256 校验的后置 job 拥有 release 写权限；草稿写入前再次核对被冻结的远端 main 和 tag，不接受已漂移的构建，然后创建 **GitHub Release 草稿**，不会自动公开、不会覆盖已有 tag/release，也不发布到商店。创建后回读确认 tag、草稿状态和资产名/大小（unsigned 双端策略必须完整匹配远端 SHA-256；传统 signed 策略保持原有可用时校验）；若上传中断，可能存在未完成的私有草稿，不得将失败当作发布成功。
 5. 管理员在 Mac Intel/Apple Silicon 和 Windows x64 实机安装、验证升级及存量数据、自启动、菜单栏/托盘/钥匙串、离线清单及可选 AI 后，自行按 **Publish release** 公开。重跑需选择 **Re-run all jobs**（同一 workflow attempt 的签名包，不混用失败前的历史文件）；已出现 release 草稿时不重复覆盖，检查现有草稿，确需修订应使用新版本/tag。更换签名证书前亦需梳理升级验证。
 
 ## 本地验证与限制
+
+- `node --test tests/ci.test.mjs` 使用临时 Git 仓库、真实汇总命令及模拟 GitHub 响应检查分流、失败处理与签名前主线结果。需安装 Bash、Git 和 jq。
 - `node --test tests/release.test.mjs`：使用模拟文件检查版本/tag、缺少/重复/空包、文件名、checksum、拒绝 signed/unsigned/CI 混用、缺少更新签名和篡改；公证认证测试只使用临时生成的测试私钥和模拟命令，检查认证选择、部分配置拒绝、权限、错误不回退及失败清理（需 Bash/openssl）。不能把 fixture 当作实际安装包，也不能证明 Apple 已接受公证。
 - `bash -n scripts/macos-notarization-auth.sh` 和 `bash -n scripts/package-macos-release.sh`：shell 静态语法；PowerShell 脚本需在 Windows runner 验证。GitHub Actions yaml 静态检查不能替代 GitHub hosted workflow。
 - 本次未配置任何 secret、未跑 GitHub Actions、未打包 Mac/Windows 原生安装包、未调用 Apple/Windows 签名服务、未创建 tag 或 Release。

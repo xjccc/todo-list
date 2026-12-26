@@ -19,6 +19,9 @@ jobs:
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
@@ -63,6 +66,12 @@ jobs:
           bash scripts/verify-release-ref.sh "$TAG" "$commit"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Require successful Desktop CI for this exact main commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: bash scripts/verify-main-ci.sh "$COMMIT"
       - name: Ensure release tag was not previously used
         env:
           GH_TOKEN: ${{ github.token }}
@@ -88,6 +97,9 @@ jobs:
     needs: preflight
     # Reuse the protected signing environment; each platform maps only the secrets it needs.
     environment: desktop-mac-signing
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: true
       matrix:
@@ -113,7 +125,10 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ needs.preflight.outputs.commit }}
-        run: bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
+          bash scripts/verify-main-ci.sh "$COMMIT"
       - name: Check Mac signing and notarization configuration (no secret values printed)
         if: runner.os == 'macOS'
         shell: bash
@@ -249,6 +264,7 @@ jobs:
     # Only this tag-only, post-verification job may write GitHub releases.
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -296,6 +312,7 @@ jobs:
             unsigned) node scripts/ci-release.mjs body "$TAG" desktop-unsigned "$COMMIT" > "$RUNNER_TEMP/desktop-release-notes.md" ;;
             *) exit 1 ;;
           esac
+          bash scripts/verify-main-ci.sh "$COMMIT"
           # Recheck frozen main and remote tag at write boundary; never retarget or create another tag.
           bash scripts/verify-release-ref.sh "$TAG" "$COMMIT"
           gh release create "$TAG" packages/*.dmg packages/*.exe packages/*.msi packages/*.app.tar.gz packages/*.sig packages/latest.json packages/SHA256SUMS.txt \

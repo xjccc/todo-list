@@ -235,11 +235,11 @@ fn main() {
                     }
                     _ => {}
                 });
-            // macOS uses its monochrome check-mark template, recolored by
-            // AppKit for the menu bar. Other platforms retain the app icon.
             #[cfg(target_os = "macos")]
             {
-                tray = tray.native_icon(tauri::menu::NativeIcon::MenuOnState);
+                // The tray scales 44 px to 22 pt. Padding leaves an 18 pt mark
+                // that AppKit tints for the current menu bar appearance.
+                tray = tray.icon_templated(tauri::include_image!("icons/menu-bar.png"));
             }
             #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {

@@ -275,6 +275,58 @@ async function exercise(material,colorScheme,width) {
   await input.press("Enter");
   await saved();
   assert.equal((await data()).find(t=>t.title==="出发").schedule.remindBefore,30);
+
+  // A reminder can check a step while the main window still has edits.
+  const dialog=page.getByRole("dialog",{name:"安排任务"});
+  const step=page.getByLabel("准备事项 1",{exact:true});
+  await click("查看安排：出发");
+  await click("添加步骤");
+  await step.fill("带证件");
+  await click("保存安排");
+  await saved();
+  await click("查看安排：出发");
+  await step.fill("我的未保存草稿");
+  await page.evaluate(()=>{
+    const f=window.todoFixture;
+    f.tasks.find(t=>t.title==="出发").schedule.checklist[0].done=true;
+    f.quickRevision++;
+  });
+  const beforeConflict=await writes();
+  await click("保存安排");
+  await dialog.getByRole("alert").filter({hasText:"请先复制"}).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor();
+  assert.equal(await step.inputValue(),"我的未保存草稿");
+  assert.equal(await button("保存安排").count(),0);
+  await fit(dialog);
+  await fit(dialog.locator(".fields"));
+  assert.ok(await step.evaluate(el=>el.clientWidth>=130),"准备事项应能看清和选择文字");
+  for (const name of ["放弃草稿","放弃并重读"]) {
+    assert.ok(await button(name).evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return rect.top>=0 && rect.bottom<=innerHeight && el.contains(document.elementFromPoint(rect.x+5,rect.y+10));
+    }),name+"应可直接点击");
+  }
+  await dialog.locator("form").evaluate(form=>form.requestSubmit());
+  assert.equal(await writes(),beforeConflict+1);
+  await click("放弃并重读");
+  await button("保存安排").waitFor();
+  assert.equal(await step.inputValue(),"带证件");
+  assert.equal(await page.getByLabel("勾选步骤 1").isChecked(),true);
+  assert.equal(await writes(),beforeConflict+1,"重读不得覆盖新步骤");
+
+  await step.fill("带身份证");
+  await page.evaluate(()=>{ window.todoFixture.failAfterCommit=true; });
+  await dialog.locator("form").evaluate(form=>{form.requestSubmit();form.requestSubmit();});
+  await button("重试保存").waitFor();
+  assert.equal(await dialog.count(),0,"回执未知时主窗口的重试按钮必须可用");
+  assert.equal(await writes(),beforeConflict+2,"重复提交只发一个请求");
+  await click("重试保存");
+  await saved();
+  const retries=await page.evaluate(()=>window.todoFixture.calls.slice(-2));
+  assert.deepEqual(retries[0],retries[1]);
+  assert.deepEqual((await data()).find(t=>t.title==="出发").schedule.checklist,[{text:"带身份证",done:true}]);
+  assert.equal(await dialog.count(),0);
   assert.deepEqual(errors,[]);
   await page.close();
   console.log("PASS: daily planning, batch retry, focus, follow-up, countdown & recurrence",material,colorScheme,width);

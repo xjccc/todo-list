@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from "vue";
+import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import TaskDetails, {detailDraft, toDetails} from "./TaskDetails.vue";
 import RepeatEditor from "./RepeatEditor.vue";
 import UiIcon from "./UiIcon.vue";
@@ -7,8 +7,8 @@ import { suggestedLead } from "./intent";
 import { advanceTime, localDay, localTime, nextDay, shortDateLabel, validCalendarDate, validDeadline, type Schedule, type Task } from "./tasks";
 import { readReminders, setReminders } from "./reminders";
 
-const props = defineProps<{ task: Task; today: string; now: string; busy: boolean }>();
-const emit = defineEmits<{ close: []; save: [schedule: Schedule] }>();
+const props = defineProps<{ task: Task; today: string; now: string; busy: boolean; pending: boolean; conflict: string }>();
+const emit = defineEmits<{ close: []; save: [schedule: Schedule]; reload: [] }>();
 const dialog = ref<HTMLDialogElement>();
 const original = props.task.schedule;
 const details = ref(detailDraft(original));
@@ -71,7 +71,7 @@ function unchanged() {
     && rule?.weekdays?.slice().sort().join() === previous?.weekdays?.slice().sort().join();
 }
 function submit() {
-  if (props.busy || updating.value || error.value) return;
+  if (props.busy || props.pending || props.conflict || updating.value || error.value) return;
   if (unchanged()) {
     emit("close");
     return;
@@ -90,8 +90,14 @@ function submit() {
   else if (original?.focusDate === props.today) schedule.focusDate = props.today;
   emit("save", schedule);
 }
+// Keep the draft mounted. While the original receipt is pending the main
+// window owns retry, including when an earlier reply was lost.
+watch(() => props.pending, pending => {
+  if (pending) dialog.value?.close();
+  else dialog.value?.showModal();
+}, { flush: "post" });
 onMounted(async () => {
-  dialog.value?.showModal();
+  if (!props.pending) dialog.value?.showModal();
   try { enabled.value = await readReminders(); }
   catch { warning.value = "无法读取提醒开关，请检查应用设置。"; }
 });
@@ -99,7 +105,7 @@ onMounted(async () => {
 
 <template>
   <dialog ref="dialog" aria-labelledby="schedule-heading" aria-describedby="schedule-subject"
-    @cancel.prevent="!busy && !updating && emit('close')" @keydown.stop>
+    @cancel.prevent="!busy && !pending && !updating && !conflict && emit('close')" @keydown.stop>
     <form @submit.prevent="submit">
       <header>
         <h2 id="schedule-heading">安排任务</h2>
@@ -160,10 +166,12 @@ onMounted(async () => {
         </div>
         <p v-if="warning" role="alert">{{ warning }}</p>
       </div>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="conflict" role="alert">{{ conflict }}请先复制要保留的修改。</p>
+      <p v-else-if="error" role="alert">{{ error }}</p>
       <footer>
-        <button type="button" :disabled="busy || updating" @click="emit('close')">取消</button>
-        <button class="primary" :disabled="busy || updating || !!error">保存安排</button>
+        <button type="button" :disabled="busy || updating" @click="emit('close')">{{ conflict ? '放弃草稿' : '取消' }}</button>
+        <button v-if="conflict" type="button" class="primary" :disabled="busy || updating" @click="emit('reload')">放弃并重读</button>
+        <button v-else class="primary" :disabled="busy || updating || !!error">保存安排</button>
       </footer>
     </form>
   </dialog>
@@ -196,15 +204,15 @@ p { grid-column: 1/-1; margin: 0; color: var(--muted); font-size: 12px; line-hei
 }
 section { padding-block: 9px; }
 section + section, .enable { border-top: 1px solid var(--hairline); }
-.fields :deep(label), .topic {
+.fields :deep(section label), .topic {
   display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600;
 }
 .fields :deep(label .ui-icon), .topic .ui-icon { color: var(--brand-ink); }
-.fields :deep(input), .fields :deep(select) {
+.fields :deep(input:not([type=checkbox])), .fields :deep(select) {
   width: 100%; min-width: 0; min-height: 32px; padding: 4px 7px; color: var(--text);
   border: 1px solid var(--outline); border-radius: 9px; font-size: 13px; font-variant-numeric: tabular-nums;
 }
-.fields :deep(input) { background: var(--field); }
+.fields :deep(input:not([type=checkbox])) { background: var(--field); }
 .fields :deep(:focus-visible) { outline-offset: 0; }
 #before { width: 80px; }
 #follow, .presets { grid-column: 1/-1; }

@@ -49,6 +49,8 @@ const now = ref(localTime());
 const view = ref<ListView>("all");
 const center = ref(false);
 const scheduling = shallowRef<Task | null>(null);
+const scheduleConflict = ref("");
+const scheduleVersion = ref(0);
 const batchText = ref("");
 const expandedBacklog = ref(false);
 const snoozes = shallowRef(new Map<string, string>());
@@ -621,12 +623,49 @@ function closeCenter(task?: Task) {
   void checkQuickEntry();
   if (task) scheduling.value = task;
 }
-function saveSchedule(expected: Task, schedule: Schedule) {
+function closeSchedule() {
   scheduling.value = null;
+  scheduleConflict.value = "";
+  void refreshReminders();
+}
+
+async function reloadSchedule() {
+  if (!scheduling.value || !scheduleConflict.value || busy.value || pending.value) return;
+  const id = scheduling.value.id;
+  busy.value = true;
+  mutationGeneration++;
+  try {
+    tasks.value = await desktop.tasks();
+    loaded.value = true;
+    issue.value = "";
+    const current = tasks.value.find(task => task.id === id && !task.completed);
+    if (!current) {
+      closeSchedule();
+      notice.value = "任务已完成或已删除";
+      return;
+    }
+    scheduling.value = current;
+    scheduleConflict.value = "";
+    scheduleVersion.value++;
+  } catch {
+    scheduleConflict.value = "读取最新安排失败，已保留草稿。";
+  } finally {
+    busy.value = false;
+  }
+}
+
+function saveSchedule(expected: Task, schedule: Schedule) {
+  if (scheduleConflict.value) return;
   mutate({ type: "schedule", expected, schedule }, () => {
+    if (scheduling.value === expected) scheduling.value = null;
     if (smart.prefs?.learn && expected.dueTime && expected.schedule?.remindBefore !== schedule.remindBefore)
       recordLead(sceneIcon(expected.title),schedule.remindBefore ?? 0);
     if (schedule.waitingUntil && !compact.value) notice.value = "跟进时间 " + schedule.waitingUntil;
+  }, () => {
+    // A star toggle also writes a schedule, but has no editor or unsaved draft.
+    if (scheduling.value !== expected) return;
+    scheduleConflict.value = loaded.value ? issue.value : "读取最新安排失败，已保留草稿。";
+    if (loaded.value) issue.value = "";
   });
 }
 
@@ -960,8 +999,9 @@ function confirmRestore() {
 
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
-    <ScheduleDialog v-if="scheduling" :task="scheduling" :today="today" :now="now" :busy="locked"
-      @save="saveSchedule(scheduling,$event)" @close="scheduling=null; refreshReminders()" />
+    <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"
+      :busy="busy" :pending="!!pending" :conflict="scheduleConflict"
+      @save="saveSchedule(scheduling,$event)" @close="closeSchedule" @reload="reloadSchedule" />
     <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
       @confirm="addBatch" @cancel="batchText=''; issue=''; focusInput()" />
     <dialog ref="renameDialog" class="clear-dialog" aria-labelledby="rename-heading" @cancel.prevent="resolveRename(false)">

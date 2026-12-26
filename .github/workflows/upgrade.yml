@@ -67,7 +67,7 @@ jobs:
         run: python3 -B scripts/upgrade/plan.py
 
   verify:
-    name: Controlled startup diagnostic · ${{ matrix.runner }} · ${{ matrix.bundle }} · ${{ matrix.mode }}
+    name: Legacy DB diagnostic · ${{ matrix.runner }} · ${{ matrix.bundle }} · ${{ matrix.mode }}
     needs: plan
     strategy:
       fail-fast: false
@@ -87,13 +87,6 @@ jobs:
       - name: Exercise the installed application and verify SQLite
         env:
           UPGRADE_CASE: ${{ toJSON(matrix) }}
-          WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER: '1'
-          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=0 --remote-debugging-address=127.0.0.1
-          WEBVIEW2_USER_DATA_FOLDER: ${{ runner.temp }}\synthetic-app-profile
           PYTHONUTF8: '1'
           PYTHONIOENCODING: utf-8
-        shell: pwsh
-        run: |
-          $watch = Start-Process node -ArgumentList 'scripts/upgrade/diagnostic.mjs' -PassThru -NoNewWindow
-          try { python -B -u scripts/upgrade/run.py }
-          finally { Stop-Process -Id $watch.Id -ErrorAction SilentlyContinue }
+        run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} -B -u scripts/upgrade/legacy-check.py

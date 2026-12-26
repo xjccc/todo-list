@@ -45,7 +45,18 @@ function Invoke-Button([string]$Name, [int]$Seconds = 30) {
         throw "Unexpected control for '$Name'"
     }
     [Console]::Error.WriteLine("UI confirmed $Name")
-    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # WebView2 exposes aria-expanded menus as ExpandCollapse, and aria-pressed
+    # tabs as Toggle. Dispatch exactly once using the advertised pattern.
+    $pattern = $null
+    if ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+    } elseif ($button.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Expand()
+    } elseif ($button.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Toggle()
+    } else {
+        throw "No supported UI action for '$Name'"
+    }
 }
 
 if ($Action -eq 'installed') {

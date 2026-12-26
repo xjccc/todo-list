@@ -14,7 +14,7 @@ from windows import Desktop
 case = json.loads(os.environ["UPGRADE_CASE"])
 assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
 assert case["mode"] == "live" and case["source"] == "0.5.0" and case["target"] == "0.6.0"
-with tempfile.TemporaryDirectory() as tmp:
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     temp = Path(tmp)
     d = Desktop(case['bundle'], temp)
     path = d.db

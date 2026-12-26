@@ -1,5 +1,7 @@
 import { drawSlap } from "./slap";
-import type { EffectSpec } from "./reminderEffect";
+import { centered } from "./scenePresets";
+import { sceneFrames } from "./sceneEffects";
+import { defaultTuning, type EffectSpec } from "./reminderEffect";
 
 const palettes = {
   gold: ["#fff1b4", "#ffbf50", "#ed7624"],
@@ -83,86 +85,45 @@ function bloom(ctx: Context, radius: number, color: string, opacity: number) {
   ctx.restore();
 }
 
-function wave(ctx: Context, radius: number, color: string, line: number) {
-  const rim = ctx.createRadialGradient(0, 0, radius * .7, 0, 0, radius);
-  rim.addColorStop(0, color + "00");
-  rim.addColorStop(.88, color + "19");
-  rim.addColorStop(1, color + "65");
-  circle(ctx, radius, rim);
-  circle(ctx, radius, color, line);
+// Below, scene time spans the explosion only. Keep it in sync with the cue
+// regardless of the original duration of a saved bomb.
+export const bombImpact = .34;
+
+function energy(spec: EffectSpec, colors: string[]) {
+  const [white, gold, amber] = colors;
+  const count = spec.count;
+  if (spec.effect === "ring") return sceneFrames({ effect: "scene", duration: 1, tuning: spec.tuning, layers: [
+    centered({ shape: "ring", motion: "shockwave", color: gold, count: 3, size: 6, spread: 90, delay: 0 }),
+    centered({ shape: "meteor", motion: "vortex", color: amber, count: Math.ceil(count * .42), size: 4, spread: 84, delay: 0 }),
+    centered({ shape: "spark", motion: "burst", color: white, count, size: 3, spread: 95, delay: .05 }),
+    centered({ shape: "orb", motion: "pulse", color: gold, count: 1, size: 28, spread: 0, delay: 0 }),
+    centered({ shape: "spark", motion: "pulse", color: "#ffffff", count: 1, size: 26, spread: 0, delay: 0 }),
+  ] });
+  if (spec.effect === "bomb") return sceneFrames({ effect: "scene", duration: 1, tuning: spec.tuning, layers: [
+    centered({ shape: "ring", motion: "shockwave", color: amber, count: 1, size: 18, spread: 100, delay: 0, life: .72 }),
+    centered({ shape: "orb", motion: "pulse", color: amber, count: 1, size: 32, spread: 0, delay: 0, life: .5 }),
+    centered({ shape: "meteor", motion: "burst", color: gold, count, size: 5, spread: 100, delay: 0, life: .83 }),
+    centered({ shape: "dust", motion: "burst", color: amber, count: Math.min(count * 2, 60), size: 3, spread: 98, delay: .03 }),
+    centered({ shape: "dust", motion: "burst", color: gold, count: Math.ceil(count * .4), size: 2, spread: 48, delay: .26 }),
+    centered({ shape: "spark", motion: "burst", color: white, count: Math.ceil(count * .35), size: 6, spread: 82, delay: .16 }),
+  ] });
 }
 
 export function builtInFrames(spec: EffectSpec, fullscreen: boolean) {
+  const { color, density, size: particleSize } = spec.tuning ?? defaultTuning;
   // Cool light on the silver halo echoes the mark on the app icon.
-  const colors = spec.effect === "ring" && spec.palette === "silver"
+  const palette = spec.effect === "ring" && spec.palette === "silver"
     ? ["#a0ecff", "#4ebcfa", "#296de8"] : palettes[spec.palette];
-  const points = Array.from({ length: spec.effect === "slap" ? 0 : spec.count }, (_, i) => ({
+  const colors = color ? ["#FFFFFF", color, color] : palette;
+  const count = Math.max(1, Math.round(spec.count * density / 100));
+  const light = energy(spec, colors);
+  const points = Array.from({ length: spec.effect === "confetti" ? count : 0 }, (_, i) => ({
     angle: i * 2.4,
-    speed: .48 + ((i + Math.random()) / spec.count) * .62,
-    size: .7 + Math.random() * 1.15,
+    speed: .48 + ((i + Math.random()) / count) * .62,
+    size: (.7 + Math.random() * 1.15) * particleSize / 100,
     spin: Math.random() * 16 - 8,
     color: colors[i % 3],
   }));
-
-  function rings(ctx: Context, t: number, reach: number) {
-    const opacity = ctx.globalAlpha;
-    for (let i = 0; i < 4; i++) {
-      const age = t * 1.45 - i * .15;
-      if (age < 0 || age > 1) continue;
-      const radius = 3 + reach * (1 - (1 - age) ** 2);
-      ctx.globalAlpha = opacity * (1 - age) ** .8;
-      wave(ctx, radius, colors[i % 3], 1.25 - age);
-    }
-    ctx.globalAlpha = opacity * (1 - t);
-    bloom(ctx, 34 + t * 32, colors[1], .76);
-    ctx.save();
-    ctx.scale(1 - t * .55, 1 - t * .55);
-    ctx.beginPath();
-    ctx.moveTo(0, -15);
-    for (let i = 0; i < 4; i++) {
-      ctx.bezierCurveTo(1.6, -4, 4, -1.6, 15, 0);
-      ctx.rotate(turn / 4);
-    }
-    ctx.fillStyle = "#ffffff";
-    ctx.fill();
-    ctx.restore();
-    for (const p of points) {
-      const radius = 5 + (1 - (1 - t) ** 2) * reach * p.speed;
-      const angle = p.angle + t * p.spin * .12;
-      ctx.save();
-      ctx.translate(radius * Math.cos(angle), radius * Math.sin(angle));
-      ctx.rotate(angle + t);
-      ctx.fillStyle = p.color;
-      ctx.fillRect(-p.size, -.35, 2 * p.size, .7);
-      ctx.fillRect(-.35, -p.size, .7, 2 * p.size);
-      ctx.restore();
-    }
-  }
-
-  function explosion(ctx: Context, t: number, reach: number, height: number) {
-    const travel = 1 - Math.exp(-4 * t);
-    ctx.globalAlpha = (1 - t) ** 2;
-    wave(ctx, 16 + reach * travel, colors[1], 2.5 - t * 2);
-    bloom(ctx, 34 + reach * travel, colors[1], .6);
-    bloom(ctx, 23 + 42 * travel, colors[0], (1 - t) ** 5);
-    for (const p of points) {
-      const radius = reach * p.speed * travel;
-      const tail = Math.min(radius, reach * .24 * (1 - travel)) + p.size;
-      ctx.save();
-      ctx.translate(radius * Math.cos(p.angle), radius * Math.sin(p.angle) + height * .52 * t * t);
-      ctx.rotate(p.angle + p.spin * t * t);
-      ctx.globalAlpha = 1 - t * t;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.moveTo(-tail, 0);
-      ctx.lineTo(0, -p.size * .45);
-      ctx.lineTo(p.size, 0);
-      ctx.lineTo(0, p.size * .45);
-      ctx.fill();
-      circle(ctx, p.size * .47, colors[0]);
-      ctx.restore();
-    }
-  }
 
   function confetti(ctx: Context, t: number, width: number, height: number) {
     // Two fans launch from below. Drag slows the paper while gravity and
@@ -188,23 +149,28 @@ export function builtInFrames(spec: EffectSpec, fullscreen: boolean) {
 
   function paint(ctx: Context, t: number, width: number, height: number, still: boolean) {
     const size = Math.min(width, height);
-    const reach = Math.hypot(width, height) / 2;
     switch (spec.effect) {
       case "slap":
-        drawSlap(ctx, still ? 1 : t, colors, spec.count, width, height);
+        drawSlap(ctx, still ? 1 : t, colors, count, width, height, particleSize / 100);
         break;
       case "bomb":
-        if (still || t < .34) {
+        if (still || t < bombImpact) {
           const scale = size / 112 * (fullscreen ? .72 : 1);
           ctx.scale(scale, scale);
           bloom(ctx, 66, colors[2], .24 + t);
-          bomb(ctx, colors, still ? 0 : t / .34);
+          bomb(ctx, colors, still ? 0 : t / bombImpact);
         } else {
-          explosion(ctx, (t - .34) / .66, reach, height);
+          const age = (t - bombImpact) / (1 - bombImpact);
+          if (age < .35) {
+            const power = (1 - age / .35) ** 2;
+            bloom(ctx, size * (.53 + age), colors[1], .94 * power);
+            bloom(ctx, size * .33, colors[0], power);
+          }
+          light?.draw(ctx, age, false, width, height);
         }
         break;
       case "ring":
-        rings(ctx, still ? .24 : t, fullscreen ? reach : size * .52);
+        light?.draw(ctx, still ? .28 : t, false, width, height);
         break;
       case "confetti":
         confetti(ctx, still ? .42 : t, width, height);

@@ -8,6 +8,11 @@ const port = Number(process.env.TODO_TEST_PORT || 1436);
 const server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { stdio: "inherit" });
 const base = `http://127.0.0.1:${port}`;
 let browser;
+const blossomPrompt = "粉色樱花从屏幕上方飘落到屏幕底部，半秒后金色星光亮起，持续 3 秒";
+const blossomScene = {effect:"scene",duration:3,layers:[
+  {shape:"petal",motion:"fall",color:"#ff83b5",count:48,size:7,x:50,y:50,spread:100,delay:0},
+  {shape:"spark",motion:"pulse",color:"#ffde86",count:32,size:4,x:50,y:50,spread:90,delay:0.5},
+]};
 
 async function ready() {
   for (let i = 0; i < 50; i++) {
@@ -2131,7 +2136,8 @@ async function testUpdater() {
   console.log("PASS: updater opt-in, offline/no-release/current/unsupported/bad-manifest/downgrade, download confirmation, cancel, signature failure, unsaved draft protection, backup failure, explicit installation ordering (synthetic IPC only).");
 }
 async function testReminders() {
-  const page = await browser.newPage({ viewport: { width: 320, height: 340 }, colorScheme: "dark" });
+  const context = await browser.newContext({ viewport: { width: 320, height: 340 }, colorScheme: "dark" });
+  const page = await context.newPage();
   page.setDefaultTimeout(5000);
   await page.addInitScript(installDesktopFixture, []);
   await page.goto(base);
@@ -2140,6 +2146,21 @@ async function testReminders() {
   await button("更多设置").click();
   await button("应用设置").click();
   await button("提醒").click();
+  for (const name of ["JSON", "HTML"]) assert.equal(await button(name).count(),0);
+  {
+    await button("AI 生成").click();
+    await page.getByRole("dialog").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({state:"hidden"});
+    assert.ok(await button("AI 生成").isVisible());
+    assert.equal(await page.locator(".settings-panel :focus-visible").count(), 0);
+  }
+  await button("AI 生成").focus();
+  await page.keyboard.press("Enter");
+  await page.getByLabel("动效描述").waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.ok(await button("AI 生成").evaluate(el=>el===document.activeElement && el.matches(":focus-visible")));
   await page.keyboard.press("Shift+F6");
   await page.keyboard.press("F6");
   assert.equal(await page.evaluate(() => window.todoFixture.visits),1);
@@ -2147,7 +2168,91 @@ async function testReminders() {
   assert.equal(await toggle.isChecked(), false);
   await toggle.check();
   assert.equal(await page.evaluate(() => window.todoFixture.reminders), true);
-  await button("大逼斗").click();
+  const picker = button("提醒动效");
+  const gallery = page.getByRole("dialog", {name:"选择提醒动效"});
+  const choices = gallery.locator(".pick");
+  const chosen = () => picker.getAttribute("title");
+  async function openGroup(name) {
+    await picker.click();
+    await gallery.getByRole("group").getByRole("button",{name}).click();
+  }
+  async function pick(name, group="内置") {
+    await openGroup(group);
+    await gallery.getByRole("button",{name,exact:true}).click();
+  }
+  await picker.focus();
+  await page.keyboard.press("ArrowDown");
+  await gallery.waitFor();
+  assert.equal(await choices.count(),8);
+  assert.equal(await gallery.locator(".pick:focus").getAttribute("aria-label"),"光环");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await gallery.locator(".pick:focus").getAttribute("aria-label"),"炸弹");
+  await page.keyboard.press("Escape");
+  await gallery.waitFor({state:"hidden"});
+  assert.equal(await chosen(),"光环");
+  assert.ok(await picker.evaluate(el=>document.activeElement===el));
+  await page.setViewportSize({width:360,height:500});
+  if(process.env.TODO_SCREENSHOT){
+    await picker.click();
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-picker.png")});
+    await button("关闭动效库").click();
+  }
+  for (const [id,label] of [["nova","超新星"],["blizzard","风雪夜"],["hyperspace","星际跃迁"]]) {
+    await pick(label);
+    assert.equal(await chosen(), label);
+    await button("全屏预览").click();
+    const preset = await page.evaluate(async id => {
+      const {scenePresets} = await import("/src/scenePresets.ts");
+      const {parseEffect} = await import("/src/reminderEffect.ts");
+      return parseEffect(scenePresets.find(item => item.id === id).effect);
+    }, id);
+    assert.equal(preset.effect, "scene");
+    assert.deepEqual(await page.evaluate(() => window.todoFixture.previewEffect), preset, id);
+    if (id === "nova") {
+      await button("保存动效").click();
+      await button("动效已保存").waitFor();
+      await button("关闭").click();
+      await button("更多设置").click();
+      await button("应用设置").click();
+      await button("提醒").click();
+      assert.equal(await chosen(), label);
+      if (process.env.TODO_SCREENSHOT) {
+        await sleep(1650);
+        await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png", "-nova.png")});
+      }
+    }
+  }
+  const tune = page.getByRole("dialog",{name:"动效微调"});
+  const tuneText = tune.getByLabel("粒子文字");
+  await button("微调").click();
+  await tuneText.fill("这条文字实在是太长了根本没法展示");
+  assert.ok(await button("应用到预览").isDisabled());
+  await tuneText.fill("休息一下");
+  await button("冰蓝").click();
+  await tune.getByLabel("粒子密度").press("End");
+  await tune.getByLabel("播放时长").press("End");
+  assert.ok(await tune.evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientHeight<=innerHeight));
+  if (process.env.TODO_SCREENSHOT) {
+    await sleep(160);
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-tune.png")});
+  }
+  await button("应用到预览").click();
+  await button("全屏预览").click();
+  const tuned = await page.evaluate(()=>window.todoFixture.previewEffect);
+  assert.equal(tuned.duration,5);
+  assert.equal(tuned.tuning.text,"休息一下");
+  assert.equal(tuned.tuning.density,150);
+  assert.equal(tuned.tuning.color,"#64dfff");
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),0);
+  await button("保存动效").click();
+  await button("关闭").click();
+  for(const item of ["更多设置","应用设置","提醒","微调"])await button(item).click();
+  assert.equal(await tuneText.inputValue(),"休息一下");
+  await button("重置参数").click();
+  assert.equal(await tuneText.inputValue(),"");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(async()=>(await import("/src/reminders.ts")).loadEffect()),tuned);
+  await pick("大逼斗");
   const sound = page.getByRole("checkbox",{name:"系统提示音"});
   assert.equal(await sound.isChecked(),true);
   await sound.uncheck();
@@ -2159,43 +2264,29 @@ async function testReminders() {
   await button("更多设置").click();
   await button("应用设置").click();
   await button("提醒").click();
-  assert.equal(await button("大逼斗").getAttribute("aria-pressed"), "true");
+  assert.equal(await chosen(),"大逼斗");
   assert.equal(await sound.isChecked(),false);
   await sound.check();
-  await button("JSON").click();
-  assert.equal(JSON.parse(await page.getByLabel("JSON 代码").inputValue()).effect, "slap");
-  await button("取消").click();
-  await button("礼花").click();
+  await pick("礼花");
   await button("关闭").click();
   await button("继续编辑").click();
-  await button("JSON").click();
-  const json = page.getByLabel("JSON 代码");
-  const spec = { effect:"ring", palette:"silver", duration:2, count:40 };
-  for (const invalid of [{...spec,count:101},{...spec,effect:"unknown"},{...spec,duration:0},{...spec,extra:true}]) {
-    await json.fill(JSON.stringify(invalid));
-    await button("预览动效").click();
-    await page.getByRole("alert").waitFor();
-  }
-  await json.fill(JSON.stringify(spec));
-  await button("预览动效").click();
-  await page.getByText("银白 · 2 秒").waitFor();
-  await button("HTML").click();
-  const html = page.getByLabel("HTML 代码");
-  const example = await html.inputValue();
-  for (const invalid of ["<script>throw Error()</script>", "<span onclick='x()'>x</span>", '<span style="background:url(x)">x</span>']) {
-    await html.fill(invalid);
-    await button("预览动效").click();
-    await page.getByRole("alert").waitFor();
-  }
-  await html.fill(example);
-  await button("预览动效").click();
-  await button("保存动效").click();
-  await button("动效已保存").waitFor();
+  await button("还原").click();
+  await button("AI 生成").click();
+  await page.getByText("支持哪些效果？").click();
+  await page.getByText(/可组合花瓣/).waitFor();
+  await button("预览樱花星光示例（不调用 AI）").click();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),blossomScene);
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),0);
+  await button("还原").click();
   await button("关闭").click();
-  await button("更多设置").click();
-  await button("应用设置").click();
-  await button("提醒").click();
-  await page.getByText("自定义 HTML", {exact:true}).waitFor();
+  // Older saved effects still load even though the code editors are gone.
+  await page.evaluate(()=>{
+    localStorage.removeItem("todo-reminder-library-v1");
+    localStorage.setItem("todo-reminder-effect-v1",JSON.stringify({html:"<span>⏰</span>"}));
+  });
+  for(const name of ["更多设置","应用设置","提醒"])await button(name).click();
+  await page.getByText("旧版卡片动效", {exact:true}).waitFor();
   assert.equal(await toggle.isChecked(), true);
   await button("AI 生成").click();
   await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
@@ -2214,17 +2305,121 @@ async function testReminders() {
   await button("检查发送内容").click();
   await button("确认发送").click();
   await page.getByText("玫瑰色 · 3 秒").waitFor();
-  assert.equal(await button("大逼斗").getAttribute("aria-pressed"), "true");
+  assert.equal(await chosen(),"玫瑰色大逼斗");
+  const result = page.getByRole("status").filter({hasText:"AI 已生成"});
+  await result.waitFor();
+  assert.match(await result.innerText(), /大逼斗.*50.*已存入 AI 历史.*尚未启用/s);
+  assert.ok(await button("保存动效").isEnabled());
+  if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-effect-result.png")});
   const requests = await page.evaluate(() => window.todoFixture.effectRequests);
   assert.equal(requests.length,1);
-  assert.deepEqual(Object.keys(requests[0]).sort(), ["approved","config","prompt","requestId"]);
+  assert.deepEqual(Object.keys(requests[0]).sort(), ["allowRepair","approved","config","prompt","requestId"]);
+  assert.equal(requests[0].allowRepair,false);
   assert.equal(requests[0].approved,true);
   assert.equal(requests[0].prompt,"玫瑰色大逼斗");
   await button("还原").click();
-  await page.getByText("自定义 HTML", {exact:true}).waitFor();
-  await page.close();
-
-  const popup = await browser.newPage({viewport:{width:320,height:248}, reducedMotion:"reduce"});
+  assert.equal(await result.count(), 0);
+  await page.getByText("旧版卡片动效", {exact:true}).waitFor();
+  await page.setViewportSize({width:320,height:340});
+  await page.evaluate(()=>{window.todoFixture.rejectEffect=true;});
+  await button("AI 生成").click();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),"玫瑰色大逼斗");
+  await page.getByLabel("动效描述").fill(blossomPrompt);
+  await button("检查发送内容").click();
+  await button("确认发送").click();
+  await page.getByText("模型返回的第 2 层缺少延迟时间").waitFor();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),blossomPrompt);
+  await button("取消").click();
+  assert.equal(await result.count(),0);
+  assert.ok(await button("保存动效").isDisabled());
+  await button("关闭").click();
+  for(const name of ["更多设置","应用设置","提醒","AI 生成"])await button(name).click();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),blossomPrompt);
+  await button("取消").click();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await page.getByText("玫瑰色大逼斗",{exact:true}).waitFor();
+  await button("修改提示词").click();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),"玫瑰色大逼斗");
+  await button("取消").click();
+  await button("重播上次动效").click();
+  await page.getByText("玫瑰色 · 3 秒").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),2);
+  assert.equal(await page.evaluate(async()=>(await import("/src/reminders.ts")).loadEffect().html),"<span>⏰</span>");
+  await button("还原").click();
+  await page.evaluate(()=>{window.todoFixture.rejectEffect=false;});
+  for (const same of [false,true]) {
+    await button("AI 生成").click();
+    await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
+    await button("检查发送内容").click();
+    await button("确认发送").click();
+    await result.waitFor();
+    assert.ok(await result.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return document.elementFromPoint(rect.x+5,rect.bottom-2)===el;
+    }));
+    if (same) {
+      assert.match(await result.innerText(), /已用于提醒/);
+      assert.ok(await button("保存动效").isDisabled());
+      if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-effect-same.png")});
+    } else {
+      await button("保存动效").click();
+      assert.equal(await result.count(),0);
+    }
+  }
+  await page.setViewportSize({width:360,height:460});
+  await page.evaluate(scene=>{window.todoFixture.scene=scene;},blossomScene);
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill(blossomPrompt);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-scene-editor.png")});
+  await button("检查发送内容").click();
+  const repair=page.getByRole("checkbox",{name:"格式错误时让 AI 自动修正一次"});
+  assert.equal(await repair.isChecked(),false);
+  await repair.check();
+  await page.getByText(/最多 2 次请求/).waitFor();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-repair.png")});
+  await button("确认发送").click();
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.at(-1).allowRepair),true);
+  await page.getByText(/AI 已生成自定义动效.*2 层.*尚未启用/s).waitFor();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),blossomScene);
+  const storedEffect=()=>page.evaluate(async()=>(await import("/src/reminders.ts")).loadEffect());
+  assert.equal((await storedEffect()).effect,"slap");
+  await button("收藏动效").click();
+  const nameField=page.getByLabel("动效名称");
+  await nameField.fill("樱花星光");
+  await button("确认收藏").click();
+  await page.getByText(/名称已使用/).waitFor();
+  await nameField.fill("春日花雨");
+  await button("确认收藏").click();
+  assert.equal(await chosen(),"春日花雨");
+  assert.equal((await storedEffect()).effect,"slap");
+  await button("保存动效").click();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await button("关闭").click();
+  for(const name of ["更多设置","应用设置","提醒"])await button(name).click();
+  await page.getByText("自定义全屏 · 3 秒").waitFor();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await page.getByText(blossomPrompt,{exact:true}).waitFor();
+  await button("修改提示词").scrollIntoViewIfNeeded();
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-history.png")});
+  await pick("光环");
+  await button("还原").click();
+  await page.getByText("自定义全屏 · 3 秒").waitFor();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  assert.equal(await chosen(),"春日花雨");
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.todoFixture.copied=text;}}});
+  });
+  await button("分享提示词").click();
+  await page.getByText(/已复制提示词/).waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.copied),blossomPrompt);
+  await button("删除动效").click();
+  await page.getByText(/删除后将切换为「光环」/).waitFor();
+  await button("取消").click();
+  assert.equal(await chosen(),"春日花雨");
+  const popup = await context.newPage();
+  await popup.setViewportSize({width:320,height:248});
+  await popup.emulateMedia({reducedMotion:"reduce"});
   popup.setDefaultTimeout(5000);
   await popup.addInitScript(() => {
     window.isTauri = true;
@@ -2278,6 +2473,7 @@ async function testReminders() {
   assert.deepEqual(await popup.evaluate(() => window.reminderFixture.dismissed),[firstActions[0]]);
   await popup.evaluate(()=>window.reminderFixture.notify({}));
   assert.deepEqual(await popup.evaluate(()=>window.reminderFixture.plays.map(entry=>entry.occurrence)),["two"]);
+  assert.deepEqual(await popup.evaluate(()=>JSON.parse(window.reminderFixture.plays[0].spec)),blossomScene);
   for (const [id,title] of [["earlier","插队提醒"],["two","下一条提醒"]]) {
     await popup.evaluate(({id,title})=>{
       const state=window.reminderFixture;
@@ -2372,7 +2568,234 @@ async function testReminders() {
     ...beforeSpace, {token:"临时插入的待办",action:"complete"}
   ]);
   await popup.close();
-  console.log("PASS: reminder settings, HTML/JSON validation, AI confirmation, native window event and lost receipt recovery.");
+  await page.bringToFront();
+  await page.evaluate(()=>{window.todoFixture.scene=null;});
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill("第二份效果");
+  await button("检查发送内容").click();
+  assert.equal(await repair.isChecked(),false);
+  await button("确认发送").click();
+  await result.waitFor();
+  await button("收藏动效").click();
+  await nameField.fill("春日花雨");
+  await button("确认收藏").click();
+  await page.getByText(/名称已使用/).waitFor();
+  await nameField.fill("玫瑰色手掌");
+  await button("确认收藏").click();
+  await openGroup("收藏");
+  assert.equal(await choices.count(),2);
+  await button("关闭动效库").click();
+  await button("还原").click();
+  await page.reload(); await settled(page);
+  for(const label of ["更多设置","应用设置","提醒"])await button(label).click();
+  assert.equal(await chosen(),"春日花雨");
+  await openGroup("收藏");
+  assert.equal(await choices.count(),2);
+  await button("关闭动效库").click();
+  await page.emulateMedia({colorScheme:"light"});
+  await openGroup("AI 历史");
+  assert.deepEqual(await choices.evaluateAll(rows=>rows.map(row=>row.title)),["第二份效果",blossomPrompt,"玫瑰色大逼斗"]);
+  assert.ok(await gallery.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-generations.png")});
+  await gallery.getByRole("button",{name:"玫瑰色大逼斗",exact:true}).click();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),{effect:"slap",palette:"rose",duration:3,count:50});
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await button("删除历史记录").click();
+  await button("确认删除").click();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await openGroup("AI 历史");
+  assert.equal(await choices.count(),2);
+  await button("关闭动效库").click();
+  await page.emulateMedia({colorScheme:"dark"});
+  await pick("玫瑰色手掌","收藏");
+  await page.getByText("玫瑰色 · 3 秒").waitFor();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,"clipboard",{configurable:true,value:undefined});
+  });
+  await button("分享提示词").click();
+  await page.getByText(/请展开提示词手动复制/).waitFor();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await page.getByText("第二份效果",{exact:true}).waitFor();
+  await page.getByText("上次生成 · 查看提示词").click();
+  await button("删除动效").click();
+  await button("确认删除").click();
+  assert.equal(await chosen(),"春日花雨");
+  assert.deepEqual(await storedEffect(),blossomScene);
+  if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-library.png")});
+  await button("删除动效").click();
+  await page.evaluate(()=>{
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if(key === "todo-reminder-library-v1") throw new DOMException("full","QuotaExceededError");
+      setItem.call(this,key,value);
+    };
+    window.restoreStorage = () => { Storage.prototype.setItem = setItem; };
+  });
+  await button("确认删除").click();
+  await page.getByText(/动效库未能保存/).waitFor();
+  assert.deepEqual(await storedEffect(),blossomScene);
+  await page.evaluate(()=>window.restoreStorage());
+  await button("确认删除").click();
+  assert.equal(await chosen(),"光环");
+  assert.deepEqual(await storedEffect(),{effect:"ring",palette:"silver",duration:2,count:24});
+  assert.equal(await button("删除动效").count(),0);
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),0);
+  // Simulate an upgrade with an older active AI result and a newer generation
+  // made from the same prompt. Both must survive switching the active preset.
+  await button("关闭").click();
+  const original = {prompt:"蓝色花雨",effect:blossomScene};
+  const variant = {prompt:original.prompt,effect:{...blossomScene,duration:4}};
+  await page.evaluate(({original,variant})=>{
+    localStorage.removeItem("todo-reminder-generations-v2");
+    localStorage.setItem("todo-reminder-generation-v1",JSON.stringify(variant));
+    localStorage.setItem("todo-reminder-library-v1",JSON.stringify({active:original,favorites:[]}));
+  },{original,variant});
+  for(const label of ["更多设置","应用设置","提醒"])await button(label).click();
+  await pick("光环");
+  await button("保存动效").click();
+  await button("关闭").click();
+  const history = () => page.evaluate(async()=> (await import("/src/reminders.ts")).readGenerations());
+  assert.deepEqual(await history(),[variant,original]);
+  await page.evaluate(async original=>{
+    const {rememberGeneration}=await import("/src/reminders.ts");
+    for(let i=0;i<8;i++) rememberGeneration({...original,prompt:"流星".repeat(990)+i});
+  },original);
+  await page.setViewportSize({width:320,height:340});
+  for(const label of ["更多设置","应用设置","提醒"])await button(label).click();
+  await openGroup("AI 历史");
+  assert.equal(await choices.count(),8);
+  assert.ok(await gallery.evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientHeight<=innerHeight));
+  await button("下一页").click();
+  assert.equal(await choices.count(),2);
+  await choices.last().click();
+  await button("全屏预览").click();
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.previewEffect),original.effect);
+  assert.equal((await storedEffect()).effect,"ring");
+  await button("还原").click();
+  const before = await history();
+  await page.evaluate(()=>{
+    const setItem=Storage.prototype.setItem;
+    Storage.prototype.setItem=function(key,value){
+      if(key==="todo-reminder-generations-v2")throw new DOMException("full","QuotaExceededError");
+      setItem.call(this,key,value);
+    };
+    window.todoFixture.credential=true;
+    Object.assign(window.todoFixture.aiConfig,{enabled:true,model:"fixture"});
+  });
+  await button("AI 生成").click();
+  await page.getByLabel("动效描述").fill("生成但空间不足");
+  await button("检查发送内容").click();
+  await button("确认发送").click();
+  await page.getByText(/未写入 AI 历史/).waitFor();
+  assert.deepEqual(await history(),before);
+  assert.equal((await storedEffect()).effect,"ring");
+  assert.ok(await button("收藏动效").isEnabled());
+  await context.close();
+  console.log("PASS: reminder library persistence, prompt sharing, deletion recovery, AI repair approval and due playback.");
+}
+
+async function testSceneProtocol(page) {
+  const dust = {shape:"dust",motion:"implode",color:"#86CFFF",count:90,size:1,x:50,y:50,spread:100,delay:0,life:1.2};
+  const scene = (...layers) => ({effect:"scene", duration:3, layers});
+  const ring = {...dust, shape:"ring", motion:"shockwave", count:1};
+  const valid = [
+    blossomScene, scene(dust), scene(ring),
+    {...scene({...ring, life:1}), duration:1}, {...scene({...dust, life:5}), duration:5},
+    scene({...dust, motion:"warp"}, {...dust, motion:"vortex"}, blossomScene.layers[0]),
+    scene({...dust, delay:2.5, life:0.5}), scene({...dust, delay:2.5, life:0.5000000005}),
+    scene({...dust, count:100}, ...Array(7).fill({...ring, count:20})),
+  ];
+  const parsed = await page.evaluate(async specs => {
+    const {parseEffect} = await import("/src/reminderEffect.ts");
+    return specs.map(parseEffect);
+  }, valid);
+  assert.deepEqual(parsed, valid);
+
+  const spec = {effect:"ring",palette:"silver",duration:2,count:40};
+  const invalid = [
+    {...spec,count:101}, {...spec,effect:"unknown"}, {...spec,duration:0}, {...spec,extra:true},
+    ...["<script>throw Error()</script>","<span onclick='x()'>x</span>",'<span style="background:url(x)">x</span>'].map(html=>({html})),
+    scene(), scene(...Array(9).fill(ring)), scene(dust, dust, {...dust, count:61}),
+    {...scene(dust), duration:5.1}, {...scene({...ring, life:0.5}), duration:0.9},
+    ...[4, 0.4999999999, null, "1.2", NaN, Infinity].map(life => scene({...dust, life})),
+    ...[{delay:2.5, life:0.500000002}, {motion:"shockwave"}, {count:0}, {count:101},
+      {script:"alert()"}, {color:"url(x)"}].map(change => scene({...dust, ...change})),
+    scene({...blossomScene.layers[0], delay:3}),
+    ...[null,[],{},...[{density:151},{size:49},{glow:151},{dim:71},{text:"x".repeat(13)},
+      {color:"url(x)"},{text:"\u0000"},{text:"\ud800"},{script:"alert()"}].map(change=>
+        ({density:100,size:100,glow:80,dim:35,color:"",text:"",...change}))]
+      .flatMap(tuning=>[{...spec,tuning},{...blossomScene,tuning}]),
+  ];
+  const accepted = await page.evaluate(async specs => {
+    const {parseEffect} = await import("/src/reminderEffect.ts");
+    return specs.filter(item => {
+      try { parseEffect(item); return true; } catch { return false; }
+    });
+  }, invalid);
+  assert.deepEqual(accepted, [], "invalid saved effects accepted");
+}
+
+async function testSceneFrames(page) {
+  await page.evaluate(async legacy => {
+    const {parseEffect} = await import("/src/reminderEffect.ts");
+    const {sceneFrames} = await import("/src/sceneEffects.ts");
+    const canvas = document.createElement("canvas");
+    const {width, height} = canvas;
+    const ctx = canvas.getContext("2d", {willReadFrequently:true});
+    const blank = canvas.toDataURL();
+    function frames(layers) {
+      const animation = sceneFrames(parseEffect({...legacy, layers}));
+      return time => {
+        ctx.clearRect(0, 0, width, height);
+        ctx.save();
+        ctx.translate(width / 2, height / 2);
+        animation.draw(ctx, time, false, width, height);
+        ctx.restore();
+        return canvas.toDataURL();
+      };
+    }
+
+    const dust = {...legacy.layers[1], shape:"dust", motion:"implode", life:1.2};
+    const draw = frames([dust]);
+    if (draw(0.25) !== blank) throw Error("layer visible before delay");
+    const active = draw(1.35);
+    if (active === blank) throw Error("dust missing during its life");
+    if (draw(1.9) !== blank) throw Error("layer still visible after delay + life");
+    if (draw(1.35) !== active || frames([dust])(1.35) !== active) throw Error("scene replay changed");
+
+    const old = frames(legacy.layers);
+    const explicit = frames(legacy.layers.map(layer => ({...layer, life:legacy.duration - layer.delay})));
+    const mixed = frames([...legacy.layers, dust]);
+    const late = old(2.4);
+    if (late === blank || explicit(2.4) !== late) throw Error("legacy layer lifetime changed");
+    if (mixed(1) === old(1) || mixed(2.4) !== late) throw Error("layer lifetimes are not independent");
+    for (const motion of ["vortex", "warp", "implode"]) {
+      const frame = frames([{...dust, motion}]);
+      const first = frame(0.8);
+      const second = frame(1.1);
+      if (first === blank || second === blank || first === second) throw Error("missing motion: " + motion);
+    }
+
+    // Compare the two sides of the ring on its horizontal centerline.
+    function diameter(time, spread, size) {
+      const ring = {...dust, shape:"ring", motion:"shockwave", count:1, spread, size};
+      frames([ring])(time);
+      const row = ctx.getImageData(0, height / 2, width, 1).data;
+      const alpha = row.filter((_, i) => i % 4 === 3);
+      const left = alpha.findIndex(a => a > 0);
+      const right = alpha.findLastIndex(a => a > 0);
+      const span = right - left;
+      if (left < 0 || span <= 0 || Math.abs(left + right + 1 - width) > span * 0.15)
+        throw Error("single shockwave is missing or off center");
+      return span;
+    }
+    const initial = diameter(0.6, 40, 8);
+    const expanded = diameter(1.2, 40, 8);
+    if (initial >= expanded || expanded >= diameter(1.2, 80, 8)) throw Error("shockwave spread ignored");
+    if (initial >= diameter(0.6, 40, 24)) throw Error("shockwave size ignored");
+  }, blossomScene);
 }
 
 async function testFullscreenEffects() {
@@ -2397,6 +2820,8 @@ async function testFullscreenEffects() {
   });
   await page.goto(base);
   await page.waitForFunction(() => !!window.screenFixture.notify);
+  await testSceneProtocol(page);
+  await testSceneFrames(page);
   const start = (id,effect) => page.evaluate(({id,effect}) => {
     const fixture = window.screenFixture;
     fixture.current = {id, spec:{effect,duration:1,palette:"gold",count:56}};
@@ -2405,7 +2830,7 @@ async function testFullscreenEffects() {
   const done = id => page.waitForFunction(id=>window.screenFixture.finished.includes(id),id);
   for (const [id,effect] of ["slap","bomb","confetti","ring"].entries()) {
     await start(id,effect);
-    const canvas = page.locator(".screen-effect canvas");
+    const canvas = page.locator(".screen-effect .reminder-effect");
     await canvas.waitFor();
     assert.deepEqual(await canvas.boundingBox(),{x:0,y:0,...page.viewportSize()});
     if (id===0) {
@@ -2428,6 +2853,40 @@ async function testFullscreenEffects() {
   await done(5);
   assert.equal(await page.evaluate(()=>window.screenFixture.cues.length),5);
   assert.deepEqual(await page.evaluate(()=>window.screenFixture.finished),[0,1,2,3,4,5]);
+  await page.emulateMedia({reducedMotion:"no-preference"});
+  await page.setViewportSize({width:960,height:540});
+  await page.evaluate(spec=>{
+    window.screenFixture.current={id:6,spec};
+    window.screenFixture.notify({});
+  },blossomScene);
+  const sceneCanvas=page.locator(".screen-effect .reminder-effect");
+  await sceneCanvas.waitFor();
+  const pixels=()=>sceneCanvas.evaluate(canvas=>canvas.toDataURL());
+  const initial=await pixels();
+  await page.waitForFunction(first=>document.querySelector(".screen-effect .reminder-effect")?.toDataURL()!==first,initial);
+  if(process.env.TODO_SCREENSHOT){
+    await sleep(900);
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-scene-screen.png")});
+  }
+  await done(6);
+  await sceneCanvas.waitFor({state:"detached"});
+  assert.deepEqual(await page.evaluate(()=>window.screenFixture.cues.filter(c=>c.id===6)),[{id:6,cue:"hit"}]);
+  // Simulate a machine without WebGL2, retaining Canvas text and the finish signal.
+  await page.evaluate(async()=>{
+    const {defaultTuning}=await import("/src/reminderEffect.ts");
+    const get=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(kind,...args){return kind==="webgl2"?null:get.call(this,kind,...args);};
+    window.screenFixture.current={id:7,spec:{effect:"ring",palette:"gold",duration:2,count:40,
+      tuning:{...defaultTuning,text:"休息一下",color:"#65daff"}}};
+    window.screenFixture.notify({});
+  });
+  await sceneCanvas.waitFor();
+  await page.waitForFunction(()=>document.querySelector(".screen-effect .reminder-effect")?.style.filter.includes("drop-shadow"));
+  if(process.env.TODO_SCREENSHOT){
+    await sleep(860);
+    await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-letters.png")});
+  }
+  await done(7);
   assert.deepEqual(errors,[]);
   await page.close();
   console.log("PASS: fullscreen canvas, all four effects, resize, ordered single cues, mute and reduced motion.");

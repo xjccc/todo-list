@@ -64,6 +64,8 @@ export function installDesktopFixture(data = []) {
         case "set_reminders": state.reminders=args.enabled; return;
         case "generate_reminder_effect":
           state.effectRequests.push(structuredClone(args));
+          if(state.rejectEffect)throw "模型返回的第 2 层缺少延迟时间";
+          if(state.scene)return structuredClone(state.scene);
           return {effect:"slap",palette:"rose",duration:3,count:50};
         case "window_material": return state.material;
         case "update_status": return structuredClone(state.updateStatus);

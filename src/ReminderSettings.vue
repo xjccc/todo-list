@@ -2,16 +2,28 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import type { AiSettings } from "./assistant";
 import { desktop } from "./desktop";
-import { generateEffect, loadEffect, previewFullscreen, readReminders, saveEffect, setReminders, setSoundEnabled, soundEnabled } from "./reminders";
-import { defaultEffect, effectLabels, exampleHtml, parseEffect, type EffectSpec, type ReminderEffect } from "./reminderEffect";
+import {
+  generateEffect, loadLastPrompt, previewFullscreen, migrateGenerations, readGenerations, readReminders, removeGeneration, type GeneratedEffect,
+  rememberGeneration, rememberPrompt, setReminders, setSoundEnabled, soundEnabled,
+} from "./reminders";
+import { blossom } from "./scenePresets";
+import { blossomPrompt, defaultEffect, effectLabels } from "./reminderEffect";
+import { checkName, maxEffectName, readLibrary, writeLibrary, type EffectChoice, type EffectLibrary } from "./effectLibrary";
+import EffectTuner from "./EffectTuner.vue";
+import EffectPicker from "./EffectPicker.vue";
 import ReminderPreview from "./ReminderEffect.vue";
 import UiIcon from "./UiIcon.vue";
 import QuietHours from "./QuietHours.vue";
 
 const emit = defineEmits<{ state: [state: { dirty: boolean; busy: boolean }] }>();
 const colors = { gold: "金色", silver: "银白", rose: "玫瑰色" };
-const editors = { json: "JSON", html: "HTML", ai: "AI 生成" } as const;
-type Editor = keyof typeof editors;
+const historyWarning = ref("");
+const generations = shallowRef<GeneratedEffect[]>([]);
+try { generations.value = readGenerations(); }
+catch { historyWarning.value = "无法读取本机 AI 历史，原记录已保留。"; }
+try { migrateGenerations(generations.value); }
+catch { historyWarning.value = "旧动效尚未迁移，请检查本机存储空间。"; }
+const lastGeneration = computed(() => generations.value[0]);
 const enabled = ref<boolean | null>(null);
 const busy = ref(false);
 const quietBusy = ref(false);
@@ -19,16 +31,43 @@ const switchError = ref("");
 const sound = ref(soundEnabled());
 const previewError = ref("");
 
-const saved = shallowRef(loadEffect());
-const draft = shallowRef(saved.value);
-const dirty = computed(() => JSON.stringify(saved.value) !== JSON.stringify(draft.value));
+const libraryError = ref("");
+function initialLibrary(): EffectLibrary {
+  try { return readLibrary(); }
+  catch {
+    libraryError.value = "无法读取本机动效库。为保留原数据，暂时只能预览。";
+    return { active: { effect: defaultEffect }, favorites: [] };
+  }
+}
+const library = shallowRef(initialLibrary());
+const selection = shallowRef(library.value.active);
+const draft = computed(() => selection.value.effect);
+const dirty = computed(() => {
+  const active = library.value.active;
+  return active.name !== selection.value.name || active.prompt !== selection.value.prompt
+    || JSON.stringify(active.effect) !== JSON.stringify(draft.value);
+});
+const historyEntry = computed(() => {
+  const { name, prompt, effect } = selection.value;
+  if (name || !prompt) return;
+  const spec = JSON.stringify(effect);
+  return generations.value.find(item => item.prompt === prompt && JSON.stringify(item.effect) === spec);
+});
+const manage = ref<HTMLDialogElement>();
+const managing = ref<"add" | "delete" | "history">("add");
+const favoriteName = ref("");
+const manageError = ref("");
+const shareNotice = ref("");
+const allowRepair = ref(false);
 const replay = ref(0);
+const stage = ref<HTMLElement>();
+const tuning = ref(false);
+const aiGenerated = ref(false);
 const notice = ref("");
 const saveError = ref("");
 const dialog = ref<HTMLDialogElement>();
-const editor = ref<Editor>("json");
 const input = ref<HTMLTextAreaElement>();
-const source = ref("");
+const source = ref(loadLastPrompt() || lastGeneration.value?.prompt || "");
 const outgoing = shallowRef<AiSettings | null>(null);
 const canSend = ref(false);
 let confirmTimer: number | undefined;
@@ -99,58 +138,106 @@ async function updateSwitch(next?: boolean) {
 
 onMounted(() => updateSwitch());
 
-function preview(effect: ReminderEffect) {
-  draft.value = effect;
+function preview(choice: EffectChoice) {
+  selection.value = choice;
+  aiGenerated.value = false;
   previewError.value = "";
   notice.value = "";
+  shareNotice.value = "";
   saveError.value = "";
   replay.value++;
 }
 
-function choose(effect: EffectSpec["effect"]) {
-  const spec = "html" in draft.value ? defaultEffect : draft.value;
-  preview({ ...spec, effect });
+function commitLibrary(next: EffectLibrary) {
+  if (libraryError.value) throw new Error(libraryError.value);
+  // Retry a failed migration before replacing a legacy active result.
+  try {
+    migrateGenerations(generations.value);
+    writeLibrary(next);
+  }
+  catch { throw new Error("动效库未能保存，请检查本机存储空间后重试。"); }
+  library.value = next;
 }
 
 function save() {
   try {
-    saveEffect(draft.value);
-    saved.value = draft.value;
+    commitLibrary({ ...library.value, active: selection.value });
+    aiGenerated.value = false;
     saveError.value = "";
     notice.value = "动效已保存";
-  } catch {
-    saveError.value = "动效未能保存，请检查本机存储空间后重试。";
+  } catch (error) {
+    saveError.value = String(error);
   }
 }
 
-async function openEditor(kind: Editor) {
-  editor.value = kind;
+function openManage(action: typeof managing.value) {
+  managing.value = action;
+  manageError.value = "";
+  favoriteName.value = "";
+  nextTick(() => manage.value?.showModal());
+}
+
+function confirmManage() {
+  if (busy.value || !manage.value?.open) return;
+  const { active, favorites } = library.value;
+  const { name, effect, prompt } = selection.value;
+  try {
+    if (managing.value === "history") {
+      if (!historyEntry.value) return;
+      try { generations.value = removeGeneration(historyEntry.value); }
+      catch { throw new Error("无法删除这条记录，原有历史已保留。"); }
+      preview(active);
+    } else if (managing.value === "add") {
+      if (name || "html" in effect) return;
+      const title = favoriteName.value.trim();
+      checkName(title, favorites);
+      const item = { name: title, effect, prompt };
+      // Bookmarking the current effect may attach a name, but never changes playback.
+      commitLibrary({ active: dirty.value ? active : item, favorites: [...favorites, item] });
+      preview(item);
+    } else {
+      if (!name) return;
+      const next = active.name === name ? { effect: defaultEffect } : active;
+      commitLibrary({ active: next, favorites: favorites.filter(item => item.name !== name) });
+      preview(next);
+    }
+    manage.value.close();
+  } catch (error) {
+    manageError.value = error instanceof Error ? error.message : "操作失败，请重试";
+  }
+}
+
+async function sharePrompt() {
+  const item = selection.value;
+  if (!item.prompt) return;
+  try {
+    await navigator.clipboard.writeText(item.prompt);
+    if (selection.value === item) shareNotice.value = "已复制提示词，可粘贴分享。";
+  } catch {
+    if (selection.value === item) shareNotice.value = "无法访问剪贴板，请展开提示词手动复制。";
+  }
+}
+
+async function openEditor(event: MouseEvent, prompt?: string) {
+  // WebKit focuses the scroll area on a mouse click. Don't let the dialog
+  // restore a keyboard outline there. Keep the opener for keyboard users.
+  if (event.detail > 0 && document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
   outgoing.value = null;
   issue.value = "";
-  const effect = draft.value;
-  switch (kind) {
-    case "json": source.value = JSON.stringify("html" in effect ? defaultEffect : effect, null, 2); break;
-    case "html": source.value = "html" in effect ? effect.html : exampleHtml; break;
-    case "ai": source.value = ""; break;
-  }
+  if (prompt !== undefined) source.value = prompt;
   await nextTick();
   input.value?.setSelectionRange(0, 0);
   dialog.value?.showModal();
 }
 
-function previewCode() {
-  try {
-    if (source.value.length > 4096) throw new Error("动效代码最多 4096 个字符");
-    const effect = editor.value === "html"
-      ? parseEffect({ html: source.value })
-      : parseEffect(JSON.parse(source.value));
-    if (editor.value === "json" && "html" in effect) throw new Error("请从 HTML 入口编辑自定义标签");
-    preview(effect);
-    dialog.value?.close();
-  } catch (error) {
-    issue.value = error instanceof SyntaxError ? "JSON 格式有误，请检查双引号和逗号。"
-      : error instanceof Error ? error.message : String(error);
-  }
+async function showPreview(choice: EffectChoice, generated = false) {
+  preview(choice);
+  aiGenerated.value = generated;
+  dialog.value?.close();
+  await nextTick();
+  stage.value?.scrollIntoView({ block: "start" });
 }
 
 async function prepareRequest() {
@@ -166,6 +253,7 @@ async function prepareRequest() {
     } else if (!settings.effectSystemPrompt) {
       issue.value = "无法读取动效提示词，请重新打开设置。";
     } else {
+      allowRepair.value = false;
       outgoing.value = settings;
     }
   } catch (error) {
@@ -179,9 +267,22 @@ async function send() {
   const request = outgoing.value;
   if (!request || busy.value || !canSend.value) return;
   busy.value = true;
+  const prompt = source.value;
+  historyWarning.value = "";
   try {
-    preview(await generateEffect(source.value, request.config));
-    dialog.value?.close();
+    rememberPrompt(prompt);
+  } catch {
+    historyWarning.value = "无法在本机保留这次输入。";
+  }
+  try {
+    const effect = await generateEffect(prompt, request.config, allowRepair.value);
+    const generated = { prompt, effect };
+    try {
+      generations.value = rememberGeneration(generated);
+    } catch {
+      historyWarning.value = "未写入 AI 历史，请在切换前收藏或保存本次动效。";
+    }
+    await showPreview(generated, true);
   } catch (error) {
     issue.value = String(error);
   } finally {
@@ -199,42 +300,89 @@ async function send() {
         <input class="switch" type="checkbox" aria-label="到期提醒" :checked="enabled === true"
           :disabled="enabled === null || busy" @change="updateSwitch(($event.target as HTMLInputElement).checked)">
       </label>
-      <p class="muted key-hint">内置动效全屏播放。主窗按 <kbd>F6</kbd> 切到提醒，回车确认。</p>
+      <p class="muted key-hint">内置和 AI 动效全屏播放。主窗按 <kbd>F6</kbd> 切到提醒，回车确认。</p>
       <p v-if="switchError" role="alert" class="panel-error">
         {{ switchError }} <button v-if="enabled === null" :disabled="busy" @click="updateSwitch()">重新读取</button>
       </p>
     </div>
     <QuietHours @busy="quietBusy = $event" />
-    <div class="stage" role="group" aria-label="动效预览">
+    <div ref="stage" class="stage" :class="{ luminous: 'effect' in draft && draft.effect !== 'slap' }" role="group" aria-label="动效预览">
       <ReminderPreview :key="replay" :effect="draft" />
       <button aria-label="重播动效" title="重播动效" @click="replay++"><UiIcon name="refresh" :size="15" /></button>
-      <span class="muted">{{ 'html' in draft ? '自定义 HTML' : colors[draft.palette] + ' · ' + draft.duration + ' 秒' }}</span>
+      <span v-if="'html' in draft" class="muted">旧版卡片动效</span>
+      <span v-else class="muted">{{ draft.effect === 'scene' ? '自定义全屏' : colors[draft.palette] }} · {{ draft.duration }} 秒</span>
     </div>
-    <div class="segments" role="group" aria-label="内置动效">
-      <button v-for="(label, id) in effectLabels" :key="id" :disabled="busy"
-        :aria-pressed="'effect' in draft && draft.effect === id" @click="choose(id)">{{ label }}</button>
+    <p v-if="aiGenerated && 'effect' in draft" class="ai-result" role="status">
+      <template v-if="draft.effect === 'scene'">AI 已生成自定义动效 · {{ draft.layers.length }} 层</template>
+      <template v-else>AI 已生成「{{ effectLabels[draft.effect] }}」· {{ draft.count }} 个粒子</template>
+      <br><template v-if="historyEntry">已存入 AI 历史 · </template>
+      {{ dirty ? '尚未启用' : '已用于提醒' }}
+    </p>
+    <p v-if="historyWarning" class="panel-error" role="alert">{{ historyWarning }}</p>
+    <EffectTuner v-if="tuning && 'effect' in draft" :effect="draft" @close="tuning = false"
+      @apply="showPreview({ effect: $event, prompt: selection.prompt })" />
+    <div class="selector">
+      <EffectPicker :selection="selection" :favorites="library.favorites" :generations="generations"
+        :disabled="busy" @choose="showPreview($event)" />
+      <button :disabled="busy" @click="openEditor($event)"><UiIcon name="sparkles" :size="15" />AI 生成</button>
     </div>
+    <div v-if="selection.name || selection.prompt || ('effect' in draft && (draft.effect === 'scene' || draft.tuning))" class="actions library-actions">
+      <button v-if="!selection.name" :disabled="busy || !!libraryError" @click="openManage('add')">收藏动效</button>
+      <button v-if="selection.prompt" :disabled="busy" title="复制提示词到剪贴板" @click="sharePrompt">分享提示词</button>
+      <button v-if="historyEntry" :disabled="busy" aria-label="删除历史记录" title="删除历史记录" class="remove-record" @click="openManage('history')"><UiIcon name="trash" :size="15" /></button>
+      <button v-if="selection.name" :disabled="busy || !!libraryError" @click="openManage('delete')"><UiIcon name="trash" :size="14" />删除动效</button>
+    </div>
+    <p v-if="shareNotice" class="muted" role="status">{{ shareNotice }}</p>
+    <p v-if="libraryError" class="panel-error" role="alert">{{ libraryError }}</p>
+    <details v-if="selection.prompt && selection.prompt !== lastGeneration?.prompt" class="history">
+      <summary>当前动效提示词</summary>
+      <p class="prompt">{{ selection.prompt }}</p>
+      <button :disabled="busy" @click="openEditor($event, selection.prompt)">用此提示词生成</button>
+    </details>
     <div v-if="'effect' in draft" class="playback">
       <label class="checklabel">系统提示音
         <input type="checkbox" class="switch" aria-label="系统提示音" :checked="sound" @change="toggleSound">
       </label>
+      <button type="button" :disabled="busy" @click="tuning = true">微调</button>
       <button type="button" :disabled="busy" @click="fullscreen"><UiIcon name="expand" :size="15" />全屏预览</button>
     </div>
     <p v-if="previewError" role="status" class="muted">{{ previewError }}</p>
-    <div class="actions" role="group" aria-label="自定义动效">
-      <button v-for="(label, id) in editors" :key="id" :disabled="busy" @click="openEditor(id)">
-        <UiIcon v-if="id === 'ai'" name="sparkles" :size="15" />{{ label }}
-      </button>
-    </div>
+    <details v-if="lastGeneration" class="history">
+      <summary>上次生成 · 查看提示词</summary>
+      <p class="prompt">{{ lastGeneration.prompt }}</p>
+      <div class="actions">
+        <button :disabled="busy" @click="showPreview(lastGeneration, true)">重播上次动效</button>
+        <button :disabled="busy" @click="openEditor($event, lastGeneration.prompt)">修改提示词</button>
+      </div>
+    </details>
     <p v-if="saveError" class="panel-error" role="alert">{{ saveError }}</p>
     <div class="actions save">
-      <button :disabled="busy || !dirty" @click="preview(saved)">还原</button>
-      <button class="primary" :disabled="busy || !dirty" @click="save">{{ notice || '保存动效' }}</button>
+      <button :disabled="busy || !dirty" @click="preview(library.active)">还原</button>
+      <button class="primary" :disabled="busy || !dirty || !!libraryError" @click="save">{{ notice || '保存动效' }}</button>
     </div>
+
+    <dialog ref="manage" aria-labelledby="manage-title">
+      <form class="editor management" @submit.prevent="confirmManage">
+        <h3 id="manage-title">{{ managing === 'add' ? '收藏到我的动效' : managing === 'history' ? '删除历史记录？' : '删除动效？' }}</h3>
+        <div class="content">
+          <template v-if="managing === 'add'">
+            <input autofocus aria-label="动效名称" placeholder="为动效取个名字" :maxlength="maxEffectName" v-model="favoriteName" @input="manageError=''">
+            <p class="muted">保存在本机。{{ dirty ? '点击「保存动效」后才用于到期提醒。' : '当前提醒保持不变。' }}</p>
+          </template>
+          <p v-else-if="managing === 'history'">从 AI 历史中移除这条记录。收藏、当前提醒和最近输入的提示词会保留。</p>
+          <p v-else>将从「我的动效」中删除「{{ selection.name }}」。{{ selection.name === library.active.name ? `正在使用此动效，删除后将切换为「${effectLabels[defaultEffect.effect]}」。` : '当前启用的动效不变。' }}</p>
+          <p v-if="manageError" role="alert" class="panel-error">{{ manageError }}</p>
+        </div>
+        <div class="actions">
+          <button type="button" :autofocus="managing!=='add'" @click="manage?.close()">取消</button>
+          <button class="primary" type="submit" :disabled="managing==='add' && !favoriteName.trim()">{{ managing==='add' ? '确认收藏' : '确认删除' }}</button>
+        </div>
+      </form>
+    </dialog>
 
     <dialog ref="dialog" aria-labelledby="effect-title" @cancel="busy && $event.preventDefault()">
       <div class="editor">
-        <h3 id="effect-title">{{ outgoing ? '确认发送' : editors[editor] + ' 动效' }}</h3>
+        <h3 id="effect-title">{{ outgoing ? '确认发送' : 'AI 生成全屏动效' }}</h3>
         <div v-if="outgoing" class="content">
           <p>{{ outgoing.config.profileName }} · {{ outgoing.config.model }}</p>
           <p class="muted">{{ outgoing.endpoint }}</p>
@@ -244,24 +392,25 @@ async function send() {
             <summary>查看完整系统提示词</summary>
             <p class="prompt muted">{{ outgoing.effectSystemPrompt }}</p>
           </details>
-          <p class="muted">仅发送以上两段提示词，服务商可能收费。</p>
+          <label class="checklabel repair"><input type="checkbox" v-model="allowRepair" :disabled="busy">格式错误时让 AI 自动修正一次</label>
+          <p class="muted">{{ allowRepair ? '修正时会再次发送以上提示词和格式错误原因，最多 2 次请求，均可能收费。' : '仅发送以上两段提示词，共 1 次请求，服务商可能收费。' }}</p>
         </div>
         <div v-else class="content">
-          <p v-if="editor === 'ai'" class="muted">描述想要的效果，AI 会用内置动效生成配置。</p>
-          <p v-else-if="editor === 'html'" class="muted">支持 1–12 个并列 span，可用 pop、float、spin、pulse 动画。脚本和外部资源不可用。</p>
-          <p v-else class="muted">可选 {{ Object.keys(effectLabels).join("、") }}，配色 gold、silver、rose。时长 1–5 秒，粒子 8–100 个。</p>
-          <textarea ref="input" v-model="source" autofocus :aria-label="editor === 'ai' ? '动效描述' : editors[editor] + ' 代码'"
-            :class="{ code: editor !== 'ai' }" :rows="editor === 'ai' ? 4 : 7" :readonly="busy"
-            :maxlength="editor === 'ai' ? 2000 : undefined"
-            :placeholder="editor === 'ai' ? '例如，银白色光环轻轻扩散，持续 3 秒' : '在此输入动效代码'"
-            spellcheck="false" @input="issue = ''"></textarea>
+          <p class="muted">描述画面、颜色和节奏。成功生成的动效和提示词会自动存入本机「AI 历史」。点击「保存动效」后才用于提醒。</p>
+          <textarea ref="input" v-model="source" autofocus aria-label="动效描述" rows="4" :readonly="busy"
+            maxlength="2000" :placeholder="blossomPrompt" spellcheck="false" @input="issue = ''"></textarea>
+          <details>
+            <summary>支持哪些效果？</summary>
+            <p>可组合花瓣、五角星、星芒、爱心、光球、光环、雪花、流星和星尘。支持飘落、上浮、环绕、绽放、呼吸、斜向划过、旋涡、汇聚和径向跃迁。光环还能扩散成冲击波。</p>
+            <p>时长 1–5 秒，最多 8 层、240 个粒子。可指定颜色、位置、出场时间和持续时间，每层至少 0.5 秒。</p>
+          </details>
+          <button class="example" :disabled="busy" @click="showPreview(blossom)">预览樱花星光示例（不调用 AI）</button>
           <p v-if="issue" ref="feedback" role="alert" class="panel-error">{{ issue }}</p>
         </div>
         <div class="actions">
           <button :disabled="busy" @click="outgoing ? outgoing = null : dialog?.close()">{{ outgoing ? '返回' : '取消' }}</button>
           <button v-if="outgoing" class="primary" :disabled="busy || !canSend" @click="send">{{ busy ? '正在生成…' : '确认发送' }}</button>
-          <button v-else-if="editor === 'ai'" class="primary" :disabled="busy || !source.trim()" @click="prepareRequest">检查发送内容</button>
-          <button v-else class="primary" @click="previewCode">预览动效</button>
+          <button v-else class="primary" :disabled="busy || !source.trim()" @click="prepareRequest">检查发送内容</button>
         </div>
       </div>
     </dialog>
@@ -285,12 +434,23 @@ async function send() {
   background: radial-gradient(ellipse at 50% 30%, var(--brand-soft), var(--field));
   border: 1px solid var(--hairline);
 }
+.stage.luminous { background: radial-gradient(ellipse at center, #232c40, #11141f); }
+.stage.luminous span { color: #e5e9f5; text-shadow: 0 1px 3px #080a11; }
 .stage button {
   position: absolute; top: 6px; right: 6px; padding: 0; width: 27px; height: 27px;
   border-radius: 9px; display: grid; place-items: center; color: var(--brand-ink);
 }
 .stage span { position: absolute; bottom: 7px; left: 10px; font-size: 11px; }
+.ai-result { color: var(--accent); font-size: 13px; }
+.selector { display: flex; gap: 8px; }
+.selector > button:last-child { flex: none; display: flex; gap: 5px; align-items: center; justify-content: center; padding-inline: 12px; }
+.repair { font-size: 13px; margin: 0; }
+.repair input { accent-color: var(--accent-fill); }
 .actions { display: flex; gap: 7px; }
+.library-actions button { min-height: 30px; }
+.library-actions button.remove-record { flex: none; width: 34px; }
+.management input { width: 100%; min-height: 36px; }
+.management .content { overflow-wrap: anywhere; }
 .actions button { display: flex; gap: 5px; justify-content: center; align-items: center; flex: 1; min-height: 33px; border-radius: 10px; }
 .actions button.primary { flex: 2; }
 .save { padding-top: 8px; border-top: 1px solid var(--hairline); }
@@ -303,9 +463,12 @@ dialog::backdrop { background: rgb(0 0 0 / .28); }
 .content { overflow: auto; padding: 3px 10px 3px 3px; margin: -3px -10px -3px -3px; scrollbar-width: thin; }
 .content > * { min-width: 0; }
 textarea { resize: vertical; min-height: 76px; line-height: 1.45; }
-.code { font: 12px/1.5 ui-monospace, monospace; }
+.history summary, .content summary { color: var(--focus); padding: 3px 0; }
+.history .prompt { max-height: 100px; overflow: auto; margin: 7px 0; }
+.content details p { margin-top: 5px; }
+.content .example { min-height: 30px; font-size: 13px; }
 summary { cursor: pointer; }
-.prompt { white-space: pre-wrap; user-select: text; }
+.prompt { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 @media (max-height: 450px) {
   .reminders { gap: 7px; }
   .stage { height: 88px; }

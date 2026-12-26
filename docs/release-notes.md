@@ -2,7 +2,7 @@
 
 每个稳定版本使用独立 Markdown，功能介绍来自对应版本的实际代码，不代表已经公开发布。
 
-- [v0.6.1 · 修复启动和升级后偶发闪退](release-notes/v0.6.1.md)
+- [v0.6.1 · 启动修复、AI 识别与窗口管理](release-notes/v0.6.1.md)
 - [v0.6.0 · 智能录入、计划与提醒中心](release-notes/v0.6.0.md)
 - [v0.5.0 · 悬浮窗定位与快捷录入时间](release-notes/v0.5.0.md)
 - [v0.4.1 · Windows 无证书双端发行](release-notes/v0.4.1.md)

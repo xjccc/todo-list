@@ -21,7 +21,7 @@ class RunTests(unittest.TestCase):
         self.enterContext(patch.object(run, "download", return_value=self.manifest))
 
     def check_case(self):
-        run.verify_case(self.case, self.desktop, self.temp, lambda _: None)
+        run.verify_case(self.case, self.desktop, self.temp, lambda _: None, self.fail)
 
     def test_refuses_existing_application_data(self):
         self.desktop.db.parent.mkdir()
@@ -41,6 +41,36 @@ class RunTests(unittest.TestCase):
             self.check_case()
         self.desktop.start.assert_called_once_with("0.5.0")
         self.data.verify.assert_not_called()
+
+    def test_recovery_is_only_for_the_060_windows_source(self):
+        for bundle, source, target, recovery in [
+            ("msi", "0.6.0", "0.6.1", True),
+            ("nsis", "0.6.0", "0.6.1", True),
+            ("app", "0.6.0", "0.6.1", False),
+            ("msi", "0.5.0", "0.6.1", False),
+            ("nsis", "0.6.0", "0.7.0", False),
+        ]:
+            for mode in ("overlay", "live", "fresh"):
+                with self.subTest(bundle=bundle, source=source, target=target, mode=mode):
+                    self.desktop.reset_mock()
+                    self.data.reset_mock()
+                    self.case.update(bundle=bundle, source=source, target=target, mode=mode, new={})
+                    self.manifest.write_text('{"version":"' + target + '"}')
+                    self.desktop.start_060_source.side_effect = lambda verify, warn: verify()
+                    self.desktop.update.side_effect = RuntimeError("restart failed")
+                    if mode == "live":
+                        with self.assertRaisesRegex(RuntimeError, "restart failed"):
+                            self.check_case()
+                        self.desktop.update.assert_called_once_with(target)
+                        self.assertNotIn(call(target), self.desktop.start.call_args_list)
+                    else:
+                        self.check_case()
+                        self.desktop.update.assert_not_called()
+                    if recovery and mode != "fresh":
+                        self.desktop.start_060_source.assert_called_once()
+                        self.data.verify.assert_any_call(self.desktop.db, self.data.seed.return_value, source)
+                    else:
+                        self.desktop.start_060_source.assert_not_called()
 
     def create_backup(self, version):
         folder = self.desktop.db.parent / "pre-update-backups"

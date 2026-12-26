@@ -286,7 +286,7 @@ jobs:
         run: |
           set -euo pipefail
           TODO_SIGNED_PACKAGE_DIR="$GITHUB_WORKSPACE/packages" cargo test --manifest-path src-tauri/Cargo.toml --locked --release --target "$TEST_TARGET" --test updater_release_signature verified_release_artifacts -- --ignored
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-product-${{ matrix.slug }}-${{ needs.preflight.outputs.windows_signing_mode }}-${{ github.run_attempt }}
           path: packages/*
@@ -327,7 +327,7 @@ jobs:
         with:
           node-version: '24.24.0'
           package-manager-cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Same workflow run/attempt and release policy only; never take PR test artifacts.
           pattern: release-product-*-${{ needs.preflight.outputs.windows_signing_mode }}-${{ github.run_attempt }}

@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { validCalendarDate, validClockTime } from "../src/tasks.ts";
 import { parseQuickDeadline, parseEntry } from "../src/quickDeadline.ts";
+import { installDesktopFixture } from "./desktop-fixture.mjs";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
   assert.equal(validCalendarDate(valid),true,valid);
 }
@@ -42,14 +43,14 @@ const entries = [
   ["明天交周报", "交周报", "2026-12-27", null],
   ["提交材料 明天", "提交材料", "2026-12-27", null],
   ["周五交报告", "交报告", "2027-01-01", null],
-  ["明天九点整开会", "开会", "2026-12-27", "09:00"],
+  ["明天九点整开会", "开会", "2026-12-27", "09:00", undefined, true],
   ["明天九点整理材料", "整理材料", "2026-12-27", "09:00"],
   ["下礼拜一九点开会", "开会", "2026-12-28", "09:00"],
   ["坐2号线 8:30", "坐2号线", "2026-12-26", "08:30"],
   ["下周一9点开会", "开会", "2026-12-28", "09:00"],
   ["下周一九点开会", "开会", "2026-12-28", "09:00"],
   ["星期二八点交作业", "交作业", "2026-12-29", "08:00"],
-  ["周一9点半复诊", "复诊", "2026-12-28", "09:30"],
+  ["周一9点半复诊", "复诊", "2026-12-28", "09:30", undefined, true],
   ["整理资料 下星期三十一点", "整理资料", "2026-12-30", "11:00"],
   ["检查资料 下周一上午九点半", "检查资料", "2026-12-28", "09:30"],
   ["下周日 11:20 复诊，提前半小时提醒", "复诊", "2027-01-03", "11:20", 30],
@@ -59,13 +60,28 @@ const entries = [
   ["下午三点之前提交代码", "提交代码", "2026-12-26", "15:00"],
   ["明天上午9点前往医院", "前往医院", "2026-12-27", "09:00"],
   ["今天 9 点开会", "开会", "2026-12-26", "09:00"],
-  ["明天上午 9 点半交报告", "交报告", "2026-12-27", "09:30"],
-  ["下星期二 9 点 45 分开会", "开会", "2026-12-29", "09:45"],
+  ["明天上午 9 点半交报告", "交报告", "2026-12-27", "09:30", undefined, true],
+  ["下星期二 9 点 45 分开会", "开会", "2026-12-29", "09:45", undefined, true],
   ["取资料 下午三 点", "取资料", "2026-12-26", "15:00"],
+  ["明天9点半导体会议", "导体会议", "2026-12-27", "09:30", undefined, true],
+  ["明天9点半天培训", "天培训", "2026-12-27", "09:30", undefined, true],
+  ["上午9点钟表店取表", "表店取表", "2026-12-26", "09:00", undefined, true],
+  ["9点15分公司开会", "公司开会", "2026-12-26", "09:15", undefined, true],
+  ["明天9:30 半导体会议", "半导体会议", "2026-12-27", "09:30"],
+  ["明天09:00，半导体会议", "半导体会议", "2026-12-27", "09:00"],
+  ["明天9点，半导体会议", "半导体会议", "2026-12-27", "09:00"],
+  ["明天9点半 交报告", "交报告", "2026-12-27", "09:30"],
+  ["明天9点整点报时", "整点报时", "2026-12-27", "09:00"],
+  ["交报告 明天9点半前", "交报告", "2026-12-27", "09:30"],
+  ["9:15 分公司开会", "分公司开会", "2026-12-26", "09:15"],
+  ["9:30 半天培训", "半天培训", "2026-12-26", "09:30"],
+  ["9:30 秒表校准", "秒表校准", "2026-12-26", "09:30"],
+  ["9:30 点心制作", "点心制作", "2026-12-26", "09:30"],
+  ["9:30 分到10组", "分到10组", "2026-12-26", "09:30"],
 ];
-for (const [input,title,dueDate,dueTime,remindBefore] of entries) {
+for (const [input,title,dueDate,dueTime,remindBefore,needsBoundaryReview] of entries) {
   assert.deepEqual(parseEntry(input,saturday),
-    { title, dueDate, dueTime, ...(remindBefore ? {remindBefore} : {}) }, input);
+    { title, dueDate, dueTime, ...(remindBefore ? {remindBefore} : {}), ...(needsBoundaryReview ? {needsBoundaryReview} : {}) }, input);
 }
 for (const text of ["明天的计划", "明天和后天开会", "下周开会 9:30", "每周五写报告", "开会 每周五下午三点",
   "27日去机场 8:30", "15号开会 9:30", "下礼拜一开会 9:30", "9:00 二十七号交材料", "上礼拜三九点开会",
@@ -73,6 +89,11 @@ for (const text of ["明天的计划", "明天和后天开会", "下周开会 9:
   "下周一25点开会", "周二9点到10点会议", "开会9点周二", "下周一9点开会周二",
   "大后天", "交周报 大后天", "开会 上星期二", "送材料 下下星期二", "收件 下下周一 9 点",
   "明天25点开会", "开会 9:30–10:00", "今天下午三点开会 提前8天提醒", "明天开会 提前30分钟提醒",
+  "9点半到10点开会", "9:30 10", "9:30 分", "9点半刻开会",
+  "9:30 半到10", "9:30 分到10", "9:30 半 到 10", "9:30 半至10",
+  "9:30 分-10", "9:30 分～10", "9:30 点半", "9:30 点钟", "9:30 点整",
+  "9:30 分钟", "9:30 半刻", "9:30 点 半", "9:30 分 钟", "9:30 分10",
+  "9:30 点半到10", "9:30 分钟至10", "9:30 点半10",
   "明天 20分钟后回电话", "两小时后开会 9:30", "明天开会\n下午三点交材料", "今天", "0分钟后联系"]) {
   assert.equal(parseEntry(text, saturday), null, text);
 }
@@ -156,6 +177,156 @@ function fixture(){
   state.emit=(name)=>state.callbacks.get(state.events.get(name))?.({event:name,payload:null,id:state.events.get(name)});
 }
 
+async function checkTimeTitleBoundary(browser) {
+  for (const quick of [false, true]) {
+    const page = await browser.newPage({ viewport:{width:quick?320:360,height:460}, colorScheme:quick?"dark":"light", timezoneId:"Asia/Shanghai" });
+    await page.clock.setFixedTime(new Date("2026-12-26T01:30:00Z"));
+    if (quick) await page.addInitScript(fixture);
+    else await page.addInitScript(installDesktopFixture, []);
+    const state=quick?"quickFixture":"todoFixture";
+    await page.goto(base);
+    const input=quick?page.getByRole("combobox"):page.getByRole("textbox",{name:"添加待办",exact:true});
+    await input.waitFor();
+    if (!quick) await page.getByText("本机保存 · 无需联网",{exact:true}).waitFor({state:"attached"});
+    const review=page.getByRole("dialog",{name:"核对识别结果"});
+    const confirm=page.getByRole("button",{name:"确认解析",exact:true});
+    const original=page.getByRole("button",{name:"保留原文",exact:true});
+    const tasks=()=>page.evaluate(s=>window[s].tasks.map(({title,dueDate,dueTime})=>[title,dueDate,dueTime]),state);
+    const count=()=>page.evaluate(s=>window[s].calls.length,state);
+    const ready=async()=>{
+      if (quick) await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+      await input.waitFor();
+    };
+    const expectSaved=async(expected)=>{
+      await page.waitForFunction(({state,length})=>window[state].tasks.length===length,{state,length:expected.length});
+      assert.deepEqual(await tasks(),expected);
+      await ready();
+    };
+
+    const raw="明天9点半导体会议";
+    await input.fill(raw);
+    await confirm.waitFor();
+    assert.equal(await input.inputValue(),raw);
+    if (quick) {
+      await page.waitForFunction(()=>window.quickFixture.expands.at(-1)?.contentHeight>=200);
+      const height=await page.evaluate(()=>window.quickFixture.expands.at(-1).contentHeight);
+      await page.setViewportSize({width:320,height});
+      assert.ok(await page.locator(".quick").evaluate(el=>el.clientWidth>=el.scrollWidth && el.clientHeight>=el.scrollHeight));
+    } else {
+      assert.ok(await page.locator(".todo").evaluate(el=>el.clientWidth>=el.scrollWidth));
+    }
+    if (process.env.TODO_BOUNDARY_SHOTS) await page.screenshot({path:process.env.TODO_BOUNDARY_SHOTS + (quick?"-quick.png":"-main.png")});
+    if (quick) await page.setViewportSize({width:320,height:460});
+    // Composition Enter must not open the review or write a clipped title.
+    await input.evaluate(el=>{
+      el.dispatchEvent(new CompositionEvent("compositionstart",{bubbles:true}));
+      el.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",isComposing:true,keyCode:229,bubbles:true,cancelable:true}));
+    });
+    assert.equal(await count(),0);
+    assert.equal(await review.count(),0);
+    await input.evaluate(el=>el.dispatchEvent(new CompositionEvent("compositionend",{bubbles:true})));
+    if (quick) await page.waitForFunction(()=>document.querySelector("#quick-title").ariaBusy==="false");
+    await input.press("Enter");
+    await review.waitFor();
+    assert.equal(await count(),0);
+    assert.equal(await review.getByLabel("任务名称").inputValue(),"导体会议");
+    assert.equal(await review.getByLabel("截止时间").inputValue(),"09:30");
+    await review.getByLabel("任务名称").fill("半导体会议");
+    await review.getByLabel("截止时间").fill("09:00");
+    await review.getByRole("button",{name:"应用到草稿"}).click();
+    await review.waitFor({state:"hidden"});
+    await input.press("Enter");
+    const expected=[["半导体会议","2026-12-27","09:00"]];
+    await expectSaved(expected);
+
+    if (quick) {
+      // Keep the existing native field-validation gate even when the
+      // suggested title also needs a boundary review.
+      await input.fill("明天9点半核对资料");
+      await page.locator(".schedule .detected").click();
+      const date = page.locator('input[type="date"]');
+      await date.fill("10000-01-01");
+      assert.ok(await date.evaluate(el=>el.validity.rangeOverflow));
+      const beforeInvalid = await count();
+      await page.getByRole("button",{name:"新建待办",exact:true}).click();
+      assert.match(await page.getByRole("alert").innerText(),/截止日期无效/);
+      assert.equal(await review.count(),0);
+      assert.equal(await count(),beforeInvalid);
+      // Correct the invalid date before choosing the raw-text alternative.
+      await date.fill("2026-12-27");
+      await input.fill("");
+    }
+    const rawClock="上午9点钟表店取表";
+    await input.fill(rawClock);
+    await confirm.waitFor();
+    await original.click();
+    await input.press("Enter");
+    expected.push([rawClock,"2026-12-26",null]);
+    await expectSaved(expected);
+
+    // The familiar shorthand remains a 09:30 suggestion, while an explicit
+    // boundary remains a one-Enter fast path.
+    await input.fill("明天9点半交报告");
+    await confirm.click();
+    await input.press("Enter");
+    expected.push(["交报告","2026-12-27","09:30"]);
+    await expectSaved(expected);
+    await input.fill("明天9:30 半导体项目评审");
+    assert.equal(await confirm.count(),0);
+    await input.press("Enter");
+    expected.push(["半导体项目评审","2026-12-27","09:30"]);
+    await expectSaved(expected);
+
+    // Changing the raw text invalidates even an earlier explicit confirmation.
+    await input.fill("明天9点半交清单");
+    await confirm.click();
+    await input.fill("明天9点半天培训");
+    await confirm.waitFor();
+    const before=await count();
+    if (quick) await page.waitForFunction(()=>document.querySelector("#quick-title").ariaBusy==="false");
+    await input.press("Enter");
+    await review.waitFor();
+    assert.equal(await count(),before);
+    await review.getByRole("button",{name:"取消",exact:true}).click();
+    await original.click();
+    await input.press("Enter");
+    expected.push(["明天9点半天培训","2026-12-26",null]);
+    await expectSaved(expected);
+
+    const paste= "9点15分公司开会\n明天9:30 分公司盘点\n明天9点，半导体会议\n明天9点半天培训";
+    await input.evaluate((el,value)=>{
+      const data=new DataTransfer();
+      data.setData("text/plain",value);
+      el.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
+    },paste);
+    const batch=page.getByRole("dialog",{name:"批量添加"});
+    await batch.waitFor();
+    const batchConfirm=batch.getByRole("button",{name:"确认添加 4 项"});
+    assert.ok(await batchConfirm.isDisabled());
+    assert.equal(await batch.getByLabel("第 2 项标题").inputValue(),"分公司盘点");
+    assert.equal(await batch.getByLabel("第 3 项标题").inputValue(),"半导体会议");
+    await batch.getByLabel("第 1 项标题").fill("分公司开会");
+    await batch.getByRole("region",{name:"待办 1"}).getByRole("button",{name:"确认解析"}).click();
+    assert.ok(await batchConfirm.isDisabled(),"另一条歧义未核对");
+    await batch.getByRole("region",{name:"待办 4"}).getByRole("button",{name:"保留原文"}).click();
+    await batchConfirm.click();
+    expected.push(["分公司开会","2026-12-26","09:15"],["分公司盘点","2026-12-27","09:30"],["半导体会议","2026-12-27","09:00"],["明天9点半天培训","2026-12-26",null]);
+    await expectSaved(expected);
+
+    if(quick) {
+      await input.fill("分公司开会");
+      const result=page.getByRole("option",{name:/分公司开会.*09:15/});
+      await result.click();
+      assert.equal(await page.getByRole("textbox",{name:"标题"}).inputValue(),"分公司开会");
+      assert.equal(await page.getByLabel("截止时间",{exact:true}).inputValue(),"09:15");
+    } else {
+      await page.getByRole("button",{name:"修改：分公司开会",exact:true}).waitFor();
+    }
+    await page.close();
+  }
+  console.log("PASS: Chinese time/title boundary at main, quick and both batch saves; explicit confirmation, review edits, original, one-Enter explicit boundary, IME, re-opened quick result.");
+}
+
 async function checkEarlyEnter(browser) {
   const page = await browser.newPage({ viewport: { width:320, height:250 }, timezoneId:"Asia/Shanghai" });
   await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
@@ -215,6 +386,7 @@ async function checkEarlyEnter(browser) {
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
+  await checkTimeTitleBoundary(browser);
   await checkEarlyEnter(browser);
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
@@ -608,7 +780,7 @@ try{
       }),expected);
       await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
     };
-    await input.fill("明天 9点半喝水");
+    await input.fill("明天 9点半 喝水");
     await page.getByRole("button",{name:"明天 09:30"}).waitFor();
     assert.equal(await quick.locator(".preview-title").innerText(),"喝水");
     assert.equal(await page.getByRole("button",{name:"设置时间"}).count(),0,"识别结果本身可点击调整时间");
@@ -698,7 +870,7 @@ try{
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-lead-"+scheme+"-"+width+".png")});
     await create(["开会","2026-12-23","15:00"]);
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.at(-1).schedule.remindBefore),15);
-    await input.fill("下周一上午九点半核对进度");
+    await input.fill("下周一上午九点半 核对进度");
     await create(["核对进度","2026-12-28","09:30"]);
     await input.fill("明天交周报");
     await create(["交周报","2026-12-24",null]);

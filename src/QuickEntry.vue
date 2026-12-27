@@ -46,6 +46,7 @@ const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
   ()=>creating.value && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
 const detected = computed(()=>smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
+const searchTitle = computed(() => smart.needsBoundaryReview ? draft.value.trim() : newTitle.value);
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
 const newDeadline = computed(() => {
@@ -74,7 +75,7 @@ const previewEntry = computed<Entry|null>(()=>detected.value && ({
   ...detected.value,dueDate:newDeadline.value.dueDate || null, dueTime:newDeadline.value.dueTime || null,
   schedule:scheduleFor(detected.value,remindBefore.value),
 }));
-const duplicate = computed(()=> (detected.value || manual.value)
+const duplicate = computed(()=> !smart.needsBoundaryReview && (detected.value || manual.value)
   ? duplicateOf(matches.value, newTitle.value) : undefined);
 function editEntry(value: Entry) {
   manual.value = null;
@@ -129,7 +130,8 @@ const expandedHeight = computed(() => {
   const recognition = smart.canRequest || smart.warning || duplicate.value || smart.edited || detected.value?.schedule?.checklist ||
     detected.value?.schedule?.repeat || detected.value?.schedule?.waitingUntil;
   const extra = timing + results + reminder + message + (recognition ? (duplicate.value ? 86 : 46) : 0)
-    + (smart.warning || previewEntry.value?.note ? 43 : 0);
+    + (smart.warning || previewEntry.value?.note ? 43 : 0)
+    + (smart.needsBoundaryReview ? 95 : 0);
   return extra ? (stacked.value ? 76 : 88) + extra : null;
 });
 function updateWidth() { stacked.value = narrow.matches; }
@@ -153,7 +155,7 @@ function resetSearch(){
 }
 async function search(){
   resetSearch();
-  const query=newTitle.value, sequence=querySequence;
+  const query=searchTitle.value, sequence=querySequence;
   if(!query||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
@@ -182,14 +184,14 @@ watch(draft, value => {
   }
   void search();
 }, {flush:"sync"});
-watch(newTitle, () => {
+watch(searchTitle, () => {
   cancelEarlyEnter();
   if (creating.value && !composing.value) void search();
 }, {flush:"sync"});
 function beginEdit(task:Task){
   if(busy.value||pending.value||composing.value)return;
   const query=matchedQuery;
-  if (!query || query !== newTitle.value || !matches.value.some(row=>row.id===task.id)) return;
+  if (!query || query !== searchTitle.value || !matches.value.some(row=>row.id===task.id)) return;
   smart.suspend();
   resetSearch();
   edit.value={expected:task,title:task.title,dueDate:task.dueDate??"",dueTime:task.dueTime??"",completed:task.completed,query};
@@ -286,13 +288,17 @@ function addBatch(items: NewTask[]) {
 }
 async function add(merge?: Task){
   if(busy.value||composing.value||pending.value||batchText.value||smart.busy||smart.reviewing)return;
-  smart.suspend();
   clock.value = new Date();
+  const { dueDate, dueTime } = newDeadline.value;
+  if (manual.value && !validateFields(dueDate, dueTime)) return;
+  if (smart.needsBoundaryReview && previewEntry.value) {
+    smart.inspect(previewEntry.value);
+    return;
+  }
+  smart.suspend();
   const title=newTitle.value;
   if(!title)return;
   if(Array.from(title).length>2000){issue.value="待办不能超过 2000 个字符";return;}
-  const { dueDate, dueTime } = newDeadline.value;
-  if (manual.value && !validateFields(dueDate, dueTime)) return;
   const schedule=scheduleFor(detected.value,remindBefore.value);
   const item:NewTask={id:operationId(),title,dueDate:dueDate||null,dueTime:dueTime||null,...(schedule?{schedule}:{})};
   if (merge) return submitNew({operationId:operationId(),day:today.value,merge:{expected:merge,item}});

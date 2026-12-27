@@ -21,6 +21,7 @@ const rows = ref((tooMany ? [] : lines).map((original, key) => {
     dueTime: parsed?.dueTime ?? "",
     minutes: parsed?.remindBefore ?? ("" as const),
     parsed: !!parsed,
+    needsBoundaryReview: !!parsed?.needsBoundaryReview,
     expanded: false,
   };
 }));
@@ -52,6 +53,7 @@ function restoreText(row: BatchRow) {
   row.dueTime = "";
   row.minutes = "";
   row.parsed = false;
+  row.needsBoundaryReview = false;
   row.expanded = false;
   dialog.value?.querySelector<HTMLInputElement>("#batch-title-" + row.key)?.focus();
 }
@@ -61,6 +63,7 @@ const problem = computed(() => {
   if (!rows.value.length) return "没有可添加的待办。";
   for (const [index, row] of rows.value.entries()) {
     const prefix = "第 " + (index + 1) + " 项";
+    if (row.needsBoundaryReview) return prefix + "的时间与标题需要核对。";
     if (!row.title.trim() || Array.from(row.title.trim()).length > 2000) {
       return prefix + "标题需为 1–2000 个字符。";
     }
@@ -118,6 +121,11 @@ onMounted(() => { if (!props.pending) dialog.value?.showModal(); });
           <button v-if="rows.length > 1" class="remove" :aria-label="'移除第 ' + (index+1) + ' 项'" :disabled="busy"
             @click="rows.splice(index,1)"><UiIcon name="x" :size="16" /></button>
         </div>
+        <div v-if="row.needsBoundaryReview" class="boundary-review">
+          <span>时间与标题连续，请核对</span>
+          <button :disabled="busy" @click="row.needsBoundaryReview = false">确认解析</button>
+          <button :disabled="busy" :title="row.original" @click="restoreText(row)">保留原文</button>
+        </div>
         <div v-if="row.expanded" :id="'timing-' + row.key" class="details">
           <div class="timing">
             <input v-model="row.dueDate" type="date" min="0001-01-01" max="9999-12-31"
@@ -132,7 +140,7 @@ onMounted(() => { if (!props.pending) dialog.value?.showModal(); });
                 :aria-label="'第 ' + (index+1) + ' 项提前分钟'" :disabled="busy">
               分钟
             </label>
-            <button v-if="row.parsed" :disabled="busy" :title="row.original" @click="restoreText(row)">保留原文</button>
+            <button v-if="row.parsed && !row.needsBoundaryReview" :disabled="busy" :title="row.original" @click="restoreText(row)">保留原文</button>
           </div>
         </div>
       </section>
@@ -201,6 +209,8 @@ button { min-height:30px; }
 .details input { color:var(--text); background:var(--field); border:1px solid var(--line); }
 .timing { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); gap:6px; font-size:13px; }
 .timing input { width:100%; }
+.boundary-review { display:flex; align-items:center; flex-wrap:wrap; gap:4px 6px; padding:4px 0; color:var(--muted); font-size:12px; }
+.boundary-review button { color:var(--brand-ink); min-height:30px; padding:4px 6px; }
 .options { flex-wrap:wrap; }
 .options input { width:76px; }
 .options button { margin-left:auto; color:var(--brand-ink); font-size:13px; }

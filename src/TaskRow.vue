@@ -101,6 +101,13 @@ function reschedule(deadline: Deadline) {
   rememberTrigger(() => props.task.dueDate === deadline.dueDate && (props.task.dueTime ?? null) === deadline.dueTime);
   emit("reschedule", deadline);
 }
+function toggleHighlight() {
+  const expected = highlighted.value ? undefined : props.today;
+  rememberTrigger(() => props.task.schedule?.focusDate === expected);
+  emit("highlight");
+  // A full highlight quota has no save or lock transition.
+  if (!props.locked) nextTick(() => { if (!props.locked && pendingFocus) clearPendingFocus(); });
+}
 function navigateMenu(event: KeyboardEvent) {
   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
   event.preventDefault();
@@ -138,6 +145,23 @@ watch(() => props.locked, locked => {
     if (saved() && trigger.isConnected && document.activeElement === document.body) trigger.focus();
   }
 }, { flush: "post" });
+
+// A new calendar day can move an edited row within Today's keyed list.
+// DOM moves can fire blur even though the person has not ended the edit.
+let dayReordering = false;
+watch(() => props.today, () => {
+  const target = editor.value;
+  if (!target || document.activeElement !== target) return;
+  const { selectionStart, selectionEnd, selectionDirection } = target;
+  dayReordering = true;
+  nextTick(() => {
+    dayReordering = false;
+    if (target.isConnected && document.activeElement === document.body && !target.disabled) {
+      target.focus({ preventScroll: true });
+      target.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+    }
+  });
+});
 
 async function startEditing() {
   draft.value = props.task.title;
@@ -202,7 +226,7 @@ function keydown(event: KeyboardEvent) {
           :preview-open="!!previewOpen" @preview="emit('preview', $event)" />
         <textarea v-else-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
-          @compositionend="composing = false" @blur="save()" />
+          @compositionend="composing = false" @blur="!dayReordering && save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
           :aria-label="'修改：' + task.title" @click="startEditing"><UiIcon v-if="scene" class="task-scene" :name="scene" :size="15"/>{{ task.title }}<UiIcon
             v-if="task.priority === 'high' || task.priority === 'low'" class="priority-flag"
@@ -212,7 +236,7 @@ function keydown(event: KeyboardEvent) {
         :label="'调整日期 ' + task.title" @change="reschedule" />
       <button v-if="canHighlight && !compact" class="star-task" type="button"
         :aria-label="(highlighted ? '取消今日重点：' : '设为今日重点：') + task.title" :aria-pressed="highlighted"
-        :title="highlighted ? '取消今日重点' : '设为今日重点（最多三项）'" :disabled="locked" @click="emit('highlight')">
+        :title="highlighted ? '取消今日重点' : '设为今日重点（最多三项）'" :disabled="locked" @click="toggleHighlight">
         <UiIcon name="star" :size="17" />
       </button>
       <button ref="menuTrigger" class="more-row" type="button" :aria-label="'任务操作：' + task.title" aria-haspopup="dialog" :aria-expanded="menu"

@@ -84,7 +84,7 @@ const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.valu
   () => !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
     !center.value && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
 const parsed = computed(() => smart.entry);
-const duplicate = computed(() => duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
+const duplicate = computed(() => smart.needsBoundaryReview ? undefined : duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
 const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
   dueDate: parsed.value ? parsed.value.dueDate : today.value,
   dueTime: parsed.value?.dueTime ?? null,
@@ -433,7 +433,24 @@ let backupTrigger: HTMLElement | undefined;
 const locked = computed(() => renameConflict.value !== null || clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value || draftDeadline.value.dueTime !== null ||
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
-const visible = computed(() => view.value === "waiting" ? waitingTasks.value : unfinished(tasks.value, today.value, view.value, now.value));
+const orderedTasks = computed(() => {
+  if (view.value === "waiting") return waitingTasks.value;
+  if (view.value === "today" && hasRowEdits.value) {
+    // Retain an editor that would otherwise leave Today at midnight until the
+    // person confirms or cancels their draft; it is not a current highlight.
+    return unfinished(tasks.value, today.value, "all", now.value)
+      .filter(task => forToday(task, today.value, now.value) || rowEdits.value.has(task.id));
+  }
+  return unfinished(tasks.value, today.value, view.value, now.value);
+});
+const todayFocusRows = computed(() => view.value === "today"
+  ? orderedTasks.value.filter(task => task.schedule?.focusDate === today.value && forToday(task, today.value, now.value))
+  : []);
+const visible = computed(() => {
+  if (!todayFocusRows.value.length) return orderedTasks.value;
+  const highlighted = new Set(todayFocusRows.value.map(task => task.id));
+  return [...todayFocusRows.value, ...orderedTasks.value.filter(task => !highlighted.has(task.id))];
+});
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
 const urgent = computed(() => tasks.value.some(task => !task.completed &&
   (task.priority === "high" || isOverdue(task.dueDate, today.value, task.dueTime, now.value))));
@@ -613,6 +630,10 @@ function create(event?: KeyboardEvent, merge?: Task) {
   event?.preventDefault();
   if (!draft.value.trim() || locked.value || smart.busy || smart.reviewing) return;
   refreshDay();
+  if (smart.needsBoundaryReview && previewEntry.value) {
+    smart.inspect(previewEntry.value);
+    return;
+  }
   smart.suspend();
   const lead = draftAdvance.value;
   const schedule = scheduleFor(parsed.value,lead);
@@ -1035,8 +1056,10 @@ function confirmRestore() {
           <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
         </div>
         <template v-else-if="loaded">
+          <h2 v-if="todayFocusRows.length" class="today-focus-heading">今日重点 {{ todayFocusRows.length }}/3</h2>
           <ul class="task-list">
-            <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+            <TaskRow v-for="(task, index) in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              :class="{ 'after-today-focus': todayFocusRows.length > 0 && index === todayFocusRows.length }"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="renameTask"
@@ -1189,7 +1212,7 @@ function confirmRestore() {
 .tabs button[aria-pressed=true] { color: var(--brand-ink); }
 @media (max-width: 390px) {
   .tabs button { gap: 4px; font-size: 13px; }
-  .tabs button svg { display: none; }
+  .tabs button .ui-icon { display: none; }
   .recognize { padding-inline: 6px; }
 }
 .parsed { grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-left: 5px; color: var(--brand-ink); font-size: 12px; }
@@ -1222,7 +1245,11 @@ function confirmRestore() {
   border-top: 1px solid var(--line);
   border-image: linear-gradient(to right, var(--line) calc(100% - var(--scroll-gutter)), transparent 0) 1;
 }
+.today-focus-heading {
+  margin: 7px 2px 4px; color: var(--brand-ink); font-size: 13px; font-weight: 600; line-height: 1.5;
+}
 .task-list { padding: 0; margin: 0; list-style: none; }
+.task-list > .after-today-focus { margin-block-start: 8px; border-top: 1px solid var(--line); }
 .clear-dialog {
   width: min(300px, 92vw); padding: 16px; max-height: calc(100vh - 16px); border-radius: 16px;
   background: var(--surface); color: var(--text); border: 1px solid var(--outline); box-shadow: var(--shadow);

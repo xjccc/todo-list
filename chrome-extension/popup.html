@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>待办清单 · 表单预填</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.55 system-ui, sans-serif; }
+    body { margin: 0; padding: 18px; width: 316px; }
+    h1 { margin: 0; font-size: 18px; }
+    p { margin: 8px 0 12px; }
+    textarea, button { box-sizing: border-box; font: inherit; border-radius: 9px; padding: 9px 12px; }
+    textarea { width: 100%; border: 1px solid GrayText; resize: vertical; }
+    button { border: 0; color: ButtonText; background: ButtonFace; cursor: pointer; }
+    #fill { background: #0966c2; color: white; }
+    button:disabled { opacity: .55; cursor: default; }
+    dt { color: light-dark(#506076, #bacadd); font-size: 12px; }
+    dd { margin: 3px 0 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
+    #value { background: light-dark(#eff3f8,#242b34); padding: 10px; max-height: 120px; overflow: auto; border-radius: 9px; }
+    #status:empty { display: none; }
+  </style>
+</head>
+<body>
+  <h1>预填当前网页</h1>
+  <p>只填写一个空白文本框。网页可能自动保存，请先核对账号和内容。</p>
+  <label id="paste">粘贴待办清单中复制的预填数据
+    <textarea id="source" rows="4" autocomplete="off" spellcheck="false" autofocus></textarea>
+  </label>
+  <section id="preview" hidden>
+    <dl>
+      <dt>完整网址</dt><dd id="address"></dd>
+      <dt>字段名或 ID</dt><dd id="field"></dd>
+      <dt>正文</dt><dd id="value"></dd>
+    </dl>
+    <button id="fill" type="button">确认预填</button>
+    <button id="reset" type="button">重新粘贴</button>
+  </section>
+  <p id="status" role="status"></p>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

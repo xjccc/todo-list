@@ -9,6 +9,8 @@ use std::{
 
 #[path = "storage/alarms.rs"]
 mod alarms;
+#[path = "storage/automation.rs"]
+pub(crate) mod automation;
 #[cfg(test)]
 #[path = "storage/planning_tests.rs"]
 mod planning_tests;
@@ -387,13 +389,17 @@ impl Backup {
 
 pub struct Store {
     connection: Connection,
+    last_action_scan: Option<(String, u64)>,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = db(Connection::open(path))?;
         db(connection.busy_timeout(Duration::from_secs(3)))?;
-        let mut store = Self { connection };
+        let mut store = Self {
+            connection,
+            last_action_scan: None,
+        };
         store.initialize()?;
         Ok(store)
     }
@@ -402,7 +408,7 @@ impl Store {
         let version: i64 = db(self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if version > 5 {
+        if version > 6 {
             return Err("此数据库由更新版本创建，请先升级应用".into());
         }
         let tx = db(self.connection.transaction())?;
@@ -444,6 +450,9 @@ impl Store {
         }
         if version < 5 {
             db(tx.execute_batch(include_str!("storage/v5.sql")))?;
+        }
+        if version < 6 {
+            db(tx.execute_batch(include_str!("storage/v6.sql")))?;
         }
         db(tx.commit())
     }
@@ -522,6 +531,8 @@ impl Store {
                 "snapshots",
                 "settings",
                 "reminder_dismissals",
+                "automation_rules",
+                "automation_runs",
             ] {
                 let query = format!("SELECT COUNT(*) FROM {table}");
                 let count = |c: &Connection| db(c.query_row(&query, [], |r| r.get::<_, i64>(0)));

@@ -1,0 +1,108 @@
+use crate::{
+    Database,
+    assistant::Requests,
+    automation_plan::Rule,
+    automation_worker,
+    storage::{Result, Store, Task, automation::Listing},
+};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State, UserAttentionType};
+
+#[tauri::command]
+pub fn automation_list(database: State<Database>) -> Result<Listing> {
+    database.with(|s| s.automations())
+}
+
+#[tauri::command]
+pub fn automation_pending(database: State<Database>) -> Result<i64> {
+    database.with(|s| s.pending_actions())
+}
+
+#[tauri::command]
+pub async fn automation_save(
+    database: State<'_, Database>,
+    rule: Rule,
+    expected: Option<Rule>,
+    expected_revision: Option<String>,
+    expected_task: Option<Task>,
+) -> Result<()> {
+    let binding = automation_worker::validate_binding(&rule, expected_revision.as_deref())?;
+    database.with(|s| {
+        if rule.enabled {
+            s.verify_owner(&rule, expected_task.as_ref())?;
+        }
+        s.change_rule(expected.as_ref(), Some(&rule), &binding)
+    })
+}
+
+#[tauri::command]
+pub fn automation_delete(database: State<Database>, expected: Rule) -> Result<()> {
+    database.with(|s| s.change_rule(Some(&expected), None, ""))
+}
+
+#[tauri::command]
+pub fn automation_start(database: State<Database>, rule_id: String) -> Result<()> {
+    database.with(|s| s.queue_manual(&rule_id))
+}
+
+#[tauri::command]
+pub fn automation_decide(database: State<Database>, id: i64, approve: bool) -> Result<()> {
+    database.with(|s| s.decide(id, approve))
+}
+
+pub fn start(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let database = app.state::<Database>();
+        let requests = app.state::<Requests>();
+        let mut initialized = false;
+        let mut alert_count = 0;
+        loop {
+            let work = database.with(|s| {
+                if !initialized {
+                    s.recover_actions()?;
+                    initialized = true;
+                }
+                s.queue_due(&s.local_minute()?)?;
+                s.next_work()
+            });
+            match work {
+                Ok(Some(job)) => {
+                    let can_complete = job.step().kind == crate::automation_plan::Kind::Finish;
+                    if automation_worker::process(&database, &requests, job)
+                        .await
+                        .is_ok()
+                    {
+                        if can_complete {
+                            crate::shortcut::notify_task_change(&app);
+                        }
+                        continue;
+                    }
+                    // A failed receipt must never leave a job eligible for a second send.
+                    initialized = false;
+                }
+                Ok(None) => {
+                    if let Ok(count) = database.with(|s| attention_count(s)) {
+                        if count > alert_count
+                            && let Some(main) = app.get_webview_window("main")
+                        {
+                            let _ =
+                                main.request_user_attention(Some(UserAttentionType::Informational));
+                        }
+                        alert_count = count;
+                    }
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+fn attention_count(store: &Store) -> Result<i64> {
+    let count = store.pending_actions()?;
+    if count > 0 && !crate::reminders::allow_attention(store)? {
+        return Ok(0);
+    }
+    Ok(count)
+}

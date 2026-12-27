@@ -1,0 +1,138 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { AiConfig } from "./assistant";
+import { operationId, wallMinutes, type Task } from "./tasks";
+
+export const actions = {
+  draft: "个人微信草稿", openUrl: "打开网页", fill: "Chrome 预填表单",
+  wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
+  createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
+} as const;
+export type ActionKind = keyof typeof actions;
+export interface Step {
+  kind: ActionKind;
+  confirm: boolean;
+  text: string;
+  url: string;
+  field: string;
+  projectId: string;
+  typeId: string;
+  assignee: string;
+  pipelineId: string;
+  repo: string;
+  tag: string;
+}
+export const triggers = { due: "截止时", followUp: "跟进时", complete: "完成时", manual: "手动执行" } as const;
+export interface Rule {
+  id: string;
+  taskId: string;
+  name: string;
+  enabled: boolean;
+  trigger: keyof typeof triggers;
+  offsetMinutes: number;
+  workitemId: string;
+  requireStatus: string;
+  steps: Step[];
+}
+export const statuses = {
+  queued: "待处理", approved: "已确认",
+  pending: "待确认", running: "执行中", succeeded: "已执行", failed: "执行失败",
+  unknown: "结果待核对", skipped: "已跳过", cancelled: "已取消", watching: "跟踪中",
+} as const;
+export interface Run {
+  id: number;
+  ruleId: string;
+  taskId: string;
+  name: string;
+  scheduledAt: string;
+  status: keyof typeof statuses;
+  stepIndex: number;
+  detail: string;
+  output: string;
+}
+export interface AutomationState { rules: Rule[]; runs: Run[] }
+export interface Profile {
+  organizationId: string;
+  hasToken: boolean;
+  hasWecom: boolean;
+  hasWebhook: boolean;
+  revision: string;
+}
+export interface Workitem { id: string; number: string; title: string; status: string }
+export interface Credentials {
+  organizationId: string;
+  token: string | null;
+  wecom: string | null;
+  webhook: string | null;
+  expectedRevision: string;
+}
+
+export const automation = {
+  list: () => invoke<AutomationState>("automation_list"),
+  pending: () => invoke<number>("automation_pending"),
+  save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null) =>
+    invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask }),
+  remove: (expected: Rule) => invoke<void>("automation_delete", { expected }),
+  decide: (id: number, approve: boolean) => invoke<void>("automation_decide", { id, approve }),
+  start: (ruleId: string) => invoke<void>("automation_start", { ruleId }),
+  profile: () => invoke<Profile>("integration_profile"),
+  saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),
+  search: (projectId: string, keyword: string) => invoke<Workitem[]>("integration_search", { projectId, keyword }),
+  propose: (prompt: string, config: AiConfig) =>
+    invoke<Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">>("automation_propose", {
+      prompt, config, requestId: operationId(), approved: true,
+    }),
+};
+
+export function needsConnection(rule: Rule) {
+  return !!rule.workitemId || rule.steps.some(s =>
+    ["createWorkitem", "pipeline", "wecom", "webhook"].includes(s.kind));
+}
+
+export function missingConnections(rule: Rule, profile: Profile): string[] {
+  const kinds = rule.steps.map(step => step.kind);
+  const required: string[] = [];
+  if ((rule.workitemId || kinds.includes("createWorkitem") || kinds.includes("pipeline")) &&
+      (!profile.organizationId || !profile.hasToken)) required.push("云效");
+  if (kinds.includes("wecom") && !profile.hasWecom) required.push("企微群机器人");
+  if (kinds.includes("webhook") && !profile.hasWebhook) required.push("Webhook");
+  return required;
+}
+
+export function mustConfirm(kind: ActionKind) {
+  return kind === "createWorkitem" || kind === "pipeline" || kind === "fill" || kind === "ai";
+}
+
+export function makeStep(kind: ActionKind): Step {
+  return {
+    kind, confirm: kind !== "draft", text: ["openUrl", "pipeline", "finish"].includes(kind) ? "" : "{{待办.标题}}",
+    url: "", field: "", projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
+  };
+}
+
+export function makeRule(task: Task | null, template?: Rule): Rule {
+  const id = operationId();
+  const taskId = task?.id ?? "";
+  if (template) return { ...structuredClone(template), id, taskId, enabled: !!taskId };
+  const trigger = task && !task.dueTime ? task.schedule?.waitingUntil ? "followUp" : "manual" : "due";
+  return {
+    id, taskId, name: "微信跟进", enabled: !!taskId, trigger, offsetMinutes: 0,
+    workitemId: "", requireStatus: "", steps: [makeStep("draft")],
+  };
+}
+
+export function triggerLabel(rule: Rule, task?: Task): string {
+  const { trigger, offsetMinutes } = rule;
+  const label = triggers[trigger];
+  if (trigger === "complete" || trigger === "manual") return label;
+  const relative = offsetMinutes
+    ? label.slice(0, -1) + (offsetMinutes < 0 ? "前 " : "后 ") + Math.abs(offsetMinutes) + " 分钟"
+    : label;
+  if (!task) return relative;
+  const anchor = trigger === "followUp" ? task.schedule?.waitingUntil
+    : task.dueDate && task.dueTime ? task.dueDate + " " + task.dueTime : null;
+  if (!anchor || !Number.isInteger(offsetMinutes)) return relative;
+  const [day, time] = anchor.split(" ");
+  const date = new Date((wallMinutes(day, time) + offsetMinutes) * 60_000);
+  return Number.isFinite(date.getTime()) && date.getUTCFullYear() > 0 && date.getUTCFullYear() < 10000
+    ? relative + " · " + date.toISOString().slice(0, 16).replace("T", " ") : relative;
+}

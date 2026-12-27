@@ -3,9 +3,15 @@
 mod appearance;
 mod assistant;
 mod assistant_contract;
+mod automation;
+mod automation_ai;
+mod automation_plan;
+mod automation_worker;
+mod browser;
 mod database;
 mod effect;
 mod geometry;
+mod integrations;
 mod preferences;
 mod quick_entry_gate;
 mod reminders;
@@ -267,6 +273,7 @@ fn main() {
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(appearance::ReminderMaterial(reminder_material));
             reminders::start(app.handle());
+            automation::start(app.handle());
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -357,6 +364,16 @@ fn main() {
             assistant::delete_ai_profile,
             assistant::save_ai_key,
             assistant::clear_ai_key,
+            automation::automation_list,
+            automation::automation_pending,
+            automation::automation_save,
+            automation::automation_delete,
+            automation::automation_start,
+            automation::automation_decide,
+            assistant::automation_propose,
+            integrations::integration_profile,
+            integrations::integration_save,
+            integrations::integration_search,
             assistant::generate_ai,
             assistant::generate_reminder_effect,
             effect::preview_effect,

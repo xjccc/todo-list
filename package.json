@@ -1,7 +1,7 @@
 {
   "name": "todo-list",
   "private": true,
-  "version": "0.6.1",
+  "version": "0.7.0",
   "type": "module",
   "packageManager": "pnpm@12.18.0",
   "scripts": {
@@ -10,7 +10,7 @@
     "build": "pnpm typecheck && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:ui": "node tests/browser.mjs && node tests/quick-entry.mjs && node tests/planning.mjs && node tests/smart-entry.mjs && node tests/smart-settings.mjs && node tests/reminder-center.mjs && node --test tests/acl.test.mjs"
+    "test:ui": "node tests/browser.mjs && node tests/quick-entry.mjs && node tests/planning.mjs && node tests/smart-entry.mjs && node tests/smart-settings.mjs && node tests/reminder-center.mjs && node tests/automation.mjs && node chrome-extension/tests/prefill.mjs && node --test tests/acl.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

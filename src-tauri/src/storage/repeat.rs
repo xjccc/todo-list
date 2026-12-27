@@ -160,6 +160,7 @@ pub(super) fn complete(
              FROM tasks WHERE id=?2",
             params![next, id, next_checklist(checklist.unwrap_or_default())?],
         ))?;
+        automation::inherit(tx, id, tx.last_insert_rowid())?;
     }
     db(tx.execute(
         "UPDATE tasks SET completed=?1,focus_date=NULL,waiting_until=NULL,repeat_rule=NULL

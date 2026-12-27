@@ -1,0 +1,279 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { actions, automation, makeRule, needsConnection, statuses, triggerLabel,
+  type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
+import type { Task } from "./tasks";
+import AutomationEditor from "./AutomationEditor.vue";
+import AutomationConnections from "./AutomationConnections.vue";
+import UiIcon from "./UiIcon.vue";
+
+const props = defineProps<{ taskId: string; tasks: Task[] }>();
+const emit = defineEmits<{ close: [] }>();
+const dialog = ref<HTMLDialogElement>();
+const state = shallowRef<AutomationState>();
+const profile = shallowRef<Profile>();
+const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接" };
+type Tab = keyof typeof tabs;
+const tab = ref<Tab>(props.taskId ? "rules" : "runs");
+const editor = shallowRef<{ initial: Rule; expected: Rule | null }>();
+const dirty = ref(false);
+const discarding = ref(false);
+const deleting = shallowRef<Rule>();
+const busy = ref(false);
+const issue = ref("");
+const notice = ref("");
+const readFailed = ref(false);
+const task = (id: string) => props.tasks.find(t => t.id === id);
+const rules = computed(() => state.value?.rules.filter(rule => tab.value === "templates"
+  ? !rule.taskId : rule.taskId && (!props.taskId || rule.taskId === props.taskId)) ?? []);
+const blocked = computed(() => busy.value || readFailed.value);
+let generation = 0;
+let timer: number | undefined;
+
+function close() {
+  dialog.value?.close();
+  emit("close");
+}
+function discard() {
+  dirty.value = discarding.value = false;
+  if (!editor.value) return close();
+  editor.value = undefined;
+  issue.value = notice.value = "";
+  void refresh();
+}
+function cancel() {
+  if (busy.value) return;
+  if (discarding.value) discarding.value = false;
+  else if (deleting.value) deleting.value = undefined;
+  else if (dirty.value) discarding.value = true;
+  else discard();
+}
+async function load() {
+  const current = ++generation;
+  try {
+    if (tab.value === "connections") {
+      const result = await automation.profile();
+      if (current === generation) profile.value = result;
+    } else {
+      const result = await automation.list();
+      if (current === generation) state.value = result;
+    }
+    if (current === generation) readFailed.value = false;
+  } catch {
+    if (current === generation) readFailed.value = true;
+  }
+}
+function refresh() {
+  if (!busy.value && !editor.value && !deleting.value && !dirty.value) void load();
+}
+function select(value: Tab) {
+  if (busy.value || dirty.value || deleting.value) return;
+  tab.value = value;
+  profile.value = undefined;
+  issue.value = notice.value = "";
+  void refresh();
+}
+function edit(expected: Rule | null, initial: Rule) {
+  generation++;
+  issue.value = notice.value = "";
+  editor.value = { initial, expected };
+}
+function create(template?: Rule) {
+  const subject = props.taskId ? task(props.taskId) : props.tasks.find(t => !t.completed);
+  if (!subject || subject.completed) {
+    issue.value = "请先在清单中添加未完成的待办。";
+    return;
+  }
+  edit(null, makeRule(subject, template));
+}
+async function write(operation: () => Promise<void>, message: string, target = tab.value) {
+  if (blocked.value) return;
+  generation++;
+  busy.value = true;
+  issue.value = notice.value = "";
+  try {
+    await operation();
+    editor.value = deleting.value = profile.value = undefined;
+    dirty.value = false;
+    notice.value = message;
+    tab.value = target;
+  } catch (reason) {
+    issue.value = String(reason);
+    deleting.value = undefined;
+  } finally {
+    if (!editor.value && !dirty.value) await load();
+    busy.value = false;
+  }
+}
+function saveProfile(input: Credentials) {
+  void write(() => automation.saveProfile(input), "连接已保存");
+}
+async function save(rule: Rule, revision: string | null, expectedTask: Task | null) {
+  const source = editor.value;
+  if (!source) return;
+  await write(async () => {
+    if (rule.enabled && needsConnection(rule) && revision === null) throw Error("请先读取连接信息再保存。");
+    await automation.save(rule, source.expected, revision, expectedTask);
+  }, rule.taskId ? "操作已保存" : "模板已保存", rule.taskId ? "rules" : "templates");
+}
+function approve(run: Run, value: boolean, event: MouseEvent) {
+  if (event.detail > 1) return;
+  void write(() => automation.decide(run.id, value), value ? "已确认，等待执行结果" : "已跳过");
+}
+async function copy(run: Run) {
+  issue.value = notice.value = "";
+  try {
+    await navigator.clipboard.writeText(run.output);
+    notice.value = "已复制，请核对后自行使用";
+  } catch { issue.value = "无法访问剪贴板，请选中结果手动复制。"; }
+}
+async function initialize() {
+  await load();
+  if (props.taskId && state.value && !editor.value && !rules.value.length && tab.value === "rules") create();
+}
+function preventRepeatedActivation(event: KeyboardEvent) {
+  if (event.repeat && (event.key === "Enter" || event.key === " ") && event.target instanceof HTMLButtonElement)
+    event.preventDefault();
+}
+onMounted(() => {
+  dialog.value?.showModal();
+  void initialize();
+  timer = window.setInterval(() => {
+    if (!document.hidden && tab.value === "runs") void refresh();
+  }, 5000);
+});
+onBeforeUnmount(() => {
+  generation++;
+  window.clearInterval(timer);
+  dialog.value?.close();
+});
+</script>
+
+<template>
+  <dialog ref="dialog" class="actions-center" aria-labelledby="automation-title" @cancel.prevent="cancel"
+    @keydown.stop="preventRepeatedActivation">
+    <header>
+      <UiIcon name="route" :size="19"/>
+      <h2 id="automation-title">{{ editor || taskId ? "自定义操作" : "执行中心" }}</h2>
+      <button v-if="!editor" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh"><UiIcon name="refresh" :size="16"/></button>
+      <button type="button" autofocus :disabled="busy" :aria-label="editor ? '返回操作列表' : '关闭执行中心'" @click="cancel">
+        <UiIcon :name="editor ? 'chevron-left' : 'x'"/>
+      </button>
+    </header>
+    <div v-if="discarding" class="message" role="alert">
+      <p>离开会丢弃未保存的修改。</p>
+      <footer><button type="button" @click="discarding=false">继续编辑</button><button class="danger" type="button" @click="discard">放弃修改</button></footer>
+    </div>
+    <p v-if="readFailed" class="panel-error" role="alert">读取失败，请刷新后再操作。</p>
+    <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
+    <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
+    <div class="body" :inert="discarding">
+      <AutomationEditor v-if="editor" :initial="editor.initial" :tasks="tasks"
+        :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
+        :saving="busy" @dirty="dirty=true" @modify="issue=''" @save="save" @cancel="cancel" />
+      <template v-else>
+        <nav class="segments" aria-label="执行中心分类">
+          <button v-for="(name, id) in tabs" type="button" :key="id" :aria-pressed="tab===id"
+            :disabled="busy || dirty || !!deleting" @click="select(id)">{{ name }}</button>
+        </nav>
+        <template v-if="tab==='connections'">
+          <AutomationConnections v-if="profile" :profile="profile" :key="profile.revision" :saving="blocked" @dirty="dirty=$event" @save="saveProfile" />
+          <p v-else-if="!readFailed">正在读取连接…</p>
+        </template>
+        <div v-else-if="state && tab==='runs'" class="panel-scroll">
+          <div v-if="!state.runs.length" class="empty">
+            <UiIcon name="clock" :size="26"/>
+            <strong>还没有执行记录</strong>
+            <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>
+            <button class="primary" type="button" :disabled="blocked" @click="create()">添加操作</button>
+          </div>
+          <article v-for="run in state.runs" :key="run.id" :class="{ pending: run.status==='pending' }">
+            <div class="line"><strong>{{ run.name }}</strong><span>{{ statuses[run.status] }}</span></div>
+            <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
+            <p>{{ run.scheduledAt }} · 第 {{ run.stepIndex+1 }} 步</p>
+            <div v-if="run.detail" class="output">{{ run.detail }}</div>
+            <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
+            <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
+            <footer v-if="run.status==='pending'">
+              <button type="button" :disabled="blocked" @click="approve(run, false, $event)">跳过</button>
+              <button type="button" class="primary" :disabled="blocked" @click="approve(run, true, $event)">确认执行</button>
+            </footer>
+          </article>
+        </div>
+        <div v-else-if="state" class="panel-scroll">
+          <p v-if="taskId && tab==='rules'">当前待办 · {{ task(taskId)?.title }}</p>
+          <button type="button" class="primary" :disabled="blocked || !!deleting" @click="tab==='templates' ? edit(null,makeRule(null)) : create()">
+            <UiIcon name="plus" :size="16"/> {{ tab==='templates' ? '添加模板' : '添加操作' }}
+          </button>
+          <p v-if="!rules.length">{{ tab==='templates' ? '模板保存步骤和触发条件，套用到任务后才执行。' : '还没有设置操作，可以新增或套用模板。' }}</p>
+          <article v-for="rule in rules" :key="rule.id">
+            <div class="line">
+              <strong>{{ rule.name }}</strong><span>{{ !rule.taskId ? '模板' : rule.enabled ? '已启用' : '已停用' }}</span>
+            </div>
+            <p v-if="rule.taskId">{{ task(rule.taskId)?.title || "原待办已移除" }}</p>
+            <p>{{ triggerLabel(rule, task(rule.taskId)) }}</p>
+            <p v-if="rule.workitemId">云效 · {{ rule.workitemId }} {{ rule.requireStatus }}</p>
+            <p>{{ rule.steps.map(step => actions[step.kind]).join(' → ') }}</p>
+            <p v-if="rule.enabled && (rule.trigger==='due' || rule.trigger==='followUp') && task(rule.taskId)?.completed===false">
+              提前手动执行会替代本次定时操作，选择跳过也不会再自动触发。
+            </p>
+            <footer v-if="deleting?.id===rule.id">
+              <button type="button" @click="deleting=undefined" :disabled="busy">取消</button>
+              <button type="button" class="danger" :disabled="blocked" @click="write(() => automation.remove(rule), '已删除')">确认删除</button>
+            </footer>
+            <div v-else class="buttons">
+              <button type="button" :disabled="blocked || !!deleting" @click="edit(rule, rule)">编辑</button>
+              <button v-if="!rule.taskId" type="button" :disabled="blocked || !!deleting" @click="create(rule)">套用</button>
+              <template v-else>
+                <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting" @click="write(() => automation.start(rule.id), '已请求手动执行，请核对步骤', 'runs')">手动执行</button>
+                <button type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
+              </template>
+              <button type="button" class="danger" :disabled="blocked || !!deleting" @click="deleting=rule">删除</button>
+            </div>
+          </article>
+        </div>
+      </template>
+    </div>
+  </dialog>
+</template>
+
+<style scoped>
+.actions-center {
+  width: min(420px, calc(100% - 16px)); padding: 10px 12px 12px; border-radius: 18px;
+  border: 1px solid var(--outline); background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow); font-size: 13px; overflow-wrap: anywhere;
+}
+.actions-center[open] { display: flex; flex-direction: column; gap: 7px; max-height: calc(100% - 26px); }
+.actions-center::backdrop { background: rgb(9 23 43 / .32); }
+header, .line, .buttons { display: flex; align-items: center; gap: 6px; }
+header { color: var(--brand-ink); }
+header button { width: 30px; height: 30px; }
+h2 { flex: 1; font-size: 17px; font-weight: 620; color: var(--text); margin: 0; }
+.body { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+nav button:first-child { flex: 1.55; }
+.actions-center :deep(.panel-scroll) { display: block; overflow-y: auto; padding: 3px; }
+.actions-center :deep(.panel-scroll > * + *) { margin-top: 9px; }
+.actions-center :deep(section), article, .actions-center :deep(.link) {
+  padding: 10px; border-radius: 13px; background: var(--field); border: 1px solid var(--line);
+}
+.actions-center :deep(section), article { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; }
+.actions-center :deep(label:not(.checklabel)) { display: grid; gap: 4px; min-width: 0; }
+.actions-center :deep(textarea) { resize: vertical; min-height: 52px; }
+.actions-center :deep(summary) { color: var(--brand-ink); cursor: pointer; }
+.actions-center :deep(p) { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
+.actions-center :deep(.panel-error) { color: var(--danger); max-height: 16vh; overflow: auto; }
+.notice { color: var(--brand-ink); }
+.line { justify-content: space-between; align-items: start; }
+.line span { flex: none; color: var(--brand-ink); font-size: 12px; }
+.pending { background: var(--brand-soft); border-color: var(--selection-border); }
+.output { white-space: pre-wrap; user-select: text; }
+.buttons { flex-wrap: wrap; }
+.buttons button { font-size: 12px; padding: 5px 8px; }
+.danger { color: var(--danger); }
+.actions-center :deep(footer) { display: flex; gap: 7px; }
+.actions-center :deep(footer button) { flex: 1; min-height: 32px; }
+.actions-center :deep(footer button:not(.primary)) { background: var(--soft); }
+.message { display: grid; gap: 6px; }
+.empty { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
+.empty svg { color: var(--brand-ink); }
+</style>

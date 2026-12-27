@@ -29,6 +29,7 @@ const emit = defineEmits<{
   priority: [priority: Priority];
   highlight: [];
   schedule: [];
+  automation: [];
   skip: [];
   preview: [trigger: HTMLElement];
 }>();
@@ -236,6 +237,7 @@ function keydown(event: KeyboardEvent) {
             <UiIcon name="star" />{{ highlighted ? '取消今日重点' : '设为今日重点' }}
           </button>
           <button type="button" @click="closeMenu(true); emit('schedule')"><UiIcon name="calendar-check" />计划与提醒…</button>
+          <button v-if="!compact" type="button" @click="closeMenu(true); emit('automation')"><UiIcon name="route" />自定义操作…</button>
           <button v-if="task.schedule?.repeat" type="button" @click="closeMenu(true); emit('skip')"><UiIcon name="repeat" />跳过本次</button>
         </template>
         <button class="delete-option" type="button" @click="askDelete"><UiIcon name="trash" />删除任务…</button>

@@ -1,0 +1,224 @@
+//! One dispatcher for all windows. The SQLite claim precedes the side effect.
+//! Never replay an ambiguous write, including an interrupted model request.
+use crate::{
+    Database,
+    assistant::{self, Requests},
+    assistant_contract::{Config, read_profiles},
+    automation_plan::{Kind, Rule},
+    browser,
+    integrations::{self, Connections, PipelineState},
+    storage::{Result, automation::Work},
+};
+
+fn connections(rule: &Rule, binding: &str) -> Result<Option<Connections>> {
+    if !rule.connected() {
+        return Ok(None);
+    }
+    let client = integrations::load()?;
+    if client.revision() != binding {
+        return Err("连接已变更，请重新核对并保存操作".into());
+    }
+    if !rule.workitem_id.is_empty() {
+        client.ready("workitem")?;
+    }
+    for step in &rule.steps {
+        if let Some(kind) = step.kind.connection() {
+            client.ready(kind)?;
+        }
+    }
+    Ok(Some(client))
+}
+
+pub fn validate_binding(rule: &Rule, expected: Option<&str>) -> Result<String> {
+    rule.validate()?;
+    if !rule.enabled || !rule.connected() {
+        return Ok(String::new());
+    }
+    let binding = expected.ok_or("请读取最新连接设置")?;
+    connections(rule, binding)?;
+    Ok(binding.into())
+}
+
+struct Prepared {
+    detail: String,
+    text: String,
+    ai: Option<Config>,
+    connection: Option<Connections>,
+}
+
+async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
+    let client = connections(&work.rule, &work.binding)?;
+    let item = if work.rule.workitem_id.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .as_ref()
+                .ok_or("请先配置云效")?
+                .get(&work.rule.workitem_id)
+                .await?,
+        )
+    };
+    // Revalidate the connection after an awaited lookup. Never dispatch with
+    // a stale recipient if credentials changed while we waited for the result.
+    if item.is_some() && integrations::load()?.revision() != work.binding {
+        return Err("查询期间连接设置已变化，请核对后重新发起".into());
+    }
+    let mut detail = format!(
+        "{} · 第 {}/{} 步\n",
+        work.task.title,
+        work.run.step_index + 1,
+        work.rule.steps.len()
+    );
+    if let Some(item) = &item {
+        detail.push_str(&format!(
+            "云效 {} · {} · {}\n",
+            item.number, item.title, item.status
+        ));
+        if !work.rule.require_status.is_empty() && work.rule.require_status != item.status {
+            return Ok(Preparation::Skip(format!(
+                "{detail}不满足条件「{}」",
+                work.rule.require_status
+            )));
+        }
+    }
+    let step = work.step();
+    let text = step.render(&work.task, item.as_ref(), &work.previous)?;
+    let ai = if step.kind == Kind::Ai {
+        let config = db.with(|store| read_profiles(store)?.active())?;
+        if !config.enabled {
+            return Err("请先在设置中启用 AI".into());
+        }
+        detail.push_str(&format!(
+            "{} · {} · {} · 配置 v{}\n",
+            config.profile_name,
+            config.model,
+            config.endpoint()?,
+            config.revision
+        ));
+        Some(config)
+    } else {
+        None
+    };
+    if matches!(step.kind, Kind::Wecom | Kind::Webhook) && !work.binding.is_empty() {
+        detail.push_str(&format!("已授权连接 v{}\n", work.binding));
+    }
+    detail.push_str(&step.describe(&text));
+    Ok(Preparation::Ready(Prepared {
+        detail,
+        text,
+        ai,
+        connection: client,
+    }))
+}
+
+enum Preparation {
+    Skip(String),
+    Ready(Prepared),
+}
+enum Response {
+    Done(String),
+    Watching(u64),
+    Finish,
+}
+
+async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -> Result<Response> {
+    let step = work.step();
+    let client = || p.connection.as_ref().ok_or("缺少连接配置");
+    let text = p.text;
+    let output = match step.kind {
+        Kind::Finish => return Ok(Response::Finish),
+        Kind::Draft => text,
+        Kind::OpenUrl => {
+            browser::open(&step.url)?;
+            "已请求 Chrome 打开网页".into()
+        }
+        Kind::Fill => browser::prefill(&step.url, &step.field, &text)?,
+        Kind::Wecom => {
+            client()?.wecom(&text).await?;
+            "企微机器人已接受消息".into()
+        }
+        Kind::Webhook => {
+            client()?.webhook(&text).await?;
+            "Webhook 已返回 HTTP 成功状态".into()
+        }
+        Kind::Ai => {
+            assistant::automation_text(db, requests, p.ai.as_ref().ok_or("缺少 AI 配置")?, &text)
+                .await?
+        }
+        Kind::CreateWorkitem => {
+            client()?
+                .create(&step.project_id, &step.type_id, &step.assignee, &text)
+                .await?
+        }
+        Kind::Pipeline => {
+            return Ok(Response::Watching(
+                client()?
+                    .launch(&step.pipeline_id, &step.repo, &step.tag)
+                    .await?,
+            ));
+        }
+    };
+    Ok(Response::Done(output))
+}
+
+async fn poll(db: &Database, work: &Work) -> Result<()> {
+    let run = &work.run;
+    let state = async {
+        let number = run
+            .output
+            .parse::<u64>()
+            .map_err(|_| "缺少流水线运行编号")?;
+        let client = connections(&work.rule, &work.binding)?.ok_or("缺少云效配置")?;
+        Ok::<_, String>((client.poll(&work.step().pipeline_id, number).await?, number))
+    }
+    .await;
+    db.with(|store| match state {
+        Ok((PipelineState::Running, number)) => store.watch_pipeline(run.id, number),
+        Ok((PipelineState::Success, number)) => {
+            store.succeed(work, &format!("流水线运行 #{number} 成功"))
+        }
+        Ok((PipelineState::Failed, _)) => {
+            store.end_action(run.id, "failed", "流水线运行失败", &run.output)
+        }
+        Err(error) => store.end_action(
+            run.id,
+            "unknown",
+            &format!("未能核实发布结果：{error}"),
+            &run.output,
+        ),
+    })
+}
+
+pub async fn process(db: &Database, requests: &Requests, work: Work) -> Result<()> {
+    let id = work.run.id;
+    if work.run.status == "watching" {
+        return poll(db, &work).await;
+    }
+    let prepared = match prepare(db, &work).await {
+        Ok(Preparation::Ready(value)) => value,
+        Ok(Preparation::Skip(reason)) => {
+            return db.with(|s| s.end_action(id, "skipped", &reason, ""));
+        }
+        Err(reason) => return db.with(|s| s.end_action(id, "failed", &reason, "")),
+    };
+    // The task or rule may have been changed while reading the external status.
+    if !db.with(|s| s.authorize(&work, &prepared.detail, &s.local_minute()?))? {
+        return Ok(());
+    }
+    let outcome = perform(db, requests, &work, prepared).await;
+    db.with(|store| match outcome {
+        Ok(Response::Finish) => store.complete_linked(&work),
+        Ok(Response::Done(output)) => store.succeed(&work, &output),
+        Ok(Response::Watching(number)) => store.watch_pipeline(id, number),
+        Err(error) => {
+            let status = if work.step().kind.connection().is_some() || work.step().kind == Kind::Ai
+            {
+                "unknown"
+            } else {
+                "failed"
+            };
+            store.end_action(id, status, &error, "")
+        }
+    })
+}

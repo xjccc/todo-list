@@ -15,6 +15,8 @@ import BatchPreview from "./BatchPreview.vue";
 import DailyPicks from "./DailyPicks.vue";
 import SmartStrip from "./SmartStrip.vue";
 import ReminderCenter from "./ReminderCenter.vue";
+import AutomationCenter from "./AutomationCenter.vue";
+import { automation } from "./automation";
 import { useEntry, duplicateOf, scheduleFor } from "./useEntry";
 import { recordLead } from "./habits";
 import type { Entry } from "./entryRules";
@@ -49,6 +51,18 @@ const today = ref(localDay());
 const now = ref(localTime());
 const view = ref<ListView>("all");
 const center = ref(false);
+const automationTask = ref<string | null>(null);
+const pendingActions = ref(0);
+let pendingCheck = 0;
+async function checkPendingActions() {
+  if (!available || !loaded.value || document.hidden || automationTask.value !== null || compact.value) return;
+  const generation = ++pendingCheck;
+  try {
+    const count = await automation.pending();
+    if (generation === pendingCheck) pendingActions.value = count;
+  } catch { /* The execution center surfaces read errors when opened. */ }
+}
+watch(automationTask, id => { if (id === null) void checkPendingActions(); });
 const scheduling = shallowRef<Task | null>(null);
 const scheduleConflict = ref("");
 const scheduleVersion = ref(0);
@@ -82,7 +96,7 @@ watch(draft, value => {
 const composing = ref(false);
 const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.value + "T" + now.value),
   () => !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
-    !center.value && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
+    !center.value && automationTask.value === null && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
 const parsed = computed(() => smart.entry);
 const duplicate = computed(() => duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
 const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
@@ -143,7 +157,7 @@ const updateStatus=ref<UpdateStatus|null>(null);
 const rowEdits=ref(new Set<string>());
 function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
-const hasDraft = computed(() => center.value || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
+const hasDraft = computed(() => center.value || automationTask.value !== null || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
 let updatePolling=false;
 let initialUpdateCheck=false;
@@ -448,6 +462,7 @@ watch(() => completed.value.length, count => {
   if (!count) showCompleted.value = showCompactCompleted.value = false;
 });
 let clock: number | undefined;
+let pendingTimer: number | undefined;
 
 function refreshDay() {
   const current = new Date();
@@ -465,6 +480,7 @@ async function load() {
     tasks.value = await desktop.tasks();
     void refreshReminders();
     loaded.value = true;
+    void checkPendingActions();
     try { pinned.value = await desktop.pin(); }
     catch (error) { issue.value = String(error); }
     await readMaterial();
@@ -506,6 +522,7 @@ function visitReminder(event: KeyboardEvent) {
 function onFocus() {
   idle.cancel();
   refreshDay();
+  void checkPendingActions();
   // A WebView may start before native setup completes; re-read on show/focus.
   void readMaterial();
   void checkMenu();
@@ -521,6 +538,7 @@ onMounted(() => {
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
   window.addEventListener("keydown", visitReminder);
+  if (available) pendingTimer = window.setInterval(checkPendingActions, 10000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -530,6 +548,7 @@ onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", idle.cancel, true);
   document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
+  window.clearInterval(pendingTimer);
   window.removeEventListener("keydown", toggleWindow);
   window.removeEventListener("keydown", visitReminder);
   window.removeEventListener("focus", onFocus);
@@ -998,6 +1017,7 @@ function confirmRestore() {
           </button>
           <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
+          <button :disabled="locked" @click="dismissMenu(true); automationTask=''"><UiIcon name="route" />执行中心</button>
           <button class="menu-divider" :disabled="locked" @click="openSettings('backup')"><UiIcon name="layers" />备份与恢复</button>
           <button v-if="nativeMaterial !== 'opaque'" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
             <UiIcon name="window" />{{ opaqueContent ? '使用系统材质' : '不透明内容' }}
@@ -1005,6 +1025,10 @@ function confirmRestore() {
         </div>
       </AnchoredPopover>
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
+      <div v-else-if="pendingActions > 0" class="banner" role="status">
+        <span>{{ pendingActions }} 项操作待确认</span>
+        <button :disabled="locked" aria-label="查看待确认操作" @click="automationTask=''">执行中心</button>
+      </div>
       <section class="new-task" aria-label="添加待办">
         <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy" @click="draft.trim() ? create() : focusInput()">
           <UiIcon :name="draft.trim() ? 'arrow-return' : 'plus'" :size="18" />
@@ -1037,6 +1061,7 @@ function confirmRestore() {
         <template v-else-if="loaded">
           <ul class="task-list">
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              @automation="automationTask=task.id"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="renameTask"
@@ -1062,6 +1087,7 @@ function confirmRestore() {
       </footer>
     </template>
 
+    <AutomationCenter v-if="automationTask !== null" :task-id="automationTask" :tasks="tasks" @close="automationTask=null"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"

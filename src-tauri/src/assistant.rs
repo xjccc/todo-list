@@ -477,3 +477,46 @@ mod tests {
         assert!(requests.begin(&second, true).is_ok());
     }
 }
+
+#[tauri::command]
+pub async fn automation_propose(
+    database: tauri::State<'_, Database>,
+    requests: tauri::State<'_, Requests>,
+    request_id: String,
+    config: Config,
+    prompt: String,
+    approved: bool,
+) -> Result<crate::automation_ai::Draft> {
+    if !config.enabled || prompt.trim().is_empty() || prompt.chars().count() > 2000 {
+        return Err("请先启用 AI，描述需为 1 至 2000 字".into());
+    }
+    let _guard = requests.begin(&request_id, approved)?;
+    let payload = chat_payload(&config, crate::automation_ai::PROMPT, &prompt);
+    let raw = send_request(&database, &config, &[], payload, None).await?;
+    crate::automation_ai::parse(&raw)
+}
+
+pub(crate) async fn automation_text(
+    database: &Database,
+    requests: &Requests,
+    config: &Config,
+    prompt: &str,
+) -> Result<String> {
+    if !config.enabled {
+        return Err("AI 已关闭".into());
+    }
+    if requests.busy.swap(true, Ordering::AcqRel) {
+        return Err("已有 AI 请求正在处理".into());
+    }
+    let _guard = BusyGuard(&requests.busy);
+    let payload = chat_payload(
+        config,
+        "只输出所需正文，最多 2000 个字符。不得请求凭据、执行外部操作或生成待执行脚本。",
+        prompt,
+    );
+    let result = send_request(database, config, &[], payload, None).await?;
+    if result.trim().is_empty() || result.chars().count() > 2000 || result.contains('\0') {
+        return Err("AI 生成内容无效或超过 2000 字".into());
+    }
+    Ok(result)
+}

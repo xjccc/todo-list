@@ -1,0 +1,367 @@
+use super::*;
+use crate::{Database, assistant::Requests, automation_worker};
+const START: &str = "2026-12-27 17:30";
+const DUE: &str = "2026-12-27 18:00";
+
+fn fixture(store: &mut Store) -> Rule {
+    let create=serde_json::from_str(r#"{"type":"createBatch","items":[{"id":"local","title":"BMS {{云效.编号}}","dueDate":"2026-12-27","dueTime":"18:00","schedule":{"remindBefore":15,"repeat":{"kind":"daily"},"waitingUntil":"2026-12-27 09:00"}}]}"#).unwrap();
+    store.apply("add", &DUE[..10], &create).unwrap();
+    serde_json::from_str(r#"{"id":"rule","taskId":"local","name":"跟进","enabled":true,"trigger":"due","offsetMinutes":-30,"workitemId":"","requireStatus":"","steps":[{"kind":"draft","confirm":false,"text":"{{待办.标题}} · {{待办.截止时间}}"}]}"#).unwrap()
+}
+
+fn fresh() -> (Store, Rule) {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let rule = fixture(&mut store);
+    (store, rule)
+}
+
+fn work(store: &Store) -> Work {
+    store.next_work().unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn native_drafts_execute_in_order_without_contacting_any_service() {
+    let db = Database::new(":memory:".into());
+    let requests = Requests::default();
+    let first=db.with(|s|{
+        let mut rule=fixture(s);
+        rule.steps.push(serde_json::from_str(r#"{"kind":"fill","confirm":true,"url":"https://example.org/","field":"summary","text":"{{上一步.结果}}"}"#).unwrap());
+        s.change_rule(None,Some(&rule),"")?;
+        s.queue_manual("rule")?;
+        s.next_work()
+    }).unwrap().unwrap();
+    let first_id = first.run.id;
+    automation_worker::process(&db, &requests, first)
+        .await
+        .unwrap();
+    for index in 0..2 {
+        if index == 1 {
+            let next = db.with(|s| s.next_work()).unwrap().unwrap();
+            automation_worker::process(&db, &requests, next)
+                .await
+                .unwrap();
+        }
+        let ready = db
+            .with(|s| {
+                assert_eq!(s.pending_actions()?, 1);
+                let run = s.automations()?.runs.remove(0);
+                assert_eq!(index, run.step_index);
+                assert!(run.detail.contains("BMS {{云效.编号}} · 2026-12-27 18:00"));
+                s.decide(run.id, true)?;
+                assert!(s.decide(run.id, true).is_err());
+                s.next_work()
+            })
+            .unwrap()
+            .unwrap();
+        automation_worker::process(&db, &requests, ready)
+            .await
+            .unwrap();
+    }
+    db.with(|s| {
+        let runs = s.automations()?.runs;
+        assert_eq!(2, runs.len());
+        assert!(runs.iter().all(|r| r.status == "succeeded"));
+        let payload: serde_json::Value = serde_json::from_str(&runs[0].output).unwrap();
+        assert_eq!(payload["text"], runs[1].output);
+        assert_eq!(first_id, runs[1].id);
+        assert!(!s.tasks()?[0].completed);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn due_does_not_use_alert_time_and_never_replays_ambiguous_request() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_due("2026-12-27 17:29").unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(s.authorize(&first, "ok", START).unwrap());
+    assert!(!s.authorize(&first, "ok", START).unwrap());
+    s.recover_actions().unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    let runs = s.automations().unwrap().runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "unknown");
+}
+
+#[test]
+fn missed_due_and_edited_confirmation_require_new_consent() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_due(DUE).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "old", DUE).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    assert!(!s.authorize(&work(&s), "changed", DUE).unwrap());
+    assert_eq!(s.automations().unwrap().runs[0].status, "failed");
+}
+
+#[test]
+fn manual_at_due_consumes_the_same_slot_and_offset_edit_rearms_unsent_step() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_manual_at("rule", START).unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "first", START).unwrap());
+    assert!(s.queue_manual_at("rule", START).is_err());
+    assert_eq!(s.automations().unwrap().runs.len(), 1);
+    let mut updated = rule.clone();
+    updated.offset_minutes = 0;
+    s.change_rule(Some(&rule), Some(&updated), "").unwrap();
+    assert!(s.change_rule(Some(&rule), None, "").is_err());
+    assert!(s.decide(first.run.id, true).is_err());
+    s.queue_due(START).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.queue_due(DUE).unwrap();
+    let new = work(&s);
+    assert_ne!(first.run.id, new.run.id);
+    assert!(s.authorize(&new, "new", DUE).unwrap());
+    s.succeed(&new, "done").unwrap();
+    s.change_rule(Some(&updated), Some(&rule), "").unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+}
+
+#[test]
+fn stale_read_cannot_launch_after_an_edit_or_restore() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_due(START).unwrap();
+    let stale = work(&s);
+    let backup = s.backup().unwrap();
+    s.apply(
+        "delay",
+        &DUE[..10],
+        &Mutation::Reschedule {
+            id: "local".into(),
+            due_date: Some("2026-12-28".into()),
+            due_time: Some("18:00".into()),
+            expected: None,
+            remind_before: None,
+        },
+    )
+    .unwrap();
+    assert!(!s.authorize(&stale, "stale", START).unwrap());
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.apply("restore", &DUE[..10], &Mutation::Restore { backup })
+        .unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(!s.automations().unwrap().rules[0].enabled);
+    assert!(s.next_work().unwrap().is_none());
+}
+
+#[test]
+fn repeated_completion_inherits_rules_and_fires_once_without_copying_follow_up() {
+    let (mut s, rule) = fresh();
+    let mut follow = rule.clone();
+    follow.trigger = Trigger::FollowUp;
+    follow.id = "follow".into();
+    let mut done = rule.clone();
+    done.trigger = Trigger::Complete;
+    done.offset_minutes = 0;
+    done.id = "done".into();
+    for r in [&rule, &follow, &done] {
+        s.change_rule(None, Some(r), "").unwrap();
+    }
+    s.queue_due("2026-12-27 08:30").unwrap();
+    let old = work(&s);
+    assert_eq!(old.rule.id, "follow");
+    let completion = Mutation::Complete {
+        id: "local".into(),
+        completed: true,
+        expected: Some(s.tasks().unwrap().remove(0)),
+    };
+    for _ in 0..2 {
+        s.apply("finish", &DUE[..10], &completion).unwrap();
+    }
+    assert!(!s.authorize(&old, "late", START).unwrap());
+    let list = s.automations().unwrap();
+    assert_eq!(list.rules.len(), 5);
+    let new_id = s
+        .tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| !t.completed)
+        .unwrap()
+        .id;
+    assert_eq!(list.rules.iter().filter(|r| r.task_id == new_id).count(), 2);
+    assert_eq!(list.runs.len(), 2);
+    assert_eq!(work(&s).rule.id, "done");
+}
+
+#[test]
+fn pipeline_launch_is_not_success_and_stopping_preserves_the_run_number() {
+    let (mut s, mut rule) = fresh();
+    rule.steps.insert(0,serde_json::from_str(r#"{"kind":"pipeline","confirm":true,"pipelineId":"2","repo":"https://example.org/repo","tag":"v1.8.0"}"#).unwrap());
+    s.change_rule(None, Some(&rule), "profile").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", START).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    assert!(s.authorize(&work(&s), "preview", START).unwrap());
+    s.watch_pipeline(first.run.id, 42).unwrap();
+    s.recover_actions().unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.change_rule(Some(&rule), None, "").unwrap();
+    let runs = s.automations().unwrap().runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "unknown");
+    assert_eq!(runs[0].output, "42");
+}
+
+#[test]
+fn cloud_completion_is_terminal_and_requires_explicit_status() {
+    let (mut s, mut rule) = fresh();
+    rule.steps = vec![serde_json::from_str(r#"{"kind":"finish","confirm":false}"#).unwrap()];
+    assert!(rule.validate().is_err());
+    rule.workitem_id = "item".into();
+    rule.require_status = "已完成".into();
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(s.authorize(&first, "validated", START).unwrap());
+    s.complete_linked(&first).unwrap();
+    s.complete_linked(&first).unwrap();
+    assert_eq!(s.tasks().unwrap().len(), 2);
+    assert_eq!(s.automations().unwrap().runs[0].status, "succeeded");
+}
+
+#[test]
+fn config_checks_destination_approval_and_overflow() {
+    let (mut s, mut rule) = fresh();
+    let mut broken = rule.clone();
+    broken.steps[0].kind = Kind::Ai;
+    assert!(broken.validate().is_err());
+    broken.steps[0].kind = Kind::Draft;
+    broken.steps[0].text = "{{上一步.结果}}".into();
+    assert!(broken.validate().is_err());
+    s.connection
+        .execute(
+            "UPDATE tasks SET due_date='9999-12-31',due_time='23:59'",
+            [],
+        )
+        .unwrap();
+    rule.offset_minutes = 10;
+    assert!(s.change_rule(None, Some(&rule), "").is_err());
+    assert!(s.automations().unwrap().rules.is_empty());
+}
+
+#[test]
+fn early_manual_approval_cannot_be_duplicated_by_the_due_clock() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    let early = "2026-12-27 17:29";
+    s.queue_manual_at("rule", early).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", early).unwrap());
+    s.queue_due(START).unwrap();
+    s.decide(first.run.id, true).unwrap();
+    let approved = work(&s);
+    assert!(s.authorize(&approved, "preview", START).unwrap());
+    s.succeed(&approved, "ok").unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    assert_eq!(s.automations().unwrap().runs.len(), 1);
+    s.queue_manual_at("rule", DUE).unwrap();
+    assert!(work(&s).force_confirm);
+}
+
+#[test]
+fn do_not_implicitly_send_a_followup_after_restart_during_pipeline() {
+    let (mut s, mut rule) = fresh();
+    rule.steps.insert(0,serde_json::from_str(r#"{"kind":"pipeline","confirm":true,"pipelineId":"2","repo":"https://example.org/repo","tag":"v1.8.0"}"#).unwrap());
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", START).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    assert!(s.authorize(&work(&s), "preview", START).unwrap());
+    s.watch_pipeline(first.run.id, 42).unwrap();
+    s.recover_actions().unwrap();
+    s.connection
+        .execute("UPDATE automation_runs SET next_poll=0", [])
+        .unwrap();
+    let watch = work(&s);
+    assert_eq!(watch.run.status, "watching");
+    s.succeed(&watch, "success").unwrap();
+    let second = work(&s);
+    assert_eq!(second.run.step_index, 1);
+    assert!(!s.authorize(&second, "notify", DUE).unwrap());
+    assert_eq!(s.pending_actions().unwrap(), 1);
+}
+
+#[test]
+fn creation_binds_id_for_subsequent_cloud_variables_only_on_success() {
+    let (mut s, mut rule) = fresh();
+    rule.steps[0].text = "{{云效.编号}}".into();
+    assert!(rule.validate().is_err());
+    rule.steps.insert(0,serde_json::from_str(r#"{"kind":"createWorkitem","confirm":true,"projectId":"P","typeId":"T","assignee":"user","text":"云效任务"}"#).unwrap());
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", START).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    let approved = work(&s);
+    assert!(s.authorize(&approved, "preview", START).unwrap());
+    s.succeed(&approved, "new-item").unwrap();
+    let next = work(&s);
+    assert_eq!(next.rule.workitem_id, "new-item");
+    assert_eq!(next.previous, "new-item");
+    assert_eq!(next.run.step_index, 1);
+}
+
+#[test]
+fn preview_must_match_the_saved_task_and_a_stopped_finish_cannot_complete_it() {
+    let (mut s, mut rule) = fresh();
+    let mut task = s.tasks().unwrap().remove(0);
+    assert!(s.verify_owner(&rule, None).is_err());
+    s.verify_owner(&rule, Some(&task)).unwrap();
+    task.title = "old title".into();
+    assert!(s.verify_owner(&rule, Some(&task)).is_err());
+    rule.workitem_id = "item".into();
+    rule.require_status = "完成".into();
+    rule.steps = vec![serde_json::from_str(r#"{"kind":"finish","confirm":false}"#).unwrap()];
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let finish = work(&s);
+    assert!(s.authorize(&finish, "finish", START).unwrap());
+    s.change_rule(Some(&rule), None, "").unwrap();
+    s.complete_linked(&finish).unwrap();
+    assert_eq!(s.automations().unwrap().runs[0].status, "cancelled");
+    assert!(!s.tasks().unwrap()[0].completed);
+}
+
+#[test]
+fn reopen_a_real_v6_database_reconfirms_authorized_but_unsent_work() {
+    let path = crate::storage::tests::fresh_path();
+    {
+        let mut store = Store::open(&path).unwrap();
+        let mut rule = fixture(&mut store);
+        rule.steps[0].confirm = true;
+        store.queue_due(START).unwrap();
+        store.change_rule(None, Some(&rule), "").unwrap();
+        // A same-minute save must invalidate the idle scan.
+        store.queue_due(START).unwrap();
+        let pending = work(&store);
+        assert!(!store.authorize(&pending, "preview", START).unwrap());
+        store.decide(pending.run.id, true).unwrap();
+    }
+    {
+        let mut store = Store::open(&path).unwrap();
+        store.recover_actions().unwrap();
+        store.queue_due(DUE).unwrap();
+        let queued = work(&store);
+        assert_eq!(queued.run.status, "queued");
+        assert!(queued.force_confirm);
+        assert!(!store.authorize(&queued, "preview", DUE).unwrap());
+        assert_eq!(store.pending_actions().unwrap(), 1);
+        assert_eq!(store.automations().unwrap().runs.len(), 1);
+    }
+    std::fs::remove_file(path).unwrap();
+}

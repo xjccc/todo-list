@@ -30,7 +30,10 @@ def _connect(path: Path, *, write=False):
 
 def _schema(version: str) -> int:
     # No stable release shipped the intermediate v4 schema.
-    return 3 if tuple(map(int, version.split("."))) < (0, 6, 0) else 5
+    release = tuple(map(int, version.split(".")))
+    if release < (0, 6, 0):
+        return 3
+    return 5 if release < (0, 7, 0) else 6
 
 
 def create_profile(path: Path, version: str) -> None:
@@ -46,7 +49,7 @@ def create_profile(path: Path, version: str) -> None:
 
 def _read(db: sqlite3.Connection) -> Baseline:
     schema, = db.execute("PRAGMA user_version").fetchone()
-    if schema not in (3, 4, 5):
+    if schema not in (3, 4, 5, 6):
         raise ValueError(f"Unsupported SQLite schema v{schema}")
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise ValueError("SQLite integrity_check failed")
@@ -67,7 +70,14 @@ def _read(db: sqlite3.Connection) -> Baseline:
         "reminder_dismissals": f"SELECT deadline,task_id,{snooze} FROM reminder_dismissals ORDER BY 1,2",
         "settings": "SELECT name,value FROM settings WHERE name != 'window' ORDER BY name",
     }
+    if schema >= 6:
+        queries["automation_rules"] = "SELECT id,task_id,config,binding FROM automation_rules ORDER BY id"
+        queries["automation_runs"] = """SELECT id,rule_id,task_id,name,scheduled_at,occurrence,
+            step_index,status,detail,output,force_confirm,stopped,next_poll FROM automation_runs ORDER BY id"""
     rows = {table: db.execute(sql).fetchall() for table, sql in queries.items()}
+    if schema < 6:
+        # An upgrade from an older release must not invent any actions or runs.
+        rows.update(automation_rules=[], automation_runs=[])
     # Native window placement can change on exit. The saved pin is user data.
     window = db.execute("SELECT value FROM settings WHERE name='window'").fetchone()
     if window:
@@ -125,6 +135,17 @@ def seed(path: Path, scale: str) -> Baseline:
         if schema >= 5:
             db.execute("UPDATE tasks SET icon='document',hint='带上笔记本',checklist=? WHERE id=?",
                        (_json([{"text": "翻书", "done": False}]), prefix + "5"))
+        if schema >= 6:
+            # Exercise retention without scheduling work or contacting any service.
+            rule_id = prefix + "rule"
+            rule = dict(id=rule_id, taskId=first, name="核对草稿", enabled=False, trigger="manual",
+                        offsetMinutes=0, workitemId="", requireStatus="",
+                        steps=[dict(kind="draft", confirm=False, text="{{待办.标题}}")])
+            db.execute("INSERT INTO automation_rules(id,task_id,config,binding) VALUES(?,?,?,'')",
+                       (rule_id, first, _json(rule)))
+            db.execute("""INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,status,output)
+                          VALUES(?,?,?,'2024-12-30 09:30','manual/ci','succeeded',?)""",
+                       (rule_id, first, rule["name"], tasks[0][0]))
 
         # A v3 daily snapshot after the first create, before changing its priority.
         task = dict(id=first, title=tasks[0][0], dueDate=tasks[0][1], dueTime=tasks[0][2])

@@ -1,0 +1,389 @@
+//! Queue operations finish under the application's database lock. Never keep a
+//! transaction across an external call. Only the single native worker dispatches.
+use super::*;
+use crate::automation_plan::{Kind, Rule, Step, Trigger};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub id: i64,
+    rule_id: String,
+    task_id: String,
+    name: String,
+    pub scheduled_at: String,
+    pub status: String,
+    pub step_index: usize,
+    pub detail: String,
+    pub output: String,
+}
+
+#[derive(Serialize)]
+pub struct Listing {
+    pub rules: Vec<Rule>,
+    pub runs: Vec<Run>,
+}
+
+pub struct Work {
+    pub run: Run,
+    pub task: Task,
+    pub rule: Rule,
+    pub binding: String,
+    pub previous: String,
+    pub force_confirm: bool,
+}
+
+impl Work {
+    pub fn step(&self) -> &Step {
+        &self.rule.steps[self.run.step_index]
+    }
+}
+
+fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: row.get("id")?,
+        rule_id: row.get("rule_id")?,
+        task_id: row.get("task_id")?,
+        name: row.get("name")?,
+        scheduled_at: row.get("scheduled_at")?,
+        status: row.get("status")?,
+        step_index: row.get::<_, u8>("step_index")? as usize,
+        detail: row.get("detail")?,
+        output: row.get("output")?,
+    })
+}
+
+pub(super) fn inherit(tx: &Transaction<'_>, from: &str, rowid: i64) -> Result<()> {
+    // The next occurrence gets independent rule IDs. A waiting time is never inherited.
+    db(tx.execute(
+        "WITH copies AS MATERIALIZED (
+        SELECT lower(hex(randomblob(16))) AS new_id, t.id AS owner,r.config,r.binding
+        FROM automation_rules r JOIN tasks t ON t.created_order=?2
+        WHERE r.task_id=?1 AND r.config->>'trigger'!='followUp')
+        INSERT INTO automation_rules(id,task_id,config,binding)
+        SELECT new_id, owner, json_set(config,'$.id',new_id,'$.taskId',owner),binding FROM copies",
+        params![from, rowid],
+    ))?;
+    Ok(())
+}
+
+fn load_rule(c: &Connection, id: &str) -> Result<Option<Rule>> {
+    let raw: Option<String> = db(c
+        .query_row(
+            "SELECT config FROM automation_rules WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional())?;
+    raw.map(|s| json(serde_json::from_str(&s))).transpose()
+}
+
+impl Store {
+    pub fn automations(&self) -> Result<Listing> {
+        let mut statement = db(self
+            .connection
+            .prepare("SELECT config FROM automation_rules ORDER BY rowid DESC"))?;
+        let configs = db(statement.query_map([], |row| row.get::<_, String>(0)))?;
+        let rules = configs
+            .map(|r| json(serde_json::from_str(&db(r)?)))
+            .collect::<Result<Vec<Rule>>>()?;
+        let mut recent = db(self.connection.prepare(
+            "SELECT * FROM automation_runs
+            WHERE status IN ('pending','queued','approved','running','watching')
+               OR id IN (SELECT id FROM automation_runs ORDER BY id DESC LIMIT 100)
+            ORDER BY (status='pending') DESC, id DESC",
+        ))?;
+        let runs: Vec<Run> = db(db(recent.query_map([], read_run))?.collect())?;
+        Ok(Listing { rules, runs })
+    }
+
+    pub fn pending_actions(&self) -> Result<i64> {
+        db(self.connection.query_row(
+            "SELECT count(*) FROM automation_runs WHERE status='pending'",
+            [],
+            |r| r.get(0),
+        ))
+    }
+
+    // Called under the same Database::with lock as the saving transaction.
+    pub fn verify_owner(&self, rule: &Rule, expected: Option<&Task>) -> Result<()> {
+        let current = db(self
+            .connection
+            .query_row(
+                "SELECT * FROM tasks WHERE id=?1",
+                [&rule.task_id],
+                read_task,
+            )
+            .optional())?;
+        if current.is_none() || current.as_ref() != expected {
+            return Err("预览后的任务有变动，请返回核对最新待办".into());
+        }
+        Ok(())
+    }
+
+    pub fn change_rule(
+        &mut self,
+        expected: Option<&Rule>,
+        replacement: Option<&Rule>,
+        binding: &str,
+    ) -> Result<()> {
+        let target = expected.or(replacement).ok_or("缺少操作信息")?;
+        validate_id(&target.id)?;
+        let tx = db(self.connection.transaction())?;
+        if load_rule(&tx, &target.id)?.as_ref() != expected {
+            return Err("操作已在其他位置更改，请刷新后重试".into());
+        }
+        if let Some(rule) = replacement {
+            rule.validate()?;
+            if rule.id != target.id || rule.task_id != target.task_id {
+                return Err("不可更换已绑定的任务".into());
+            }
+            if !rule.task_id.is_empty() {
+                validate_id(&rule.task_id)?;
+            }
+            if rule.enabled {
+                let task = db(tx
+                    .query_row(
+                        "SELECT * FROM tasks WHERE id=?1",
+                        [&rule.task_id],
+                        read_task,
+                    )
+                    .optional())?
+                .ok_or("请重新选择待办")?;
+                if task.completed
+                    || (rule.trigger == Trigger::Due && task.due_time.is_none())
+                    || (rule.trigger == Trigger::FollowUp && task.schedule.waiting_until.is_none())
+                {
+                    return Err("请确认待办尚未完成，并已设置对应时间".into());
+                }
+            }
+            db(tx.execute(
+                "INSERT INTO automation_rules(id,task_id,config,binding) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(id) DO UPDATE SET config=excluded.config, binding=excluded.binding",
+                params![
+                    rule.id,
+                    rule.task_id,
+                    json(serde_json::to_string(rule))?,
+                    binding
+                ],
+            ))?;
+            if rule.enabled && matches!(rule.trigger, Trigger::Due | Trigger::FollowUp) {
+                let at: Option<String> = db(tx.query_row(
+                    "SELECT fire_at FROM automation_schedule WHERE id=?1",
+                    [&rule.id],
+                    |r| r.get(0),
+                ))?;
+                if !at.as_deref().is_some_and(schedule::valid_minute) {
+                    return Err("触发时间超出有效范围".into());
+                }
+            }
+        } else {
+            db(tx.execute("DELETE FROM automation_rules WHERE id=?1", [&target.id]))?;
+        }
+        if expected.is_some() {
+            db(tx.execute("UPDATE automation_runs SET stopped=1,
+                status=CASE WHEN status='running' THEN status WHEN status='watching' THEN 'unknown' ELSE 'cancelled' END
+                WHERE rule_id=?1 AND status IN ('queued','approved','pending','running','watching')",[&target.id]))?;
+        }
+        db(tx.commit())
+    }
+
+    pub fn queue_manual(&self, rule_id: &str) -> Result<()> {
+        self.queue_manual_at(rule_id, &self.local_minute()?)
+    }
+
+    fn queue_manual_at(&self, rule_id: &str, now: &str) -> Result<()> {
+        let count=db(self.connection.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,force_confirm)
+            SELECT r.id,r.task_id,r.config->>'name',?2,
+                COALESCE((SELECT occurrence FROM automation_schedule a WHERE a.id=r.id
+                  AND NOT EXISTS(SELECT 1 FROM automation_runs WHERE rule_id=r.id AND occurrence=a.occurrence)),
+                  'manual/'||lower(hex(randomblob(16)))),1
+            FROM automation_rules r JOIN tasks t ON t.id=r.task_id
+            WHERE r.id=?1 AND r.config->>'enabled'=1 AND t.completed=0
+              AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE rule_id=?1 AND status IN ('queued','pending','approved','running','watching'))",
+            params![rule_id,now]))?;
+        if count == 0 {
+            return Err("操作未启用、待办已完成或已有执行等待处理".into());
+        }
+        Ok(())
+    }
+
+    pub fn decide(&self, id: i64, approve: bool) -> Result<()> {
+        let status = if approve { "approved" } else { "skipped" };
+        if db(self.connection.execute(
+            "UPDATE automation_runs SET status=?2 WHERE id=?1 AND status='pending'",
+            params![id, status],
+        ))? != 1
+        {
+            return Err("该操作已处理或已失效".into());
+        }
+        Ok(())
+    }
+
+    pub fn recover_actions(&mut self) -> Result<()> {
+        let tx = db(self.connection.transaction())?;
+        db(tx.execute_batch("UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
+            WHERE status='running';
+            UPDATE automation_runs SET status='queued',force_confirm=1 WHERE status IN ('approved','queued');
+            UPDATE automation_runs SET force_confirm=1 WHERE status='watching';"))?;
+        db(tx.commit())
+    }
+
+    pub fn queue_due(&mut self, now: &str) -> Result<()> {
+        // One connection serves all windows. Manual runs and approvals still
+        // drain immediately without rescanning the full schedule on idle ticks.
+        if self
+            .last_action_scan
+            .as_ref()
+            .is_some_and(|(minute, writes)| {
+                minute == now && *writes == self.connection.total_changes()
+            })
+        {
+            return Ok(());
+        }
+        if !schedule::valid_minute(now) {
+            return Err("当前时间无效".into());
+        }
+        db(self.connection.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,force_confirm)
+            SELECT id,task_id,name,fire_at,occurrence,fire_at<?1 OR EXISTS(
+                SELECT 1 FROM automation_runs WHERE rule_id=a.id AND occurrence LIKE 'manual/%' AND scheduled_at>=a.fire_at)
+            FROM automation_schedule a
+            WHERE fire_at<=?1 AND NOT EXISTS(SELECT 1 FROM automation_runs
+              WHERE rule_id=a.id AND occurrence=a.occurrence AND step_index=0)
+              AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE rule_id=a.id
+                AND occurrence LIKE 'manual/%' AND status IN ('queued','pending','approved','running','watching'))
+            ON CONFLICT(rule_id,occurrence,step_index) DO NOTHING",[now]))?;
+        self.last_action_scan = Some((now.to_owned(), self.connection.total_changes()));
+        Ok(())
+    }
+
+    pub fn next_work(&self) -> Result<Option<Work>> {
+        let row=db(self.connection.query_row("SELECT a.*,r.config,r.binding,
+            (SELECT output FROM automation_runs WHERE rule_id=a.rule_id AND occurrence=a.occurrence AND step_index=a.step_index-1) AS previous_output
+            FROM automation_runs a JOIN automation_rules r ON a.rule_id=r.id
+            WHERE a.status IN ('queued','approved') OR (a.status='watching' AND a.next_poll<=unixepoch())
+            ORDER BY a.id LIMIT 1",[],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
+                r.get::<_,String>("binding")?,r.get::<_,bool>("force_confirm")?,r.get::<_,Option<String>>("previous_output")?))).optional())?;
+        let Some((run, config, binding, force_confirm, previous)) = row else {
+            return Ok(None);
+        };
+        let Ok(rule) = serde_json::from_str::<Rule>(&config) else {
+            self.end_action(run.id, "failed", "本机操作配置格式异常", &run.output)?;
+            return Ok(None);
+        };
+        let task = db(self
+            .connection
+            .query_row("SELECT * FROM tasks WHERE id=?1", [&run.task_id], read_task)
+            .optional())?;
+        let Some(task) = task.filter(|_| {
+            rule.enabled
+                && rule.id == run.rule_id
+                && rule.task_id == run.task_id
+                && rule.steps.get(run.step_index).is_some()
+                && rule.validate().is_ok()
+        }) else {
+            self.end_action(
+                run.id,
+                "unknown",
+                "任务或规则已失效，请检查历史执行结果",
+                &run.output,
+            )?;
+            return Ok(None);
+        };
+        Ok(Some(Work {
+            run,
+            task,
+            rule,
+            binding,
+            force_confirm,
+            previous: previous.unwrap_or_default(),
+        }))
+    }
+
+    // An approval authorizes the displayed content, never a new payload.
+    pub fn authorize(&self, work: &Work, detail: &str, now: &str) -> Result<bool> {
+        let run = &work.run;
+        let approved = run.status == "approved";
+        let late = run.scheduled_at.as_str() < now && run.step_index == 0;
+        let confirmation = work.force_confirm || work.step().confirm || late;
+        if approved && detail != run.detail {
+            self.end_action(run.id, "failed", "确认后内容发生变化，请重新发起并核对", "")?;
+            return Ok(false);
+        }
+        let dispatch = approved || !confirmation;
+        let new_status = if dispatch { "running" } else { "pending" };
+        let count = db(self.connection.execute(
+            "UPDATE automation_runs SET status=?1,detail=?2
+            WHERE id=?3 AND status=?4 AND stopped=0",
+            params![new_status, detail, run.id, run.status],
+        ))?;
+        Ok(count == 1 && dispatch)
+    }
+
+    pub fn watch_pipeline(&self, id: i64, number: u64) -> Result<()> {
+        db(self.connection.execute("UPDATE automation_runs SET status=CASE WHEN stopped=0 THEN 'watching' ELSE 'unknown' END,
+            next_poll=unixepoch()+15,output=?1 WHERE id=?2 AND status IN ('running','watching')",
+            params![number.to_string(),id]))?;
+        Ok(())
+    }
+
+    pub fn end_action(&self, id: i64, status: &str, reason: &str, output: &str) -> Result<()> {
+        db(self.connection.execute(
+            "UPDATE automation_runs SET status=?1,output=?2,
+            detail=CASE WHEN detail='' THEN ?3 ELSE detail||char(10)||?3 END
+            WHERE id=?4 AND status IN ('queued','approved','running','watching')",
+            params![status, output, reason, id],
+        ))?;
+        Ok(())
+    }
+
+    pub fn complete_linked(&mut self, work: &Work) -> Result<()> {
+        let now = self.local_minute()?;
+        let tx = db(self.connection.transaction())?;
+        if work.step().kind != Kind::Finish || work.task.completed {
+            return Err("不可完成此任务".into());
+        }
+        let current = task_matches(&tx, &work.task)?;
+        db(tx.execute("UPDATE automation_runs SET status='cancelled',detail=detail||char(10)||'任务或规则已变更，未完成待办'
+            WHERE id=?1 AND status='running' AND (stopped=1 OR NOT ?2)",params![work.run.id,current]))?;
+        let changed = db(tx.execute(
+            "UPDATE automation_runs SET status='succeeded',output='已按云效状态完成待办'
+            WHERE id=?1 AND status='running' AND stopped=0",
+            [work.run.id],
+        ))?;
+        if changed == 1 {
+            repeat::complete(&tx, &work.task.id, true, &now[..10])?;
+            record_daily_snapshot(&tx, &now[..10])?;
+        }
+        db(tx.commit())
+    }
+
+    pub fn succeed(&mut self, work: &Work, output: &str) -> Result<()> {
+        let tx = db(self.connection.transaction())?;
+        let id = work.run.id;
+        let updated=db(tx.execute("UPDATE automation_runs SET status='succeeded',output=?1 WHERE id=?2 AND status IN ('running','watching')",
+            params![output,id]))?;
+        // Link the new ID to this rule only if it has no existing source.
+        // A stopped rule may have changed while the remote call was in flight.
+        if updated == 1
+            && work.step().kind == Kind::CreateWorkitem
+            && work.rule.workitem_id.is_empty()
+        {
+            crate::integrations::check_id(output)?;
+            db(tx.execute(
+                "UPDATE automation_rules SET config=json_set(config,'$.workitemId',?1)
+                WHERE id=?2 AND EXISTS(SELECT 1 FROM automation_runs WHERE id=?3 AND stopped=0)",
+                params![output, work.rule.id, id],
+            ))?;
+        }
+        if updated == 1 && work.run.step_index + 1 < work.rule.steps.len() {
+            db(tx.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm)
+                SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm
+                FROM automation_runs WHERE id=?1 AND stopped=0",[id]))?;
+        }
+        db(tx.commit())
+    }
+}
+
+#[cfg(test)]
+#[path = "automation_tests.rs"]
+mod tests;

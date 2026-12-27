@@ -602,14 +602,14 @@ impl EffectSpec {
 }
 
 pub(crate) fn parse_generated_effect(text: &str) -> Result<EffectSpec> {
-    let spec = parse_effect(generated_effect_body(text)?)?;
+    let spec = parse_effect(generated_json_body(text)?)?;
     if spec.tuning().is_some() {
         return Err("模型返回的动效不能包含本地微调参数 tuning".into());
     }
     Ok(spec)
 }
 
-fn generated_effect_body(text: &str) -> Result<&str> {
+pub(crate) fn generated_json_body(text: &str) -> Result<&str> {
     // Unwrap only one complete JSON fence. Never extract snippets from prose.
     let text = text.trim().trim_start_matches('\u{feff}').trim();
     let Some(fenced) = text.strip_prefix("```") else {
@@ -617,13 +617,13 @@ fn generated_effect_body(text: &str) -> Result<&str> {
     };
     let (language, body) = fenced
         .split_once('\n')
-        .ok_or("模型返回的动效代码块不完整")?;
+        .ok_or("模型返回的 JSON 代码块不完整")?;
     if !language.trim().is_empty() && !language.trim().eq_ignore_ascii_case("json") {
-        return Err("模型返回了其他类型的代码，仅支持动效数据".into());
+        return Err("模型返回了其他类型的代码，仅支持 JSON 数据".into());
     }
     let body = body
         .strip_suffix("```")
-        .ok_or("模型返回的动效代码块不完整或夹杂了说明文字")?;
+        .ok_or("模型返回的 JSON 代码块不完整或夹杂了说明文字")?;
     Ok(body.trim())
 }
 

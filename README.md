@@ -6,6 +6,8 @@
 
 ## 下载与版本
 
+[0.8.0](docs/release-notes/v0.8.0.md) 新增自然语言编排与桌面应用操作。粘贴 HTTPS 链接或描述步骤即可生成预览。Mac 和 Windows 的安装包已包含 [agent-desktop](https://github.com/vercel-labs/agent-desktop/tree/v1.4.1)。[查看使用示例和权限要求](docs/automation.md)。
+
 [0.7.0](docs/release-notes/v0.7.0.md) 增加了[自定义操作与执行中心](docs/automation.md)，支持微信草稿、企业微信群、云效、Chrome 和可选的 AI 步骤。
 
 [0.6.1](docs/release-notes/v0.6.1.md) 修复了启动和升级后偶发的闪退，并更新了 AI 识别、窗口管理和提醒动效。[0.6.0 发行说明](docs/release-notes/v0.6.0.md)介绍了[任务安排与提醒](docs/task-planning.md)和[智能录入](docs/smart-entry.md)的变化。可下载的正式版本和支持平台以 [GitHub Releases](https://github.com/xjccc/todo-list/releases) 公开的安装包为准。

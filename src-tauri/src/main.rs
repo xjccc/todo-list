@@ -5,10 +5,12 @@ mod assistant;
 mod assistant_contract;
 mod automation;
 mod automation_ai;
+mod automation_language;
 mod automation_plan;
 mod automation_worker;
 mod browser;
 mod database;
+mod desktop_actions;
 mod effect;
 mod geometry;
 mod integrations;
@@ -185,6 +187,9 @@ fn main() {
         .manage(assistant::Requests::default())
         .manage(effect::Playback::default())
         .setup(|app| {
+            if let Ok(resources) = app.path().resource_dir() {
+                desktop_actions::init(resources.join("agent-desktop"));
+            }
             shortcut::initialize(app.handle());
             let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "显示待办清单", true, None::<&str>)?;
@@ -371,6 +376,9 @@ fn main() {
             automation::automation_start,
             automation::automation_decide,
             assistant::automation_propose,
+            automation::automation_parse,
+            automation::desktop_info,
+            automation::desktop_targets,
             integrations::integration_profile,
             integrations::integration_save,
             integrations::integration_search,

@@ -26,7 +26,7 @@ class MigrationTests(unittest.TestCase):
         self.write((SQL / f"v{schema}.sql").read_text(encoding="utf-8"))
 
     def test_preexisting_windows_profiles(self):
-        for version in ("0.5.0", "0.6.0", "0.6.1", "0.7.0"):
+        for version in ("0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.8.0"):
             with self.subTest(version=version):
                 path = self.path.parent / version / "tasks.sqlite3"
                 data.create_profile(path, version)
@@ -59,7 +59,9 @@ class MigrationTests(unittest.TestCase):
         self.migrate(5)
         self.migrate(6)
         data.verify_empty(self.path, "0.7.0")
+        data.verify_empty(self.path, "0.8.0")
         baseline = data.seed(self.path, "standard")
+        data.verify(self.path, baseline, "0.8.0")
         original = shutil.copyfile(self.path, self.path.with_name("v6.sqlite3"))
         data.verify_backup(original, baseline)
         for table, change in (

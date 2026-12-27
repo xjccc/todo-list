@@ -5,7 +5,7 @@ use crate::{
     assistant::{self, Requests},
     assistant_contract::{Config, read_profiles},
     automation_plan::{Kind, Rule},
-    browser,
+    browser, desktop_actions,
     integrations::{self, Connections, PipelineState},
     storage::{Result, automation::Work},
 };
@@ -44,6 +44,7 @@ struct Prepared {
     text: String,
     ai: Option<Config>,
     connection: Option<Connections>,
+    desktop_preview: Option<String>,
 }
 
 async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
@@ -103,12 +104,24 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     if matches!(step.kind, Kind::Wecom | Kind::Webhook) && !work.binding.is_empty() {
         detail.push_str(&format!("已授权连接 v{}\n", work.binding));
     }
+    let desktop_preview = if step.kind.is_desktop() {
+        let target = step.clone();
+        let preview = tokio::task::spawn_blocking(move || desktop_actions::preview(&target))
+            .await
+            .map_err(|_| "读取应用控件失败")??;
+        detail.push_str(&preview);
+        detail.push('\n');
+        Some(preview)
+    } else {
+        None
+    };
     detail.push_str(&step.describe(&text));
     Ok(Preparation::Ready(Prepared {
         detail,
         text,
         ai,
         connection: client,
+        desktop_preview,
     }))
 }
 
@@ -129,6 +142,19 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
     let output = match step.kind {
         Kind::Finish => return Ok(Response::Finish),
         Kind::Draft => text,
+        Kind::AppCheck | Kind::AppClick | Kind::AppFill => {
+            let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
+            let target = step.clone();
+            tokio::task::spawn_blocking(move || desktop_actions::perform(&target, &text, &preview))
+                .await
+                .map_err(|_| "桌面操作中断，请核对应用内结果")??;
+            match step.kind {
+                Kind::AppClick => "已发出点击，请核对应用内结果",
+                Kind::AppFill => "已核对输入内容",
+                _ => "已找到指定控件",
+            }
+            .into()
+        }
         Kind::OpenUrl => {
             browser::open(&step.url)?;
             "已请求 Chrome 打开网页".into()
@@ -212,7 +238,8 @@ pub async fn process(db: &Database, requests: &Requests, work: Work) -> Result<(
         Ok(Response::Done(output)) => store.succeed(&work, &output),
         Ok(Response::Watching(number)) => store.watch_pipeline(id, number),
         Err(error) => {
-            let status = if work.step().kind.connection().is_some() || work.step().kind == Kind::Ai
+            let status = if work.step().kind.connection().is_some()
+                || matches!(work.step().kind, Kind::Ai | Kind::AppClick | Kind::AppFill)
             {
                 "unknown"
             } else {

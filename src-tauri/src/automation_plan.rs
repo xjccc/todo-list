@@ -19,6 +19,9 @@ pub enum Trigger {
 pub enum Kind {
     Draft,
     OpenUrl,
+    AppCheck,
+    AppClick,
+    AppFill,
     Fill,
     Wecom,
     Webhook,
@@ -32,7 +35,12 @@ pub enum Kind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     pub kind: Kind,
+    #[serde(default = "require_confirmation")]
     pub confirm: bool,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub target: String,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -67,7 +75,21 @@ pub struct Rule {
     pub steps: Vec<Step>,
 }
 
+fn require_confirmation() -> bool {
+    true
+}
+
 impl Kind {
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::AppCheck | Self::AppClick | Self::AppFill)
+    }
+    pub fn uses_text(self) -> bool {
+        !matches!(
+            self,
+            Self::OpenUrl | Self::Pipeline | Self::Finish | Self::AppCheck | Self::AppClick
+        )
+    }
+
     pub fn connection(self) -> Option<&'static str> {
         match self {
             Self::Wecom => Some("wecom"),
@@ -78,10 +100,11 @@ impl Kind {
         }
     }
     pub fn required_confirmation(self) -> bool {
-        matches!(
-            self,
-            Self::CreateWorkitem | Self::Pipeline | Self::Fill | Self::Ai
-        )
+        self.is_desktop()
+            || matches!(
+                self,
+                Self::CreateWorkitem | Self::Pipeline | Self::Fill | Self::Ai
+            )
     }
 }
 
@@ -137,10 +160,37 @@ impl Rule {
     }
 }
 
+fn valid_label(value: &str, limit: usize) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= limit
+        && !value.contains("{{")
+        && !value.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 impl Step {
-    fn validate(&self) -> Result<()> {
+    pub fn validate_app(app: &str) -> Result<()> {
+        if !valid_label(app, 128) || app.starts_with('-') {
+            return Err("请填写当前运行的应用名称，最多 128 字".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_target(target: &str) -> Result<()> {
+        if !valid_label(target, 160) {
+            return Err("请填写控件名称，最多 160 字".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
         if self.kind.required_confirmation() && !self.confirm {
             return Err("此操作必须逐次确认".into());
+        }
+        if !self.kind.is_desktop() && (!self.app.is_empty() || !self.target.is_empty()) {
+            return Err("仅应用操作可设置应用和控件".into());
         }
         if self.text.len() > 8000
             || self.url.len() > 4096
@@ -159,6 +209,16 @@ impl Step {
             return Err("参数长度超限".into());
         }
         match self.kind {
+            Kind::AppFill | Kind::AppCheck | Kind::AppClick => {
+                Self::validate_app(&self.app)?;
+                Self::validate_target(&self.target)?;
+                if self.kind == Kind::AppFill {
+                    check_text(&self.text)?;
+                } else if !self.text.is_empty() {
+                    return Err("检查和点击无需正文".into());
+                }
+                Ok(())
+            }
             Kind::Finish => Ok(()),
             Kind::OpenUrl => browser::validate_url(&self.url),
             Kind::Fill => {
@@ -184,7 +244,7 @@ impl Step {
         item: Option<&integrations::Item>,
         previous: &str,
     ) -> Result<String> {
-        if matches!(self.kind, Kind::OpenUrl | Kind::Pipeline | Kind::Finish) {
+        if !self.kind.uses_text() {
             return Ok(String::new());
         }
         let deadline = match (&task.due_date, &task.due_time) {
@@ -219,6 +279,9 @@ impl Step {
     pub fn describe(&self, text: &str) -> String {
         match self.kind {
             Kind::Finish => "按云效状态完成本地待办，重复待办将按原规则生成下一期".into(),
+            Kind::AppCheck => "检查控件是否存在，未找到则停止".into(),
+            Kind::AppClick => "点击控件，可能立即触发应用内操作".into(),
+            Kind::AppFill => format!("替换输入框的内容，应用可能自动保存\n{text}"),
             Kind::Draft => format!("生成个人微信草稿，需自行发送\n{text}"),
             Kind::OpenUrl => format!("用 Chrome 打开 {}", self.url),
             Kind::Fill => format!(

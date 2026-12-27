@@ -10,6 +10,9 @@ pub const PROMPT: &str = concat!(
     r#"格式 {"name":"催办","trigger":"due","offsetMinutes":-30,"steps":[{"kind":"draft","text":"{{待办.标题}}进度如何？","confirm":true}]}。"#,
     "trigger 仅 due 截止、followUp 跟进、complete 完成、manual 手动。offsetMinutes 负值提前，正值延后，绝对值不超过10080，后两种触发固定为0。",
     "步骤1到8个，每步 confirm 必须 true。draft 个人微信草稿、wecom 企微群通知、webhook 已配置回调、ai 生成文字，用 text。",
+    "操作已打开的桌面应用可组合 appCheck（检查控件存在，否则停止）、appClick（点击控件）、appFill（替换输入框内容）。",
+    "这三种分别用 app 应用名和 target 控件名称，逐步重复填写；仅 appFill 还需要 text。保留用户原文中的精确名称，缺失的名称留空供选择，禁止坐标或按键。",
+    r#"例如在应用中填入待办标题再保存可用 [{"kind":"appFill","app":"笔记","target":"正文","text":"{{待办.标题}}","confirm":true},{"kind":"appClick","app":"笔记","target":"保存","confirm":true}]。"#,
     "openUrl 用 url，fill 用 url、field 和 text。createWorkitem 用 projectId、typeId、assignee 和 text 标题。pipeline 用 pipelineId、repo、tag。",
     "text 可用 {{待办.标题}} {{待办.截止时间}} {{云效.状态}} {{云效.编号}} {{云效.标题}}，非首步还可用 {{上一步.结果}}。不输出凭据、脚本。"
 );
@@ -17,13 +20,15 @@ pub const PROMPT: &str = concat!(
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Draft {
-    name: String,
-    trigger: Trigger,
-    offset_minutes: i32,
-    steps: Vec<Step>,
+    pub name: String,
+    pub trigger: Trigger,
+    #[serde(default)]
+    pub offset_minutes: i32,
+    pub steps: Vec<Step>,
 }
 
 pub fn parse(raw: &str) -> Result<Draft> {
+    let raw = crate::assistant_contract::generated_json_body(raw)?;
     let mut draft: Draft =
         serde_json::from_str(raw).map_err(|_| "AI 草案格式不正确，未修改操作")?;
     if draft.name.trim().is_empty()
@@ -38,8 +43,19 @@ pub fn parse(raw: &str) -> Result<Draft> {
     }
     for step in &mut draft.steps {
         step.confirm = true;
-        if matches!(step.kind, Kind::OpenUrl | Kind::Pipeline | Kind::Finish) {
+        if !step.kind.uses_text() {
             step.text.clear();
+        }
+        if step.kind.is_desktop() {
+            if !step.app.is_empty() {
+                Step::validate_app(&step.app)?;
+            }
+            if !step.target.is_empty() {
+                Step::validate_target(&step.target)?;
+            }
+        } else {
+            step.app.clear();
+            step.target.clear();
         }
         if step.kind != Kind::Fill {
             step.field.clear();
@@ -50,8 +66,7 @@ pub fn parse(raw: &str) -> Result<Draft> {
         if step.text.chars().count() > 2000 || step.text.contains('\0') {
             return Err("AI 草案正文无效或超过 2000 字".into());
         }
-        // Identity, destination and release parameters are entered by the user.
-        // Even with a well-formed response, never bind an AI-selected destination.
+        // The model cannot choose cloud credentials, assignees or release targets.
         step.project_id.clear();
         step.type_id.clear();
         step.assignee.clear();
@@ -77,4 +92,31 @@ fn ai_only_returns_unbound_confirmed_steps() {
     assert!(draft.steps[0].pipeline_id.is_empty() && draft.steps[0].tag.is_empty());
     assert!(parse(&raw.replace("pipeline\"", "execute\"")).is_err());
     assert!(parse(&raw.replace("false", "false,\"enabled\":true")).is_err());
+}
+
+#[test]
+fn compatible_model_can_draft_desktop_steps_but_cannot_execute_them() {
+    let result = r#"{"name":"汇总","trigger":"manual","steps":[
+      {"kind":"appFill","app":"My Notes","target":"Body","text":"{{待办.标题}}","confirm":false},
+      {"kind":"appClick","app":"My Notes","target":"Save","text":"hidden"},
+      {"kind":"appCheck","app":"My Notes","target":"Saved"}
+    ]}"#;
+    let fenced = format!("```json\n{result}\n```");
+    let draft = parse(&fenced).unwrap();
+    assert_eq!(draft.steps.len(), 3);
+    assert_eq!(draft.steps[0].app, "My Notes");
+    assert_eq!(draft.steps[1].target, "Save");
+    assert!(draft.steps[1].text.is_empty());
+    assert!(
+        draft
+            .steps
+            .iter()
+            .all(|s| s.confirm && s.validate().is_ok())
+    );
+    assert!(parse(&result.replace("Body", "Body\\nOther")).is_err());
+    assert!(parse(&result.replace("My Notes", "--help")).is_err());
+    assert!(parse(&result.replace("appClick", "shell")).is_err());
+    assert!(parse(&format!("{fenced} extra")).is_err());
+    let missing = parse(&result.replace("My Notes", "")).unwrap();
+    assert!(missing.steps[0].validate().is_err());
 }

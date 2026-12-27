@@ -3,7 +3,8 @@ import type { AiConfig } from "./assistant";
 import { operationId, wallMinutes, type Task } from "./tasks";
 
 export const actions = {
-  draft: "个人微信草稿", openUrl: "打开网页", fill: "Chrome 预填表单",
+  openUrl: "打开网页", appCheck: "检查应用控件", appFill: "填入应用内容", appClick: "点击应用控件",
+  fill: "Chrome 预填表单", draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
   createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
 } as const;
@@ -14,6 +15,8 @@ export interface Step {
   text: string;
   url: string;
   field: string;
+  app: string;
+  target: string;
   projectId: string;
   typeId: string;
   assignee: string;
@@ -33,6 +36,9 @@ export interface Rule {
   requireStatus: string;
   steps: Step[];
 }
+export type Proposal = Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">;
+export type DesktopKind = "appCheck" | "appClick" | "appFill";
+export interface DesktopInfo { available: boolean; detail: string; apps: string[] }
 export const statuses = {
   queued: "待处理", approved: "已确认",
   pending: "待确认", running: "执行中", succeeded: "已执行", failed: "执行失败",
@@ -77,8 +83,11 @@ export const automation = {
   profile: () => invoke<Profile>("integration_profile"),
   saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),
   search: (projectId: string, keyword: string) => invoke<Workitem[]>("integration_search", { projectId, keyword }),
+  desktopInfo: () => invoke<DesktopInfo>("desktop_info"),
+  desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
+  parse: (prompt: string) => invoke<Proposal>("automation_parse", { prompt }),
   propose: (prompt: string, config: AiConfig) =>
-    invoke<Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">>("automation_propose", {
+    invoke<Proposal>("automation_propose", {
       prompt, config, requestId: operationId(), approved: true,
     }),
 };
@@ -98,14 +107,18 @@ export function missingConnections(rule: Rule, profile: Profile): string[] {
   return required;
 }
 
+export function isDesktop(kind: ActionKind): kind is DesktopKind {
+  return kind === "appCheck" || kind === "appClick" || kind === "appFill";
+}
+
 export function mustConfirm(kind: ActionKind) {
-  return kind === "createWorkitem" || kind === "pipeline" || kind === "fill" || kind === "ai";
+  return isDesktop(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill" || kind === "ai";
 }
 
 export function makeStep(kind: ActionKind): Step {
   return {
-    kind, confirm: kind !== "draft", text: ["openUrl", "pipeline", "finish"].includes(kind) ? "" : "{{待办.标题}}",
-    url: "", field: "", projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
+    kind, confirm: kind !== "draft", text: ["openUrl", "appClick", "appCheck", "pipeline", "finish"].includes(kind) ? "" : "{{待办.标题}}",
+    url: "", field: "", app: "", target: "", projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
   };
 }
 
@@ -115,8 +128,8 @@ export function makeRule(task: Task | null, template?: Rule): Rule {
   if (template) return { ...structuredClone(template), id, taskId, enabled: !!taskId };
   const trigger = task && !task.dueTime ? task.schedule?.waitingUntil ? "followUp" : "manual" : "due";
   return {
-    id, taskId, name: "微信跟进", enabled: !!taskId, trigger, offsetMinutes: 0,
-    workitemId: "", requireStatus: "", steps: [makeStep("draft")],
+    id, taskId, name: "自定义操作", enabled: !!taskId, trigger, offsetMinutes: 0,
+    workitemId: "", requireStatus: "", steps: [makeStep("openUrl")],
   };
 }
 

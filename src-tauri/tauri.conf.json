@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "待办清单",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "identifier": "wang.xjccc.todolist",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "node scripts/prepare-agent-desktop.mjs && pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && node scripts/prepare-agent-desktop.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -115,6 +115,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "resources/agent-desktop": "agent-desktop"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

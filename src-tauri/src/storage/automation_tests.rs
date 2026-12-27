@@ -365,3 +365,69 @@ fn reopen_a_real_v6_database_reconfirms_authorized_but_unsent_work() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn local_desktop_draft_reuses_the_schedule_and_binds_each_approval() {
+    let (mut store, mut rule) = fresh();
+    let parsed = crate::automation_language::parse(
+        "到期前30分钟，在「我的笔记」的「输入框」填入待办标题，然后点击「保存」",
+    )
+    .unwrap();
+    rule.steps = parsed.steps;
+    rule.trigger = parsed.trigger;
+    rule.offset_minutes = parsed.offset_minutes;
+    assert!(!rule.connected());
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_due(START).unwrap();
+    let first = work(&store);
+    assert_eq!(first.step().kind, Kind::AppFill);
+    let rendered = first.step().render(&first.task, None, "").unwrap();
+    assert_eq!(rendered, first.task.title);
+    let preview = first.step().describe(&rendered);
+    assert!(!store.authorize(&first, &preview, START).unwrap());
+    store.decide(first.run.id, true).unwrap();
+    let approved = work(&store);
+    assert!(store.authorize(&approved, &preview, START).unwrap());
+    store.succeed(&approved, "已核对输入内容").unwrap();
+    let second = work(&store);
+    assert_eq!(second.step().kind, Kind::AppClick);
+    assert!(!store.authorize(&second, "窗口 A", START).unwrap());
+    store.decide(second.run.id, true).unwrap();
+    assert!(!store.authorize(&work(&store), "窗口 B", START).unwrap());
+    assert!(store.next_work().unwrap().is_none());
+    assert_eq!(store.automations().unwrap().runs[0].status, "failed");
+    for step in &mut rule.steps {
+        step.confirm = false;
+        assert!(step.validate().is_err());
+        step.confirm = true;
+        step.target = "{{上一步.结果}}".into();
+        assert!(step.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn missing_desktop_runtime_stops_before_confirmation_or_a_followup() {
+    let db = Database::new(":memory:".into());
+    let job = db
+        .with(|s| {
+            let mut rule = fixture(s);
+            rule.steps = crate::automation_language::parse("在日历检查日程，点击添加")?.steps;
+            s.change_rule(None, Some(&rule), "")?;
+            s.queue_manual("rule")?;
+            s.next_work()
+        })
+        .unwrap()
+        .unwrap();
+    automation_worker::process(&db, &Requests::default(), job)
+        .await
+        .unwrap();
+    db.with(|s| {
+        let runs = s.automations()?.runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+        assert!(runs[0].detail.contains("agent-desktop"));
+        assert!(s.next_work()?.is_none());
+        Ok(())
+    })
+    .unwrap();
+}

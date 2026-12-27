@@ -10,6 +10,7 @@ let browser;
 function installAutomation() {
   const state = window.automationFixture = {
     rules:[], runs:[], writes:[], decisions:[], proposals:[], searches:[], saves:[],
+    parses:[], desktopReads:0, targetReads:[], available:true, delayTargets:false,
     profile:{organizationId:"org",hasToken:true,hasWecom:true,hasWebhook:false,revision:"rev-1"}
   };
   const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
@@ -49,6 +50,26 @@ function installAutomation() {
         run.status=args.approve ? "succeeded" : "skipped";
         run.output=args.approve ? "BMS 联调草稿" : "";
         throw "模拟回执丢失";
+      }
+      case "desktop_info":
+        state.desktopReads++;
+        return state.available ? {available:true,detail:"可访问",apps:["备忘录","日历"]}
+          : {available:false,detail:"请开启辅助功能权限",apps:[]};
+      case "desktop_targets":
+        state.targetReads.push(structuredClone(args));
+        if (state.delayTargets) return new Promise(resolve=>state.reply=()=>resolve(["旧窗口"]));
+        return args.kind==="appCheck" ? ["日程","新建"] : ["正文"];
+      case "automation_parse": {
+        state.parses.push(structuredClone(args));
+        const step={kind:"openUrl",confirm:true,app:"",target:"",text:"",url:""};
+        if (args.prompt.startsWith("https://"))
+          return {name:"打开网页",trigger:"manual",offsetMinutes:0,steps:args.prompt.split("\n").map(url=>({...step,url}))};
+        if (args.prompt==="截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」")
+          return {name:"操作 备忘录",trigger:"due",offsetMinutes:-10,steps:[
+            {...step,kind:"appFill",app:"备忘录",target:"正文",text:"{{待办.标题}}"},
+            {...step,kind:"appClick",app:"备忘录",target:"保存"},
+          ]};
+        throw "有步骤没看懂。可按示例修改、手动编排，或选择用 AI 起草。";
       }
       case "automation_propose":
         state.proposals.push(structuredClone(args));
@@ -97,9 +118,15 @@ async function exercise(width, height, material, colorScheme) {
     await page.goto(server.resolvedUrls.local[0]);
     await button("任务操作：BMS 联调").click();
     await button("自定义操作…").click();
+    await modal.getByLabel("描述自动化需求").waitFor();
+    assert.ok(await modal.getByLabel("描述自动化需求").evaluate(el=>document.activeElement===el));
+    await fits("composer");
+    assert.equal(await button("生成预览").isDisabled(),true);
+    await button("手动编排").click();
     await modal.getByLabel("操作名称").waitFor();
     await fits("editor");
     await button("编辑步骤（1）").click();
+    await pick("第 1 步操作","个人微信草稿");
     await modal.getByLabel("微信草稿",{exact:true}).waitFor();
     await fits("steps");
     await button("提前").click();
@@ -206,12 +233,17 @@ async function exercise(width, height, material, colorScheme) {
     assert.equal(finished.rule.steps[2].text,"");
     assert.equal(finished.rule.offsetMinutes,0);
     await button("添加操作").click();
+    const intent=modal.getByLabel("描述自动化需求");
+    await intent.fill("提前45分钟准备催办消息");
+    await button("生成预览").click();
+    await modal.getByText(/有步骤没看懂/).waitFor();
+    assert.equal(await page.evaluate(()=>window.automationFixture.proposals.length),0);
     await page.evaluate(()=>{
       window.todoFixture.credential=true;
       Object.assign(window.todoFixture.aiConfig,{enabled:true,model:"example"});
     });
     await modal.getByText("用 AI 起草操作").click();
-    await modal.getByLabel("描述自动化需求").fill("提前45分钟准备催办消息");
+    assert.equal(await intent.inputValue(),"提前45分钟准备催办消息");
     await button("确认发送并起草").click();
     await modal.getByText(/已填入建议/).waitFor();
     assert.equal(await modal.getByLabel("操作名称").inputValue(),"提醒测试");
@@ -247,9 +279,74 @@ async function exercise(width, height, material, colorScheme) {
     await fits("outgoing");
     await page.keyboard.press("Escape");
     await button("放弃修改").click();
+
+    await page.evaluate(()=>window.todoFixture.credential=false);
+    await button("添加操作").click();
+    const links="https://example.org/one\nhttps://example.org/two";
+    await intent.fill(links);
+    await button("生成预览").click();
+    await modal.getByText("截止时 · 2026-12-29 00:15").waitFor();
+    await modal.getByText("https://example.org/two",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),4);
+    await button("返回修改").click();
+    await button("重新描述").click();
+    assert.equal(await intent.inputValue(),links);
+    await intent.fill("");
+    await button("操作应用").click();
+    await fits("desktop-intent");
+    await button("生成预览").click();
+    await modal.getByText("截止前 10 分钟 · 2026-12-29 00:05").waitFor();
+    await modal.getByText("备忘录 · 正文").waitFor();
+    await modal.getByText("备忘录 · 保存").waitFor();
+    assert.equal(await modal.getByText("需确认",{exact:true}).count(),2);
+    assert.equal(await modal.locator(".sample").innerText(),"BMS 联调");
+    assert.equal(await page.evaluate(()=>window.automationFixture.desktopReads),0);
+    await fits("desktop-preview");
+    await page.evaluate(()=>window.automationFixture.available=false);
+    await button("检查本机应用").click();
+    await modal.getByText("请开启辅助功能权限").waitFor();
+    await page.evaluate(()=>window.automationFixture.available=true);
+    await button("检查本机应用").click();
+    await modal.getByText(/应用已打开/).waitFor();
+    await button("返回修改").click();
+    await addStep(3,"检查应用控件");
+    const third=modal.getByRole("region",{name:"操作 3"});
+    await third.getByRole("button",{name:"选应用"}).click();
+    await button("日历").click();
+    assert.equal(await third.getByLabel("应用名称").inputValue(),"日历");
+    await page.evaluate(()=>window.automationFixture.delayTargets=true);
+    await third.getByRole("button",{name:"选控件"}).click();
+    await page.waitForFunction(()=>!!window.automationFixture.reply);
+    await third.getByLabel("应用名称").fill("其他应用");
+    await page.evaluate(()=>{
+      window.automationFixture.reply();
+      window.automationFixture.delayTargets=false;
+    });
+    await third.getByLabel("应用名称").fill("日历");
+    await third.getByRole("button",{name:"选控件"}).click();
+    await button("日程").waitFor();
+    assert.equal(await button("旧窗口").count(),0);
+    await fits("desktop-controls");
+    await button("日程").click();
+    assert.equal(await third.getByLabel("控件名称").inputValue(),"日程");
+    assert.equal(await third.getByRole("checkbox").count(),0);
+    await button("预览操作").click();
+    await modal.getByText("日历 · 日程").waitFor();
+    await button("保存并启用").click();
+    await modal.getByText("操作已保存").waitFor();
+    const result=await page.evaluate(()=>{ const {proposals,parses,targetReads,writes}=window.automationFixture; return {proposals,parses,targetReads,writes}; });
+    assert.equal(result.proposals.length,1);
+    assert.equal(result.parses.length,3);
+    assert.deepEqual(result.parses[1],{prompt:links});
+    assert.deepEqual(result.targetReads.at(-1),{app:"日历",kind:"appCheck"});
+    assert.equal(result.writes.length,5);
+    assert.equal(result.writes.at(-1).expectedRevision,null);
+    assert.deepEqual(result.writes.at(-1).rule.steps.map(step=>[step.kind,step.app,step.target,step.confirm]),[
+      ["appFill","备忘录","正文",true],["appClick","备忘录","保存",true],["appCheck","日历","日程",true],
+    ]);
     await button("关闭执行中心").click();
     assert.deepEqual(errors,[]);
-    console.log("PASS: automation rules, credentials, AI draft, templates, approval and lost reply",width,height);
+    console.log("PASS: local and AI drafts, desktop controls, templates, credentials, approval and lost reply",width,height);
   } catch (error) {
     console.error(errors,await modal.allInnerTexts());
     throw error;

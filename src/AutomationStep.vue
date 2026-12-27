@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { actions, makeStep, mustConfirm, type ActionKind, type Step } from "./automation";
+import { actions, isDesktop, makeStep, mustConfirm, type ActionKind, type Step } from "./automation";
+import AutomationDesktop from "./AutomationDesktop.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
@@ -7,12 +8,15 @@ defineProps<{ index: number; count: number; linked: boolean }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
 const options = (Object.keys(actions) as ActionKind[]).map(value => ({ value, label: actions[value] }));
-const textLabels = {
+const textLabels: Partial<Record<ActionKind, string>> = {
   draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词",
-  createWorkitem: "工作项标题", fill: "填写内容",
+  createWorkitem: "工作项标题", fill: "填写内容", appFill: "填入内容",
 } as const;
 const notes: Partial<Record<ActionKind, string>> = {
   draft: "生成后在执行中心复制，到微信核对联系人并发送。",
+  appCheck: "找不到指定控件或出现重名时，将停止后续步骤。",
+  appFill: "会替换目标输入框的内容，请确认后再执行。",
+  appClick: "点击可能发送消息或提交数据，请核对目标。",
   openUrl: "在 Google Chrome 中打开此 HTTPS 地址。",
   fill: "字段填 name 或 id。复制结果到 Chrome 扩展，在同一地址确认后预填空白文本框，不会提交。",
   wecom: "发至已设置的企微群，展开变量后最多 2048 字节。",
@@ -41,6 +45,7 @@ function insertVariable(variable: string) {
         <button type="button" :aria-label="'移除第 '+(index+1)+' 步'" @click="emit('remove')"><UiIcon name="trash" :size="15"/></button>
       </template>
     </div>
+    <AutomationDesktop v-if="isDesktop(step.kind)" v-model="step"/>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
       <input type="url" required v-model.trim="step.url" placeholder="https://" maxlength="4096" pattern="[Hh][Tt][Tt][Pp][Ss]://.+">
     </label>
@@ -57,7 +62,7 @@ function insertVariable(variable: string) {
       <label>代码库地址<input type="url" required v-model.trim="step.repo" placeholder="https://" maxlength="2048" pattern="[Hh][Tt][Tt][Pp][Ss]://.+"></label>
       <label>发布标签<input required v-model.trim="step.tag" placeholder="例如 v1.8.0" maxlength="255"></label>
     </template>
-    <template v-else-if="step.kind!=='openUrl' && step.kind!=='finish'">
+    <template v-else-if="step.kind in textLabels">
       <label>{{ textLabels[step.kind] }}
         <input v-if="step.kind==='createWorkitem'" v-model.trim="step.text" maxlength="2000" required>
         <textarea v-else v-model="step.text" rows="2" maxlength="2000" required></textarea>

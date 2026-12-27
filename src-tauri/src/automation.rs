@@ -1,8 +1,8 @@
 use crate::{
     Database,
     assistant::Requests,
-    automation_plan::Rule,
-    automation_worker,
+    automation_plan::{Kind, Rule, Step},
+    automation_worker, desktop_actions,
     storage::{Result, Store, Task, automation::Listing},
 };
 use std::time::Duration;
@@ -48,6 +48,29 @@ pub fn automation_start(database: State<Database>, rule_id: String) -> Result<()
 #[tauri::command]
 pub fn automation_decide(database: State<Database>, id: i64, approve: bool) -> Result<()> {
     database.with(|s| s.decide(id, approve))
+}
+
+#[tauri::command]
+pub fn automation_parse(prompt: String) -> Result<crate::automation_ai::Draft> {
+    crate::automation_language::parse(&prompt)
+}
+
+#[tauri::command]
+pub async fn desktop_info() -> Result<desktop_actions::DesktopInfo> {
+    tokio::task::spawn_blocking(desktop_actions::info)
+        .await
+        .map_err(|_| "读取桌面应用失败")?
+}
+
+#[tauri::command]
+pub async fn desktop_targets(app: String, kind: Kind) -> Result<Vec<String>> {
+    Step::validate_app(&app)?;
+    if !kind.is_desktop() {
+        return Err("请选择桌面操作".into());
+    }
+    tokio::task::spawn_blocking(move || desktop_actions::targets(&app, kind))
+        .await
+        .map_err(|_| "读取应用控件失败")?
 }
 
 pub fn start(app: &AppHandle) {

@@ -15,7 +15,7 @@ const profile = shallowRef<Profile>();
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接" };
 type Tab = keyof typeof tabs;
 const tab = ref<Tab>(props.taskId ? "rules" : "runs");
-const editor = shallowRef<{ initial: Rule; expected: Rule | null }>();
+const editor = shallowRef<{ initial: Rule; expected: Rule | null; compose: boolean }>();
 const dirty = ref(false);
 const discarding = ref(false);
 const deleting = shallowRef<Rule>();
@@ -73,10 +73,10 @@ function select(value: Tab) {
   issue.value = notice.value = "";
   void refresh();
 }
-function edit(expected: Rule | null, initial: Rule) {
+function edit(expected: Rule | null, initial: Rule, compose = false) {
   generation++;
   issue.value = notice.value = "";
-  editor.value = { initial, expected };
+  editor.value = { initial, expected, compose };
 }
 function create(template?: Rule) {
   const subject = props.taskId ? task(props.taskId) : props.tasks.find(t => !t.completed);
@@ -84,7 +84,7 @@ function create(template?: Rule) {
     issue.value = "请先在清单中添加未完成的待办。";
     return;
   }
-  edit(null, makeRule(subject, template));
+  edit(null, makeRule(subject, template), !template);
 }
 async function write(operation: () => Promise<void>, message: string, target = tab.value) {
   if (blocked.value) return;
@@ -168,7 +168,7 @@ onBeforeUnmount(() => {
     <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
     <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
     <div class="body" :inert="discarding">
-      <AutomationEditor v-if="editor" :initial="editor.initial" :tasks="tasks"
+      <AutomationEditor v-if="editor" :initial="editor.initial" :tasks="tasks" :compose="editor.compose"
         :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
         :saving="busy" @dirty="dirty=true" @modify="issue=''" @save="save" @cancel="cancel" />
       <template v-else>
@@ -202,7 +202,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="state" class="panel-scroll">
           <p v-if="taskId && tab==='rules'">当前待办 · {{ task(taskId)?.title }}</p>
-          <button type="button" class="primary" :disabled="blocked || !!deleting" @click="tab==='templates' ? edit(null,makeRule(null)) : create()">
+          <button type="button" class="primary" :disabled="blocked || !!deleting" @click="tab==='templates' ? edit(null,makeRule(null),true) : create()">
             <UiIcon name="plus" :size="16"/> {{ tab==='templates' ? '添加模板' : '添加操作' }}
           </button>
           <p v-if="!rules.length">{{ tab==='templates' ? '模板保存步骤和触发条件，套用到任务后才执行。' : '还没有设置操作，可以新增或套用模板。' }}</p>

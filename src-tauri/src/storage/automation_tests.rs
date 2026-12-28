@@ -484,11 +484,14 @@ fn manual_preflight_cannot_enqueue_a_changed_rule() {
 
 const INPUT_DETAIL: &str = "窗口 A\n待填写的原文\n本次已确认前台输入";
 
-fn queue_inputs(store: &mut Store, mut rule: Rule) -> Rule {
-    let input: Step = serde_json::from_str(
+fn input_step() -> Step {
+    serde_json::from_str(
         r##"{"kind":"appFill","confirm":true,"app":"编辑器","target":"#entry","text":"本次已确认前台输入"}"##,
-    ).unwrap();
-    rule.steps = vec![input.clone(), input];
+    ).unwrap()
+}
+
+fn queue_inputs(store: &mut Store, mut rule: Rule) -> Rule {
+    rule.steps = vec![input_step(), input_step()];
     store.change_rule(None, Some(&rule), "").unwrap();
     store.queue_manual("rule").unwrap();
     rule
@@ -633,4 +636,159 @@ fn foreground_input_is_never_resumed_after_reopening_v6() {
         assert!(store.authorize(&approved, INPUT_DETAIL, START).unwrap());
     }
     std::fs::remove_file(path).unwrap();
+}
+
+// Return an already verified first step. The next action has no approval yet.
+fn finish_fill(store: &mut Store, mut saved: Rule, foreground: bool, next: Step) -> Rule {
+    saved.steps = vec![input_step(), next];
+    store.change_rule(None, Some(&saved), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let id = offer_input(store, true);
+    if foreground {
+        store.decide_foreground(id, INPUT_DETAIL).unwrap();
+    } else {
+        store.decide(id, true).unwrap();
+    }
+    let approved = work(store);
+    assert!(
+        store
+            .authorize_with_input(&approved, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    store.succeed(&approved, "已核对输入内容").unwrap();
+    saved
+}
+
+fn click() -> Step {
+    serde_json::from_value(serde_json::json!({
+        "kind":"appClick","app":"编辑器","target":"#check","confirm":true
+    }))
+    .unwrap()
+}
+
+#[test]
+fn returning_to_todo_only_makes_a_fresh_desktop_preview_possible() -> Result<()> {
+    let (mut store, rule) = fresh();
+    let saved = finish_fill(&mut store, rule, true, click());
+    let waiting = store.automations()?.runs.remove(0);
+    assert_eq!(waiting.status, "queued");
+    assert_eq!(
+        serde_json::to_value(&waiting).unwrap()["waitingForFocus"],
+        true
+    );
+    assert_eq!(store.pending_actions()?, 1);
+    assert!(store.next_work_with_focus(false)?.is_none());
+    assert!(store.decide(waiting.id, true).is_err());
+    assert!(store.decide_foreground(waiting.id, INPUT_DETAIL).is_err());
+    assert!(store.queue_manual("rule").is_err());
+
+    let mut other = saved.clone();
+    other.id = "other".into();
+    store.change_rule(None, Some(&other), "")?;
+    store.queue_manual("other")?;
+    let background = store.next_work_with_focus(false)?.unwrap();
+    assert_eq!(background.rule.id, "other");
+    assert!(!background.run.waiting_for_focus);
+    assert!(!store.authorize(&background, "其他任务", START)?);
+    store.decide(background.run.id, false)?;
+
+    let resumed = work(&store);
+    assert_eq!(resumed.run.id, waiting.id);
+    assert!(!resumed.foreground);
+    assert!(!store.authorize(&resumed, "窗口 A", START)?);
+    let pending = store.automations()?.runs.remove(0);
+    assert_eq!(pending.status, "pending");
+    assert!(!pending.waiting_for_focus);
+    assert_eq!(store.pending_actions()?, 1);
+    assert!(store.next_work()?.is_none());
+    store.decide(pending.id, true)?;
+    assert!(store.decide(pending.id, true).is_err());
+    let approved = store.next_work_with_focus(false)?.unwrap();
+    assert!(!store.authorize(&approved, "窗口 B", START)?);
+    assert!(store.next_work()?.is_none());
+    assert_eq!(store.pending_actions()?, 0);
+    Ok(())
+}
+
+#[test]
+fn default_fill_and_nondesktop_followups_never_wait_for_window_focus() {
+    let (mut store, rule) = fresh();
+    finish_fill(&mut store, rule, false, click());
+    assert_eq!(
+        store
+            .next_work_with_focus(false)
+            .unwrap()
+            .unwrap()
+            .step()
+            .kind,
+        Kind::AppClick
+    );
+    let (mut store, rule) = fresh();
+    let draft = rule.steps[0].clone();
+    finish_fill(&mut store, rule, true, draft);
+    assert_eq!(
+        store
+            .next_work_with_focus(false)
+            .unwrap()
+            .unwrap()
+            .step()
+            .kind,
+        Kind::Draft
+    );
+}
+
+#[test]
+fn focus_wait_survives_reopen_and_edits_cancel_the_unsampled_step() -> Result<()> {
+    let path = crate::storage::tests::fresh_path();
+    let saved = {
+        let mut store = Store::open(&path)?;
+        let rule = fixture(&mut store);
+        finish_fill(&mut store, rule, true, click())
+    };
+    {
+        let mut store = Store::open(&path)?;
+        store.recover_actions()?;
+        assert!(store.next_work_with_focus(false)?.is_none());
+        let stale = work(&store);
+        assert_eq!(stale.run.step_index, 1);
+        assert!(stale.run.waiting_for_focus);
+        store.change_rule(Some(&saved), None, "")?;
+        assert!(!store.authorize(&stale, "旧卡", START)?);
+        assert_eq!(store.pending_actions()?, 0);
+        let rows = store.automations()?.runs;
+        assert_eq!(rows[0].status, "cancelled");
+        assert!(!rows[0].waiting_for_focus);
+        assert_eq!(rows[1].status, "succeeded");
+    }
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_focus_during_inspection_does_not_publish_a_stale_result() {
+    let db = Database::new(":memory:".into());
+    let job = db
+        .with(|store| {
+            let rule = fixture(store);
+            finish_fill(store, rule, true, click());
+            store.next_work()
+        })
+        .unwrap()
+        .unwrap();
+    let reads = std::cell::Cell::new(0);
+    automation_worker::process_with_focus(&db, &Requests::default(), job, || {
+        reads.set(reads.get() + 1);
+        reads.get() == 1
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads.get(), 2);
+    db.with(|s| {
+        let job = work(s);
+        assert!(job.run.waiting_for_focus);
+        assert!(job.run.detail.is_empty());
+        assert!(s.next_work_with_focus(false)?.is_none());
+        Ok(())
+    })
+    .unwrap();
 }

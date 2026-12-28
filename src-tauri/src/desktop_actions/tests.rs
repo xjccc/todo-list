@@ -268,6 +268,7 @@ fn switched_document_or_selection_invalidates_approval_but_focus_and_hidden_cont
     assert!(dispatch(&d, &step, "样例", &approved).is_err());
 
     let updated = locate(&d, &step).unwrap().0;
+    assert!(change_reason(&approved, &updated).contains("WINDOW_CONTEXT_CHANGED"));
     d.snapshot["tree"]["children"][3]["name"] = json!("已归档");
     assert!(dispatch(&d, &step, "样例", &updated).is_err());
     assert!(d.writes.borrow().is_empty());
@@ -653,9 +654,9 @@ fn document_target_survives_only_unrelated_window_activity() {
             let observed = locate(&d, &step).unwrap().0;
             let reason = change_reason(&approved, &observed);
             let expected = if changed.0.starts_with("/1/children/1/") {
-                "文档或控件"
+                "DOCUMENT_CHANGED"
             } else {
-                "控件或选中项"
+                "OUTER_CONTEXT_CHANGED"
             };
             assert!(reason.contains(expected), "{reason}");
             assert!(
@@ -715,7 +716,11 @@ fn rejected_desktop_approval_reports_scope_without_echoing_a_snapshot() {
     d.snapshot["window"]["title"] = json!("private document B");
     let updated = locate(&d, &step).unwrap().0;
     let reason = change_reason(&old, &updated);
-    assert!(reason.contains("应用或窗口") && !reason.contains("private"));
+    assert!(
+        reason.contains("应用或窗口")
+            && reason.contains("WINDOW_CHANGED")
+            && !reason.contains("private")
+    );
     assert!(change_reason(&format!("{old}\nA"), &format!("{updated}\nB")).contains("操作内容"));
     assert!(
         matches!(dispatch(&d, &step, "TL-080", &old), Err(DispatchError::Blocked(detail)) if detail == reason)

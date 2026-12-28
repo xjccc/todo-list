@@ -67,6 +67,7 @@ export interface Run {
   detail: string;
   permissionDenied: boolean;
   foregroundAvailable?: boolean;
+  waitingForFocus?: boolean;
   output: string;
 }
 export interface AutomationState { rules: Rule[]; runs: Run[] }

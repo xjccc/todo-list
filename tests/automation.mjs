@@ -19,6 +19,7 @@ function installAutomation() {
   api.invoke = async (cmd, args) => {
     switch (cmd) {
       case "automation_list": {
+        state.listReads=(state.listReads ?? 0)+1;
         if (state.holdList) {
           state.holdList=false;
           await new Promise(resolve=>state.releaseList=resolve);
@@ -769,6 +770,65 @@ async function exerciseForegroundChoice(page, modal, button, fits) {
   await button("关闭执行中心").click();
 }
 
+async function exerciseForegroundReturn(page, modal, button, fits) {
+  await page.evaluate(()=>{
+    const run={ruleId:"input",taskId:"local",name:"TL-080-AI-111",scheduledAt:"2026-12-28 14:44",
+      output:"",permissionDenied:false};
+    window.automationFixture.runs=[
+      {...run,id:2,status:"queued",stepIndex:1,detail:"",waitingForFocus:true},
+      {...run,id:1,status:"succeeded",stepIndex:0,detail:"本次已确认前台输入"}
+    ];
+  });
+  await button("更多设置").click();
+  await button("执行中心").click();
+  const card=modal.locator("article").filter({hasText:"第 2 步"});
+  const confirm=button("确认执行");
+  await card.waitFor();
+  await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
+  await card.getByText("前台输入已完成，请切回待办清单核对下一步").waitFor();
+  assert.equal(await card.getByRole("button").count(),0);
+  await fits("return-waiting");
+  await page.clock.runFor(800);
+
+  // Activation requests only a fresh listing. Hold the reply so neither
+  // the menu guard nor the activating click can approve the next step.
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.holdList=true;
+    window.dispatchEvent(new Event("focus"));
+    if (!f.releaseList) throw Error("未在回到待办时刷新执行记录");
+  });
+  await card.getByText("正在核对下一步…").waitFor();
+  assert.equal(await confirm.count(),0);
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    Object.assign(f.runs[0],{status:"pending",waitingForFocus:false,detail:"点击 #check"});
+    f.releaseList();
+  });
+  await card.getByText("点击 #check").waitFor();
+  assert.equal(await confirm.isDisabled(),true);
+  await confirm.evaluate(el=>el.click());
+  await page.clock.runFor(700);
+  assert.equal(await confirm.isEnabled(),true);
+  await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+  assert.equal(await confirm.isEnabled(),true);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[]);
+  await confirm.click();
+  await modal.getByText("模拟回执丢失").waitFor();
+  await button("操作").click();
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    const before=f.listReads;
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    if (f.listReads!==before) throw Error("不应在操作标签重载执行记录");
+  });
+  const {decisions,starts,writes}=await page.evaluate(()=>window.automationFixture);
+  assert.deepEqual(decisions,[{id:2,approve:true}]);
+  assert.deepEqual([starts,writes],[[],[]]);
+  await button("关闭执行中心").click();
+}
+
 async function exercise(width, height, material, colorScheme) {
   const page = await browser.newPage({viewport:{width,height},colorScheme,timezoneId:"Asia/Shanghai"});
   const errors = [];
@@ -811,6 +871,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseCenterRecovery(page,modal,button,fits);
     await page.reload();
     await exerciseForegroundChoice(page,modal,button,fits);
+    await page.reload();
+    await exerciseForegroundReturn(page,modal,button,fits);
     await page.reload();
     await exerciseAiPreflight(page,modal,button,fits);
     await page.reload();

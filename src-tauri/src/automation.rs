@@ -110,6 +110,16 @@ pub async fn desktop_targets(app: String, kind: Kind) -> Result<Vec<String>> {
 }
 
 pub fn start(app: &AppHandle) {
+    // Subscribe before the first show. Tauri includes focus on the WebView2
+    // child in these events, even when the Windows root HWND lacks key focus.
+    let (focus_tx, mut focus) = tokio::sync::watch::channel(false);
+    if let Some(main) = app.get_webview_window("main") {
+        main.on_window_event(move |event| {
+            if let tauri::WindowEvent::Focused(active) = event {
+                focus_tx.send_replace(*active);
+            }
+        });
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let database = app.state::<Database>();
@@ -117,20 +127,29 @@ pub fn start(app: &AppHandle) {
         let mut initialized = false;
         let mut alert_count = 0;
         loop {
+            // The watch version also detects leaving and returning during a
+            // read. Never hold a watch guard across database or desktop I/O.
+            let focused = *focus.borrow_and_update();
+            let still_focused = || focused && matches!(focus.has_changed(), Ok(false));
             let work = database.with(|s| {
                 if !initialized {
                     s.recover_actions()?;
                     initialized = true;
                 }
                 s.queue_due(&s.local_minute()?)?;
-                s.next_work()
+                s.next_work_with_focus(focused)
             });
             match work {
                 Ok(Some(job)) => {
                     let can_complete = job.step().kind == crate::automation_plan::Kind::Finish;
-                    if automation_worker::process(&database, &requests, job)
-                        .await
-                        .is_ok()
+                    if automation_worker::process_with_focus(
+                        &database,
+                        &requests,
+                        job,
+                        still_focused,
+                    )
+                    .await
+                    .is_ok()
                     {
                         if can_complete {
                             crate::shortcut::notify_task_change(&app);

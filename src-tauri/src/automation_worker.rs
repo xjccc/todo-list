@@ -234,12 +234,32 @@ async fn poll(db: &Database, work: &Work) -> Result<()> {
     })
 }
 
+#[cfg(test)]
 pub async fn process(db: &Database, requests: &Requests, work: Work) -> Result<()> {
+    process_with_focus(db, requests, work, || true).await
+}
+
+pub async fn process_with_focus(
+    db: &Database,
+    requests: &Requests,
+    work: Work,
+    still_focused: impl Fn() -> bool,
+) -> Result<()> {
     let id = work.run.id;
     if work.run.status == "watching" {
         return poll(db, &work).await;
     }
-    let prepared = match prepare(db, &work).await {
+    // Preparation performs reads only. If focus left during these reads,
+    // discard the snapshot before creating any approvable card.
+    let needs_return = work.run.waiting_for_focus;
+    if needs_return && !still_focused() {
+        return Ok(());
+    }
+    let result = prepare(db, &work).await;
+    if needs_return && !still_focused() {
+        return Ok(());
+    }
+    let prepared = match result {
         Ok(Preparation::Ready(value)) => value,
         Ok(Preparation::Skip(reason)) => {
             return db.with(|s| s.end_action(id, "skipped", &reason, ""));

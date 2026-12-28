@@ -35,6 +35,7 @@ const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
 const foreground = shallowRef<Pick<Run, "id" | "detail">>();
+const windowFocused = ref(document.hasFocus());
 let generation = 0;
 let timer: number | undefined;
 
@@ -61,6 +62,10 @@ function cancel() {
   else if (dirty.value) discarding.value = true;
   else discard();
 }
+function hasNewApproval(previous: Run[], current: Run[]) {
+  const pending = new Map(previous.filter(run => run.status === "pending").map(run => [run.id, run.detail]));
+  return current.some(run => run.status === "pending" && pending.get(run.id) !== run.detail);
+}
 async function load() {
   deferredStart.value = undefined;
   const current = ++generation;
@@ -71,8 +76,8 @@ async function load() {
     } else {
       const result = await automation.list();
       if (current === generation) {
-        // The menu item can occupy the very same position as the first approval.
-        if (!state.value && tab.value === "runs") guard();
+        // A new approval can appear under the click that brought us back.
+        if (tab.value === "runs" && (!state.value || hasNewApproval(state.value.runs, result.runs))) guard();
         if (foreground.value && !result.runs.some(foregroundSelected)) {
           foreground.value = undefined;
           guard();
@@ -87,6 +92,16 @@ async function load() {
 }
 function refresh() {
   if (!busy.value && !editor.value && !deleting.value && !dirty.value) void load();
+}
+function onWindowBlur() {
+  windowFocused.value = false;
+}
+function onWindowFocus() {
+  const returning = !windowFocused.value;
+  windowFocused.value = true;
+  if (!dialog.value?.open || !state.value || tab.value !== "runs" || editor.value) return;
+  if (returning && !locked.value && state.value.runs.some(run => run.status === "pending")) guard();
+  refresh();
 }
 function select(value: Tab) {
   if (busy.value || dirty.value || deleting.value) return;
@@ -250,9 +265,15 @@ function resume(taskId: string) {
   return true;
 }
 defineExpose({ resume });
-onMounted(show);
+onMounted(() => {
+  window.addEventListener("blur", onWindowBlur);
+  window.addEventListener("focus", onWindowFocus);
+  show();
+});
 onBeforeUnmount(() => {
   generation++;
+  window.removeEventListener("blur", onWindowBlur);
+  window.removeEventListener("focus", onWindowFocus);
   window.clearInterval(timer);
   dialog.value?.close();
 });
@@ -306,7 +327,10 @@ onBeforeUnmount(() => {
             <div class="line"><strong>{{ run.name }}</strong><span>{{ statuses[run.status] }}</span></div>
             <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
             <p>{{ run.scheduledAt }} · 第 {{ run.stepIndex+1 }} 步</p>
-            <div v-if="run.detail" class="output">{{ run.detail }}</div>
+            <div v-if="run.status==='queued' && run.waitingForFocus===true" class="notice" role="status">
+              {{ windowFocused ? "正在核对下一步…" : "前台输入已完成，请切回待办清单核对下一步" }}
+            </div>
+            <div v-else-if="run.detail" class="output">{{ run.detail }}</div>
             <AutomationPermission v-if="run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
             <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
@@ -316,7 +340,7 @@ onBeforeUnmount(() => {
                   :aria-describedby="'foreground-'+run.id" @change="toggleForeground(run)">
                 仅本次前台输入
               </label>
-              <p :id="'foreground-'+run.id">勾选后会切到目标窗口，仅在空的普通文本框模拟输入。请勿切换窗口或键入。不会清空内容或自动补发。</p>
+              <p :id="'foreground-'+run.id">勾选后会切到目标窗口，仅在空的普通文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。输入完成后切回待办，不要更换标签页或接收人。</p>
             </template>
             <footer v-if="run.status==='pending'">
               <button type="button" :disabled="blocked" @click="approve(run, false, $event)">跳过</button>

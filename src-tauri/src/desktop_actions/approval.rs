@@ -92,7 +92,8 @@ pub(super) fn stamp(view: &Capture, kind: Kind, scoped: bool) -> Result<String> 
 // Only diagnose an already rejected approval. Never grant access based on
 // these fields. In particular, a payload may itself contain similar text.
 pub(crate) fn change_reason(before: &str, after: &str) -> &'static str {
-    const OTHER: &str = "确认后操作内容已变化，本步未执行，请重新发起并核对";
+    const OTHER: &str =
+        "确认后操作内容已变化，本步未执行，请重新发起并核对（APPROVAL_CONTENT_CHANGED）";
     let (Some((head, old)), Some((new_head, new))) =
         (before.split_once(LABEL), after.split_once(LABEL))
     else {
@@ -106,13 +107,20 @@ pub(crate) fn change_reason(before: &str, after: &str) -> &'static str {
     let old: Vec<_> = old.split_whitespace().collect();
     let new: Vec<_> = new.split_whitespace().collect();
     match (&old[..], &new[..]) {
-        ([_], [_, _, _]) => "旧版待确认记录已失效，本步未执行，请重新发起并核对",
-        ([a, _, _], [b, _, _]) if a != b => "确认后应用或窗口已变化，本步未执行，请核对目标窗口",
+        ([_], [_, _, _]) => {
+            "旧版待确认记录已失效，本步未执行，请重新发起并核对（APPROVAL_EXPIRED）"
+        }
+        ([a, _, _], [b, _, _]) if a != b => {
+            "确认后应用或窗口已变化，本步未执行，请核对目标窗口（WINDOW_CHANGED）"
+        }
         ([_, _, a], [_, _, b]) if a != b => {
-            "确认后文档或控件已变化，本步未执行，请核对当前页面和目标控件"
+            "确认后文档或控件已变化，本步未执行，请核对当前页面和目标控件（DOCUMENT_CHANGED）"
+        }
+        ([_, a, "-"], [_, b, "-"]) if a != b => {
+            "确认后窗口内的控件或选中项已变化，本步未执行，请核对标签页和接收人（WINDOW_CONTEXT_CHANGED）"
         }
         ([_, a, _], [_, b, _]) if a != b => {
-            "确认后窗口内的控件或选中项已变化，本步未执行，请核对标签页和接收人"
+            "确认后窗口内的控件或选中项已变化，本步未执行，请核对标签页和接收人（OUTER_CONTEXT_CHANGED）"
         }
         _ => OTHER,
     }

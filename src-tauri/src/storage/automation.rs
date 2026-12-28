@@ -3,6 +3,10 @@
 use super::*;
 use crate::automation_plan::{Kind, Rule, Step, Trigger};
 
+// Keep v6 queued rows cancellable by all existing triggers. Ordinary queued
+// work has no next_poll. This wake condition is never a pipeline timestamp.
+const ON_MAIN_FOCUS: i64 = -1;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -16,6 +20,7 @@ pub struct Run {
     pub detail: String,
     pub permission_denied: bool,
     pub foreground_available: bool,
+    pub waiting_for_focus: bool,
     pub output: String,
 }
 
@@ -44,6 +49,8 @@ impl Work {
 fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     let status: String = row.get("status")?;
     let mut detail: String = row.get("detail")?;
+    let waiting_for_focus =
+        status == "queued" && row.get::<_, Option<i64>>("next_poll")? == Some(ON_MAIN_FOCUS);
     // Normalize only terminal receipts for display. Never rewrite the stored
     // detail or the exact preview used for pending / approved comparisons.
     let permission_denied = matches!(status.as_str(), "failed" | "unknown")
@@ -58,6 +65,7 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         step_index: row.get::<_, u8>("step_index")? as usize,
         detail,
         permission_denied,
+        waiting_for_focus,
         foreground_available: row.get("foreground_available")?,
         output: row.get("output")?,
     })
@@ -124,8 +132,9 @@ impl Store {
 
     pub fn pending_actions(&self) -> Result<i64> {
         db(self.connection.query_row(
-            "SELECT count(*) FROM automation_runs WHERE status='pending'",
-            [],
+            "SELECT count(*) FROM automation_runs WHERE status='pending'
+             OR (status='queued' AND next_poll=?1)",
+            [ON_MAIN_FOCUS],
             |r| r.get(0),
         ))
     }
@@ -323,12 +332,19 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn next_work(&self) -> Result<Option<Work>> {
+        self.next_work_with_focus(true)
+    }
+
+    // Waiting for the user must not hold up another rule or a pipeline poll.
+    pub fn next_work_with_focus(&self, main_focused: bool) -> Result<Option<Work>> {
         let row=db(self.connection.query_row("SELECT a.*,0 AS foreground_available,r.config,r.binding,
             (SELECT output FROM automation_runs WHERE rule_id=a.rule_id AND occurrence=a.occurrence AND step_index=a.step_index-1) AS previous_output
             FROM automation_runs a JOIN automation_rules r ON a.rule_id=r.id
-            WHERE a.status IN ('queued','approved') OR (a.status='watching' AND a.next_poll<=unixepoch())
-            ORDER BY a.id LIMIT 1",[],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
+            WHERE (a.status='queued' AND (?1 OR a.next_poll IS NOT ?2))
+               OR a.status='approved' OR (a.status='watching' AND a.next_poll<=unixepoch())
+            ORDER BY a.id LIMIT 1",params![main_focused,ON_MAIN_FOCUS],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
                 r.get::<_,String>("binding")?,r.get::<_,bool>("force_confirm")?,r.get::<_,Option<String>>("previous_output")?))).optional())?;
         let Some((run, config, binding, force_confirm, previous)) = row else {
             return Ok(None);
@@ -420,7 +436,7 @@ impl Store {
         let new_status = if dispatch { "running" } else { "pending" };
         let tx = db(self.connection.transaction())?;
         let count = db(tx.execute(
-            "UPDATE automation_runs SET status=?1,
+            "UPDATE automation_runs SET status=?1,next_poll=NULL,
                 detail=CASE WHEN ?5 THEN ?2||char(10)||'本次已确认前台输入' ELSE ?2 END
              WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6",
             params![
@@ -498,10 +514,18 @@ impl Store {
                 params![output, work.rule.id, id],
             ))?;
         }
-        if updated == 1 && work.run.step_index + 1 < work.rule.steps.len() {
-            db(tx.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm)
-                SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm
-                FROM automation_runs WHERE id=?1 AND stopped=0",[id]))?;
+        if updated == 1
+            && let Some(next) = work.rule.steps.get(work.run.step_index + 1)
+        {
+            // A foreground fill leaves the target active. Capture the next
+            // desktop approval only once the user has returned to Todo.
+            let wake = (work.foreground && next.kind.is_desktop()).then_some(ON_MAIN_FOCUS);
+            db(tx.execute(
+                "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,next_poll)
+                 SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm,?2
+                 FROM automation_runs WHERE id=?1 AND stopped=0",
+                params![id, wake],
+            ))?;
         }
         db(tx.commit())
     }

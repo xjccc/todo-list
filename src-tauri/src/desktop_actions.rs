@@ -5,7 +5,6 @@ use crate::{
     storage::Result,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[path = "desktop_actions/native.rs"]
@@ -25,6 +24,10 @@ const UNSUPPORTED: &str = "请选择检查、点击或填写应用控件";
 mod discovery;
 pub use discovery::{DesktopInfo, info};
 use discovery::{Owner, Problem};
+
+#[path = "desktop_actions/approval.rs"]
+mod approval;
+pub(crate) use approval::change_reason;
 
 #[path = "desktop_actions/preflight.rs"]
 mod preflight;
@@ -132,7 +135,7 @@ impl Node {
         }
     }
 
-    fn control(&self, kind: Kind, snapshot: &str) -> Option<Control> {
+    fn control(&self, kind: Kind, snapshot: &str, in_document: bool) -> Option<Control> {
         if self.role.is_empty()
             || self.role.len() > 40
             || !self
@@ -156,49 +159,46 @@ impl Node {
         Some(Control {
             reference,
             role: self.role.clone(),
+            in_document,
         })
     }
 
-    fn collect(&self, kind: Kind, snapshot: &str, controls: &mut Controls) {
+    fn document(&self) -> bool {
+        matches!(self.role.as_str(), "webarea" | "document")
+    }
+
+    fn collect(&self, kind: Kind, snapshot: &str, controls: &mut Controls, inside: bool) {
         if self.sensitive() || self.hidden() {
             return;
         }
-        // The same input may survive a switch to a different conversation or
-        // document. Bind the whole visible context, including sibling selection.
-        // Focus normally changes when the user approves in Todo List.
-        let states: Vec<_> = self
-            .states
-            .iter()
-            .filter(|s| !matches!(s.as_str(), "focused" | "busy"))
-            .collect();
-        let eligible = self.eligible(kind);
-        controls.identity.update(
-            serde_json::json!([self.role, self.name, self.native_id, states, eligible]).to_string(),
-        );
-        if eligible {
+        if !inside && self.document() {
+            controls.documents += 1;
+        }
+        let inside = inside || self.document();
+        if self.eligible(kind) {
             for key in self.keys() {
                 controls
                     .entries
                     .entry(key)
                     .and_modify(|slot| *slot = None)
-                    .or_insert_with(|| self.control(kind, snapshot));
+                    .or_insert_with(|| self.control(kind, snapshot, inside));
             }
         }
         for child in &self.children {
-            child.collect(kind, snapshot, controls);
+            child.collect(kind, snapshot, controls, inside);
         }
-        controls.identity.update(b"/"); // Preserve the tree structure.
     }
 }
 
 struct Control {
     reference: String,
     role: String,
+    in_document: bool,
 }
 
 #[derive(Default)]
 struct Controls {
-    identity: Sha256,
+    documents: usize,
     // Duplicates and controls with invalid refs remain unselectable.
     entries: BTreeMap<String, Option<Control>>,
 }
@@ -252,29 +252,28 @@ fn capture(driver: &impl Driver, app: &str) -> std::result::Result<Capture, Prob
 }
 
 impl Capture {
-    fn controls(&self, kind: Kind) -> Result<Controls> {
+    fn controls(&self, kind: Kind) -> Controls {
         let mut controls = Controls::default();
-        controls
-            .identity
-            .update(serde_json::to_vec(&(&self.owner, kind)).map_err(|_| CHANGED)?);
         self.snapshot
             .tree
-            .collect(kind, &self.snapshot.snapshot_id, &mut controls);
-        Ok(controls)
+            .collect(kind, &self.snapshot.snapshot_id, &mut controls, false);
+        controls
     }
 
     fn target(
         &self,
         kind: Kind,
         target: &str,
-    ) -> std::result::Result<(Control, Sha256), preflight::TargetIssue> {
-        let mut controls = self.controls(kind)?;
-        let entry = controls
+    ) -> std::result::Result<Control, preflight::TargetIssue> {
+        let mut controls = self.controls(kind);
+        let mut entry = controls
             .entries
             .remove(target)
             .ok_or_else(|| preflight::missing(&self.snapshot.tree, kind, target))?
             .ok_or_else(|| "无法唯一定位控件，请核对同名控件或选择唯一标识".to_string())?;
-        Ok((entry, controls.identity))
+        // Only a single visible outer document defines a safe boundary.
+        entry.in_document &= controls.documents == 1;
+        Ok(entry)
     }
 }
 
@@ -288,7 +287,7 @@ fn inspect(driver: &impl Driver, app: &str, kind: Kind) -> Result<Capture> {
 }
 
 pub fn targets(app: &str, kind: Kind) -> Result<Vec<String>> {
-    let controls = inspect(&Session::new()?, app, kind)?.controls(kind)?;
+    let controls = inspect(&Session::new()?, app, kind)?.controls(kind);
     let mut names: Vec<String> = controls
         .entries
         .into_iter()
@@ -302,16 +301,13 @@ pub fn targets(app: &str, kind: Kind) -> Result<Vec<String>> {
 fn locate(driver: &impl Driver, step: &Step) -> Result<(String, Control)> {
     step.validate()?;
     let capture = inspect(driver, &step.app, step.kind)?;
-    let (control, identity) = capture
+    let control = capture
         .target(step.kind, &step.target)
         .map_err(|issue| issue.detail)?;
-    let fingerprint: String = identity.finalize()[..12]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let stamp = approval::stamp(&capture, step.kind, control.in_document)?;
     let description = format!(
-        "「{}」中的「{}」 · {}\n窗口与控件校验码 {}",
-        capture.owner.app.name, step.target, control.role, fingerprint
+        "「{}」中的「{}」 · {}{stamp}",
+        capture.owner.app.name, step.target, control.role
     );
     Ok((description, control))
 }
@@ -330,32 +326,53 @@ struct Disposition {
     delivery: String,
 }
 
-fn dispatch(driver: &impl Driver, step: &Step, text: &str, preview: &str) -> Result<()> {
-    let (observed, control) = locate(driver, step)?;
+#[derive(Debug)]
+pub(crate) enum DispatchError {
+    Blocked(String),
+    Uncertain(String),
+}
+
+fn dispatch(
+    driver: &impl Driver,
+    step: &Step,
+    text: &str,
+    preview: &str,
+) -> std::result::Result<(), DispatchError> {
+    use DispatchError::{Blocked, Uncertain};
+    let (observed, control) = locate(driver, step).map_err(Blocked)?;
     if observed != preview {
-        return Err(CHANGED.into());
+        return Err(Blocked(change_reason(preview, &observed).into()));
     }
+    // Only crossing the action boundary can make the result uncertain.
     let receipt: Receipt = match step.kind {
         Kind::AppCheck => return Ok(()),
-        Kind::AppClick => driver.call(&["click", &control.reference], None)?,
+        Kind::AppClick => driver.call(&["click", &control.reference], None),
         Kind::AppFill => {
             if text.trim().is_empty() || text.chars().count() > 2000 || text.contains('\0') {
-                return Err("请检查待填写的内容".into());
+                return Err(Blocked("请检查待填写的内容".into()));
             }
-            driver.call(&["set-value", &control.reference, "--stdin"], Some(text))?
+            driver.call(&["set-value", &control.reference, "--stdin"], Some(text))
         }
-        _ => return Err(UNSUPPORTED.into()),
-    };
+        _ => return Err(Blocked(UNSUPPORTED.into())),
+    }
+    .map_err(Uncertain)?;
     match receipt.disposition.delivery.as_str() {
         "delivered_verified" => Ok(()),
         // A click only promises delivery of the event, never business success.
         "delivered_unverified" if step.kind == Kind::AppClick => Ok(()),
-        _ => Err("应用未能证实操作结果，请手动核对，切勿重复执行".into()),
+        _ => Err(Uncertain(
+            "应用未能证实操作结果，请手动核对，切勿重复执行".into(),
+        )),
     }
 }
 
-pub fn perform(step: &Step, text: &str, preview: &str) -> Result<()> {
-    dispatch(&Session::new()?, step, text, preview)
+pub(crate) fn perform(
+    step: &Step,
+    text: &str,
+    preview: &str,
+) -> std::result::Result<(), DispatchError> {
+    let session = Session::new().map_err(DispatchError::Blocked)?;
+    dispatch(&session, step, text, preview)
 }
 
 #[cfg(test)]

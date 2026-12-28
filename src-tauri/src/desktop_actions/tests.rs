@@ -136,7 +136,10 @@ fn check_is_read_only_click_reports_delivery_and_unknown_is_not_retried() {
         (vec!["click".into(), "@s123:e1".into()], None)
     );
     d.delivery = "delivery_uncertain";
-    assert!(dispatch(&d, &click, "", &preview).is_err());
+    assert!(matches!(
+        dispatch(&d, &click, "", &preview),
+        Err(DispatchError::Uncertain(_))
+    ));
     assert_eq!(d.writes.borrow().len(), 2);
     let fill = d.step(Kind::AppFill, "标题");
     d.delivery = "delivered_unverified";
@@ -178,8 +181,7 @@ fn picker_and_execution_reject_the_same_ineligible_controls() {
     let step = d.step(Kind::AppFill, "标题");
     let picker = inspect(&d, &step.app, step.kind)
         .unwrap()
-        .controls(step.kind)
-        .unwrap();
+        .controls(step.kind);
     assert_eq!(
         picker.entries.keys().collect::<Vec<_>>(),
         ["#title", "标题"]
@@ -257,12 +259,16 @@ fn a_granted_session_with_an_inaccessible_window_still_offers_recovery() {
     let step = d.step(Kind::AppClick, "保存");
     let preview = locate(&d, &step).unwrap().0;
     d.windows[0]["accessible"] = json!(false);
-    let mut detail = dispatch(&d, &step, "", &preview).unwrap_err();
+    let DispatchError::Blocked(mut detail) = dispatch(&d, &step, "", &preview).unwrap_err() else {
+        panic!("no action should have been sent")
+    };
     assert!(permission_failure(&mut detail));
     assert!(detail.contains("窗口"));
     assert!(d.writes.borrow().is_empty());
     d.windows[0]["minimized"] = json!(true);
-    let mut detail = dispatch(&d, &step, "", &preview).unwrap_err();
+    let DispatchError::Blocked(mut detail) = dispatch(&d, &step, "", &preview).unwrap_err() else {
+        panic!("no action should have been sent")
+    };
     assert!(!permission_failure(&mut detail));
 }
 
@@ -571,7 +577,128 @@ fn approval_is_invalid_after_same_name_fields_exchange_write_capabilities() {
         let preview = locate(&d, &step).unwrap().0;
         d.snapshot["tree"]["children"][0]["available_actions"] = json!([]);
         d.snapshot["tree"]["children"][1]["available_actions"] = json!(["SetValue"]);
-        assert_eq!(dispatch(&d, &step, "abc", &preview).unwrap_err(), CHANGED);
+        assert!(matches!(
+            dispatch(&d, &step, "abc", &preview),
+            Err(DispatchError::Blocked(_))
+        ));
     }
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn document_target_survives_only_unrelated_window_activity() {
+    for (app, role, id) in [
+        ("测试应用", "webarea", "ax_dom_identifier"),
+        ("Sample.exe", "document", "automation_id"),
+    ] {
+        let mut d = Fixture::new(app);
+        let step = d.step(Kind::AppFill, "#entry");
+        let widgets = json!([
+            {"role":"toolbar","children":[
+                {"role":"button","name":"账户甲","native_id":{"kind":id,"value":"accountA"}},
+                {"role":"tab","name":"工作区","states":["selected"]},
+                {"role":"tab","name":"副本"}
+            ]},
+            {"role":"group","children":[
+                {"role":"statictext","name":"收件人甲"},
+                {"role":role,"name":"编辑器","children":[
+                    {"role":"heading","name":"消息"},
+                    {"role":"textfield","name":"正文","ref_id":"@s123:e1",
+                     "native_id":{"kind":id,"value":"entry"},"available_actions":["SetValue"]}
+                ]}
+            ]}
+        ]);
+        d.snapshot["tree"]["children"] = widgets.clone();
+        let approved = locate(&d, &step).unwrap().0;
+        let siblings = &mut d.snapshot["tree"]["children"];
+        siblings[0]["children"][0]["states"] = json!(["disabled"]);
+        siblings
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"tooltip","name":"返回"}));
+        assert_eq!(locate(&d, &step).unwrap().0, approved);
+        for changed in [
+            ("/0/children/0/name", json!("账户乙")),
+            ("/0/children/0/native_id/value", json!("accountB")),
+            ("/0/children/1/states", json!([])),
+            ("/0/children/1/name", json!("新标签页")),
+            ("/1/children/0/name", json!("收件人乙")),
+            ("/1/children/1/name", json!("新文档")),
+            ("/1/children/1/children/0/name", json!("收款")),
+            ("/1/children/1/children/1/name", json!("署名")),
+        ] {
+            let mut next = widgets.clone();
+            *next.pointer_mut(changed.0).unwrap() = changed.1;
+            d.snapshot["tree"]["children"] = next;
+            let observed = locate(&d, &step).unwrap().0;
+            let reason = change_reason(&approved, &observed);
+            let expected = if changed.0.starts_with("/1/children/1/") {
+                "文档或控件"
+            } else {
+                "控件或选中项"
+            };
+            assert!(reason.contains(expected), "{reason}");
+            assert!(
+                dispatch(&d, &step, "TL-080", &approved).is_err(),
+                "{}",
+                changed.0
+            );
+        }
+        for extra in [
+            json!({"role":"status","name":"当前接收人乙"}),
+            json!({"role":"dialog","name":"核对身份"}),
+            json!({"role":"group","states":["modal"]}),
+            json!({"role":"radiobutton","states":["selected"]}),
+            widgets[1]["children"][1]["children"][1].clone(),
+        ] {
+            let mut next = widgets.clone();
+            next[0]["children"].as_array_mut().unwrap().push(extra);
+            d.snapshot["tree"]["children"] = next;
+            assert!(dispatch(&d, &step, "TL-080", &approved).is_err());
+        }
+        assert!(d.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn ambiguous_document_or_native_target_keeps_strict_window_binding() {
+    let mut d = Fixture::new("Editor");
+    let step = d.step(Kind::AppFill, "#title");
+    let field = d.snapshot["tree"]["children"][1].clone();
+    for mut contents in [
+        json!([field, {"role":"document"}]),
+        json!([{"role":"document","children":[field]}, {"role":"document"}]),
+    ] {
+        contents
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"toolbar","children":[{"role":"button","name":"One"}]}));
+        d.snapshot["tree"]["children"] = contents;
+        let approved = locate(&d, &step).unwrap().0;
+        d.snapshot["tree"]["children"][2]["children"][0]["name"] = json!("Two");
+        assert!(dispatch(&d, &step, "TL-080", &approved).is_err());
+    }
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[path = "approval_tests.rs"]
+mod approval_tests;
+
+#[test]
+fn rejected_desktop_approval_reports_scope_without_echoing_a_snapshot() {
+    let mut d = Fixture::new("Editor");
+    let step = d.step(Kind::AppFill, "#title");
+    let old = locate(&d, &step).unwrap().0;
+    let before_upgrade = format!("{}\n窗口与控件校验码 abcd", old.lines().next().unwrap());
+    assert!(change_reason(&before_upgrade, &old).contains("旧版"));
+    d.windows[0]["title"] = json!("private document B");
+    d.snapshot["window"]["title"] = json!("private document B");
+    let updated = locate(&d, &step).unwrap().0;
+    let reason = change_reason(&old, &updated);
+    assert!(reason.contains("应用或窗口") && !reason.contains("private"));
+    assert!(change_reason(&format!("{old}\nA"), &format!("{updated}\nB")).contains("操作内容"));
+    assert!(
+        matches!(dispatch(&d, &step, "TL-080", &old), Err(DispatchError::Blocked(detail)) if detail == reason)
+    );
     assert!(d.writes.borrow().is_empty());
 }

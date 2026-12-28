@@ -112,7 +112,7 @@ impl Evidence {
             self.protected |= node.keys().any(|key| key == target);
             return;
         }
-        let inside = inside || matches!(node.role.as_str(), "webarea" | "document");
+        let inside = inside || node.document();
         let clipped = clipped || node.hidden();
         self.document |= inside && !clipped;
         if node.eligible(kind) {

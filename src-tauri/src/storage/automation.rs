@@ -325,7 +325,12 @@ impl Store {
         let late = run.scheduled_at.as_str() < now && run.step_index == 0;
         let confirmation = work.force_confirm || work.step().confirm || late;
         if approved && detail != run.detail {
-            self.end_action(run.id, "failed", "确认后内容发生变化，请重新发起并核对", "")?;
+            let reason = if work.step().kind.is_desktop() {
+                crate::desktop_actions::change_reason(&run.detail, detail)
+            } else {
+                "确认后内容发生变化，请重新发起并核对"
+            };
+            self.end_action(run.id, "failed", reason, "")?;
             return Ok(false);
         }
         let dispatch = approved || !confirmation;

@@ -130,6 +130,7 @@ enum Preparation {
     Ready(Prepared),
 }
 enum Response {
+    Blocked(String),
     Done(String),
     Watching(u64),
     Finish,
@@ -145,9 +146,18 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
         Kind::AppCheck | Kind::AppClick | Kind::AppFill => {
             let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
             let target = step.clone();
-            tokio::task::spawn_blocking(move || desktop_actions::perform(&target, &text, &preview))
-                .await
-                .map_err(|_| "桌面操作中断，请核对应用内结果")??;
+            let delivery = tokio::task::spawn_blocking(move || {
+                desktop_actions::perform(&target, &text, &preview)
+            })
+            .await
+            .map_err(|_| "桌面操作中断，请核对应用内结果")?;
+            match delivery {
+                Ok(()) => {}
+                Err(desktop_actions::DispatchError::Blocked(reason)) => {
+                    return Ok(Response::Blocked(reason));
+                }
+                Err(desktop_actions::DispatchError::Uncertain(reason)) => return Err(reason),
+            }
             match step.kind {
                 Kind::AppClick => "已发出点击，请核对应用内结果",
                 Kind::AppFill => "已核对输入内容",
@@ -234,6 +244,7 @@ pub async fn process(db: &Database, requests: &Requests, work: Work) -> Result<(
     }
     let outcome = perform(db, requests, &work, prepared).await;
     db.with(|store| match outcome {
+        Ok(Response::Blocked(reason)) => store.end_action(id, "failed", &reason, ""),
         Ok(Response::Finish) => store.complete_linked(&work),
         Ok(Response::Done(output)) => store.succeed(&work, &output),
         Ok(Response::Watching(number)) => store.watch_pipeline(id, number),

@@ -24,6 +24,7 @@ import CompletedSection from "./CompletedSection.vue";
 import FocusTitle from "./FocusTitle.vue";
 import FocusControls from "./FocusControls.vue";
 import BackupDialog from "./BackupDialog.vue";
+import { sameRestoreSnapshot } from "./backupPreview";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
@@ -428,6 +429,7 @@ const dayHeading = computed(() => {
 const snapshots = shallowRef<Snapshot[]>([]);
 const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
+const restoreCurrent = shallowRef<Task[] | null>(null);
 let backupTrigger: HTMLElement | undefined;
 
 const locked = computed(() => renameConflict.value !== null || clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
@@ -822,7 +824,10 @@ async function backupAction(action: "export" | "pick" | "snapshots" | number, tr
       showSnapshots.value = true;
     } else {
       restorePreview.value = action === "pick" ? await desktop.pickBackup() : await desktop.snapshot(action);
-      if (restorePreview.value) showSnapshots.value = false;
+      if (restorePreview.value) {
+        showSnapshots.value = false;
+        await readRestoreCurrent();
+      }
     }
   } catch (error) { issue.value = String(error); }
   finally {
@@ -839,15 +844,60 @@ function focusBackupTrigger() {
 
 function closeBackup() {
   restorePreview.value = null;
+  restoreCurrent.value = null;
   showSnapshots.value = false;
   issue.value = "";
   focusBackupTrigger();
 }
 
-function confirmRestore() {
+// Reads only current tasks; the existing restore mutation/receipt is unchanged.
+// Invalidate any older quick-entry poll that started before the modal locked.
+async function latestRestoreTasks() {
+  ++mutationGeneration;
+  const latest = await desktop.tasks();
+  tasks.value = latest;
+  void refreshReminders();
+  return latest;
+}
+
+async function readRestoreCurrent() {
+  restoreCurrent.value = null;
+  issue.value = "";
+  try { restoreCurrent.value = await latestRestoreTasks(); }
+  catch { issue.value = "无法读取本机清单，请重新核对。未执行恢复。"; }
+}
+
+async function refreshRestore() {
   if (!restorePreview.value || busy.value || pending.value) return;
+  busy.value = true;
+  try { await readRestoreCurrent(); }
+  finally { busy.value = false; }
+}
+
+async function confirmRestore() {
   const backup = restorePreview.value;
+  const reviewed = restoreCurrent.value;
+  if (!backup || !reviewed || busy.value || pending.value) return;
+  busy.value = true;
+  issue.value = "";
+  try {
+    const latest = await latestRestoreTasks();
+    if (!sameRestoreSnapshot(reviewed, latest)) {
+      restoreCurrent.value = null;
+      issue.value = "本机清单已变化，请重新核对后再确认。未执行恢复。";
+      return;
+    }
+  } catch {
+    restoreCurrent.value = null;
+    issue.value = "无法核对本机清单，请重新核对。未执行恢复。";
+    return;
+  } finally {
+    busy.value = false;
+  }
+  // The reread detects changes already visible now; it is not atomic with the
+  // native transaction. Synchronously hand off to its existing mutation lock.
   restorePreview.value = null;
+  restoreCurrent.value = null;
   mutate({ type: "restore", backup }, () => {
     focusBackupTrigger();
     notice.value = "已恢复，原清单已存入本机快照";
@@ -1090,9 +1140,9 @@ function confirmRestore() {
         <button type="button" class="confirm-clear" @click="confirmClearCompleted">确认清空</button>
       </div>
     </dialog>
-    <BackupDialog v-if="restorePreview || showSnapshots" :preview="restorePreview" :snapshots="snapshots"
+    <BackupDialog v-if="restorePreview || showSnapshots" :preview="restorePreview" :current="restoreCurrent" :snapshots="snapshots"
       :busy="busy" :issue="issue"
-      @read="backupAction" @close="closeBackup" @restore="confirmRestore" />
+      @read="backupAction" @close="closeBackup" @refresh="refreshRestore" @restore="confirmRestore" />
     <template v-else-if="!collapsed && !aiPanel && !previewTask">
       <div v-if="!settingsPanel && updateStatus?.offer && ['available','downloading','ready'].includes(updateStatus.phase)" class="banner update" role="status">
         <span>{{ updateStatus.phase === 'ready' ? '更新已验证' : updateStatus.phase === 'downloading' ? '下载更新中' : '发现新版本' }} {{ updateStatus.offer.version }}</span>

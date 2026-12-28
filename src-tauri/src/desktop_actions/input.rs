@@ -2,7 +2,7 @@
 use super::{
     Control,
     DispatchError::{Blocked, Uncertain},
-    Driver, Kind, Step, approval, locate,
+    Driver, FillMethod, Kind, Step, approval, locate,
     native::Reply,
     preflight,
 };
@@ -24,14 +24,6 @@ struct Observation {
     value_present: bool,
     value_chars: usize,
     expected_chars: usize,
-}
-
-#[derive(Deserialize)]
-struct ReadBack {
-    #[serde(rename = "ref")]
-    reference: String,
-    property: String,
-    value: String,
 }
 
 pub(super) fn empty(driver: &impl Driver, control: &Control) -> bool {
@@ -59,7 +51,7 @@ pub(super) fn empty(driver: &impl Driver, control: &Control) -> bool {
         && check.observed.expected_chars == 0
 }
 
-fn single_line(text: &str) -> bool {
+pub(super) fn single_line(text: &str) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= 2000
         && !text
@@ -75,7 +67,7 @@ pub(super) fn can_focus_for_typing(control: &Control, text: &str) -> bool {
 }
 
 pub(super) struct Choice {
-    pub insert: bool,
+    pub method: FillMethod,
     pub foreground: bool,
 }
 
@@ -87,6 +79,15 @@ pub(super) fn choice(
     text: Option<&str>,
 ) -> Result<Choice> {
     let focus = text.is_some_and(|value| can_focus_for_typing(control, value));
+    // On a web text field AXSelectedText can be advertised but ignored.
+    // Authorize focus and one value write together, never as a fallback.
+    if super::focused_value::supported(control) && text.is_none_or(single_line) {
+        super::focused_value::ready(driver, control)?;
+        return Ok(Choice {
+            method: FillMethod::FocusedValue,
+            foreground: focus,
+        });
+    }
     let can_insert = control.can_insert
         && text.is_none_or(single_line)
         && preflight::actionable(driver, "type", &control.reference).is_ok();
@@ -96,13 +97,17 @@ pub(super) fn choice(
         return Err("无法核实控件支持后台插入且内容为空，不能替换内容".into());
     }
     Ok(Choice {
-        insert,
+        method: if insert {
+            FillMethod::Insert
+        } else {
+            FillMethod::Replace
+        },
         foreground: focus && blank,
     })
 }
 
 #[derive(Deserialize)]
-struct InsertReceipt {
+pub(super) struct WriteReceipt {
     action: String,
     disposition: super::Disposition,
     steps: Vec<Delivery>,
@@ -111,6 +116,7 @@ struct InsertReceipt {
 
 #[derive(Deserialize)]
 struct Delivery {
+    label: Option<String>,
     mechanism: String,
     outcome: String,
 }
@@ -121,11 +127,35 @@ struct Verification {
     verification_scope: Option<String>,
 }
 
-impl InsertReceipt {
-    fn verified(&self) -> bool {
-        self.action == "type"
+impl WriteReceipt {
+    fn semantic_step(&self, label: Option<&str>) -> bool {
+        let [step] = self.steps.as_slice() else {
+            return false;
+        };
+        step.mechanism == "semantic_api"
+            && step.outcome == "succeeded"
+            && label.is_none_or(|s| step.label.as_deref() == Some(s))
+    }
+
+    // The AXFocused write may settle asynchronously. Its receipt authorizes
+    // read-only reinspection only. It can never authorize sending the text.
+    pub(super) fn focus_sent(&self) -> bool {
+        self.action == "focus"
+            && matches!(
+                self.disposition.pair(),
+                ("delivered_verified" | "delivered_unverified", "unsafe")
+            )
+            && self.semantic_step(Some("AXFocused"))
+            && self
+                .details
+                .as_ref()
+                .is_none_or(|d| d.verification_reason.is_none() && d.verification_scope.is_none())
+    }
+
+    pub(super) fn verified(&self, action: &str, label: Option<&str>) -> bool {
+        self.action == action
             && self.disposition.pair() == ("delivered_verified", "unsafe")
-            && matches!(self.steps.as_slice(), [step] if step.mechanism == "semantic_api" && step.outcome == "succeeded")
+            && self.semantic_step(label)
             && self.details.as_ref().is_none_or(|d| {
                 d.verification_reason.is_none()
                     && d.verification_scope
@@ -149,9 +179,9 @@ pub(super) fn insert(driver: &impl Driver, step: &Step, text: &str, preview: &st
     }
     // No --headed or --interval-ms. In v1.4.1 a non-cell text field takes
     // one AXSelectedText, Windows native edit or empty ValuePattern write.
-    let receipt: InsertReceipt =
+    let receipt: WriteReceipt =
         driver.invoke(&["type", &control.reference, "--stdin"], Some(text))?;
-    if !receipt.verified() {
+    if !receipt.verified("type", None) {
         return Err(Uncertain(
             "无法核实后台插入回执，请人工核对，勿重复操作".into(),
         ));
@@ -167,10 +197,10 @@ pub(super) fn verify_value(
     text: &str,
     method: &str,
 ) -> Reply<()> {
-    let read = driver.read::<ReadBack>(&["get", &control.reference, "--property", "value"]);
+    let read = super::read_property::<String>(driver, control, "value");
     match read {
-        Ok(back) if back.reference == control.reference && back.property == "value" => {
-            if back.value == text {
+        Ok(back) => {
+            if back == text {
                 Ok(())
             } else {
                 Err(Uncertain(format!(

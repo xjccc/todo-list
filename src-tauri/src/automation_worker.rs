@@ -119,11 +119,18 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     } else {
         None
     };
-    if desktop_preview.as_ref().is_some_and(|p| p.insert) {
-        detail.push_str("默认后台插入，仅向空文本框写入，应用可能自动保存\n");
-        detail.push_str(&text);
-    } else {
-        detail.push_str(&step.describe(&text));
+    match desktop_preview.as_ref().and_then(|p| p.fill) {
+        Some(desktop_actions::FillMethod::FocusedValue) => {
+            detail.push_str(
+                "后台定位填写，先在应用内聚焦，再向空文本框写入一次。应用可能切换窗口或自动保存\n",
+            );
+            detail.push_str(&text);
+        }
+        Some(desktop_actions::FillMethod::Insert) => {
+            detail.push_str("默认后台插入，仅向空文本框写入，应用可能自动保存\n");
+            detail.push_str(&text);
+        }
+        _ => detail.push_str(&step.describe(&text)),
     }
     Ok(Preparation::Ready(Prepared {
         detail,
@@ -180,7 +187,13 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
     let output = match step.kind {
         Kind::Finish => return Ok(Response::Finish),
         Kind::Draft => text,
-        Kind::AppCheck | Kind::AppClick | Kind::AppFill => {
+        Kind::AppCheck
+        | Kind::AppClick
+        | Kind::AppFill
+        | Kind::AppCheckOn
+        | Kind::AppCheckOff
+        | Kind::AppExpand
+        | Kind::AppCollapse => {
             let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
             let target = step.clone();
             let foreground = work.foreground;
@@ -199,6 +212,10 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             match step.kind {
                 Kind::AppClick => "已发出点击，请核对应用内结果",
                 Kind::AppFill => "已核对输入内容",
+                Kind::AppCheckOn => "已核实控件处于勾选状态",
+                Kind::AppCheckOff => "已核实控件未勾选",
+                Kind::AppExpand => "已核实控件已展开",
+                Kind::AppCollapse => "已核实控件已收起",
                 _ => "已找到指定控件",
             }
             .into()
@@ -314,6 +331,7 @@ pub async fn process_with_focus(
         Ok(Response::Watching(number)) => store.watch_pipeline(id, number),
         Err(error) => {
             let status = if work.step().kind.connection().is_some()
+                || work.step().kind.is_desktop_state()
                 || matches!(work.step().kind, Kind::Ai | Kind::AppClick | Kind::AppFill)
             {
                 "unknown"

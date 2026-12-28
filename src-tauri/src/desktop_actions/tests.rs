@@ -951,3 +951,9 @@ mod foreground_tests;
 
 #[path = "input_tests.rs"]
 mod input_tests;
+
+#[path = "state_tests.rs"]
+mod state_tests;
+
+#[path = "focused_value_tests.rs"]
+mod focused_value_tests;

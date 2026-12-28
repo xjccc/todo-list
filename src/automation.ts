@@ -2,13 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AiConfig } from "./assistant";
 import { operationId, wallMinutes, type Task } from "./tasks";
 
+const desktopStateActions = {
+  appCheckOn: "勾选应用控件", appCheckOff: "取消勾选应用控件",
+  appExpand: "展开应用控件", appCollapse: "收起应用控件",
+} as const;
+const desktopActions = {
+  appCheck: "检查应用控件", appFill: "填入应用内容", appClick: "点击应用控件",
+  ...desktopStateActions,
+} as const;
 export const actions = {
-  openUrl: "打开网页", appCheck: "检查应用控件", appFill: "填入应用内容", appClick: "点击应用控件",
+  openUrl: "打开网页", ...desktopActions,
   fill: "Chrome 预填表单", draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
   createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
 } as const;
 export type ActionKind = keyof typeof actions;
+export const textLabels: Partial<Record<ActionKind, string>> = {
+  draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词",
+  createWorkitem: "工作项标题", fill: "填写内容", appFill: "填入内容",
+};
 export interface Step {
   kind: ActionKind;
   confirm: boolean;
@@ -37,7 +49,7 @@ export interface Rule {
   steps: Step[];
 }
 export type Proposal = Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">;
-export type DesktopKind = "appCheck" | "appClick" | "appFill";
+export type DesktopKind = keyof typeof desktopActions;
 export interface DesktopChoice { name: string; identifier: string }
 export interface DesktopInfo { available: boolean; detail: string; apps: string[]; choices?: DesktopChoice[] }
 export interface DesktopCheck {
@@ -137,7 +149,11 @@ export function missingConnections(rule: ConnectionPlan, profile: Profile): stri
 }
 
 export function isDesktop(kind: ActionKind): kind is DesktopKind {
-  return kind === "appCheck" || kind === "appClick" || kind === "appFill";
+  return Object.hasOwn(desktopActions, kind);
+}
+
+export function isDesktopState(kind: ActionKind) {
+  return Object.hasOwn(desktopStateActions, kind);
 }
 
 function validChoice(value: unknown): value is DesktopChoice {
@@ -183,7 +199,7 @@ export function mustConfirm(kind: ActionKind) {
 
 export function makeStep(kind: ActionKind): Step {
   return {
-    kind, confirm: kind !== "draft", text: ["openUrl", "appClick", "appCheck", "pipeline", "finish"].includes(kind) ? "" : "{{待办.标题}}",
+    kind, confirm: kind !== "draft", text: textLabels[kind] ? "{{待办.标题}}" : "",
     url: "", field: "", app: "", target: "", projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
   };
 }

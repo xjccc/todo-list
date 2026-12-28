@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { actions, automation, isDesktop, missingConnections, needsConnection, triggerLabel,
+import { actions, automation, isDesktop, isDesktopState, missingConnections, needsConnection, textLabels, triggerLabel,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
 import type { Task } from "./tasks";
 import { useActivationGuard } from "./useActivationGuard";
@@ -33,7 +33,7 @@ function missingField(step: Step) {
   if (kind === "fill" && !step.field.trim()) return "请填写表单字段";
   if (kind === "createWorkitem" && !(step.projectId && step.typeId && step.assignee)) return "请填写项目、类型和负责人";
   if (kind === "pipeline" && !(step.pipelineId && step.repo && step.tag)) return "请填写流水线、代码库和标签";
-  if (!["appCheck", "appClick", "openUrl", "pipeline", "finish"].includes(kind) && !step.text.trim()) return "请填写正文";
+  if (textLabels[kind] && !step.text.trim()) return "请填写正文";
   return "";
 }
 const incomplete = computed(() => rule.value.steps.map(missingField));
@@ -169,7 +169,10 @@ function sample(value: string) {
       </section>
       <template v-if="hasDesktop">
         <AutomationPermission @recheck="checkApps"/>
-        <p>预检只读取本机窗口和控件。执行时会再次核对，应用步骤需逐次确认。<template v-if="rule.steps.some(s=>s.kind==='appClick')">点击可能发送或提交内容。</template><template v-if="rule.steps.some(s=>s.kind==='appFill')">填入会覆盖原值。</template></p>
+        <p>预检只读取本机窗口和控件。执行时会再次核对，应用步骤需逐次确认。</p>
+        <p v-if="rule.steps.some(s=>isDesktopState(s.kind))">控件已处于目标状态时不会重复操作，无法核实时停止。</p>
+        <p v-if="rule.steps.some(s=>s.kind==='appClick')">点击可能发送或提交内容。</p>
+        <p v-if="rule.steps.some(s=>s.kind==='appFill')">请在执行前核对填写方式。「后台定位填写」可能切窗或自动保存，「后台替换」会覆盖原值。</p>
       </template>
       <p>已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>
       <p v-if="rule.steps.some(step => /\{\{(云效|上一步)\./.test(step.text))">云效和上一步的变量将在执行时替换。</p>

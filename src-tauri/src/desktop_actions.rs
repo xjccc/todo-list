@@ -4,7 +4,7 @@ use crate::{
     automation_plan::{Kind, Step},
     storage::Result,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
 #[path = "desktop_actions/native.rs"]
@@ -18,7 +18,7 @@ use permission::ready;
 pub use permission::{DesktopPermission, permission, request_permission};
 
 const CHANGED: &str = "应用、窗口或控件已变化，请重新核对后执行";
-const UNSUPPORTED: &str = "请选择检查、点击或填写应用控件";
+const UNSUPPORTED: &str = "请选择支持的桌面控件操作";
 
 #[path = "desktop_actions/discovery.rs"]
 mod discovery;
@@ -29,6 +29,8 @@ use discovery::{Owner, Problem};
 mod approval;
 pub(crate) use approval::{change_reason, recheck_reason};
 
+#[path = "desktop_actions/focused_value.rs"]
+mod focused_value;
 #[path = "desktop_actions/foreground.rs"]
 mod foreground;
 #[path = "desktop_actions/input.rs"]
@@ -36,6 +38,8 @@ mod input;
 
 #[path = "desktop_actions/preflight.rs"]
 mod preflight;
+#[path = "desktop_actions/state.rs"]
+mod state;
 pub use preflight::{Probe, Report, preflight};
 
 #[derive(Deserialize)]
@@ -137,6 +141,7 @@ impl Node {
     fn eligible(&self, kind: Kind) -> bool {
         let state = |token: &str| self.states.iter().any(|s| s == token);
         match kind {
+            kind if kind.is_desktop_state() => state::resolve(kind, self).is_some(),
             Kind::AppCheck => !matches!(self.role.as_str(), "application" | "window"),
             Kind::AppClick => self.has_action("Click") && !state("disabled"),
             Kind::AppFill => {
@@ -180,12 +185,20 @@ impl Node {
         Some(Control {
             reference,
             role: self.role.clone(),
+            state: state::resolve(kind, self),
             can_focus: self.has_action("SetFocus"),
             can_replace: self.has_action("SetValue"),
             // macOS may send paced key events to a focused cell editor.
             // Only use whole-text insertion outside tables' cell editors.
             can_insert: self.role == "textfield" && !in_cell && self.has_action("TypeText"),
-            focused: self.states.iter().any(|state| state == "focused"),
+            field_focused: self.states.iter().any(|state| state == "focused"),
+            window_focused: false,
+            web_field: self.role == "textfield"
+                && !in_cell
+                && self
+                    .native_id
+                    .as_ref()
+                    .is_some_and(|id| id.kind == "ax_dom_identifier" && id.selector().is_some()),
             in_document,
         })
     }
@@ -230,13 +243,36 @@ impl Node {
     }
 }
 
+#[derive(Deserialize)]
+struct Property<T> {
+    #[serde(rename = "ref")]
+    reference: String,
+    property: String,
+    value: T,
+}
+
+fn read_property<T: DeserializeOwned>(
+    driver: &impl Driver,
+    control: &Control,
+    name: &str,
+) -> Result<T> {
+    let back: Property<T> = driver.read(&["get", &control.reference, "--property", name])?;
+    if back.reference != control.reference || back.property != name {
+        return Err("控件回读目标与原请求不一致".into());
+    }
+    Ok(back.value)
+}
+
 struct Control {
+    state: Option<state::Target>,
     reference: String,
     role: String,
     can_focus: bool,
     can_replace: bool,
     can_insert: bool,
-    focused: bool,
+    field_focused: bool,
+    window_focused: bool,
+    web_field: bool,
     in_document: bool,
 }
 
@@ -318,7 +354,7 @@ impl Capture {
             .ok_or_else(|| "无法唯一定位控件，请核对同名控件或选择唯一标识".to_string())?;
         // Only a single visible outer document defines a safe boundary.
         entry.in_document &= controls.documents == 1;
-        entry.focused &= self.owner.window.is_focused == Some(true);
+        entry.window_focused = self.owner.window.is_focused == Some(true);
         Ok(entry)
     }
 }
@@ -347,10 +383,14 @@ pub fn targets(app: &str, kind: Kind) -> Result<Vec<String>> {
 fn locate(driver: &impl Driver, step: &Step) -> Result<(String, Control)> {
     step.validate()?;
     let capture = inspect(driver, &step.app, step.kind)?;
+    locate_in(&capture, step)
+}
+
+fn locate_in(capture: &Capture, step: &Step) -> Result<(String, Control)> {
     let control = capture
         .target(step.kind, &step.target)
         .map_err(|issue| issue.detail)?;
-    let stamp = approval::stamp(&capture, step.kind, control.in_document)?;
+    let stamp = approval::stamp(capture, step.kind, control.in_document)?;
     let description = format!(
         "「{}」中的「{}」 · {}{stamp}",
         capture.owner.app.name, step.target, control.role
@@ -358,10 +398,17 @@ fn locate(driver: &impl Driver, step: &Step) -> Result<(String, Control)> {
     Ok((description, control))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FillMethod {
+    Replace,
+    Insert,
+    FocusedValue,
+}
+
 pub(crate) struct Preview {
     pub detail: String,
     pub foreground_available: bool,
-    pub insert: bool,
+    pub fill: Option<FillMethod>,
 }
 
 fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Preview> {
@@ -369,11 +416,14 @@ fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Prev
     let mut preview = Preview {
         detail,
         foreground_available: false,
-        insert: false,
+        fill: None,
     };
+    if step.kind.is_desktop_state() {
+        state::check(driver, &control)?;
+    }
     if step.kind == Kind::AppFill {
         let choice = input::choice(driver, &control, Some(text))?;
-        preview.insert = choice.insert;
+        preview.fill = Some(choice.method);
         preview.foreground_available = step.confirm && choice.foreground;
     }
     Ok(preview)
@@ -429,7 +479,11 @@ fn dispatch(
     // Only crossing the action boundary can make the result uncertain.
     let receipt: Receipt = match step.kind {
         Kind::AppCheck => return Ok(()),
-        Kind::AppClick => driver.invoke(&["click", &control.reference], None),
+        kind if kind.is_desktop_state() => return state::apply(driver, &control),
+        Kind::AppClick => {
+            preflight::actionable(driver, "click", &control.reference).map_err(Blocked)?;
+            driver.invoke(&["click", &control.reference], None)
+        }
         Kind::AppFill => {
             if !control.can_replace {
                 return Err(Blocked("目标已不支持后台替换，未发送正文".into()));
@@ -472,10 +526,13 @@ pub(crate) fn perform(
     if foreground {
         return foreground::input(&session, step, text, &preview.detail);
     }
-    if preview.insert {
-        return input::insert(&session, step, text, &preview.detail);
+    match preview.fill {
+        Some(FillMethod::FocusedValue) => {
+            focused_value::write(&session, step, text, &preview.detail)
+        }
+        Some(FillMethod::Insert) => input::insert(&session, step, text, &preview.detail),
+        _ => dispatch(&session, step, text, &preview.detail),
     }
-    dispatch(&session, step, text, &preview.detail)
 }
 
 #[cfg(test)]

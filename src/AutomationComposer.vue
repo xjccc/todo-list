@@ -12,6 +12,7 @@ const emit = defineEmits<{ edit: []; draft: [proposal: Proposal, local: boolean]
 const examples = [
   { name: "打开网址", icon: "link", text: "截止时打开 https://example.org" },
   { name: "操作应用", icon: "monitor", text: "截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」" },
+  { name: "勾选", icon: "check-square", text: "在「项目管理」中展开「筛选」，勾选「仅显示我的任务」，收起「筛选」" },
 ] as const;
 const input = ref<HTMLTextAreaElement>();
 const busy = ref(false);
@@ -98,6 +99,9 @@ section label textarea { line-height: 1.6; padding: 10px; margin-top: 4px; }
 .examples button { color: var(--brand-ink); padding: 5px 8px; border-radius: 14px; }
 details p, details button { margin-top: 7px; }
 summary { padding: 3px; }
+@media (max-width: 355px) {
+  .examples .ui-icon { display: none; }
+}
 @media (max-height: 380px) {
   .composer .panel-scroll > * + * { margin-top: 4px; }
   .composer .local { display: none; }

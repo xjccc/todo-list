@@ -85,7 +85,10 @@ fn check_control(driver: &impl Driver, kind: Kind, control: &Control) -> Result<
     match kind {
         Kind::AppFill => {
             let choice = super::input::choice(driver, control, None)?;
-            if choice.insert {
+            if choice.method == super::FillMethod::FocusedValue {
+                return Ok("可定位空文本框，确认后还需核对应用内焦点");
+            }
+            if choice.method == super::FillMethod::Insert {
                 return Ok("当前可后台插入，执行时会再次核对");
             }
             actionable(driver, "set-value", &control.reference)?;
@@ -95,6 +98,7 @@ fn check_control(driver: &impl Driver, kind: Kind, control: &Control) -> Result<
             actionable(driver, "click", &control.reference)?;
             Ok("控件当前可点击，执行时会再次核对")
         }
+        kind if kind.is_desktop_state() => Ok(super::state::check(driver, control)?.hint()),
         Kind::AppCheck => Ok("窗口和控件可用"),
         _ => Err(UNSUPPORTED.into()),
     }
@@ -113,6 +117,7 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
     // Inspect each app once, then drop its whole tree before reading the next.
     let mut reports = vec![Report::default(); steps.len()];
     let mut windows = vec![None; steps.len()];
+    let mut concealed = vec![false; steps.len()];
     for (i, step) in steps.iter().enumerate() {
         if steps[..i].iter().any(|s| s.app == step.app) {
             continue;
@@ -139,6 +144,7 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
                         Err(issue) => {
                             report.detail = issue.detail;
                             report.deferred = issue.missing;
+                            concealed[index] = issue.concealed;
                         }
                     }
                 }
@@ -146,12 +152,13 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
         }
     }
     // Different aliases can resolve to the same window. Only an earlier,
-    // ready edit or click in that exact window could reveal a missing control.
+    // ready mutation in that exact window could reveal a missing control.
     for i in 0..steps.len() {
-        if reports[i].deferred {
+        if reports[i].deferred || concealed[i] {
             reports[i].deferred = (0..i).any(|j| {
                 reports[j].ready
-                    && matches!(steps[j].kind, Kind::AppFill | Kind::AppClick)
+                    && (!concealed[i] || steps[j].kind == Kind::AppExpand)
+                    && steps[j].kind != Kind::AppCheck
                     && windows[j] == windows[i]
             });
         }
@@ -180,7 +187,10 @@ impl Evidence {
         if node.eligible(kind) {
             self.actionable_in_document |= inside && !clipped;
             self.offscreen |= clipped && node.keys().any(|key| key == target);
-        } else if !clipped && matches!(node.role.as_str(), "textfield" | "combobox" | "button") {
+        } else if clipped
+            || kind.is_desktop_state()
+            || matches!(node.role.as_str(), "textfield" | "combobox" | "button")
+        {
             self.unsupported |= node.keys().any(|key| key == target);
         }
         for child in &node.children {
@@ -192,6 +202,7 @@ impl Evidence {
 pub(super) struct TargetIssue {
     pub detail: String,
     missing: bool,
+    concealed: bool,
 }
 
 impl From<String> for TargetIssue {
@@ -199,6 +210,7 @@ impl From<String> for TargetIssue {
         Self {
             detail,
             missing: false,
+            concealed: false,
         }
     }
 }
@@ -220,5 +232,8 @@ pub(super) fn missing(root: &Node, kind: Kind, target: &str) -> TargetIssue {
     TargetIssue {
         detail: detail.into(),
         missing: !evidence.offscreen && !evidence.unsupported && !evidence.protected,
+        // An accessibility provider can retain collapsed children as hidden
+        // instead of removing them. Only an earlier expansion can defer this.
+        concealed: evidence.offscreen && !evidence.unsupported && !evidence.protected,
     }
 }

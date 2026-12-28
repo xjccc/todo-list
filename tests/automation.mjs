@@ -82,6 +82,10 @@ function installAutomation() {
           state.rejectDecision=false;
           throw "待确认内容已变化";
         }
+        if (args.approve && state.acceptDecision) {
+          run.status="approved";
+          return;
+        }
         run.status=args.approve ? "succeeded" : "skipped";
         run.output=args.approve ? "BMS 联调草稿" : "";
         throw "模拟回执丢失";
@@ -120,6 +124,7 @@ function installAutomation() {
       case "desktop_targets":
         state.targetReads.push(structuredClone(args));
         if (state.delayTargets) return new Promise(resolve=>state.reply=()=>resolve(["旧窗口"]));
+        if (args.kind==="appCheckOff") return ["#archived"];
         return args.kind==="appCheck" ? ["日程","新建","#entry"] : ["正文"];
       case "automation_parse": {
         state.parses.push(structuredClone(args));
@@ -132,6 +137,12 @@ function installAutomation() {
           return {name:"操作 备忘录",trigger:"due",offsetMinutes:-10,steps:[
             {...step,kind:"appFill",app:"备忘录",target:"正文",text:"{{待办.标题}}"},
             {...step,kind:"appClick",app:"备忘录",target:"保存"},
+          ]};
+        if (args.prompt==="在「项目管理」中展开「筛选」，勾选「仅显示我的任务」，收起「筛选」")
+          return {name:"操作 项目管理",trigger:"manual",offsetMinutes:0,steps:[
+            {...step,kind:"appExpand",app:"项目管理",target:"筛选"},
+            {...step,kind:"appCheckOn",app:"项目管理",target:"仅显示我的任务"},
+            {...step,kind:"appCollapse",app:"项目管理",target:"筛选"},
           ]};
         throw "有步骤没看懂。可按示例修改、手动编排，或选择用 AI 起草。";
       }
@@ -165,6 +176,71 @@ async function assertBlockedAfterGuard(page, save) {
   // The 600 ms click guard alone must not make an invalid plan look blocked.
   await page.waitForTimeout(700);
   assert.equal(await save.isDisabled(),true);
+}
+
+async function exerciseControlStates(page, modal, button, addStep, fits) {
+  const steps=[
+    {kind:"appExpand",app:"项目管理",target:"筛选"},
+    {kind:"appCheckOn",app:"项目管理",target:"仅显示我的任务"},
+    {kind:"appCollapse",app:"项目管理",target:"筛选"},
+    {kind:"appCheckOff",app:"项目管理",target:"#archived"},
+  ];
+  await page.evaluate(()=>window.automationFixture.permission={state:"granted",detail:""});
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  await button("勾选").click();
+  await button("生成预览").click();
+  const rows=modal.locator(".preview-step");
+  await rows.nth(2).getByText("已就绪").waitFor();
+  assert.deepEqual(await rows.locator("strong").allInnerTexts(),
+    ["1. 展开应用控件","2. 勾选应用控件","3. 收起应用控件"]);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights),[{steps:steps.slice(0,3)}]);
+  await modal.getByText(/目标状态时不会重复操作/).waitFor();
+  await button("返回修改").click();
+  await addStep(4,"取消勾选应用控件");
+  const last=modal.getByRole("region",{name:"操作 4"});
+  await last.getByLabel("应用名称").fill("项目管理");
+  await last.getByRole("button",{name:"选控件"}).click();
+  await button("#archived").click();
+  assert.equal(await modal.getByText("需要逐次确认",{exact:true}).count(),4);
+  assert.equal(await modal.getByRole("group",{name:"操作步骤"}).locator("textarea,input[type=checkbox]").count(),0);
+  await fits("control-states-editor");
+  await button("预览操作").click();
+  await rows.last().getByText("已就绪").waitFor();
+  assert.equal(await rows.getByText("需确认",{exact:true}).count(),4);
+  assert.deepEqual(await modal.locator("footer button").allInnerTexts(),["保存并启用"]);
+  await modal.locator("footer button.primary:enabled").waitFor();
+  await fits("control-states-preview");
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const {preflights,targetReads,writes,starts,decisions}=await page.evaluate(()=>window.automationFixture);
+  assert.deepEqual(preflights.at(-1),{steps});
+  assert.deepEqual(targetReads,[{app:"项目管理",kind:"appCheckOff"}]);
+  assert.deepEqual([writes.length,starts,decisions],[1,[],[]]);
+  assert.deepEqual(writes[0].rule.steps.map(({kind,app,target,text,confirm})=>({kind,app,target,text,confirm})),
+    steps.map(step=>({...step,text:"",confirm:true})));
+  await button("存为模板").click();
+  await button("预览操作").click();
+  await button("保存模板").click();
+  await button("套用").waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.writes[1].rule.steps),writes[0].rule.steps);
+
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    window.todoFixture.credential=true;
+    window.todoFixture.aiConfig.enabled=true;
+    f.proposal={name:"核对选项",trigger:"manual",offsetMinutes:0,steps:f.rules[0].steps};
+    f.problem={target:"#archived",detail:"无法核实目标状态"};
+  });
+  await button("操作").click();
+  await button("添加操作").click();
+  await modal.getByLabel("描述自动化需求").fill("展开筛选，勾选仅显示我的任务，收起筛选，取消勾选 #archived");
+  await modal.getByText("用 AI 起草操作").click();
+  await button("确认发送并起草").click();
+  await rows.last().getByText("无法核实目标状态").waitFor();
+  await assertBlockedAfterGuard(page,button("保存并启用"));
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights.at(-1)),{steps});
+  assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),2);
 }
 
 const safariSteps=[
@@ -858,6 +934,24 @@ async function exerciseApprovalRecheck(page, modal, button, fits) {
   assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions.at(-1)),
     {id:10,approve:true,expectedDetail:detail});
   await button("关闭执行中心").click();
+
+  const focused="后台定位填写，先在应用内聚焦，再向空文本框写入一次。应用可能切换窗口或自动保存\nTL-080";
+  const expectedDetail=target+approvalStamp+focused;
+  await page.evaluate(detail=>{
+    const f=window.automationFixture;
+    f.runs=[{...f.runs[0],id:11,status:"pending",detail,output:""}];
+    f.canFocus=true;
+  },expectedDetail);
+  await open();
+  await confirm.click({trial:true});
+  assert.equal(await card.locator(".output").textContent(),target+focused);
+  assert.equal(await choice.isChecked(),false);
+  await fits("background-focused-value");
+  await confirm.click();
+  await card.getByText("已执行",{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions.at(-1)),
+    {id:11,approve:true,expectedDetail});
+  await button("关闭执行中心").click();
 }
 
 async function exerciseForegroundChoice(page, modal, button, fits) {
@@ -1046,6 +1140,8 @@ async function exercise(width, height, material, colorScheme) {
   };
   try {
     await page.goto(server.resolvedUrls.local[0]);
+    await exerciseControlStates(page,modal,button,addStep,fits);
+    await page.reload();
     await exerciseCenterRecovery(page,modal,button,fits);
     await page.reload();
     await exerciseApprovalRecheck(page,modal,button,fits);

@@ -142,13 +142,18 @@ fn desktop<'a>(input: &'a str, current: &mut &'a str) -> Result<Step> {
     let (input, select_app) = input
         .strip_prefix('在')
         .map_or((input, false), |s| (s.trim(), true));
-    const VERBS: [(&str, Kind); 6] = [
+    const VERBS: &[(&str, Kind)] = &[
         ("填入", Kind::AppFill),
         ("填写", Kind::AppFill),
         ("输入", Kind::AppFill),
         ("点击", Kind::AppClick),
         ("检查", Kind::AppCheck),
         ("查找", Kind::AppCheck),
+        ("取消勾选", Kind::AppCheckOff),
+        ("勾选", Kind::AppCheckOn),
+        ("展开", Kind::AppExpand),
+        ("收起", Kind::AppCollapse),
+        ("折叠", Kind::AppCollapse),
     ];
     for (i, _) in unquoted(input) {
         let (subject, rest) = input.split_at(i);
@@ -277,6 +282,33 @@ mod tests {
     }
 
     #[test]
+    fn state_steps_keep_explicit_goals_and_app_context() {
+        let sample =
+            parse("在「项目管理」中展开「筛选」，勾选「仅显示我的任务」，收起「筛选」").unwrap();
+        assert_eq!(sample.steps.len(), 3);
+        let expected = [
+            (Kind::AppExpand, "筛选"),
+            (Kind::AppCheckOn, "仅显示我的任务"),
+            (Kind::AppCollapse, "筛选"),
+        ];
+        for (step, (kind, target)) in sample.steps.iter().zip(expected) {
+            assert_eq!((step.kind, step.target.as_str()), (kind, target));
+            assert_eq!(step.app, "项目管理");
+            assert!(step.confirm && step.text.is_empty());
+        }
+        let steps =
+            parse("在「展开，收起」检查「表格」，再取消勾选「#filter」，然后折叠「复选，勾选」")
+                .unwrap()
+                .steps;
+        assert_eq!(steps[0].kind, Kind::AppCheck);
+        assert_eq!(steps[1].kind, Kind::AppCheckOff);
+        assert_eq!(steps[1].app, "展开，收起");
+        assert_eq!(steps[1].target, "#filter");
+        assert_eq!(steps[2].kind, Kind::AppCollapse);
+        assert_eq!(steps[2].target, "复选，勾选");
+    }
+
+    #[test]
     fn paste_links_or_mix_links_and_apps() {
         let draft = parse("https://example.org/a,b?x=1&y=2\nhttps://example.org/#abc").unwrap();
         assert_eq!(draft.trigger, Trigger::Manual);
@@ -312,6 +344,9 @@ mod tests {
             "在应用的正文输入「」，检查按钮",
             "打开 https://user@example.org",
             "在 X 点击保存，运行任意脚本",
+            "在「项目管理」展开「筛选」，切换「归档」",
+            "在「项目管理」勾选「归档」，取消勾选",
+            "勾选「归档」",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

@@ -71,6 +71,10 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub(super) fn matches_instance(&self, id: &str, pid: u32, instance: Option<&str>) -> bool {
+        self.id == id && self.pid == pid && self.process_instance.as_deref() == instance
+    }
+
     fn check(&self) -> Result<()> {
         if self.pid == 0
             || self.pid == std::process::id()

@@ -172,7 +172,7 @@ impl Error {
             "STALE_REF" | "ELEMENT_NOT_FOUND" | "WINDOW_NOT_FOUND" => "应用窗口或控件已变化",
             "SNAPSHOT_NOT_FOUND" => "找不到本次控件快照（SNAPSHOT_NOT_FOUND）",
             "ACTION_NOT_SUPPORTED" | "POLICY_DENIED"
-                if command == "focus" || (command == "type" && headed) =>
+                if matches!(command, "focus" | "type") && headed =>
             {
                 "该控件不支持前台输入"
             }
@@ -204,6 +204,10 @@ impl Error {
             "type" if headed => "前台输入",
             "type" => "后台插入",
             "click" => "点击",
+            "check" => "勾选",
+            "uncheck" => "取消勾选",
+            "expand" => "展开",
+            "collapse" => "收起",
             "focus" => return focus_failure(self.reason(command, headed)),
             _ => return DispatchError::Blocked(self.reason(command, headed).into()),
         };

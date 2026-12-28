@@ -22,6 +22,10 @@ pub enum Kind {
     AppCheck,
     AppClick,
     AppFill,
+    AppCheckOn,
+    AppCheckOff,
+    AppExpand,
+    AppCollapse,
     Fill,
     Wecom,
     Webhook,
@@ -80,14 +84,22 @@ fn require_confirmation() -> bool {
 }
 
 impl Kind {
-    pub fn is_desktop(self) -> bool {
-        matches!(self, Self::AppCheck | Self::AppClick | Self::AppFill)
-    }
-    pub fn uses_text(self) -> bool {
-        !matches!(
+    pub fn is_desktop_state(self) -> bool {
+        matches!(
             self,
-            Self::OpenUrl | Self::Pipeline | Self::Finish | Self::AppCheck | Self::AppClick
+            Self::AppCheckOn | Self::AppCheckOff | Self::AppExpand | Self::AppCollapse
         )
+    }
+
+    pub fn is_desktop(self) -> bool {
+        self.is_desktop_state() || matches!(self, Self::AppCheck | Self::AppClick | Self::AppFill)
+    }
+
+    pub fn uses_text(self) -> bool {
+        if self.is_desktop() {
+            return self == Self::AppFill;
+        }
+        !matches!(self, Self::OpenUrl | Self::Pipeline | Self::Finish)
     }
 
     pub fn connection(self) -> Option<&'static str> {
@@ -192,30 +204,36 @@ impl Step {
         if !self.kind.is_desktop() && (!self.app.is_empty() || !self.target.is_empty()) {
             return Err("仅应用操作可设置应用和控件".into());
         }
+        let extra_fields = [
+            &self.field,
+            &self.project_id,
+            &self.type_id,
+            &self.assignee,
+            &self.pipeline_id,
+            &self.tag,
+        ];
         if self.text.len() > 8000
             || self.url.len() > 4096
             || self.repo.len() > 4096
-            || [
-                &self.field,
-                &self.project_id,
-                &self.type_id,
-                &self.assignee,
-                &self.pipeline_id,
-                &self.tag,
-            ]
-            .iter()
-            .any(|v| v.len() > 512)
+            || extra_fields.iter().any(|v| v.len() > 512)
         {
             return Err("参数长度超限".into());
         }
         match self.kind {
-            Kind::AppFill | Kind::AppCheck | Kind::AppClick => {
+            kind if kind.is_desktop() => {
                 Self::validate_app(&self.app)?;
                 Self::validate_target(&self.target)?;
-                if self.kind == Kind::AppFill {
+                if kind.is_desktop_state()
+                    && (!self.url.is_empty()
+                        || !self.repo.is_empty()
+                        || extra_fields.iter().any(|v| !v.is_empty()))
+                {
+                    return Err("设置控件状态只需指定应用和控件".into());
+                }
+                if kind.uses_text() {
                     check_text(&self.text)?;
                 } else if !self.text.is_empty() {
-                    return Err("检查和点击无需正文".into());
+                    return Err("此控件操作无需正文".into());
                 }
                 Ok(())
             }
@@ -281,6 +299,10 @@ impl Step {
             Kind::Finish => "按云效状态完成本地待办，重复待办将按原规则生成下一期".into(),
             Kind::AppCheck => "检查控件是否存在，未找到则停止".into(),
             Kind::AppClick => "点击控件，可能立即触发应用内操作".into(),
+            Kind::AppCheckOn => "勾选控件，已勾选时不重复操作".into(),
+            Kind::AppCheckOff => "取消勾选，未勾选时不重复操作".into(),
+            Kind::AppExpand => "展开控件，已展开时不重复操作".into(),
+            Kind::AppCollapse => "收起控件，已收起时不重复操作".into(),
             Kind::AppFill => format!("默认后台替换，应用可能自动保存\n{text}"),
             Kind::Draft => format!("生成个人微信草稿，需自行发送\n{text}"),
             Kind::OpenUrl => format!("用 Chrome 打开 {}", self.url),
@@ -317,4 +339,48 @@ fn expand<'a>(mut template: &str, resolve: impl Fn(&str) -> Result<&'a str>) -> 
     }
     rendered.push_str(template);
     Ok(rendered)
+}
+
+#[test]
+fn state_actions_are_confirmed_and_bound_only_to_the_named_control() {
+    use serde_json::json;
+    for (kind, action) in [
+        (Kind::AppCheckOn, "勾选"),
+        (Kind::AppCheckOff, "取消勾选"),
+        (Kind::AppExpand, "展开"),
+        (Kind::AppCollapse, "收起"),
+    ] {
+        assert!(kind.is_desktop() && kind.is_desktop_state() && kind.required_confirmation());
+        assert!(!kind.uses_text() && kind.connection().is_none());
+        let raw = json!({"kind":kind,"app":"看板","target":"#filter"});
+        let step: Step = serde_json::from_value(raw.clone()).unwrap();
+        assert!(step.confirm && step.validate().is_ok());
+        assert!(step.describe("").starts_with(action));
+        for (key, value) in [
+            ("confirm", json!(false)),
+            ("app", json!("")),
+            ("target", json!("")),
+            ("target", json!("{{待办.标题}}")),
+            ("text", json!("ignored")),
+            ("url", json!("https://example.org")),
+            ("repo", json!("ignored")),
+            ("pipelineId", json!("1")),
+        ] {
+            let mut invalid = raw.clone();
+            invalid[key] = value;
+            assert!(
+                serde_json::from_value::<Step>(invalid)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+        let mut coordinates = raw;
+        coordinates["x"] = json!(32);
+        assert!(serde_json::from_value::<Step>(coordinates).is_err());
+    }
+    for legacy in [Kind::AppCheck, Kind::AppClick, Kind::AppFill] {
+        assert!(legacy.is_desktop() && !legacy.is_desktop_state());
+        assert_eq!(legacy.uses_text(), legacy == Kind::AppFill);
+    }
 }

@@ -79,7 +79,7 @@ fn empty_field_prefers_verified_single_insert_with_a_fresh_ref() {
         let report = preflight::check(&field, &[probe(app, Kind::AppFill, "#title")]).remove(0);
         assert!(report.ready && report.detail.contains("后台插入"));
         let preview = prepare_preview(&field, &step, TEXT).unwrap();
-        assert!(preview.insert && preview.foreground_available);
+        assert!(preview.fill == Some(FillMethod::Insert) && preview.foreground_available);
         assert_eq!(field.calls.get(), 0);
         assert!(
             field
@@ -103,7 +103,7 @@ fn insertion_only_fields_never_become_replacement_targets() {
     field.fixture.snapshot["tree"]["children"][1]["available_actions"] = json!(["TypeText"]);
     let step = field.step();
     let preview = prepare_preview(&field, &step, TEXT).unwrap();
-    assert!(preview.insert && !preview.foreground_available);
+    assert!(preview.fill == Some(FillMethod::Insert) && !preview.foreground_available);
     assert!(dispatch(&field, &step, TEXT, &preview.detail).is_err());
     assert!(prepare_preview(&field, &step, "换\n行").is_err());
     field.blank = false;
@@ -139,7 +139,10 @@ fn lost_capability_or_new_contents_cannot_change_an_accepted_insert_to_a_replace
             _ => unreachable!(),
         }
         if !matches!(change, "tab" | "secure") {
-            assert!(!prepare_preview(&field, &step, TEXT).unwrap().insert);
+            assert_ne!(
+                prepare_preview(&field, &step, TEXT).unwrap().fill,
+                Some(FillMethod::Insert)
+            );
         }
         assert!(
             matches!(

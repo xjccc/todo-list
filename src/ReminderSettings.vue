@@ -78,6 +78,8 @@ const dialog = ref<HTMLDialogElement>();
 const input = ref<HTMLTextAreaElement>();
 const source = ref(loadLastPrompt() || lastGeneration.value?.prompt || "");
 const outgoing = shallowRef<AiSettings | null>(null);
+const settingsIssue = ref("");
+let settingsRead = 0;
 const canSend = ref(false);
 let confirmTimer: number | undefined;
 
@@ -106,7 +108,7 @@ async function fullscreen() {
   }
 }
 
-// A second click on the same spot must not approve a newly opened preview.
+// A double-click on the opener must not send a previously saved prompt.
 watch(outgoing, request => {
   window.clearTimeout(confirmTimer);
   canSend.value = false;
@@ -234,11 +236,14 @@ async function openEditor(event: MouseEvent, prompt?: string) {
     document.activeElement.blur();
   }
   outgoing.value = null;
+  settingsIssue.value = "";
+  allowRepair.value = false;
   issue.value = "";
   if (prompt !== undefined) source.value = prompt;
   await nextTick();
   input.value?.setSelectionRange(0, 0);
   dialog.value?.showModal();
+  void readDestination();
 }
 
 async function showPreview(choice: EffectChoice, generated = false) {
@@ -249,33 +254,35 @@ async function showPreview(choice: EffectChoice, generated = false) {
   stage.value?.scrollIntoView({ block: "start" });
 }
 
-async function prepareRequest() {
-  if (busy.value || !source.value.trim()) return;
-  busy.value = true;
-  issue.value = "";
+async function readDestination() {
+  const current = ++settingsRead;
+  settingsIssue.value = "";
   try {
     const settings = await desktop.aiSettings();
+    if (current !== settingsRead || !dialog.value?.open) return;
     if (!settings.credentialSupported || settings.credentialSaved === null) {
-      issue.value = "无法读取系统凭据，请检查钥匙串或凭据库权限。";
-    } else if (!settings.config.enabled || !settings.credentialSaved || !settings.endpoint || !settings.config.model.trim()) {
-      issue.value = "请先在「AI 助手」中启用服务商，配置模型和 API Key。";
+      settingsIssue.value = "无法读取系统凭据，请检查钥匙串或凭据库权限。";
+    } else if (!settings.config.enabled) {
+      settingsIssue.value = "请先在「AI 助手」中启用服务商。";
+    } else if (!settings.credentialSaved) {
+      settingsIssue.value = "请在「AI 助手」中为当前服务商保存 API Key。";
+    } else if (!settings.endpoint || !settings.config.model.trim()) {
+      settingsIssue.value = "请在「AI 助手」中检查服务地址和模型名称。";
     } else if (!settings.effectSystemPrompt) {
-      issue.value = "无法读取动效提示词，请重新打开设置。";
+      settingsIssue.value = "无法读取动效提示词，请重新打开设置。";
     } else {
-      allowRepair.value = false;
       outgoing.value = settings;
     }
   } catch (error) {
-    issue.value = String(error);
-  } finally {
-    busy.value = false;
+    if (current === settingsRead && dialog.value?.open) settingsIssue.value = String(error);
   }
 }
 
-async function send() {
+async function send(event: MouseEvent) {
   const request = outgoing.value;
-  if (!request || busy.value || !canSend.value) return;
+  if (event.detail > 1 || !dialog.value?.open || !request || busy.value || !canSend.value || !source.value.trim()) return;
   busy.value = true;
+  issue.value = "";
   const prompt = source.value;
   historyWarning.value = "";
   try {
@@ -284,6 +291,7 @@ async function send() {
     historyWarning.value = "无法在本机保留这次输入。";
   }
   try {
+    // The native request must match the exact configuration displayed here.
     const effect = await generateEffect(prompt, request.config, allowRepair.value);
     const generated = { prompt, effect };
     try {
@@ -293,9 +301,13 @@ async function send() {
     }
     await showPreview(generated, true);
   } catch (error) {
+    // A settings mismatch can invalidate approval. Refresh the displayed
+    // destination for manual retry, without repeating the generation request.
     issue.value = String(error);
-  } finally {
     outgoing.value = null;
+    allowRepair.value = false;
+    void readDestination();
+  } finally {
     busy.value = false;
   }
 }
@@ -392,35 +404,38 @@ async function send() {
 
     <dialog ref="dialog" aria-labelledby="effect-title" @cancel="busy && $event.preventDefault()">
       <div class="editor">
-        <h3 id="effect-title">{{ outgoing ? '确认发送' : 'AI 生成全屏动效' }}</h3>
-        <div v-if="outgoing" class="content">
-          <p>{{ outgoing.config.profileName }} · {{ outgoing.config.model }}</p>
-          <p class="muted">{{ outgoing.endpoint }}</p>
-          <strong>动效描述</strong>
-          <p class="prompt">{{ source }}</p>
-          <details>
-            <summary>查看完整系统提示词</summary>
-            <p class="prompt muted">{{ outgoing.effectSystemPrompt }}</p>
-          </details>
-          <label class="checklabel repair"><input type="checkbox" v-model="allowRepair" :disabled="busy">格式错误时让 AI 自动修正一次</label>
-          <p class="muted">{{ allowRepair ? '修正时会再次发送以上提示词和格式错误原因，最多 2 次请求，均可能收费。' : '仅发送以上两段提示词，共 1 次请求，服务商可能收费。' }}</p>
-        </div>
-        <div v-else class="content">
-          <p class="muted">描述画面、颜色和节奏。成功生成的动效和提示词会自动存入本机「AI 历史」。点击「保存动效」后才用于提醒。</p>
-          <textarea ref="input" v-model="source" autofocus aria-label="动效描述" rows="4" :readonly="busy"
+        <h3 id="effect-title">AI 生成全屏动效</h3>
+        <div class="content generation">
+          <p v-if="outgoing" class="destination">
+            <strong>{{ outgoing.config.profileName }} · {{ outgoing.config.model }}</strong>
+            <span class="muted">{{ outgoing.endpoint }}</span>
+          </p>
+          <div v-else-if="settingsIssue" role="alert" class="panel-error">
+            {{ settingsIssue }} <button @click="readDestination">重新读取设置</button>
+          </div>
+          <p v-else role="status" class="muted">正在读取 AI 设置…</p>
+          <textarea ref="input" v-model="source" autofocus aria-label="动效描述" rows="3" :readonly="busy"
             maxlength="2000" :placeholder="blossomPrompt" spellcheck="false" @input="issue = ''"></textarea>
+          <p v-if="issue" ref="feedback" role="alert" class="panel-error">{{ issue }}</p>
+          <template v-if="outgoing">
+            <p class="muted">{{ allowRepair ? '发送描述和系统提示词，修正时附加格式错误原因。最多 2 次请求，均可能收费。' : '仅发送描述和系统提示词，共 1 次请求。' }}</p>
+            <label class="checklabel repair"><input type="checkbox" v-model="allowRepair" :disabled="busy">格式错误时让 AI 自动修正一次</label>
+            <details>
+              <summary>查看完整系统提示词</summary>
+              <p class="prompt muted">{{ outgoing.effectSystemPrompt }}</p>
+            </details>
+          </template>
+          <p class="muted">生成结果和提示词自动存入本机「AI 历史」。点「保存动效」后才用于提醒。</p>
           <details>
             <summary>支持哪些效果？</summary>
             <p>可组合花瓣、五角星、星芒、爱心、光球、光环、雪花、流星和星尘。支持飘落、上浮、环绕、绽放、呼吸、斜向划过、旋涡、汇聚和径向跃迁。光环还能扩散成冲击波。</p>
             <p>时长 1–5 秒，最多 8 层、240 个粒子。可指定颜色、位置、出场时间和持续时间，每层至少 0.5 秒。</p>
           </details>
           <button class="example" :disabled="busy" @click="showPreview(blossom)">预览樱花星光示例（不调用 AI）</button>
-          <p v-if="issue" ref="feedback" role="alert" class="panel-error">{{ issue }}</p>
         </div>
         <div class="actions">
-          <button :disabled="busy" @click="outgoing ? outgoing = null : dialog?.close()">{{ outgoing ? '返回' : '取消' }}</button>
-          <button v-if="outgoing" class="primary" :disabled="busy || !canSend" @click="send">{{ busy ? '正在生成…' : '确认发送' }}</button>
-          <button v-else class="primary" :disabled="busy || !source.trim()" @click="prepareRequest">检查发送内容</button>
+          <button :disabled="busy" @click="dialog?.close()">取消</button>
+          <button class="primary" :disabled="busy || !canSend || !source.trim()" @click="send">{{ busy ? '正在生成…' : '生成预览（可能收费）' }}</button>
         </div>
       </div>
     </dialog>
@@ -472,6 +487,11 @@ dialog::backdrop { background: rgb(0 0 0 / .28); }
 .editor h3 { font-size: 16px; }
 .content { overflow: auto; padding: 3px 10px 3px 3px; margin: -3px -10px -3px -3px; scrollbar-width: thin; }
 .content > * { min-width: 0; }
+.generation { gap: 5px; }
+.generation .muted { font-size: 12px; }
+.destination span { display: block; letter-spacing: -.02em; word-break: normal; overflow-wrap: anywhere; }
+.editor :is(button, summary) { -webkit-user-select: none; user-select: none; }
+.generation .panel-error button { color: var(--focus); }
 textarea { resize: vertical; min-height: 76px; line-height: 1.45; }
 .history summary, .content summary { color: var(--focus); padding: 3px 0; }
 .history .prompt { max-height: 100px; overflow: auto; margin: 7px 0; }
@@ -482,5 +502,8 @@ summary { cursor: pointer; }
 @media (max-height: 450px) {
   .reminders { gap: 7px; }
   .stage { height: 88px; }
+}
+@media (max-height: 380px) {
+  .generation textarea { height: 58px; min-height: 58px; }
 }
 </style>

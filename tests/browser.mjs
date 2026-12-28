@@ -2322,20 +2322,59 @@ async function testReminders() {
   assert.equal(await toggle.isChecked(), true);
   await button("AI 生成").click();
   await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
-  await button("检查发送内容").click();
+  const generate = button("生成预览（可能收费）");
   await page.getByText(/请先在「AI 助手」/).waitFor();
+  assert.ok(await generate.isDisabled());
+  assert.equal(await button("检查发送内容").count(),0);
   await page.evaluate(() => {
-    window.todoFixture.credential = true;
-    Object.assign(window.todoFixture.aiConfig, {enabled:true, model:"fixture"});
+    const state = window.todoFixture;
+    Object.assign(state.aiConfig, {enabled:true, model:"fixture", provider:"compatible", profileName:"OpenAI", baseUrl:"https://api.openai.com/v1"});
+    // Simulate the native check before billing, including a change while editing.
+    const api = window.__TAURI_INTERNALS__, original = api.invoke;
+    api.invoke = (command, args) => {
+      if (command==="generate_reminder_effect" && state.aiConfig.revision !== args.config.revision)
+        throw "AI 设置发生变化，请重新确认发送内容";
+      return original(command,args);
+    };
   });
+  await button("重新读取设置").click();
+  await page.getByText(/为当前服务商保存 API Key/).waitFor();
+  assert.ok(await generate.isDisabled());
+  await page.evaluate(() => { window.todoFixture.credential=true; });
+  await button("重新读取设置").click();
+  const editor = page.getByRole("dialog", {name:"AI 生成全屏动效"});
+  await editor.getByText("OpenAI · fixture",{exact:true}).waitFor();
+  await editor.getByText("https://api.openai.com/v1/chat/completions",{exact:true}).waitFor();
+  await editor.getByText("查看完整系统提示词").click();
+  await editor.getByText("仅输出动效配置。").waitFor();
+  await editor.getByText("查看完整系统提示词").click();
+  assert.equal(await page.evaluate(() => window.todoFixture.effectRequests.length),0);
+  await page.evaluate(() => {
+    window.todoFixture.aiConfig.revision++;
+    window.todoFixture.aiConfig.model="fixture-2";
+  });
+  await generate.click();
+  await editor.getByText(/AI 设置发生变化/).waitFor();
+  await editor.getByText("OpenAI · fixture-2",{exact:true}).waitFor();
+  assert.equal(await page.getByLabel("动效描述").inputValue(),"玫瑰色大逼斗");
+  assert.equal(await page.evaluate(() => window.todoFixture.effectRequests.length),0);
+  await button("取消").click();
   for (const [width,height] of [[320,340],[360,460]]) {
     await page.setViewportSize({width,height});
-    await button("检查发送内容").dblclick({ position:{x:80,y:32}, delay:70 });
-    await button("返回").click();
+    await button("AI 生成").dblclick({ delay:70 });
+    await editor.getByText(/共 1 次请求/).waitFor();
+    assert.equal(await editor.getByRole("button",{name:"确认发送"}).count(),0);
+    assert.ok(await editor.evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
+    assert.ok(await generate.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return document.elementFromPoint(rect.x+5,rect.y+rect.height/2)===el;
+    }));
+    await editor.getByRole("button",{name:"生成预览（可能收费）",disabled:false}).waitFor();
+    if (process.env.TODO_SCREENSHOT) await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-effect-dialog-"+width+".png")});
+    if (width===320) await button("取消").click();
   }
   assert.equal(await page.evaluate(() => window.todoFixture.effectRequests.length), 0);
-  await button("检查发送内容").click();
-  await button("确认发送").click();
+  await generate.dblclick({delay:70});
   await page.getByText("玫瑰色 · 3 秒").waitFor();
   assert.equal(await chosen(),"玫瑰色大逼斗");
   const result = page.getByRole("status").filter({hasText:"AI 已生成"});
@@ -2346,6 +2385,7 @@ async function testReminders() {
   const requests = await page.evaluate(() => window.todoFixture.effectRequests);
   assert.equal(requests.length,1);
   assert.deepEqual(Object.keys(requests[0]).sort(), ["allowRepair","approved","config","prompt","requestId"]);
+  assert.equal(requests[0].config.model,"fixture-2");
   assert.equal(requests[0].allowRepair,false);
   assert.equal(requests[0].approved,true);
   assert.equal(requests[0].prompt,"玫瑰色大逼斗");
@@ -2357,9 +2397,13 @@ async function testReminders() {
   await button("AI 生成").click();
   assert.equal(await page.getByLabel("动效描述").inputValue(),"玫瑰色大逼斗");
   await page.getByLabel("动效描述").fill(blossomPrompt);
-  await button("检查发送内容").click();
-  await button("确认发送").click();
+  await generate.dblclick({delay:70});
   await page.getByText("模型返回的第 2 层缺少延迟时间").waitFor();
+  assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.length),2);
+  assert.ok(await editor.getByRole("alert").evaluate(el=>{
+    const rect=el.getBoundingClientRect();
+    return document.elementFromPoint(rect.x+8,rect.y+rect.height/2)===el;
+  }));
   assert.equal(await page.getByLabel("动效描述").inputValue(),blossomPrompt);
   await button("取消").click();
   assert.equal(await result.count(),0);
@@ -2382,8 +2426,7 @@ async function testReminders() {
   for (const same of [false,true]) {
     await button("AI 生成").click();
     await page.getByLabel("动效描述").fill("玫瑰色大逼斗");
-    await button("检查发送内容").click();
-    await button("确认发送").click();
+    await generate.click();
     await result.waitFor();
     assert.ok(await result.evaluate(el=>{
       const rect=el.getBoundingClientRect();
@@ -2403,13 +2446,12 @@ async function testReminders() {
   await button("AI 生成").click();
   await page.getByLabel("动效描述").fill(blossomPrompt);
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-scene-editor.png")});
-  await button("检查发送内容").click();
   const repair=page.getByRole("checkbox",{name:"格式错误时让 AI 自动修正一次"});
   assert.equal(await repair.isChecked(),false);
   await repair.check();
   await page.getByText(/最多 2 次请求/).waitFor();
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-repair.png")});
-  await button("确认发送").click();
+  await generate.click();
   assert.equal(await page.evaluate(()=>window.todoFixture.effectRequests.at(-1).allowRepair),true);
   await page.getByText(/AI 已生成自定义动效.*2 层.*尚未启用/s).waitFor();
   await button("全屏预览").click();
@@ -2606,9 +2648,8 @@ async function testReminders() {
   await page.evaluate(()=>{window.todoFixture.scene=null;});
   await button("AI 生成").click();
   await page.getByLabel("动效描述").fill("第二份效果");
-  await button("检查发送内容").click();
   assert.equal(await repair.isChecked(),false);
-  await button("确认发送").click();
+  await generate.click();
   await result.waitFor();
   await button("收藏动效").click();
   await nameField.fill("春日花雨");
@@ -2720,8 +2761,7 @@ async function testReminders() {
   });
   await button("AI 生成").click();
   await page.getByLabel("动效描述").fill("生成但空间不足");
-  await button("检查发送内容").click();
-  await button("确认发送").click();
+  await generate.click();
   await page.getByText(/未写入 AI 历史/).waitFor();
   assert.deepEqual(await history(),before);
   assert.equal((await storedEffect()).effect,"ring");

@@ -60,8 +60,18 @@ pub fn reserve(store: &Store, limits: &Limits, payload: &Value) -> Result<Reserv
     }
     // Use serialized UTF-8 bytes plus the requested output limit. This is
     // deliberately more conservative than dividing input by a token ratio.
-    let reserved = payload.to_string().len() as u64
-        + payload["max_tokens"].as_u64().ok_or("请求缺少输出上限")?;
+    let limit = match (
+        payload.get("max_tokens"),
+        payload.get("max_completion_tokens"),
+    ) {
+        (Some(value), None) | (None, Some(value)) => value.as_u64(),
+        _ => None,
+    }
+    .filter(|value| *value > 0)
+    .ok_or("请求缺少有效的输出上限")?;
+    let reserved = (payload.to_string().len() as u64)
+        .checked_add(limit)
+        .ok_or("请求输出上限过大")?;
     let rate = u64::from(limits.rate_milli);
     let cost = usage
         .cost_micro
@@ -116,6 +126,47 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn completion_limits_share_the_same_budget_and_usage_receipt() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let mut limits = Limits {
+            max_calls: 1,
+            rate_milli: 100,
+            budget_fen: 10,
+        };
+        let payload = json!({"max_completion_tokens":2048});
+        assert!(reserve(&db, &limits, &payload).is_err());
+        limits.budget_fen = 30;
+        for invalid in [
+            json!({}),
+            json!({"max_completion_tokens":0}),
+            json!({"max_completion_tokens":1,"max_tokens":1}),
+            json!({"max_completion_tokens":"2048"}),
+        ] {
+            assert!(reserve(&db, &limits, &invalid).is_err());
+        }
+        assert_eq!(today(&db).unwrap().1.calls, 0);
+        let reservation = reserve(&db, &limits, &payload).unwrap();
+        assert_eq!(
+            today(&db).unwrap().1.tokens,
+            payload.to_string().len() as u64 + 2048
+        );
+        reservation
+            .reconcile(&db, &json!({"usage":{"total_tokens":123}}))
+            .unwrap();
+        let meter = today(&db).unwrap().1;
+        assert_eq!(
+            (
+                meter.calls,
+                meter.tokens,
+                meter.estimated_calls,
+                meter.cost_micro
+            ),
+            (1, 123, 0, 12300)
+        );
+        assert!(reserve(&db, &limits, &json!({"max_tokens":128})).is_err());
+    }
 
     #[test]
     fn all_requests_charge_a_shared_ledger_and_reserve_unknown_costs() {

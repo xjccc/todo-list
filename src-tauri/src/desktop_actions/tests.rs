@@ -90,7 +90,7 @@ impl Driver for Fixture {
                 assert!(input.is_none());
                 assert_eq!(args[1], "--element");
                 assert_eq!(&args[3..6], &["--predicate", "actionable", "--action"]);
-                assert!(matches!(args[6], "click" | "set-value" | "type"));
+                assert!(matches!(args[6], "click" | "set-value" | "type" | "clear"));
                 assert_eq!(&args[7..], &["--timeout", "2000"]);
                 self.live.clone().unwrap_or_else(|| {
                     json!({
@@ -957,3 +957,6 @@ mod state_tests;
 
 #[path = "focused_value_tests.rs"]
 mod focused_value_tests;
+
+#[path = "flow_tests.rs"]
+mod flow_tests;

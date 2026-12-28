@@ -1,5 +1,5 @@
-//! Only explicit, idempotent goals. Never translate a request into a blind
-//! toggle or a click. The v1.4.1 driver verifies the state even on a no-op.
+//! Explicit goals never become blind toggles. A requested inversion must
+//! still start in the approved state and end in the opposite state.
 use super::{
     Control,
     DispatchError::{Blocked, Uncertain},
@@ -52,6 +52,7 @@ pub(super) struct Target {
     goal: Goal,
     current: bool,
     check_ax_value: bool,
+    invert: bool,
 }
 
 pub(super) fn resolve(kind: Kind, node: &Node) -> Option<Target> {
@@ -63,10 +64,14 @@ pub(super) fn resolve(kind: Kind, node: &Node) -> Option<Target> {
         return None;
     }
     let goal = match kind {
-        Kind::AppCheckOn | Kind::AppCheckOff
+        Kind::AppCheckOn | Kind::AppCheckOff | Kind::AppToggle
             if matches!(node.role.as_str(), "checkbox" | "switch") && node.has_action("Toggle") =>
         {
-            Goal::Checked(kind == Kind::AppCheckOn)
+            Goal::Checked(if kind == Kind::AppToggle {
+                !node.states.iter().any(|s| s == "checked")
+            } else {
+                kind == Kind::AppCheckOn
+            })
         }
         Kind::AppExpand if node.has_action("Expand") => Goal::Expanded(true),
         Kind::AppCollapse if node.has_action("Collapse") => Goal::Expanded(false),
@@ -79,6 +84,7 @@ pub(super) fn resolve(kind: Kind, node: &Node) -> Option<Target> {
             .is_some_and(|id| matches!(id.kind.as_str(), "ax_identifier" | "ax_dom_identifier"));
     Some(Target {
         goal,
+        invert: kind == Kind::AppToggle,
         check_ax_value: ax && matches!(goal, Goal::Checked(_)),
         current: goal.observe(&node.states)?,
     })
@@ -121,6 +127,14 @@ pub(super) fn check(driver: &impl Driver, control: &Control) -> Result<Target> {
 }
 
 impl Target {
+    fn command(self) -> &'static str {
+        if self.invert {
+            "toggle"
+        } else {
+            self.goal.command()
+        }
+    }
+
     pub(super) fn hint(self) -> &'static str {
         if self.current == self.goal.desired() {
             "控件显示为目标状态，执行时核实，已满足则不重复操作"
@@ -160,8 +174,9 @@ struct Delivery {
 }
 
 impl Receipt {
-    fn verified(&self, control: &Control, goal: Goal) -> bool {
-        if self.action != goal.command()
+    fn verified(&self, control: &Control, target: Target) -> bool {
+        let goal = target.goal;
+        if self.action != target.command()
             || self.post_state.role != control.role
             || goal.observe(&self.post_state.states) != Some(goal.desired())
             || self.details.verification_scope != "element_state"
@@ -176,7 +191,7 @@ impl Receipt {
         }
         match self.disposition.pair() {
             ("delivered_verified", "unsafe") => self.steps.iter().any(|s| s.outcome == "succeeded"),
-            ("not_delivered", "safe") => {
+            ("not_delivered", "safe") if !target.invert => {
                 self.steps.iter().all(|s| s.outcome == "skipped")
                     && self.steps.iter().any(|s| s.verified == Some(true))
             }
@@ -188,8 +203,8 @@ impl Receipt {
 pub(super) fn apply(driver: &impl Driver, control: &Control) -> Reply<()> {
     let target = check(driver, control).map_err(Blocked)?;
     let goal = target.goal;
-    let receipt: Receipt = driver.invoke(&[goal.command(), &control.reference], None)?;
-    if !receipt.verified(control, goal) {
+    let receipt: Receipt = driver.invoke(&[target.command(), &control.reference], None)?;
+    if !receipt.verified(control, target) {
         return Err(Uncertain(
             "未能核实控件状态回执，请人工核对，勿重复操作（STATE_UNVERIFIED）".into(),
         ));

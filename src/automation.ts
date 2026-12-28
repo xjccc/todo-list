@@ -2,25 +2,24 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AiConfig } from "./assistant";
 import { operationId, wallMinutes, type Task } from "./tasks";
 
-const desktopStateActions = {
-  appCheckOn: "勾选应用控件", appCheckOff: "取消勾选应用控件",
-  appExpand: "展开应用控件", appCollapse: "收起应用控件",
-} as const;
-const desktopActions = {
-  appCheck: "检查应用控件", appFill: "填入应用内容", appClick: "点击应用控件",
-  ...desktopStateActions,
-} as const;
+import { desktopLabels, desktopStep, isDesktop, type DesktopKind } from "./desktopSteps";
+export { isDesktop, type DesktopKind };
+
 export const actions = {
-  openUrl: "打开网页", ...desktopActions,
-  fill: "Chrome 预填表单", draft: "个人微信草稿",
+  openUrl: "打开网页", fill: "Chrome 预填表单", ...desktopLabels,
+  draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
   createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
 } as const;
 export type ActionKind = keyof typeof actions;
-export const textLabels: Partial<Record<ActionKind, string>> = {
+const textLabels: Partial<Record<ActionKind, string>> = {
   draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词",
-  createWorkitem: "工作项标题", fill: "填写内容", appFill: "填入内容",
+  createWorkitem: "工作项标题", fill: "填写内容",
 };
+export function textLabel(kind: ActionKind) {
+  return desktopStep(kind)?.parameter?.label ?? textLabels[kind];
+}
+
 export interface Step {
   kind: ActionKind;
   confirm: boolean;
@@ -49,7 +48,6 @@ export interface Rule {
   steps: Step[];
 }
 export type Proposal = Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">;
-export type DesktopKind = keyof typeof desktopActions;
 export interface DesktopChoice { name: string; identifier: string }
 export interface DesktopInfo { available: boolean; detail: string; apps: string[]; choices?: DesktopChoice[] }
 export interface DesktopCheck {
@@ -148,12 +146,19 @@ export function missingConnections(rule: ConnectionPlan, profile: Profile): stri
   return required;
 }
 
-export function isDesktop(kind: ActionKind): kind is DesktopKind {
-  return Object.hasOwn(desktopActions, kind);
+export function isDesktopState(kind: ActionKind) {
+  return ["appCheckOn", "appCheckOff", "appExpand", "appCollapse"].includes(kind);
 }
 
-export function isDesktopState(kind: ActionKind) {
-  return Object.hasOwn(desktopStateActions, kind);
+export function needsDesktopPermission(step: Step) {
+  const spec = desktopStep(step.kind);
+  return !!spec && spec.permission !== false;
+}
+
+export function acceptsPrevious(kind: ActionKind, previous?: ActionKind) {
+  if (!previous) return false;
+  if (previous === "appRead") return kind === "appFill" || kind === "appRequire";
+  return !isDesktop(kind) || !!desktopStep(kind)?.parameter?.variables;
 }
 
 function validChoice(value: unknown): value is DesktopChoice {
@@ -189,7 +194,12 @@ async function desktopPreflight(plan: readonly (Step | undefined)[]): Promise<(D
   if (results.length !== steps.length || !results.every(validCheck))
     throw "预检结果不完整，请重新预检。";
   const checks: (DesktopCheck | undefined)[] = [];
-  results.forEach((result, i) => { checks[indexes[i]] = result; });
+  results.forEach((result, i) => {
+    // Only an explicit wait can depend on a control before any other desktop
+    // step. A missing first target can never be approved as a deferred write.
+    checks[indexes[i]] = i === 0 && result.deferred && steps[i].kind !== "appWait"
+      ? { ...result, deferred: false } : result;
+  });
   return checks;
 }
 
@@ -199,7 +209,7 @@ export function mustConfirm(kind: ActionKind) {
 
 export function makeStep(kind: ActionKind): Step {
   return {
-    kind, confirm: kind !== "draft", text: textLabels[kind] ? "{{待办.标题}}" : "",
+    kind, confirm: kind !== "draft", text: (textLabels[kind] || kind === "appFill") ? "{{待办.标题}}" : "",
     url: "", field: "", app: "", target: "", projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
   };
 }

@@ -31,8 +31,7 @@ fn validate(steps: &[Probe]) -> Result<()> {
         if !step.kind.is_desktop() {
             return Err(UNSUPPORTED.into());
         }
-        Step::validate_app(&step.app)?;
-        Step::validate_target(&step.target)?;
+        Step::validate_destination(step.kind, &step.app, &step.target)?;
     }
     Ok(())
 }
@@ -94,36 +93,71 @@ fn check_control(driver: &impl Driver, kind: Kind, control: &Control) -> Result<
             actionable(driver, "set-value", &control.reference)?;
             Ok("控件当前可填写，执行时会再次核对")
         }
+        Kind::AppClear => {
+            actionable(driver, "clear", &control.reference)?;
+            Ok("控件当前可清空，执行前重新核对内容")
+        }
         Kind::AppClick => {
             actionable(driver, "click", &control.reference)?;
             Ok("控件当前可点击，执行时会再次核对")
         }
         kind if kind.is_desktop_state() => Ok(super::state::check(driver, control)?.hint()),
-        Kind::AppCheck => Ok("窗口和控件可用"),
+        Kind::AppCheck | Kind::AppWait => Ok("窗口和控件可用"),
+        kind if kind.is_control() && kind.activates_window() => {
+            Ok("控件已定位，确认后需要前台交互")
+        }
+        kind if kind.is_control() => Ok("已定位控件，执行时核对参数及实际能力"),
         _ => Err(UNSUPPORTED.into()),
     }
 }
 
 pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
-    if let Err(detail) = ready(driver) {
-        return vec![
-            Report {
-                detail,
-                ..Report::default()
-            };
-            steps.len()
-        ];
-    }
-    // Inspect each app once, then drop its whole tree before reading the next.
+    let access = if steps.iter().any(|p| p.kind.needs_access()) {
+        ready(driver)
+    } else {
+        Ok(())
+    };
     let mut reports = vec![Report::default(); steps.len()];
     let mut windows = vec![None; steps.len()];
     let mut concealed = vec![false; steps.len()];
     for (i, step) in steps.iter().enumerate() {
-        if steps[..i].iter().any(|s| s.app == step.app) {
+        if step.kind.needs_access()
+            && let Err(detail) = &access
+        {
+            reports[i].detail = detail.clone();
+            continue;
+        }
+        if !step.kind.is_control() {
+            let result = if step.kind.is_window() {
+                super::window_ops::probe(driver, step.kind, &step.app)
+            } else {
+                super::system::probe(driver, step.kind, &step.app)
+            };
+            reports[i].app = step.app.clone();
+            match result {
+                Ok(hint) => {
+                    reports[i].ready = true;
+                    reports[i].detail = hint;
+                }
+                Err(error) => {
+                    reports[i].detail = error;
+                }
+            }
+            continue;
+        }
+        // Inspect each application once for all its control steps.
+        if steps[..i]
+            .iter()
+            .any(|s| s.app == step.app && s.kind.is_control())
+        {
             continue;
         }
         let view = capture(driver, &step.app);
-        for (index, probe) in steps.iter().enumerate().filter(|(_, s)| s.app == step.app) {
+        for (index, probe) in steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.app == step.app && s.kind.is_control())
+        {
             let report = &mut reports[index];
             match &view {
                 Err(problem) => {
@@ -151,16 +185,48 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
             }
         }
     }
-    // Different aliases can resolve to the same window. Only an earlier,
-    // ready mutation in that exact window could reveal a missing control.
+    // Explicit launch and wait steps can precede a window that does not
+    // exist yet. Never convert duplicates, secure fields or permission
+    // denials into ready reports. Every deferred target is re-resolved.
     for i in 0..steps.len() {
-        if reports[i].deferred || concealed[i] {
-            reports[i].deferred = (0..i).any(|j| {
-                reports[j].ready
-                    && (!concealed[i] || steps[j].kind == Kind::AppExpand)
-                    && steps[j].kind != Kind::AppCheck
-                    && windows[j] == windows[i]
+        let step = &steps[i];
+        if reports[i].ready || access.is_err() || step.kind.is_system() {
+            continue;
+        }
+        let after_launch = (0..i).any(|j| {
+            steps[j].app == step.app
+                && reports[j].ready
+                && matches!(steps[j].kind, Kind::AppLaunch | Kind::AppRestore)
+        });
+        let waits_for_target = step.kind == Kind::AppWait
+            || (0..i).any(|j| {
+                steps[j].kind == Kind::AppWait
+                    && steps[j].app == step.app
+                    && steps[j].target == step.target
+                    && reports[j].deferred
             });
+        if (after_launch || waits_for_target)
+            && reports[i].choices.is_empty()
+            && super::discovery::awaiting_window(&reports[i].detail)
+        {
+            reports[i].deferred = true;
+            reports[i].detail = "等待窗口可用后，执行时重新定位目标".into();
+        } else if reports[i].deferred || concealed[i] {
+            reports[i].deferred = (step.kind == Kind::AppWait && !concealed[i])
+                || (0..i).any(|j| {
+                    let prior = &steps[j];
+                    let waited = prior.kind == Kind::AppWait
+                        && prior.target == step.target
+                        && reports[j].deferred;
+                    let changed = reports[j].ready
+                        && !prior.kind.only_observes()
+                        && (!concealed[i]
+                            || matches!(
+                                prior.kind,
+                                Kind::AppExpand | Kind::AppScrollTo | Kind::AppScroll
+                            ));
+                    windows[i].is_some() && windows[j] == windows[i] && (waited || changed)
+                });
         }
     }
     reports

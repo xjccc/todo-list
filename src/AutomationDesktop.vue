@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { automation, isDesktop, type DesktopChoice, type Step } from "./automation";
+import { desktopStep } from "./desktopSteps";
 import AutomationChoices from "./AutomationChoices.vue";
 
 const step = defineModel<Step>({ required: true });
 const props = defineProps<{ permissionRevision: number }>();
+const target = computed(() => desktopStep(step.value.kind)?.target);
 type Field = "app" | "target";
 const picker = ref<Field>();
 const items = ref<DesktopChoice[]>([]);
@@ -60,15 +62,19 @@ function choose(item: string) {
 </script>
 
 <template>
-  <div class="desktop-field">
-    <label>应用名称<input required v-model.trim="step.app" maxlength="128" placeholder="已打开的应用" @input="step.target=''"></label>
-    <button type="button" :aria-expanded="picker==='app'" @click="show('app')">{{ picker==="app" ? "收起" : "选应用" }}</button>
+  <div v-if="target!=='system'" class="desktop-field">
+    <label>应用名称<input required v-model.trim="step.app" maxlength="128" @input="step.target=''"
+      :placeholder="step.kind==='appLaunch' ? '应用名称或标识' : target==='application' || target==='notification' ? '通知中心显示的应用名' : '已打开的应用'"></label>
+    <button v-if="target==='control' || target==='window'" type="button" :aria-expanded="picker==='app'" @click="show('app')">{{ picker==="app" ? "收起" : "选应用" }}</button>
   </div>
-  <div class="desktop-field">
-    <label>控件名称<input required v-model.trim="step.target" maxlength="160" placeholder="与界面名称完全一致"></label>
+  <div v-if="target==='control'" class="desktop-field">
+    <label>{{ step.kind==='appDrag' ? "起点控件" : "控件名称" }}<input required v-model.trim="step.target" maxlength="160" placeholder="与界面名称完全一致"></label>
     <button type="button" :aria-expanded="picker==='target'" :disabled="!step.app" @click="show('target')">{{ picker==="target" ? "收起" : "选控件" }}</button>
   </div>
-  <p>可用控件名称或唯一的 #标识。找不到目标时，请勿改选其他控件。列表仅在本机读取，不会发送给 AI。</p>
+  <p v-if="target==='control'">可用控件名称或唯一的 #标识。列表仅在本机读取，不会发送给 AI。</p>
+  <label v-if="target==='notification'">通知标题
+    <input required v-model.trim="step.target" maxlength="160" placeholder="与通知标题完全一致">
+  </label>
   <div class="options" v-if="picker">
     <p role="status">{{ loading ? "正在读取…" : message }}</p>
     <AutomationChoices :key="picker" :items="items" @choose="choose"/>

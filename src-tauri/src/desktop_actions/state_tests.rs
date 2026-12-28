@@ -63,12 +63,12 @@ impl Driver for ControlTest {
                 };
                 json!({"ref":args[1],"property":"states","value":data})
             }
-            "check" | "uncheck" | "expand" | "collapse" => {
+            "check" | "uncheck" | "expand" | "collapse" | "toggle" => {
                 assert_eq!(args, [self.receipt["action"].as_str().unwrap(), "@s123:e1"]);
                 assert!(!self.sent.replace(true));
                 self.receipt.clone()
             }
-            "click" | "toggle" | "wait" => panic!("unexpected action {args:?}"),
+            "click" | "wait" => panic!("unexpected action {args:?}"),
             _ => return self.app.invoke(args, text),
         };
         let reply = json!({"version":"2.7","command":args[0],"ok":true,"data":value});
@@ -241,5 +241,31 @@ fn expansion_can_reveal_hidden_controls_but_never_authorizes_them() {
     assert!(!reports[4].ready && !reports[4].deferred);
     assert!(!preflight::check(&d, &probes[1..])[0].deferred);
     assert!(prepare_preview(&d, &d.app.step(Kind::AppCheckOn, "仅显示我的任务"), "").is_err());
+    assert!(!d.sent.get());
+}
+
+#[test]
+fn only_an_explicit_inversion_uses_toggle_and_requires_a_changed_result() {
+    for (before, after) in [
+        (json!([]), json!(["checked"])),
+        (json!(["checked"]), json!([])),
+    ] {
+        let d = ControlTest::new("switch", "toggle", before, after);
+        let step = d.app.step(Kind::AppToggle, "筛选");
+        let p = prepare_preview(&d, &step, "").unwrap();
+        assert!(matches!(
+            execute(&d, &step, "", &p, false),
+            Ok(Outcome::Done(_))
+        ));
+        assert!(d.sent.get());
+    }
+    let mut d = ControlTest::new("switch", "toggle", json!([]), json!(["checked"]));
+    let step = d.app.step(Kind::AppToggle, "筛选");
+    let p = prepare_preview(&d, &step, "").unwrap();
+    d.before = json!(["checked"]);
+    assert!(matches!(
+        execute(&d, &step, "", &p, false),
+        Err(DispatchError::Blocked(_))
+    ));
     assert!(!d.sent.get());
 }

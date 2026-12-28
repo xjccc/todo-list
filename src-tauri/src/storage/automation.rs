@@ -593,7 +593,9 @@ impl Store {
         {
             // A foreground fill leaves the target active. Capture the next
             // desktop approval only once the user has returned to Todo.
-            let wake = (work.foreground && next.kind.is_desktop()).then_some(ON_MAIN_FOCUS);
+            let wake = ((work.foreground || work.step().kind.activates_window())
+                && next.kind.is_desktop())
+            .then_some(ON_MAIN_FOCUS);
             db(tx.execute(
                 "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,next_poll)
                  SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm,?2

@@ -7,11 +7,22 @@ use crate::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
+#[path = "desktop_actions/controls.rs"]
+mod controls;
 #[path = "desktop_actions/native.rs"]
 mod native;
 #[path = "desktop_actions/permission.rs"]
 mod permission;
+#[path = "desktop_actions/system.rs"]
+mod system;
+#[path = "desktop_actions/window_ops.rs"]
+mod window_ops;
+pub(crate) use native::clear_window_state;
 pub use native::init;
+
+fn fingerprint(bytes: &[u8]) -> String {
+    bytes.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
 use native::{Driver, Session};
 pub(crate) use permission::permission_failure;
 use permission::ready;
@@ -20,6 +31,8 @@ pub use permission::{DesktopPermission, permission, request_permission};
 const CHANGED: &str = "应用、窗口或控件已变化，请重新核对后执行";
 const UNSUPPORTED: &str = "请选择支持的桌面控件操作";
 
+#[path = "desktop_actions/diagnostics.rs"]
+mod diagnostics;
 #[path = "desktop_actions/discovery.rs"]
 mod discovery;
 pub use discovery::{DesktopInfo, info};
@@ -60,6 +73,7 @@ struct WindowRef {
 // Do not ingest values, descriptions, screenshots or other desktop content.
 #[derive(Deserialize)]
 struct Node {
+    bounds: Option<window_ops::Frame>,
     role: String,
     subrole: Option<String>,
     name: Option<String>,
@@ -151,7 +165,7 @@ impl Node {
                     && !state("readonly")
                     && !state("disabled")
             }
-            _ => false,
+            _ => controls::eligible(self, kind),
         }
     }
 
@@ -171,7 +185,7 @@ impl Node {
         {
             return None;
         }
-        let reference = if kind == Kind::AppCheck {
+        let reference = if matches!(kind, Kind::AppCheck | Kind::AppWait) {
             // A label can be observed even when it has no actionable ref.
             String::new()
         } else {
@@ -215,7 +229,7 @@ impl Node {
         inside: bool,
         in_cell: bool,
     ) {
-        if self.sensitive() || self.hidden() {
+        if self.excluded(kind) {
             return;
         }
         if !inside && self.document() {
@@ -412,12 +426,40 @@ pub(crate) struct Preview {
 }
 
 fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Preview> {
-    let (detail, control) = locate(driver, step)?;
+    step.validate()?;
+    if !step.kind.is_control() || step.kind == Kind::AppWait {
+        if step.kind.needs_access() {
+            ready(driver)?;
+        }
+        let detail = if step.kind.is_window() {
+            window_ops::preview(driver, step)?
+        } else {
+            system::preview(driver, step)?
+        };
+        return Ok(Preview {
+            detail,
+            foreground_available: false,
+            fill: None,
+        });
+    }
+    let (mut detail, control) = locate(driver, step)?;
+    controls::bind_value(driver, step, &control, &mut detail)?;
     let mut preview = Preview {
         detail,
         foreground_available: false,
         fill: None,
     };
+    if step.kind == Kind::AppDrag {
+        let view = inspect(driver, &step.app, step.kind)?;
+        let (same, source) = locate_in(&view, step)?;
+        if same != preview.detail {
+            return Err(CHANGED.into());
+        }
+        let dest = view.target(Kind::AppDrag, text).map_err(|e| e.detail)?;
+        if source.reference == dest.reference {
+            return Err("拖动起点和终点相同".into());
+        }
+    }
     if step.kind.is_desktop_state() {
         state::check(driver, &control)?;
     }
@@ -516,23 +558,93 @@ fn dispatch(
     }
 }
 
+pub(crate) fn validate_parameters(step: &Step) -> Result<()> {
+    if (step.kind == Kind::AppWait && step.target.trim_start_matches('#').starts_with('-'))
+        || (step.kind.is_notification() && step.target.starts_with('-'))
+        || step.target == "#"
+    {
+        return Err("请核对目标名称或标识".into());
+    }
+    match step.kind {
+        kind if kind.is_window() => window_ops::validate(kind, &step.app, &step.text),
+        Kind::AppScroll => controls::scroll(&step.text).map(|_| ()),
+        Kind::AppSelect | Kind::AppMenuSelect | Kind::AppNotificationAction | Kind::AppDrag => {
+            Step::validate_target(&step.text)?;
+            if step.text.starts_with('-')
+                || (step.kind == Kind::AppDrag && step.target == step.text)
+            {
+                return Err("请使用有效的选项或不同的拖动目标".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) enum Outcome {
+    Done(String),
+    Stop(String),
+}
+
 pub(crate) fn perform(
     step: &Step,
     text: &str,
     preview: &Preview,
     foreground: bool,
-) -> std::result::Result<(), DispatchError> {
+) -> native::Reply<Outcome> {
     let session = Session::new().map_err(DispatchError::Blocked)?;
-    if foreground {
-        return foreground::input(&session, step, text, &preview.detail);
+    execute(&session, step, text, preview, foreground)
+}
+
+fn execute(
+    driver: &impl Driver,
+    step: &Step,
+    text: &str,
+    preview: &Preview,
+    foreground: bool,
+) -> native::Reply<Outcome> {
+    use DispatchError::Blocked;
+    step.validate().map_err(Blocked)?;
+    if !step.confirm
+        || (foreground && (!preview.foreground_available || step.kind != Kind::AppFill))
+        || (!step.kind.accepts_template() && text != step.text)
+    {
+        return Err(Blocked("本次授权与操作参数不一致".into()));
     }
-    match preview.fill {
-        Some(FillMethod::FocusedValue) => {
-            focused_value::write(&session, step, text, &preview.detail)
+    if !step.kind.is_control() || step.kind == Kind::AppWait {
+        if step.kind.needs_access() {
+            ready(driver).map_err(Blocked)?;
         }
-        Some(FillMethod::Insert) => input::insert(&session, step, text, &preview.detail),
-        _ => dispatch(&session, step, text, &preview.detail),
+        return if step.kind.is_window() {
+            window_ops::perform(driver, step, &preview.detail)
+        } else {
+            system::perform(driver, step, text, &preview.detail)
+        }
+        .map(Outcome::Done);
     }
+    let message = match step.kind {
+        Kind::AppCheck => "已找到指定控件",
+        Kind::AppClick => "已发出点击，请核对应用内结果",
+        Kind::AppFill => "已核对输入内容",
+        Kind::AppCheckOn => "已核实控件处于勾选状态",
+        Kind::AppCheckOff => "已核实控件未勾选",
+        Kind::AppExpand => "已核实控件已展开",
+        Kind::AppCollapse => "已核实控件已收起",
+        Kind::AppToggle => "已核实勾选状态已反转",
+        _ => return controls::perform(driver, step, text, &preview.detail),
+    };
+    if foreground {
+        foreground::input(driver, step, text, &preview.detail)?;
+    } else {
+        match preview.fill {
+            Some(FillMethod::FocusedValue) => {
+                focused_value::write(driver, step, text, &preview.detail)
+            }
+            Some(FillMethod::Insert) => input::insert(driver, step, text, &preview.detail),
+            _ => dispatch(driver, step, text, &preview.detail),
+        }?;
+    }
+    Ok(Outcome::Done(message.into()))
 }
 
 #[cfg(test)]

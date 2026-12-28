@@ -6,6 +6,16 @@ use sha2::{Digest, Sha256};
 const LABEL: &str = "\n窗口与控件校验码 ";
 
 impl Node {
+    // Target discovery and approval must see precisely the same candidates,
+    // including an off-screen scroll destination and its ancestors.
+    pub(super) fn excluded(&self, kind: Kind) -> bool {
+        self.sensitive()
+            || self
+                .states
+                .iter()
+                .any(|s| s == "hidden" || (s == "offscreen" && kind != Kind::AppScrollTo))
+    }
+
     // v1.4.1 advertises these affordances even on non-interactive elements.
     // Unknown actions, references, identifiers and semantic states fail closed.
     fn passive(&self) -> bool {
@@ -92,7 +102,7 @@ impl Node {
     }
 
     fn bind(&self, kind: Kind, hash: &mut Sha256, mut outer: Option<&mut Outer>, toolbar: bool) {
-        if self.sensitive() || self.hidden() {
+        if self.excluded(kind) {
             return;
         }
         if let Some(scope) = outer.as_deref_mut() {

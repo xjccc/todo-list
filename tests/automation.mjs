@@ -144,6 +144,12 @@ function installAutomation() {
             {...step,kind:"appCheckOn",app:"项目管理",target:"仅显示我的任务"},
             {...step,kind:"appCollapse",app:"项目管理",target:"筛选"},
           ]};
+        if (args.prompt==="在「笔记」中等待「正文」，读取「正文」，在「表单」的「姓名」填入上一步结果")
+          return {name:"跨应用填写",trigger:"manual",offsetMinutes:0,steps:[
+            {...step,kind:"appWait",app:"笔记",target:"正文"},
+            {...step,kind:"appRead",app:"笔记",target:"正文"},
+            {...step,kind:"appFill",app:"表单",target:"姓名",text:"{{上一步.结果}}"},
+          ]};
         throw "有步骤没看懂。可按示例修改、手动编排，或选择用 AI 起草。";
       }
       case "automation_propose":
@@ -176,6 +182,124 @@ async function assertBlockedAfterGuard(page, save) {
   // The 600 ms click guard alone must not make an invalid plan look blocked.
   await page.waitForTimeout(700);
   assert.equal(await save.isDisabled(),true);
+}
+
+async function exerciseWorkflow(page, modal, button, pick, fits) {
+  const rows=modal.locator(".preview-step");
+  const save=button("保存并启用");
+  const ready={ready:true,app:"",detail:"可用",choices:[]};
+  const later={...ready,ready:false,deferred:true,detail:"尚未出现"};
+  const plan=[{kind:"appWait",app:"笔记",target:"正文"},
+    {kind:"appRead",app:"笔记",target:"正文"},{kind:"appFill",app:"表单",target:"姓名"}];
+  await page.evaluate(report=>{
+    const f=window.automationFixture;
+    f.permission={state:"granted",detail:""};
+    f.report=report;
+  },[later,later,ready]);
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  await button("跨应用").click();
+  await button("生成预览").click();
+  await rows.first().getByText("执行时检查").waitFor();
+  await rows.nth(1).getByText(/将保存在本机执行记录/).waitFor();
+  assert.equal(await rows.last().locator(".sample").textContent(),"{{上一步.结果}}");
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights),[{steps:plan}]);
+  await modal.locator("footer button.primary:enabled").waitFor();
+  await fits("workflow-wait");
+  await save.click();
+  await modal.getByText("操作已保存").waitFor();
+  await button("手动执行").click();
+  await button("逐步检查并执行").waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.starts),[]);
+  await button("逐步检查并执行").click();
+  await modal.getByText("已请求手动执行，请核对步骤").waitFor();
+  const {starts,writes,decisions}=await page.evaluate(()=>window.automationFixture);
+  assert.deepEqual([starts.length,writes.length,decisions],[1,1,[]]);
+
+  // A read is allowed to populate a local field, but cannot be forwarded to a model.
+  await button("操作").click();
+  await button("编辑").click();
+  await pick("第 3 步操作","AI 生成内容");
+  const edit=modal.getByRole("region",{name:"操作 3"});
+  await edit.getByText("插入变量").click();
+  assert.equal(await edit.getByText("上一步.结果",{exact:true}).count(),0);
+  await edit.getByLabel("AI 提示词").fill("{{上一步.结果}}");
+  await page.evaluate(()=>window.automationFixture.report=undefined);
+  await button("预览操作").click();
+  await rows.last().getByText(/仅可用于填写或条件判断/).waitFor();
+  await assertBlockedAfterGuard(page,save);
+  assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),1);
+}
+
+async function exerciseActionPicker(page, modal, button, pick, addStep, fits) {
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  await button("手动编排").click();
+  const trigger=modal.getByRole("combobox",{name:"第 1 步操作"});
+  const search=modal.getByLabel("筛选操作");
+  await trigger.click();
+  await search.fill("无此动作");
+  await modal.getByText("没有匹配的操作").waitFor();
+  await search.press("Enter");
+  assert.equal(await trigger.getAttribute("value"),"openUrl");
+  await search.fill("双击");
+  await modal.getByRole("option",{name:"前台双击"}).waitFor();
+  assert.deepEqual(await modal.getByRole("option").allInnerTexts(),["前台双击"]);
+  await search.fill("窗口");
+  await modal.getByRole("option",{name:"移动窗口"}).waitFor();
+  await fits("action-picker");
+  await search.press("Escape");
+  assert.equal(await trigger.getAttribute("aria-expanded"),"false");
+  await trigger.click();
+  await search.fill("写入剪贴板");
+  await search.press("Enter");
+  const first=modal.getByRole("region",{name:"操作 1"});
+  assert.equal(await first.getByLabel("应用名称").count(),0);
+  await first.getByLabel("剪贴板文本").fill("仅供测试");
+  await button("预览操作").click();
+  await modal.getByText(/覆盖系统剪贴板/).waitFor();
+  assert.equal(await page.evaluate(()=>window.automationFixture.permissionReads),0);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights),
+    [{steps:[{kind:"appClipboardSet",app:"",target:""}]}]);
+  await button("返回修改").click();
+  await page.evaluate(()=>window.automationFixture.permission={state:"granted",detail:""});
+  await pick("第 1 步操作","启动应用");
+  await first.getByLabel("应用名称").fill("项目管理");
+  await addStep(2,"调整窗口大小");
+  const second=modal.getByRole("region",{name:"操作 2"});
+  await second.getByLabel("应用名称").fill("项目管理");
+  await second.getByLabel("窗口宽高").fill("1024,768");
+  assert.equal(await second.getByText("插入变量").count(),0);
+  assert.equal(await modal.getByRole("button",{name:"选控件"}).count(),0);
+  await addStep(3,"拖拽控件");
+  const third=modal.getByRole("region",{name:"操作 3"});
+  await third.getByLabel("应用名称").fill("项目管理");
+  await third.getByLabel("起点控件").fill("#source");
+  await third.getByLabel("拖到哪个控件").fill("#dest");
+  await third.getByText(/前台操作/).scrollIntoViewIfNeeded();
+  await fits("action-drag");
+  await addStep(4,"点击通知按钮");
+  const fourth=modal.getByRole("region",{name:"操作 4"});
+  await fourth.getByLabel("应用名称").fill("项目管理");
+  await fourth.getByLabel("通知标题").fill("待审核");
+  await fourth.getByLabel("按钮名称").fill("查看");
+  assert.equal(await fourth.getByRole("button",{name:"选控件"}).count(),0);
+  await button("预览操作").click();
+  const rows=modal.locator(".preview-step");
+  await rows.last().getByText(/已就绪/).waitFor();
+  assert.equal(await rows.getByText("需确认",{exact:true}).count(),4);
+  await rows.nth(2).getByText(/前台操作/).scrollIntoViewIfNeeded();
+  await fits("action-review");
+  assert.deepEqual(await modal.locator("footer button").allInnerTexts(),["保存并启用"]);
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const {preflights,writes,starts,decisions}=await page.evaluate(()=>window.automationFixture);
+  const steps=[{kind:"appLaunch",target:""},{kind:"appResizeWindow",target:""},
+    {kind:"appDrag",target:"#source"},{kind:"appNotificationAction",target:"待审核"}].map(step=>({...step,app:"项目管理"}));
+  assert.deepEqual(preflights.at(-1),{steps});
+  assert.deepEqual([writes.length,starts,decisions],[1,[],[]]);
+  assert.deepEqual(writes[0].rule.steps.map(({kind,app,target,text,confirm})=>({kind,app,target,text,confirm})),
+    steps.map((step,i)=>({...step,text:["","1024,768","#dest","查看"][i],confirm:true})));
 }
 
 async function exerciseControlStates(page, modal, button, addStep, fits) {
@@ -822,6 +946,31 @@ async function exerciseApprovalHistory(page, modal, button, fits) {
   const {rechecks,decisions}=await page.evaluate(()=>window.automationFixture);
   assert.deepEqual(rechecks,[{id:1,expectedDetail:detail}]);
   assert.deepEqual(decisions,[{id:1,approve:true,expectedDetail:detail}]);
+  const digest="0123456789abcdef01234567";
+  const windowStamp="窗口校验码 "+digest+"\n";
+  const notificationStamp="通知校验码 "+digest+"\n";
+  const cases=[
+    ["appClear","#entry","「记录」中的「#entry」 · textfield",approvalStamp+"将清空 3 个字符 · "+digest+"\n","将清空 3 个字符\n"],
+    ["appScreenshot","","「记录」当前窗口",approvalStamp,""],
+    ["appResizeWindow","","「记录」 · 已定位唯一窗口",windowStamp,""],
+    ["appDismissAll","","「记录」通知 · 全部 2 条",notificationStamp,""],
+    ["appNotificationAction","任务","「记录」通知 · 「任务」",notificationStamp,""],
+    ["appDismiss","任务","「记录」通知 · 「其他」",notificationStamp,notificationStamp],
+    ["appMoveWindow","","「其他」 · 已定位唯一窗口",windowStamp,windowStamp],
+  ];
+  const prefix="BMS 联调 · 第 1/1 步\n";
+  const body="正文\n"+windowStamp+notificationStamp+"原文";
+  await page.evaluate(({cases,prefix,body})=>{
+    const f=window.automationFixture;
+    f.rules=cases.map(([kind,target])=>({id:kind,taskId:"local",name:kind,steps:[{kind,app:"记录",target}]}));
+    f.runs=cases.map(([kind,,header,stamp],i)=>({...f.runs[0],id:i+3,ruleId:kind,name:kind,
+      detail:prefix+header+"\n"+stamp+body,output:""}));
+  },{cases,prefix,body});
+  await button("刷新执行中心").click();
+  for (const [kind,,header,,expected] of cases) {
+    const row=card.filter({has:page.getByText(kind,{exact:true})}).locator(".output");
+    assert.equal(await row.textContent(),prefix+header+"\n"+expected+body);
+  }
   await button("关闭执行中心").click();
 }
 
@@ -1095,7 +1244,7 @@ async function exerciseForegroundReturn(page, modal, button, fits) {
   const confirm=button("确认执行");
   await card.waitFor();
   await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
-  await card.getByText("前台输入已完成，请切回待办清单核对下一步").waitFor();
+  await card.getByText("请切回待办清单核对下一步").waitFor();
   assert.equal(await card.getByRole("button").count(),0);
   await fits("return-waiting");
   // Freeze before the reply. On a busy runner the 600 ms guard can expire
@@ -1181,6 +1330,10 @@ async function exercise(width, height, material, colorScheme) {
   };
   try {
     await page.goto(server.resolvedUrls.local[0]);
+    await exerciseActionPicker(page,modal,button,pick,addStep,fits);
+    await page.reload();
+    await exerciseWorkflow(page,modal,button,pick,fits);
+    await page.reload();
     await exerciseControlStates(page,modal,button,addStep,fits);
     await page.reload();
     await exerciseCenterRecovery(page,modal,button,fits);

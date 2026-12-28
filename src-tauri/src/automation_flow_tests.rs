@@ -1,0 +1,163 @@
+//! The same plans must work when typed, drafted by a model or read back from SQLite.
+use super::*;
+use crate::automation_plan::Rule;
+
+fn rule(steps: Vec<Step>) -> Rule {
+    Rule {
+        id: "case".into(),
+        task_id: "test".into(),
+        name: "步骤验证".into(),
+        enabled: true,
+        trigger: Trigger::Manual,
+        offset_minutes: 0,
+        workitem_id: String::new(),
+        require_status: String::new(),
+        steps,
+    }
+}
+#[test]
+fn every_desktop_intent_round_trips_and_requires_its_own_approval() {
+    use Kind::*;
+    let cases = [
+        ("启动「看板」", AppLaunch),
+        ("退出「看板」", AppClose),
+        ("在「看板」中切换到窗口", AppFocusWindow),
+        ("在「看板」中移动窗口「-20,80」", AppMoveWindow),
+        ("在「看板」中调整窗口大小「1024,768」", AppResizeWindow),
+        ("在「看板」中最小化窗口", AppMinimize),
+        ("在「看板」中最大化窗口", AppMaximize),
+        ("在「看板」中还原窗口", AppRestore),
+        ("在「看板」中按键「tab」", AppPress),
+        ("在「看板」中前台按键「return」", AppForegroundPress),
+        ("在「看板」中按坐标点击「100,80」", AppMouseClick),
+        ("在「看板」中移动鼠标「100,80」", AppMouseMove),
+        ("在「看板」中鼠标滚轮「100,80,-3」", AppMouseWheel),
+        ("在「看板」中截取窗口", AppScreenshot),
+        ("在「看板」中查看窗口弹层", AppSurfaces),
+        ("在「看板」中前台双击「列表项」", AppForegroundDoubleClick),
+        ("在「看板」中前台点击「列表项」", AppForegroundClick),
+        ("在「看板」中三击「列表项」", AppTripleClick),
+        ("在「看板」中右击「列表项」", AppRightClick),
+        ("在「看板」中悬停在「列表项」", AppHover),
+        ("在「看板」中拖动「首项」到「末项」", AppDrag),
+        ("在「看板」中滚动「列表」向下 4", AppScroll),
+        ("在「看板」中滚动到「保存」", AppScrollTo),
+        ("在「看板」中选择「分组」为「个人」", AppSelect),
+        ("在「看板」中前台选择「分组」为「个人」", AppMenuSelect),
+        ("在「看板」中切换开关「同步」", AppToggle),
+        ("在「看板」中勾选「同步」", AppCheckOn),
+        ("在「看板」中取消勾选「同步」", AppCheckOff),
+        ("在「看板」中展开「设置」", AppExpand),
+        ("在「看板」中收起「设置」", AppCollapse),
+        ("在「看板」中清空「名称」", AppClear),
+        ("在「看板」中聚焦「名称」", AppFocus),
+        ("在「看板」中读取「名称」", AppRead),
+        ("在「看板」中等待「名称」", AppWait),
+        ("在「看板」中检查「名称」", AppCheck),
+        ("在「看板」中点击「提交」", AppClick),
+        ("在「看板」的「名称」填入「测试」", AppFill),
+        ("在「看板」中如果「名称」等于「测试」才继续", AppRequire),
+        ("在「日历」中移除通知「会议」", AppDismiss),
+        ("在「日历」中移除全部通知", AppDismissAll),
+        (
+            "在「日历」中点击通知按钮「会议」的「稍后」",
+            AppNotificationAction,
+        ),
+        ("打开通知中心", AppNotificationCenter),
+        ("统计通知数量", AppNotifications),
+        ("检查剪贴板长度", AppClipboardRead),
+        ("写入剪贴板「任务标题」", AppClipboardSet),
+        ("清空剪贴板", AppClipboardClear),
+        ("查看显示器", AppDisplays),
+        ("检查桌面能力", AppDiagnostics),
+    ];
+    let mut distinct = Vec::new();
+    for (sentence, kind) in cases {
+        let local = parse(sentence).unwrap_or_else(|e| panic!("{sentence}: {e}"));
+        assert_eq!(local.steps.len(), 1);
+        assert!(!local.name.trim().is_empty() && local.name.trim() != "操作");
+        if kind == AppClipboardSet {
+            assert_eq!(local.name, "写入剪贴板");
+        }
+        let step = &local.steps[0];
+        assert_eq!(step.kind, kind, "{sentence}");
+        assert!(kind.is_desktop() && step.confirm && !step.describe(&step.text).is_empty());
+        let mut payload = serde_json::to_value(&local).unwrap();
+        payload["steps"][0]["confirm"] = false.into();
+        let mut ai = crate::automation_ai::parse(&payload.to_string()).unwrap();
+        assert_eq!(ai.steps, local.steps);
+        rule(local.steps).validate().unwrap();
+        ai.steps[0].confirm = false;
+        assert!(rule(ai.steps).validate().is_err());
+        assert!(!distinct.contains(&kind));
+        distinct.push(kind);
+    }
+}
+
+#[test]
+fn control_data_remains_local_and_only_the_next_explicit_consumer_can_use_it() {
+    let flow=parse("启动「笔记」，等待「标题」，读取「标题」，在「表单」的「姓名」填入上一步结果，如果「姓名」等于「示例」才继续，点击「保存」").unwrap();
+    assert_eq!(flow.steps[3].text, "{{上一步.结果}}");
+    assert_eq!(flow.steps[3].app, "表单");
+    assert_eq!(flow.steps[1].app, "笔记");
+    let mut plan = rule(flow.steps);
+    plan.validate().unwrap();
+    for k in [
+        Kind::Ai,
+        Kind::Draft,
+        Kind::Wecom,
+        Kind::Webhook,
+        Kind::AppClipboardSet,
+    ] {
+        let mut leak = new_step(k);
+        leak.text = "收到 {{上一步.结果}}".into();
+        plan.steps[3] = leak;
+        assert!(plan.validate().unwrap_err().contains("本机填写"));
+    }
+}
+#[test]
+fn invalid_operations_cannot_be_reinterpreted_as_a_partial_draft() {
+    for prompt in [
+        "启动「/tmp/demo」",
+        "启动「https://example.org」",
+        "在「编辑器」中按键「cmd+q」",
+        "在「列表」中拖动「项目」到「项目」",
+        "在「应用」中选择「菜单」为「--headed」",
+        "在「应用」中滚动「#scroll」向下 101",
+        "在「应用」中判断「正文」",
+        "在「应用」中点击「提交」，否则删除「旧记录」",
+        "在「应用」中前台按键「{{待办.标题}}」",
+        "在「工具」中按坐标点击「30,-1」",
+    ] {
+        assert!(parse(prompt).is_err(), "{prompt}");
+    }
+}
+
+#[test]
+fn wait_fill_compare_and_click_keeps_the_app_and_native_ids() {
+    let plan=parse("在「Safari浏览器」中等待「#entry」，在「Safari浏览器」的「#entry」填入「TL-080」，如果「#entry」等于「TL-080」才继续，点击「#check」").unwrap();
+    assert_eq!(plan.steps.len(), 4);
+    for (index, kind) in [
+        Kind::AppWait,
+        Kind::AppFill,
+        Kind::AppRequire,
+        Kind::AppClick,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let step = &plan.steps[index];
+        assert!(step.confirm && step.kind == *kind);
+        assert_eq!(step.app, "Safari浏览器");
+        assert_eq!(step.target, if index == 3 { "#check" } else { "#entry" });
+        assert_eq!(
+            step.text,
+            if index == 1 || index == 2 {
+                "TL-080"
+            } else {
+                ""
+            }
+        );
+    }
+    rule(plan.steps).validate().unwrap();
+}

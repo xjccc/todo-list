@@ -26,6 +26,47 @@ pub enum Kind {
     AppCheckOff,
     AppExpand,
     AppCollapse,
+    AppForegroundClick,
+    AppForegroundDoubleClick,
+    AppTripleClick,
+    AppRightClick,
+    AppHover,
+    AppClear,
+    AppFocus,
+    AppToggle,
+    AppScrollTo,
+    AppRead,
+    AppWait,
+    AppSelect,
+    AppMenuSelect,
+    AppDrag,
+    AppScroll,
+    AppRequire,
+    AppLaunch,
+    AppClose,
+    AppFocusWindow,
+    AppResizeWindow,
+    AppMoveWindow,
+    AppMinimize,
+    AppMaximize,
+    AppRestore,
+    AppPress,
+    AppForegroundPress,
+    AppMouseMove,
+    AppMouseClick,
+    AppMouseWheel,
+    AppScreenshot,
+    AppSurfaces,
+    AppClipboardSet,
+    AppClipboardClear,
+    AppClipboardRead,
+    AppDisplays,
+    AppNotificationCenter,
+    AppDiagnostics,
+    AppNotifications,
+    AppDismissAll,
+    AppDismiss,
+    AppNotificationAction,
     Fill,
     Wecom,
     Webhook,
@@ -87,17 +128,169 @@ impl Kind {
     pub fn is_desktop_state(self) -> bool {
         matches!(
             self,
-            Self::AppCheckOn | Self::AppCheckOff | Self::AppExpand | Self::AppCollapse
+            Self::AppCheckOn
+                | Self::AppCheckOff
+                | Self::AppExpand
+                | Self::AppCollapse
+                | Self::AppToggle
         )
     }
 
     pub fn is_desktop(self) -> bool {
-        self.is_desktop_state() || matches!(self, Self::AppCheck | Self::AppClick | Self::AppFill)
+        self.is_control()
+            || self.is_system()
+            || self.is_window()
+            || self.is_notification()
+            || matches!(self, Self::AppScreenshot | Self::AppSurfaces)
+    }
+
+    pub fn is_window(self) -> bool {
+        matches!(
+            self,
+            Self::AppLaunch
+                | Self::AppClose
+                | Self::AppFocusWindow
+                | Self::AppResizeWindow
+                | Self::AppMoveWindow
+                | Self::AppMinimize
+                | Self::AppMaximize
+                | Self::AppRestore
+                | Self::AppPress
+                | Self::AppForegroundPress
+                | Self::AppMouseMove
+                | Self::AppMouseClick
+                | Self::AppMouseWheel
+        )
+    }
+
+    pub fn is_system(self) -> bool {
+        matches!(
+            self,
+            Self::AppClipboardSet
+                | Self::AppClipboardClear
+                | Self::AppClipboardRead
+                | Self::AppDisplays
+                | Self::AppNotificationCenter
+                | Self::AppDiagnostics
+                | Self::AppNotifications
+        )
+    }
+
+    pub fn is_notification(self) -> bool {
+        matches!(
+            self,
+            Self::AppDismiss | Self::AppDismissAll | Self::AppNotificationAction
+        )
+    }
+
+    pub fn is_control(self) -> bool {
+        matches!(
+            self,
+            Self::AppCheck
+                | Self::AppClick
+                | Self::AppFill
+                | Self::AppCheckOn
+                | Self::AppCheckOff
+                | Self::AppExpand
+                | Self::AppCollapse
+                | Self::AppForegroundClick
+                | Self::AppForegroundDoubleClick
+                | Self::AppTripleClick
+                | Self::AppRightClick
+                | Self::AppHover
+                | Self::AppClear
+                | Self::AppFocus
+                | Self::AppToggle
+                | Self::AppScrollTo
+                | Self::AppRead
+                | Self::AppWait
+                | Self::AppSelect
+                | Self::AppMenuSelect
+                | Self::AppDrag
+                | Self::AppScroll
+                | Self::AppRequire
+        )
+    }
+
+    pub fn needs_target(self) -> bool {
+        self.is_control() || matches!(self, Self::AppDismiss | Self::AppNotificationAction)
+    }
+
+    pub fn accepts_template(self) -> bool {
+        !self.is_desktop()
+            || matches!(
+                self,
+                Self::AppFill | Self::AppRequire | Self::AppClipboardSet
+            )
+    }
+
+    pub fn activates_window(self) -> bool {
+        matches!(
+            self,
+            Self::AppForegroundClick
+                | Self::AppForegroundDoubleClick
+                | Self::AppTripleClick
+                | Self::AppRightClick
+                | Self::AppHover
+                | Self::AppMenuSelect
+                | Self::AppDrag
+                | Self::AppFocusWindow
+                | Self::AppForegroundPress
+                | Self::AppMouseMove
+                | Self::AppMouseWheel
+                | Self::AppRestore
+                | Self::AppLaunch
+                | Self::AppNotificationCenter
+        ) || self.is_notification()
+            || (cfg!(windows) && self == Self::AppFocus)
+    }
+
+    pub fn only_observes(self) -> bool {
+        matches!(
+            self,
+            Self::AppCheck
+                | Self::AppRead
+                | Self::AppRequire
+                | Self::AppWait
+                | Self::AppDiagnostics
+                | Self::AppClipboardRead
+                | Self::AppNotifications
+                | Self::AppDisplays
+                | Self::AppSurfaces
+        )
+    }
+
+    pub fn needs_access(self) -> bool {
+        !matches!(
+            self,
+            Self::AppClipboardSet
+                | Self::AppClipboardRead
+                | Self::AppClipboardClear
+                | Self::AppDiagnostics
+                | Self::AppDisplays
+        )
     }
 
     pub fn uses_text(self) -> bool {
         if self.is_desktop() {
-            return self == Self::AppFill;
+            return matches!(
+                self,
+                Self::AppFill
+                    | Self::AppSelect
+                    | Self::AppMenuSelect
+                    | Self::AppDrag
+                    | Self::AppScroll
+                    | Self::AppRequire
+                    | Self::AppResizeWindow
+                    | Self::AppMoveWindow
+                    | Self::AppPress
+                    | Self::AppForegroundPress
+                    | Self::AppMouseMove
+                    | Self::AppMouseClick
+                    | Self::AppMouseWheel
+                    | Self::AppClipboardSet
+                    | Self::AppNotificationAction
+            );
         }
         !matches!(self, Self::OpenUrl | Self::Pipeline | Self::Finish)
     }
@@ -163,7 +356,14 @@ impl Rule {
             expand(&step.text, |key| match key {
                 "待办.标题" | "待办.截止时间" => Ok(""),
                 "云效.状态" | "云效.编号" | "云效.标题" if can_read_item => Ok(""),
-                "上一步.结果" if i > 0 => Ok(""),
+                "上一步.结果" if i > 0 => {
+                    if self.steps[i - 1].kind == Kind::AppRead
+                        && !matches!(step.kind, Kind::AppFill | Kind::AppRequire)
+                    {
+                        return Err("读取的应用原文只可用于下一步本机填写或条件核对".into());
+                    }
+                    Ok("")
+                }
                 _ => Err("无效的变量，请检查关联工作项及步骤顺序".into()),
             })?;
             can_read_item |= step.kind == Kind::CreateWorkitem;
@@ -197,6 +397,22 @@ impl Step {
         Ok(())
     }
 
+    pub fn validate_destination(kind: Kind, app: &str, target: &str) -> Result<()> {
+        if kind.is_system() {
+            if !app.is_empty() {
+                return Err("系统步骤不能绑定应用".into());
+            }
+        } else {
+            Self::validate_app(app)?;
+        }
+        if kind.needs_target() {
+            Self::validate_target(target)?;
+        } else if !target.is_empty() {
+            return Err("此操作无需控件".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.kind.required_confirmation() && !self.confirm {
             return Err("此操作必须逐次确认".into());
@@ -221,21 +437,23 @@ impl Step {
         }
         match self.kind {
             kind if kind.is_desktop() => {
-                Self::validate_app(&self.app)?;
-                Self::validate_target(&self.target)?;
-                if kind.is_desktop_state()
+                Self::validate_destination(kind, &self.app, &self.target)?;
+                if !matches!(kind, Kind::AppCheck | Kind::AppFill | Kind::AppClick)
                     && (!self.url.is_empty()
                         || !self.repo.is_empty()
                         || extra_fields.iter().any(|v| !v.is_empty()))
                 {
-                    return Err("设置控件状态只需指定应用和控件".into());
+                    return Err("桌面步骤含无关字段，请重新选择操作".into());
                 }
                 if kind.uses_text() {
                     check_text(&self.text)?;
                 } else if !self.text.is_empty() {
                     return Err("此控件操作无需正文".into());
                 }
-                Ok(())
+                if !kind.accepts_template() && self.text.contains("{{") {
+                    return Err("此步骤需要明确参数，不支持变量".into());
+                }
+                crate::desktop_actions::validate_parameters(self)
             }
             Kind::Finish => Ok(()),
             Kind::OpenUrl => browser::validate_url(&self.url),
@@ -304,6 +522,50 @@ impl Step {
             Kind::AppExpand => "展开控件，已展开时不重复操作".into(),
             Kind::AppCollapse => "收起控件，已收起时不重复操作".into(),
             Kind::AppFill => format!("默认后台替换，应用可能自动保存\n{text}"),
+            Kind::AppForegroundClick => "前台点击控件，可能提交表单".into(),
+            Kind::AppForegroundDoubleClick => "前台双击控件".into(),
+            Kind::AppTripleClick => "前台三击控件".into(),
+            Kind::AppRightClick => "前台右击控件并打开菜单".into(),
+            Kind::AppHover => "前台悬停，会移动真实指针".into(),
+            Kind::AppClear => "清空文本框，原内容将丢失".into(),
+            Kind::AppFocus if cfg!(windows) => "切到前台聚焦控件".into(),
+            Kind::AppFocus => "应用内聚焦控件，应用可能切窗".into(),
+            Kind::AppToggle => "反转当前勾选状态一次".into(),
+            Kind::AppScrollTo => "滚动到目标控件".into(),
+            Kind::AppRead => "读取普通文本框，原文会保存在本机执行记录".into(),
+            Kind::AppWait => "等待控件出现，最多 10 秒".into(),
+            Kind::AppSelect => format!("后台选择选项\n{text}"),
+            Kind::AppMenuSelect => format!("前台选择菜单项\n{text}"),
+            Kind::AppDrag => format!("前台拖动到同一窗口内的目标控件\n{text}"),
+            Kind::AppScroll => format!("后台滚动区域\n{text}"),
+            Kind::AppRequire => format!("仅当文本框内容完全相同时继续，否则跳过剩余步骤\n{text}"),
+            Kind::AppLaunch => "启动应用，应用可能自行切窗".into(),
+            Kind::AppClose => "请求退出整个应用，可能有未保存的内容".into(),
+            Kind::AppFocusWindow => "将目标窗口切到前台".into(),
+            Kind::AppResizeWindow => format!("调整窗口大小（宽,高）\n{text}"),
+            Kind::AppMoveWindow => format!("移动窗口（左,上）\n{text}"),
+            Kind::AppMinimize => "最小化窗口".into(),
+            Kind::AppMaximize => "最大化窗口".into(),
+            Kind::AppRestore => "还原窗口，可能切换前台".into(),
+            Kind::AppPress => format!("不切窗按键，要求目标窗口已持有键盘焦点\n{text}"),
+            Kind::AppForegroundPress => format!("切到目标窗口并前台按键\n{text}"),
+            Kind::AppMouseMove => format!("移动前台指针到窗口内坐标\n{text}"),
+            Kind::AppMouseClick => format!("点击窗口内坐标，可能立即提交\n{text}"),
+            Kind::AppMouseWheel => format!("前台滚轮，移动指针到窗口内坐标\n{text}"),
+            Kind::AppScreenshot => {
+                "截取当前应用窗口，仅保存到本机 Pictures/TodoList，可能包含隐私".into()
+            }
+            Kind::AppSurfaces => "检查当前窗口的弹层".into(),
+            Kind::AppClipboardSet => format!("替换系统剪贴板文本，原内容将丢失\n{text}"),
+            Kind::AppClipboardClear => "清空系统剪贴板，原内容将丢失".into(),
+            Kind::AppClipboardRead => "检查剪贴板文本长度，不保留正文".into(),
+            Kind::AppDisplays => "读取显示器数量".into(),
+            Kind::AppNotificationCenter => "前台打开系统通知中心".into(),
+            Kind::AppDiagnostics => "检查内置组件和系统权限".into(),
+            Kind::AppNotifications => "统计已打开的通知中心内的通知".into(),
+            Kind::AppDismissAll => "前台清除该应用的全部通知，包括操作期间新到的通知".into(),
+            Kind::AppDismiss => "前台关闭这条通知".into(),
+            Kind::AppNotificationAction => format!("前台点击通知操作，可能触发外部操作\n{text}"),
             Kind::Draft => format!("生成个人微信草稿，需自行发送\n{text}"),
             Kind::OpenUrl => format!("用 Chrome 打开 {}", self.url),
             Kind::Fill => format!(

@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, shallowReactive, type Ref } from "vue";
-import { automation, isDesktop, needsConnection, type AutomationState, type Run } from "./automation";
+import { automation, isDesktop, needsConnection, type AutomationState, type Run, type Step } from "./automation";
+import { desktopStep } from "./desktopSteps";
 
 interface Check {
   detail: string;
@@ -14,6 +15,29 @@ let reads = Promise.resolve();
 
 const stamp = /^窗口与控件校验码 [a-f0-9]{24} [a-f0-9]{24}(?: -|(?:\.v2(?:\.[a-f0-9]{6}){5})? [a-f0-9]{24})\n/;
 
+// Remove only the expected binding immediately after a matching target.
+// Retain every occurrence of the same text in the user's payload.
+function displayBody(step: Step, target: string, body: string) {
+  const owner = `「${step.app}」`;
+  if (step.kind === "appScreenshot" || step.kind === "appSurfaces")
+    return target === owner + "当前窗口" ? body.replace(stamp, "") : body;
+  const scope = desktopStep(step.kind)?.target;
+  if (scope === "window" && target.startsWith(owner + " · "))
+    return body.replace(/^窗口校验码 [a-f0-9]{24}\n/, "");
+  if (scope === "notification" || step.kind === "appDismissAll") {
+    const prefix = owner + "通知 · ";
+    if (!target.startsWith(prefix)) return body;
+    const name = target.slice(prefix.length);
+    const matches = scope === "notification" ? name === `「${step.target}」` : /^全部 \d+ 条$/.test(name);
+    return matches ? body.replace(/^通知校验码 [a-f0-9]{24}\n/, "") : body;
+  }
+  if (scope !== "control" || !stamp.test(body)) return body;
+  const role = / · [a-zA-Z0-9-]{1,40}$/.exec(target);
+  if (!role || !target.startsWith("「") || !target.slice(0, role.index).endsWith(`」中的「${step.target}」`)) return body;
+  const content = body.replace(stamp, "");
+  return step.kind === "appClear" ? content.replace(/^(将清空 \d+ 个字符) · [a-f0-9]{24}\n/, "$1\n") : content;
+}
+
 export function useApprovalChecks(
   state: Ref<AutomationState | undefined>,
   onSettled: (run: Run, allowForeground: boolean) => void,
@@ -25,8 +49,7 @@ export function useApprovalChecks(
     if (rule && rule.taskId === run.taskId && step && isDesktop(step.kind) && !needsConnection(rule)) return rule;
   }
 
-  // Only the exact line after the task and desktop target is machine data.
-  // Leave lookalikes in the payload visible. IPC always receives the original.
+  // IPC always receives the original detail.
   function display(run: Run, title?: string) {
     const rule = localRule(run);
     if (!rule || !title) return run.detail;
@@ -35,10 +58,7 @@ export function useApprovalChecks(
     const end = run.detail.indexOf("\n", prefix.length);
     if (end < 0) return run.detail;
     const target = run.detail.slice(prefix.length, end);
-    const role = / · [a-zA-Z0-9-]{1,40}$/.exec(target);
-    const suffix = `」中的「${rule.steps[run.stepIndex].target}」`;
-    if (!role || !target.startsWith("「") || !target.slice(0, role.index).endsWith(suffix)) return run.detail;
-    return run.detail.slice(0, end + 1) + run.detail.slice(end + 1).replace(stamp, "");
+    return run.detail.slice(0, end + 1) + displayBody(rule.steps[run.stepIndex], target, run.detail.slice(end + 1));
   }
 
   const checks = shallowReactive(new Map<number, Check>());

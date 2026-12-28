@@ -176,6 +176,14 @@ impl Error {
             {
                 "该控件不支持前台输入"
             }
+            "POLICY_DENIED" if kind == Some("background_chord") => {
+                "系统不允许向后台应用发送此组合键"
+            }
+            "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" if headed => {
+                "目标不支持此前台操作，未更改执行方式"
+            }
+            "NOTIFICATION_NOT_FOUND" => "通知已移动或消失，请核对通知中心",
+            "PLATFORM_NOT_SUPPORTED" => "当前系统不支持此操作",
             "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" => "该控件不支持后台操作",
             "INVALID_ARGS" => "命令或控件参数被拒绝（INVALID_ARGS）",
             "TEXT_DROPPED" => "应用未完整接收文字（TEXT_DROPPED）",
@@ -203,7 +211,22 @@ impl Error {
             "set-value" => "填写",
             "type" if headed => "前台输入",
             "type" => "后台插入",
-            "click" => "点击",
+            "click" | "double-click" | "triple-click" | "right-click" => "点击",
+            "clear" => "清空",
+            "toggle" => "切换状态",
+            "select" => "选择",
+            "scroll" | "scroll-to" => "滚动",
+            "press" => "按键",
+            "hover" | "drag" | "mouse-wheel" | "mouse-move" | "mouse-click" => "指针操作",
+            "launch" | "close-app" => "应用操作",
+            "maximize" | "minimize" | "resize-window" | "move-window" | "focus-window"
+            | "restore" => "窗口操作",
+            "clipboard-set" | "clipboard-clear" => "剪贴板操作",
+            "screenshot" => "截图",
+            "open-system-surface"
+            | "notification-action"
+            | "dismiss-notification"
+            | "dismiss-all-notifications" => "通知操作",
             "check" => "勾选",
             "uncheck" => "取消勾选",
             "expand" => "展开",
@@ -320,6 +343,15 @@ impl Drop for Session {
     }
 }
 
+// The Mac driver stores a window's pre-maximize bounds under its state
+// root. Share only these commands, never snapshots, approvals or user sessions.
+static WINDOW_STATE: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+pub(crate) fn clear_window_state() {
+    if let Ok(mut active) = WINDOW_STATE.lock() {
+        active.take();
+    }
+}
+
 impl Driver for Session {
     fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Reply<T> {
         let mut cmd = Command::new(self.executable);
@@ -333,7 +365,22 @@ impl Driver for Session {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("AGENT_DESKTOP_HOME", self.scratch.join("state"))
+        let root = if matches!(args.first(), Some(&"maximize" | &"restore")) {
+            let mut state = WINDOW_STATE
+                .lock()
+                .map_err(|_| DispatchError::Blocked("无法读取窗口还原记录".into()))?;
+            if state.is_none() {
+                *state = Some(Session::new().map_err(DispatchError::Blocked)?);
+            }
+            state
+                .as_ref()
+                .ok_or_else(|| DispatchError::Blocked(INVALID.into()))?
+                .scratch
+                .join("frames")
+        } else {
+            self.scratch.join("state")
+        };
+        cmd.env("AGENT_DESKTOP_HOME", root)
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()

@@ -138,23 +138,121 @@ fn new_step(kind: Kind) -> Step {
     }
 }
 
+// Only separators outside quotes have grammar meaning. Require both operands
+// rather than converting a missing choice or condition into a bare click.
+fn operands<'a>(s: &'a str, sep: &str) -> Result<(&'a str, &'a str)> {
+    let (pos, _) = unquoted(s)
+        .find(|(i, _)| s[*i..].starts_with(sep))
+        .ok_or(UNRECOGNIZED)?;
+    let left = value(&s[..pos])?;
+    let right = &s[pos + sep.len()..];
+    value(right)?;
+    Ok((left, right))
+}
+
+fn device(input: &str) -> Result<Option<Step>> {
+    let kind = match input {
+        "清空剪贴板" => Kind::AppClipboardClear,
+        "检查剪贴板长度" => Kind::AppClipboardRead,
+        "统计显示器数量" | "查看显示器" => Kind::AppDisplays,
+        "打开通知中心" => Kind::AppNotificationCenter,
+        "统计通知数量" => Kind::AppNotifications,
+        "检查桌面能力" => Kind::AppDiagnostics,
+        _ => {
+            if let Some(text) = input.strip_prefix("写入剪贴板") {
+                let mut step = new_step(Kind::AppClipboardSet);
+                step.text = content(text)?;
+                step.validate()?;
+                return Ok(Some(step));
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(new_step(kind)))
+}
+
+const VERBS: &[(&str, Kind)] = &[
+    ("填入", Kind::AppFill),
+    ("填写", Kind::AppFill),
+    ("输入", Kind::AppFill),
+    ("前台单击", Kind::AppForegroundClick),
+    ("前台双击", Kind::AppForegroundDoubleClick),
+    ("前台点击", Kind::AppForegroundClick),
+    ("后台按键", Kind::AppPress),
+    ("前台按键", Kind::AppForegroundPress),
+    ("按键", Kind::AppPress),
+    ("按下", Kind::AppPress),
+    ("双击", Kind::AppForegroundDoubleClick),
+    ("三击", Kind::AppTripleClick),
+    ("右键点击", Kind::AppRightClick),
+    ("右击", Kind::AppRightClick),
+    ("右键", Kind::AppRightClick),
+    ("点击通知按钮", Kind::AppNotificationAction),
+    ("点击", Kind::AppClick),
+    ("检查", Kind::AppCheck),
+    ("查找", Kind::AppCheck),
+    ("读取", Kind::AppRead),
+    ("等待", Kind::AppWait),
+    ("如果", Kind::AppRequire),
+    ("判断", Kind::AppRequire),
+    ("取消勾选", Kind::AppCheckOff),
+    ("勾选", Kind::AppCheckOn),
+    ("反转勾选", Kind::AppToggle),
+    ("切换开关", Kind::AppToggle),
+    ("展开", Kind::AppExpand),
+    ("收起", Kind::AppCollapse),
+    ("折叠", Kind::AppCollapse),
+    ("前台选择", Kind::AppMenuSelect),
+    ("选择菜单项", Kind::AppMenuSelect),
+    ("选择", Kind::AppSelect),
+    ("悬停在", Kind::AppHover),
+    ("悬停", Kind::AppHover),
+    ("拖动", Kind::AppDrag),
+    ("拖拽", Kind::AppDrag),
+    ("滚动到", Kind::AppScrollTo),
+    ("滚动", Kind::AppScroll),
+    ("清空", Kind::AppClear),
+    ("聚焦", Kind::AppFocus),
+    ("切换到窗口", Kind::AppFocusWindow),
+    ("激活窗口", Kind::AppFocusWindow),
+    ("最大化窗口", Kind::AppMaximize),
+    ("最小化窗口", Kind::AppMinimize),
+    ("还原窗口", Kind::AppRestore),
+    ("调整窗口大小", Kind::AppResizeWindow),
+    ("移动窗口", Kind::AppMoveWindow),
+    ("移动鼠标", Kind::AppMouseMove),
+    ("按坐标点击", Kind::AppMouseClick),
+    ("鼠标滚轮", Kind::AppMouseWheel),
+    ("截取窗口", Kind::AppScreenshot),
+    ("窗口截图", Kind::AppScreenshot),
+    ("查看窗口弹层", Kind::AppSurfaces),
+    ("移除一条通知", Kind::AppDismiss),
+    ("移除应用全部通知", Kind::AppDismissAll),
+    ("移除全部通知", Kind::AppDismissAll),
+    ("移除通知", Kind::AppDismiss),
+];
+
 fn desktop<'a>(input: &'a str, current: &mut &'a str) -> Result<Step> {
+    for (verb, kind) in [
+        ("启动应用", Kind::AppLaunch),
+        ("启动", Kind::AppLaunch),
+        ("退出应用", Kind::AppClose),
+        ("退出", Kind::AppClose),
+    ] {
+        if let Some(app) = input.strip_prefix(verb) {
+            let mut step = new_step(kind);
+            *current = value(app)?;
+            step.app = (*current).into();
+            step.validate()?;
+            if kind == Kind::AppClose {
+                *current = "";
+            }
+            return Ok(step);
+        }
+    }
     let (input, select_app) = input
         .strip_prefix('在')
         .map_or((input, false), |s| (s.trim(), true));
-    const VERBS: &[(&str, Kind)] = &[
-        ("填入", Kind::AppFill),
-        ("填写", Kind::AppFill),
-        ("输入", Kind::AppFill),
-        ("点击", Kind::AppClick),
-        ("检查", Kind::AppCheck),
-        ("查找", Kind::AppCheck),
-        ("取消勾选", Kind::AppCheckOff),
-        ("勾选", Kind::AppCheckOn),
-        ("展开", Kind::AppExpand),
-        ("收起", Kind::AppCollapse),
-        ("折叠", Kind::AppCollapse),
-    ];
     for (i, _) in unquoted(input) {
         let (subject, rest) = input.split_at(i);
         if rest.starts_with("输入框") {
@@ -162,7 +260,7 @@ fn desktop<'a>(input: &'a str, current: &mut &'a str) -> Result<Step> {
         }
         let Some((object, kind)) = VERBS
             .iter()
-            .find_map(|(v, k)| rest.strip_prefix(v).map(|o| (o, *k)))
+            .find_map(|(verb, k)| rest.strip_prefix(verb).map(|o| (o.trim(), *k)))
         else {
             continue;
         };
@@ -173,25 +271,58 @@ fn desktop<'a>(input: &'a str, current: &mut &'a str) -> Result<Step> {
             .unwrap_or(subject);
         let mut step = new_step(kind);
         if kind == Kind::AppFill {
-            let target = if select_app {
-                let (pos, _) = unquoted(subject)
-                    .find(|(_, c)| *c == '的')
-                    .ok_or(UNRECOGNIZED)?;
-                let (app, field) = (&subject[..pos], &subject[pos + '的'.len_utf8()..]);
-                *current = value(app)?;
+            let field = if select_app {
+                let (app, field) = operands(subject, "的")?;
+                *current = app;
                 field
             } else {
                 subject
             };
-            step.target = value(target)?.into();
+            step.target = value(field)?.into();
             step.text = content(object)?;
         } else {
             if select_app {
                 *current = value(subject)?;
-            } else if !subject.trim().is_empty() {
+            } else if !subject.is_empty() {
                 return Err(UNRECOGNIZED.into());
             }
-            step.target = value(object)?.into();
+            match kind {
+                Kind::AppSelect
+                | Kind::AppMenuSelect
+                | Kind::AppDrag
+                | Kind::AppRequire
+                | Kind::AppNotificationAction => {
+                    let sep = match kind {
+                        Kind::AppRequire => "等于",
+                        Kind::AppDrag => "到",
+                        Kind::AppNotificationAction => "的",
+                        _ => "为",
+                    };
+                    let object = if kind == Kind::AppRequire {
+                        object.strip_suffix("才继续").unwrap_or(object)
+                    } else {
+                        object
+                    };
+                    let (target, text) = operands(object, sep)?;
+                    step.target = target.into();
+                    step.text = if kind == Kind::AppRequire {
+                        content(text)?
+                    } else {
+                        value(text)?.into()
+                    };
+                }
+                Kind::AppScroll => {
+                    let (pos, _) = unquoted(object)
+                        .find(|(_, c)| *c == '向' || c.is_whitespace())
+                        .ok_or(UNRECOGNIZED)?;
+                    step.target = value(&object[..pos])?.into();
+                    step.text = value(&object[pos..])?.into();
+                }
+                _ if kind.needs_target() => step.target = value(object)?.into(),
+                _ if kind.uses_text() => step.text = value(object)?.into(),
+                _ if object.is_empty() => {}
+                _ => return Err(UNRECOGNIZED.into()),
+            }
         }
         step.app = (*current).into();
         step.validate()?;
@@ -214,7 +345,10 @@ pub fn parse(prompt: &str) -> Result<Draft> {
             .or_else(|| clause.strip_prefix('再'))
             .unwrap_or(clause)
             .trim();
-        if let Some(urls) = clause.strip_prefix("打开").or_else(|| {
+        if let Some(system) = device(clause)? {
+            steps.push(system);
+            current = "";
+        } else if let Some(urls) = clause.strip_prefix("打开").or_else(|| {
             clause
                 .get(..8)
                 .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
@@ -236,10 +370,16 @@ pub fn parse(prompt: &str) -> Result<Draft> {
         }
     }
     let first = steps.first().ok_or(UNRECOGNIZED)?;
-    let name = if first.kind == Kind::OpenUrl {
-        "打开网页".into()
-    } else {
-        format!("操作 {}", first.app.chars().take(48).collect::<String>())
+    let name = match first.kind {
+        Kind::OpenUrl => "打开网页".into(),
+        Kind::AppClipboardSet => "写入剪贴板".into(),
+        Kind::AppClipboardClear => "清空剪贴板".into(),
+        Kind::AppClipboardRead => "检查剪贴板长度".into(),
+        Kind::AppDisplays => "统计显示器数量".into(),
+        Kind::AppNotifications => "统计通知数量".into(),
+        Kind::AppNotificationCenter => "打开通知中心".into(),
+        Kind::AppDiagnostics => "检查桌面能力".into(),
+        _ => format!("操作 {}", first.app.chars().take(48).collect::<String>()),
     };
     Ok(Draft {
         name,
@@ -353,3 +493,7 @@ mod tests {
         assert!(parse(&"https://example.org\n".repeat(9)).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "automation_flow_tests.rs"]
+mod flow_tests;

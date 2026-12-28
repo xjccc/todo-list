@@ -253,3 +253,25 @@ fn rejected_cards_report_the_boundary_and_only_redacted_change_categories() {
     assert!(recheck_reason(window, &changed).contains("WINDOW_CONTEXT_CHANGED"));
     assert!(d.writes.borrow().is_empty());
 }
+
+#[test]
+fn offscreen_scroll_target_and_its_parent_remain_bound_to_the_approval() {
+    let mut d = Fixture::new("应用");
+    let step = d.step(Kind::AppScrollTo, "详情");
+    d.snapshot["tree"]["children"] = json!([{
+        "role":"group","name":"某个条目","states":["offscreen"],"children":[{
+            "role":"button","name":"详情","ref_id":"@s123:e1","states":["offscreen"],
+            "available_actions":["ScrollTo"],"native_id":{"kind":"ax_identifier","value":"details"}
+        }]
+    }]);
+    let original = locate(&d, &step).unwrap().0;
+    for path in ["/name", "/children/0/native_id/value"] {
+        let mut changed = d.snapshot.clone();
+        *changed["tree"]["children"][0].pointer_mut(path).unwrap() = json!("new");
+        std::mem::swap(&mut changed, &mut d.snapshot);
+        assert_ne!(original, locate(&d, &step).unwrap().0);
+        d.snapshot = changed;
+    }
+    d.snapshot["tree"]["children"][0]["states"] = json!(["hidden", "offscreen"]);
+    assert!(locate(&d, &step).is_err());
+}

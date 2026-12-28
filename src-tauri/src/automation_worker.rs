@@ -175,6 +175,7 @@ enum Preparation {
 }
 enum Response {
     Blocked(String),
+    Stop(String),
     Done(String),
     Watching(u64),
     Finish,
@@ -187,13 +188,7 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
     let output = match step.kind {
         Kind::Finish => return Ok(Response::Finish),
         Kind::Draft => text,
-        Kind::AppCheck
-        | Kind::AppClick
-        | Kind::AppFill
-        | Kind::AppCheckOn
-        | Kind::AppCheckOff
-        | Kind::AppExpand
-        | Kind::AppCollapse => {
+        kind if kind.is_desktop() => {
             let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
             let target = step.clone();
             let foreground = work.foreground;
@@ -203,22 +198,13 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             .await
             .map_err(|_| "桌面操作中断，请核对应用内结果")?;
             match delivery {
-                Ok(()) => {}
+                Ok(desktop_actions::Outcome::Done(result)) => result,
+                Ok(desktop_actions::Outcome::Stop(reason)) => return Ok(Response::Stop(reason)),
                 Err(desktop_actions::DispatchError::Blocked(reason)) => {
                     return Ok(Response::Blocked(reason));
                 }
                 Err(desktop_actions::DispatchError::Uncertain(reason)) => return Err(reason),
             }
-            match step.kind {
-                Kind::AppClick => "已发出点击，请核对应用内结果",
-                Kind::AppFill => "已核对输入内容",
-                Kind::AppCheckOn => "已核实控件处于勾选状态",
-                Kind::AppCheckOff => "已核实控件未勾选",
-                Kind::AppExpand => "已核实控件已展开",
-                Kind::AppCollapse => "已核实控件已收起",
-                _ => "已找到指定控件",
-            }
-            .into()
         }
         Kind::OpenUrl => {
             browser::open(&step.url)?;
@@ -249,6 +235,7 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
                     .await?,
             ));
         }
+        _ => return Ok(Response::Blocked("不支持此步骤".into())),
     };
     Ok(Response::Done(output))
 }
@@ -325,14 +312,15 @@ pub async fn process_with_focus(
     }
     let outcome = perform(db, requests, &work, prepared).await;
     db.with(|store| match outcome {
+        Ok(Response::Stop(reason)) => store.end_action(id, "skipped", &reason, ""),
         Ok(Response::Blocked(reason)) => store.end_action(id, "failed", &reason, ""),
         Ok(Response::Finish) => store.complete_linked(&work),
         Ok(Response::Done(output)) => store.succeed(&work, &output),
         Ok(Response::Watching(number)) => store.watch_pipeline(id, number),
         Err(error) => {
             let status = if work.step().kind.connection().is_some()
-                || work.step().kind.is_desktop_state()
-                || matches!(work.step().kind, Kind::Ai | Kind::AppClick | Kind::AppFill)
+                || (work.step().kind.is_desktop() && !work.step().kind.only_observes())
+                || work.step().kind == Kind::Ai
             {
                 "unknown"
             } else {

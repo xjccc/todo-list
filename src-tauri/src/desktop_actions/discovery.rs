@@ -5,6 +5,13 @@ use super::{CHANGED, Driver, Session, Step, native, permission, ready};
 use crate::storage::Result;
 use serde::{Deserialize, Serialize};
 
+const NO_WINDOW: &str = "应用已运行，但没有可见窗口，请打开或还原目标窗口";
+const HIDDEN_WINDOW: &str = "窗口已最小化或不可见，请还原到当前桌面";
+
+pub(super) fn awaiting_window(detail: &str) -> bool {
+    matches!(detail, native::NO_APP | NO_WINDOW | HIDDEN_WINDOW)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Choice {
     pub name: String,
@@ -58,7 +65,7 @@ impl Application {
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(super) struct Window {
     pub app_name: String,
-    pid: u32,
+    pub(super) pid: u32,
     process_instance: Option<String>,
     pub id: String,
     pub title: String,
@@ -66,16 +73,19 @@ pub(super) struct Window {
     #[serde(skip_serializing)]
     pub is_focused: Option<bool>,
     accessible: bool,
-    minimized: Option<bool>,
-    visible: Option<bool>,
+    pub(super) minimized: Option<bool>,
+    pub(super) visible: Option<bool>,
 }
 
 impl Window {
+    pub(super) fn same_owner(&self, other: &Window) -> bool {
+        self.matches_instance(&other.id, other.pid, other.process_instance.as_deref())
+    }
     pub(super) fn matches_instance(&self, id: &str, pid: u32, instance: Option<&str>) -> bool {
         self.id == id && self.pid == pid && self.process_instance.as_deref() == instance
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&self, restoring: bool) -> Result<()> {
         if self.pid == 0
             || self.pid == std::process::id()
             || self.process_instance.as_deref().is_none_or(str::is_empty)
@@ -87,8 +97,10 @@ impl Window {
         {
             return Err("无法核实窗口身份，不能操作待办清单自身".into());
         }
-        if self.minimized == Some(true) || self.visible == Some(false) {
-            return Err("窗口已最小化或不可见，请还原到当前桌面".into());
+        if (self.minimized == Some(true) || self.visible == Some(false))
+            && !(restoring && self.minimized == Some(true))
+        {
+            return Err(HIDDEN_WINDOW.into());
         }
         if !self.accessible {
             return Err(permission::INACCESSIBLE.into());
@@ -110,7 +122,9 @@ pub(super) fn applications(driver: &impl Driver) -> Result<Vec<Choice>> {
     let inventory: Inventory = driver.read(&["list-apps"])?;
     let windows: Vec<Window> = driver.read(&["list-windows"])?;
     Ok(choices(inventory.apps.iter().filter(|app| {
-        windows.iter().any(|w| app.owns(w) && w.check().is_ok())
+        windows
+            .iter()
+            .any(|w| app.owns(w) && w.check(false).is_ok())
     })))
 }
 
@@ -158,6 +172,16 @@ fn scoped(driver: &impl Driver, query: &str) -> Result<Vec<Window>> {
 }
 
 pub(super) fn resolve(driver: &impl Driver, query: &str) -> std::result::Result<Owner, Problem> {
+    resolve_window(driver, query, false)
+}
+
+// Only restore may act on a positively identified minimized window. It still
+// needs a unique instance, live process token and accessibility permission.
+pub(super) fn resolve_window(
+    driver: &impl Driver,
+    query: &str,
+    restoring: bool,
+) -> std::result::Result<Owner, Problem> {
     Step::validate_app(query)?;
     let inventory: Inventory = driver.read(&["list-apps", "--app", query])?;
     let windows = match scoped(driver, query) {
@@ -176,7 +200,7 @@ pub(super) fn resolve(driver: &impl Driver, query: &str) -> std::result::Result<
             c.name.eq_ignore_ascii_case(query) || c.identifier.eq_ignore_ascii_case(query)
         });
         let detail = if running {
-            "应用已运行，但没有可见窗口，请打开或还原目标窗口"
+            NO_WINDOW
         } else if !candidates.is_empty() {
             "没有精确匹配的窗口，请选择应用或还原窗口后再预检"
         } else {
@@ -207,7 +231,7 @@ pub(super) fn resolve(driver: &impl Driver, query: &str) -> std::result::Result<
         .into_iter()
         .next()
         .ok_or_else(|| CHANGED.to_string())?;
-    window.check()?;
+    window.check(restoring)?;
     let mut owners = inventory.apps.iter().filter(|a| a.owns(&window));
     let app = owners
         .next()
@@ -225,4 +249,16 @@ pub(super) fn verify(driver: &impl Driver, query: &str, owner: &Owner) -> Result
         return Err(CHANGED.into());
     }
     Ok(())
+}
+
+// The launch command can report a localized display name instead of the
+// requested bundle id. Verify the returned lifetime against that scoped list.
+pub(super) fn running(driver: &impl Driver, query: &str, pid: u32, instance: &str) -> Result<bool> {
+    let inventory: Inventory = driver.read(&["list-apps", "--app", query])?;
+    Ok(inventory
+        .apps
+        .iter()
+        .filter(|a| a.pid == pid && a.process_instance.as_deref() == Some(instance))
+        .count()
+        == 1)
 }

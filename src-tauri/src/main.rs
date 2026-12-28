@@ -427,6 +427,9 @@ fn main() {
     app.manage(Database::new(data_directory.join("tasks.sqlite3")));
     app.manage(updater::Updates::new(app.handle()));
     app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            desktop_actions::clear_window_state();
+        }
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..
         } = &event

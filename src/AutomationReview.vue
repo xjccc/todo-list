@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { actions, automation, isDesktop, isDesktopState, missingConnections, needsConnection, textLabels, triggerLabel,
+import { acceptsPrevious, actions, automation, isDesktop, isDesktopState, missingConnections, needsConnection,
+  needsDesktopPermission, textLabel, triggerLabel,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
+import { desktopStep } from "./desktopSteps";
 import type { Task } from "./tasks";
 import { useActivationGuard } from "./useActivationGuard";
 import AutomationChoices from "./AutomationChoices.vue";
@@ -26,14 +28,23 @@ let version = 0;
 let closed = false;
 
 // AI suggestions may omit fields that the manual form normally requires.
-function missingField(step: Step) {
+function missingField(step: Step, index: number) {
   const kind = step.kind;
-  if (isDesktop(kind) && (!step.app.trim() || !step.target.trim())) return "请填写应用和控件";
+  const spec = desktopStep(kind);
+  if (spec) {
+    if (!step.confirm) return "桌面步骤需要逐次确认";
+    if (spec.target !== "system" && !step.app.trim()) return "请填写应用";
+    if (spec.target === "control" && !step.target.trim()) return "请填写控件";
+    if (spec.target === "notification" && !step.target.trim()) return "请填写通知标题";
+    if (!spec.parameter?.variables && step.text.includes("{{")) return "该参数不能使用变量";
+  }
+  if (step.text.includes("{{上一步.结果}}") && !acceptsPrevious(kind, rule.value.steps[index - 1]?.kind))
+    return index === 0 ? "第一步没有上一步结果" : "读取的控件内容仅可用于填写或条件判断";
   if ((kind === "openUrl" || kind === "fill") && !step.url.trim()) return "请填写网址";
   if (kind === "fill" && !step.field.trim()) return "请填写表单字段";
   if (kind === "createWorkitem" && !(step.projectId && step.typeId && step.assignee)) return "请填写项目、类型和负责人";
   if (kind === "pipeline" && !(step.pipelineId && step.repo && step.tag)) return "请填写流水线、代码库和标签";
-  if (textLabels[kind] && !step.text.trim()) return "请填写正文";
+  if (textLabel(kind) && !step.text.trim()) return "请填写" + textLabel(kind);
   return "";
 }
 const incomplete = computed(() => rule.value.steps.map(missingField));
@@ -101,7 +112,7 @@ function stepResult(step: Step, index: number) {
   const check = checks.value[index];
   if (!check) return { label: "未就绪", detail: failure.value || "预检结果不完整，请重新预检。", warning: true };
   if (check.ready) return { label: "已就绪", detail: check.detail, ready: true };
-  if (check.deferred && checks.value[0]?.ready) return { label: "执行时检查", detail: check.detail };
+  if (check.deferred) return { label: "执行时检查", detail: check.detail };
   return { label: "未就绪", detail: check.detail, warning: true };
 }
 const results = computed(() => rule.value.steps.map(stepResult));
@@ -152,12 +163,16 @@ function sample(value: string) {
           <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
           <span>{{ step.confirm ? '需确认' : '自动执行' }}</span>
         </div>
-        <p v-if="isDesktop(step.kind)" class="target">{{ step.app }} · {{ step.target }}</p>
+        <template v-if="isDesktop(step.kind)">
+          <p v-if="step.app" class="target">{{ step.app }}{{ step.target ? " · " + step.target : "" }}</p>
+          <p v-if="desktopStep(step.kind)?.foreground" class="warning">前台操作，可能切换窗口或移动指针。</p>
+          <p v-if="desktopStep(step.kind)?.note">{{ desktopStep(step.kind)?.note }}</p>
+        </template>
         <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
         <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
         <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
         <p v-if="step.url">{{ step.url }} {{ step.field }}</p>
-        <div class="sample" v-if="step.text">{{ sample(step.text) }}</div>
+        <div class="sample" v-if="step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ sample(step.text) }}</div>
         <div role="status">
           <p class="result" :class="{ warning: results[index].warning }">
             <UiIcon :name="results[index].warning ? 'circle-alert' : results[index].ready ? 'check' : 'clock'" :size="14"/>
@@ -168,11 +183,9 @@ function sample(value: string) {
         <AutomationChoices v-if="checks[index]?.choices.length" :items="checks[index].choices" @choose="selectApp(index, $event)"/>
       </section>
       <template v-if="hasDesktop">
-        <AutomationPermission @recheck="checkApps"/>
-        <p>预检只读取本机窗口和控件。执行时会再次核对，应用步骤需逐次确认。</p>
+        <AutomationPermission v-if="rule.steps.some(needsDesktopPermission)" @recheck="checkApps"/>
+        <p>预检只在本机检查目标，不执行操作。桌面步骤需逐次确认。</p>
         <p v-if="rule.steps.some(s=>isDesktopState(s.kind))">控件已处于目标状态时不会重复操作，无法核实时停止。</p>
-        <p v-if="rule.steps.some(s=>s.kind==='appClick')">点击可能发送或提交内容。</p>
-        <p v-if="rule.steps.some(s=>s.kind==='appFill')">请在执行前核对填写方式。「后台定位填写」可能切窗或自动保存，「后台替换」会覆盖原值。</p>
       </template>
       <p>已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>
       <p v-if="rule.steps.some(step => /\{\{(云效|上一步)\./.test(step.text))">云效和上一步的变量将在执行时替换。</p>

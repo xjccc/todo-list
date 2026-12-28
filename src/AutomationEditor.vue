@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
-import { isDesktop, makeStep, triggerLabel, triggers, type Proposal, type Rule } from "./automation";
+import { needsDesktopPermission, makeStep, triggerLabel, triggers, type Proposal, type Rule } from "./automation";
 import AutomationReview from "./AutomationReview.vue";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
@@ -31,7 +31,7 @@ const scroller = ref<HTMLElement>();
 const stepsPanel = ref<HTMLElement>();
 const prompt = ref("");
 const permissionRevision = ref(0);
-const hasDesktop = computed(() => rule.value.steps.some(step => isDesktop(step.kind)));
+const needsPermission = computed(() => rule.value.steps.some(needsDesktopPermission));
 function edit() {
   composing.value = false;
   replacing.value = true;
@@ -132,9 +132,9 @@ function confirm(revision: string | null) {
       </section>
       <AutomationLink v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
-        <AutomationPermission v-if="hasDesktop" @recheck="permissionRevision++"/>
+        <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
         <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]"
-          :permission-revision="permissionRevision" :index="index" :count="rule.steps.length"
+          :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />
       </div>

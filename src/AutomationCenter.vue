@@ -192,11 +192,11 @@ async function preflight(rule: Rule, approved: number[]) {
     const failed = results.flatMap((result, index) => result && !result.ready ? [index] : []);
     if (!failed.length) return true;
 
-    // Only controls that can appear after step 1 may be checked later.
+    // Only the exact steps marked as deferred can be checked later.
     // A new missing step needs fresh consent even on the same rule.
     const blocking = failed.find(index => !results[index]?.deferred);
-    const first = results[0]?.ready && blocking !== undefined ? blocking : failed[0];
-    if (results[0]?.ready && blocking === undefined) {
+    const first = blocking ?? failed[0];
+    if (blocking === undefined) {
       if (failed.every(index => approved.includes(index))) return true;
       deferredStart.value = { rule, indexes: failed };
       guard();
@@ -350,7 +350,7 @@ onBeforeUnmount(() => {
             <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
             <p>{{ run.scheduledAt }} · 第 {{ run.stepIndex+1 }} 步</p>
             <div v-if="run.status==='queued' && run.waitingForFocus===true" class="notice" role="status">
-              {{ windowFocused ? "正在核对下一步…" : "前台输入已完成，请切回待办清单核对下一步" }}
+              {{ windowFocused ? "正在核对下一步…" : "请切回待办清单核对下一步" }}
             </div>
             <div v-else-if="checks.current(run)?.error" class="check-error" role="alert">{{ checks.current(run)?.error }}</div>
             <div v-else-if="checks.current(run)?.pending" class="notice" role="status">正在核对当前窗口和控件…</div>

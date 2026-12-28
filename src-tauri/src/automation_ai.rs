@@ -13,7 +13,15 @@ pub const PROMPT: &str = concat!(
     "已打开的应用支持 appCheck（仅检查控件是否存在）、appClick（点击）、appFill（填写）。",
     "用户明确要求改变控件状态时，用 appCheckOn（勾选）、appCheckOff（取消勾选）、appExpand（展开）、appCollapse（收起）。",
     "达到目标状态就不再触发。禁止用点击代替状态操作，也不要把检查指令改成写入。意图不明时不要猜测目标状态。",
-    "每个应用步骤都要填写 app 应用名和 target 控件名称或 #标识，仅 appFill 还需要 text。保留精确名称，缺失的名称留空供选择，禁止坐标、按键或命令。",
+    "均优先后台。控件操作使用 app 应用名和 target 完整控件名或 #标识，appFill 另用 text。不要以坐标代替名称。",
+    "控件还可用 appFocus 聚焦、appWait 等待出现、appRead 读取普通输入框、appClear 清空、appScrollTo 滚动到、appToggle 明确反转一次。",
+    "另需 text 的控件动作：appRequire 值相等才继续，不符跳过余下，appSelect 后台选择选项，appScroll 滚动如 down 3。",
+    "仅在用户明确指定前台动作时使用 appForegroundClick、appForegroundDoubleClick 双击、appTripleClick、appRightClick、appHover、appMenuSelect 选菜单项(text)、appDrag 拖到同窗目标名(text)。",
+    "应用动作只用 app，不用 target：appLaunch 启动已安装应用，appClose 退出应用，appFocusWindow 切窗口，appMinimize、appMaximize、appRestore、appScreenshot 窗口截图、appSurfaces 弹层。",
+    "另需 text 参数：appMoveWindow 位置、appResizeWindow 尺寸、appMouseClick 坐标点击、appMouseMove 移鼠标均用整数对如 120,80。appMouseWheel 用 x,y,行数。禁止猜坐标。appPress 后台按键、appForegroundPress 前台按键仅允许常用导航和快捷键，如 tab、cmd+f、ctrl+s。",
+    "本机步骤不用 app 和 target：appClipboardRead 仅检查长度、appClipboardSet 写剪贴板(text)、appClipboardClear、appDisplays、appDiagnostics、appNotificationCenter 打开通知中心、appNotifications 数量。",
+    "appDismissAll 只用 app(指定来源的全部通知)，appDismiss 还要 target 通知标题，appNotificationAction 还要 text 按钮名称。不得自行添加截图、清除、读取、剪贴板、通知、退出或前台动作。",
+    "桌面仅 appFill、appRequire、appClipboardSet 的 text 可含变量。appRead 读到的上一步结果只可用于 appFill 或 appRequire。无法安全表达的请求返回空 steps，不能省略条件。",
     r#"例如在应用中填入待办标题再保存可用 [{"kind":"appFill","app":"笔记","target":"正文","text":"{{待办.标题}}","confirm":true},{"kind":"appClick","app":"笔记","target":"保存","confirm":true}]。"#,
     "openUrl 用 url，fill 用 url、field 和 text。createWorkitem 用 projectId、typeId、assignee 和 text 标题。pipeline 用 pipelineId、repo、tag。",
     "text 可用 {{待办.标题}} {{待办.截止时间}} {{云效.状态}} {{云效.编号}} {{云效.标题}}，非首步还可用 {{上一步.结果}}。不输出凭据、脚本。"
@@ -45,10 +53,25 @@ pub fn parse(raw: &str) -> Result<Draft> {
     }
     for step in &mut draft.steps {
         step.confirm = true;
+        if step.kind == Kind::AppToggle && !step.text.is_empty() {
+            return Err("反转开关只接受明确控件，不接受额外参数".into());
+        }
         if !step.kind.uses_text() {
             step.text.clear();
         }
         if step.kind.is_desktop() {
+            if (step.kind.is_system() && !step.app.is_empty())
+                || (!step.kind.needs_target() && !step.target.is_empty())
+                || (!step.kind.accepts_template() && step.text.contains("{{"))
+            {
+                return Err("桌面步骤与目标或参数不匹配".into());
+            }
+            if (step.kind.is_system() || !step.app.is_empty())
+                && (!step.kind.needs_target() || !step.target.is_empty())
+                && (!step.kind.uses_text() || !step.text.is_empty())
+            {
+                crate::desktop_actions::validate_parameters(step)?;
+            }
             if !step.app.is_empty() {
                 Step::validate_app(&step.app)?;
             }

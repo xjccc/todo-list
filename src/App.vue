@@ -383,17 +383,23 @@ const cycleStatus = shallowRef<ShortcutStatus | null>(null);
 const cycleKey = computed(() => cycleStatus.value?.config.key ?? "S");
 const windowKeys = computed(() => cycleKey.value ? (windows.value ? "Ctrl+Alt+" : "⌘⌥") + cycleKey.value : "");
 const windowAriaKeys = computed(() => cycleKey.value ? (windows.value ? "Control+Alt+" : "Meta+Alt+") + cycleKey.value : undefined);
-const shrinkTitle = computed(() => {
+const cycleTitle = computed(() => {
   const { snapEdge, snapCorner } = prefs.value.display;
-  const target = snapEdge ? " · " + snapCorners[snapCorner] : "";
-  return "缩为悬浮窗" + target + (windowKeys.value ? " (" + windowKeys.value + ")" : "");
+  const label = edge.value ? "恢复完整清单" : compact.value ? "缩为单项贴条" : "缩为悬浮窗";
+  const target = !edge.value && snapEdge ? " · " + snapCorners[snapCorner] : "";
+  return label + target + (windowKeys.value ? " (" + windowKeys.value + ")" : "");
 });
-function cycleBlocked() {
+function cycleBlocked(fromButton: boolean) {
   return settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value
-    || hasDraft.value || !!document.querySelector("dialog[open], .anchored-popover");
+    || (!fromButton && hasDraft.value) || !!document.querySelector("dialog[open], .anchored-popover");
 }
-async function cycleWindow() {
-  if (cycleBlocked() || !await idle.expand() || cycleBlocked()) return;
+async function cycleWindow(fromButton = false) {
+  // Let switchDisplay explain a blocked click. Shortcuts stay silent while typing.
+  if (fromButton) {
+    dismissMenu();
+    await nextTick();
+  }
+  if (cycleBlocked(fromButton) || !await idle.expand() || cycleBlocked(fromButton)) return;
   await switchDisplay(edge.value ? "full" : compact.value ? "edge" : "compact");
 }
 async function connectCycle() {
@@ -899,11 +905,13 @@ function confirmRestore() {
 
     <template v-else-if="compact">
       <h1 class="sr-only">{{ edge ? '单项贴条' : '专注待办' }}</h1>
-      <header v-if="!edge" class="compact-header" :inert="previewId !== null" @pointerdown="dragHeader">
-        <FocusControls :edge="false" :focus="prefs.display.focus" :locked="locked"
+      <header class="compact-header" :inert="previewId !== null" @pointerdown="dragHeader">
+        <FocusControls :key="prefs.display.mode" :edge="edge" :focus="prefs.display.focus" :locked="locked"
+          :cycle-title="cycleTitle" :cycle-keys="windowAriaKeys" @cycle="cycleWindow(true)"
           @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
       </header>
-      <section class="compact-scroll inset-scroll" :class="{ scrolling, 'show-completed': showCompactCompleted && completed.length }"
+      <section :key="prefs.display.mode" class="compact-scroll inset-scroll"
+        :class="{ scrolling, 'show-completed': showCompactCompleted && completed.length }"
         @scroll="onScroll"
         :inert="previewId !== null" aria-label="悬浮待办">
         <div v-if="edge" class="edge-row" @pointerdown="dragHeader">
@@ -919,8 +927,6 @@ function confirmRestore() {
             </div>
           </template>
           <span v-if="!visibleFocusItems.length" class="edge-empty">暂无符合条件的待办。<button @click="switchDisplay('full')">展开清单</button></span>
-          <FocusControls edge :focus="prefs.display.focus" :locked="locked"
-            @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
         </div>
         <ul v-else-if="visibleFocusItems.length" class="task-list">
           <TaskRow v-for="task in visibleFocusItems" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
@@ -981,9 +987,9 @@ function confirmRestore() {
           <button aria-label="提醒中心" title="提醒中心与免打扰" :disabled="locked" @click="center=true">
             <UiIcon name="bell" :size="18"/>
           </button>
-          <button aria-label="切换到悬浮窗" :title="shrinkTitle" :disabled="locked"
+          <button aria-label="切换到悬浮窗" :title="cycleTitle" :disabled="locked"
             :aria-description="focusLabels[prefs.display.focus] + ' · 最多 ' + prefs.display.count + ' 项'"
-            :aria-keyshortcuts="windowAriaKeys" @click="switchDisplay('compact')">
+            :aria-keyshortcuts="windowAriaKeys" @click="cycleWindow(true)">
             <UiIcon name="compact" :size="18" />
           </button>
           <button class="pin" :class="{ active: pinned }" :aria-pressed="pinned" :disabled="locked"
@@ -1297,8 +1303,10 @@ function confirmRestore() {
 .todo[data-platform="windows"] .new-task { border-radius: 12px; }
 .todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
 .todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
-.compact:not(.edge) .compact-header { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
-.compact-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.compact-header {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: 6px;
+  border-bottom: 1px solid var(--line); padding-bottom: 4px;
+}
 .compact-header .controls { margin-right: -6px; }
 .controls button:focus-visible, .compact-header button:focus-visible { outline-offset: -2px; }
 .compact-scroll { padding-block: 0; border-top: 0; }
@@ -1313,13 +1321,14 @@ function confirmRestore() {
 .empty button, .edge-empty button { font-size: 13px; font-weight: 600; padding: 6px; color: var(--accent); }
 .finished label { display: flex; align-items: center; gap: 11px; padding: 10px 3px; border-top: 1px solid var(--line); cursor: pointer; }
 .finished span { flex: 1; min-width: 0; color: var(--muted); font-size: 13px; text-decoration: line-through; overflow-wrap: anywhere; }
-.todo.edge { gap: 4px; padding: 6px 0; }
+.todo.edge { padding-inline: 0; }
+.edge .compact-header { margin-inline: 17px; }
 .todo.edge .compact-scroll { margin-inline-end: 0; padding: 0; }
 @media (forced-colors: none) and (prefers-contrast: no-preference) {
   .todo.edge .edge-row { padding-inline-end: 0; }
   .todo.edge .finished { margin-inline-end: 3px; }
 }
-.edge-row { display: flex; gap: 10px; align-items: center; padding: 10px 12px 10px 19px; min-height: 74px; border-bottom: 1px solid var(--line); }
+.edge-row { display: flex; gap: 10px; align-items: center; padding: 7px 12px 7px 19px; min-height: 62px; border-bottom: 1px solid var(--line); }
 .edge-row .compact-title { min-width: 0; flex: 1; line-height: 1.45; font-size: 15px; font-weight: 550; }
 .edge-row small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-weight: 450; }
 .edge-row .overdue { color: var(--danger); }
@@ -1349,7 +1358,14 @@ function confirmRestore() {
 @media (max-height: 189px) {
   .title-preview-dialog { gap: 6px; padding: 7px 10px; }
   .title-preview-dialog button { padding-block: 5px; }
-  .edge .show-completed .edge-row, .edge:has(.banner) .edge-row { min-height: 54px; padding-block: 5px; }
+  .edge .show-completed .edge-row { min-height: 54px; padding-block: 5px; }
+  /* Keep the toolbar, current task, completed toggle and undo visible at 320 × 148. */
+  .todo.edge:has(.banner) { gap: 2px; padding-bottom: 3px; }
+  .edge:has(.banner) .compact-header { padding-bottom: 1px; }
+  .edge:has(.banner) .edge-row { min-height: 47px; padding-block: 2px; }
+  .edge .banner { min-height: 32px; padding-block: 2px; }
+  .edge .banner.update { order: 0; }
+  .edge .banner.update:has(~ .banner) { display: none; }
 }
 @media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
   .todo[data-material], .todo[data-material][data-surface="dense"] { background: var(--base); }

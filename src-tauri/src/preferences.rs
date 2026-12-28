@@ -327,8 +327,7 @@ fn apply_mode_at(
         .map_err(|_| "无法恢复置顶设置")?;
     #[cfg(target_os = "macos")]
     set_window_chrome(window, floating)?;
-    window
-        .set_resizable(mode != ViewMode::Edge)
+    crate::window::set_main_resizable(window, mode != ViewMode::Edge)
         .map_err(|_| "无法恢复窗口调整")?;
     let min_height = crate::window::min_height(display);
     window
@@ -364,7 +363,7 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
         crate::window::set_settings_expanded(&window, true);
         #[cfg(target_os = "macos")]
         set_window_chrome(&window, false)?;
-        window.set_resizable(true).map_err(|_| "无法显示完整设置")?;
+        crate::window::set_main_resizable(&window, true).map_err(|_| "无法显示完整设置")?;
         window
             .set_min_size(Some(LogicalSize::new(320.0, 340.0)))
             .map_err(|_| "无法显示完整设置")?;

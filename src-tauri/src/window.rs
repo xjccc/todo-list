@@ -19,6 +19,18 @@ pub struct WindowRuntime {
     watching_drag: AtomicBool,
 }
 
+// On macOS, setting resizability rewrites the style mask even when the
+// flag is unchanged. Tao then makes its own view the first responder. Give
+// keyboard input back to WKWebView without activating a background window.
+pub(crate) fn set_main_resizable(window: &WebviewWindow, enabled: bool) -> tauri::Result<()> {
+    window.set_resizable(enabled)?;
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        window.as_ref().set_focus()?;
+    }
+    Ok(())
+}
+
 pub fn set_auto_snap(window: &WebviewWindow, enabled: bool) {
     window
         .state::<WindowRuntime>()

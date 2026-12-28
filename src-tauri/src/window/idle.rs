@@ -67,8 +67,7 @@ fn restore(window: &WebviewWindow, frame: Frame) -> Result<()> {
     window
         .set_decorations(frame.decorated)
         .map_err(|_| "无法恢复窗口边框")?;
-    window
-        .set_resizable(frame.resizable)
+    super::set_main_resizable(window, frame.resizable)
         .and_then(|_| window.set_min_size(Some(LogicalSize::new(320., frame.min_height))))
         .and_then(|_| window.set_size(frame.size))
         .and_then(|_| window.set_position(frame.position))
@@ -142,7 +141,7 @@ pub fn set_window_collapsed(window: WebviewWindow, collapsed: bool) -> Result<bo
     let result = window
         .set_min_size(None::<LogicalSize<f64>>)
         .and_then(|_| window.set_decorations(false))
-        .and_then(|_| window.set_resizable(false))
+        .and_then(|_| super::set_main_resizable(&window, false))
         .and_then(|_| window.set_size(PhysicalSize::new(tab.width, tab.height)))
         .and_then(|_| window.set_position(PhysicalPosition::new(tab.x, tab.y)))
         .and_then(|_| window.set_always_on_top(true));

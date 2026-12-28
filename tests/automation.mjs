@@ -19,6 +19,10 @@ function installAutomation() {
   api.invoke = async (cmd, args) => {
     switch (cmd) {
       case "automation_list": {
+        if (state.holdList) {
+          state.holdList=false;
+          await new Promise(resolve=>state.releaseList=resolve);
+        }
         // Pending first, newest first, as in storage/automation.rs. Approving
         // one item can move another item's button to the same screen position.
         const runs = [...state.runs].sort((a,b)=>
@@ -34,6 +38,10 @@ function installAutomation() {
         state.searches.push(structuredClone(args));
         return [{id:"item_1",number:"BMS-218",title:"联调测试",status:"进行中"}];
       case "automation_save": {
+        if (state.holdSave) {
+          state.holdSave=false;
+          await new Promise(resolve=>state.releaseSave=resolve);
+        }
         if (args.expectedRevision && args.expectedRevision!==state.profile.revision) throw "连接已更改";
         const task = window.todoFixture.tasks.find(t=>t.id===args.rule.taskId);
         if (args.rule.enabled && args.expectedTask?.title!==task.title) throw "待办已更改";
@@ -589,6 +597,98 @@ async function exercisePermissionRecovery(page, modal, button, fits) {
   await button("关闭执行中心").click();
 }
 
+async function exerciseCenterRecovery(page, modal, button, fits) {
+  const openMenu=async () => {
+    await button("更多设置").click();
+    await button("执行中心").click();
+  };
+  const retry=button("重新打开执行中心");
+  const nativeClose=()=>modal.evaluate(dialog=>dialog.close());
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.holdList=true;
+    f.permission={state:"granted",detail:""};
+    f.runs=[{id:1,ruleId:"original",taskId:"local",name:"TL-080-AI-111",scheduledAt:"2026-12-28 13:22",
+      status:"unknown",stepIndex:0,detail:"桌面操作未能核实",output:"",permissionDenied:false}];
+    const show=HTMLDialogElement.prototype.showModal;
+    f.openAttempts=0;
+    HTMLDialogElement.prototype.showModal=function(){
+      if (this.matches(".actions-center")) {
+        if (++f.openAttempts===1) throw new DOMException("模拟打开失败");
+        if (f.openAttempts===2) return;
+      }
+      return show.call(this);
+    };
+  });
+  await openMenu();
+  await retry.waitFor();
+  await assertReachable(retry);
+  await retry.click();
+  assert.equal(await page.evaluate(()=>window.automationFixture.openAttempts),2);
+  await openMenu();
+  await modal.getByText(/正在读取操作和执行记录/).waitFor();
+  await page.evaluate(()=>window.automationFixture.releaseList());
+  await modal.getByText("结果待核对",{exact:true}).waitFor();
+  await fits("center-unknown");
+  await nativeClose();
+  await modal.waitFor({state:"detached"});
+  await openMenu();
+  await modal.getByText("结果待核对",{exact:true}).waitFor();
+  await page.keyboard.press("Escape");
+  await modal.waitFor({state:"detached"});
+
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.runs=[1,2,3].map(id=>({...f.runs[0],id,status:"pending",detail:"请核对应用、目标控件、操作正文"}));
+    window.dispatchEvent(new Event("focus"));
+  });
+  // At this height the menu and first approval can have the same hit target.
+  const viewport=page.viewportSize();
+  await page.setViewportSize({...viewport,height:400});
+  await button("更多设置").click();
+  await clickTwiceAtSamePoint(page,button("执行中心"),button("确认执行").first());
+  assert.equal(await button("确认执行").first().isDisabled(),true);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[]);
+  await button("关闭执行中心").click();
+  await page.setViewportSize(viewport);
+  await button("查看待确认操作").click();
+  await button("确认执行").first().waitFor();
+  await button("操作").click();
+  await button("添加操作").click();
+  const description=modal.getByLabel("描述自动化需求");
+  const prompt="截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」";
+  await description.fill(prompt);
+  await nativeClose();
+  await retry.waitFor();
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  assert.equal(await description.inputValue(),prompt);
+  await button("生成预览").click();
+  await modal.locator(".preview-step").last().getByText(/已就绪/).waitFor();
+  await page.evaluate(()=>window.automationFixture.holdSave=true);
+  await button("保存并启用").click();
+  await page.waitForFunction(()=>!!window.automationFixture.releaseSave);
+  await nativeClose();
+  await retry.click();
+  assert.equal(await button("保存并启用").isDisabled(),true);
+  await page.evaluate(()=>window.automationFixture.releaseSave());
+  await modal.getByText("操作已保存").waitFor();
+
+  // Reopening cannot authorize a pending manual launch from the previous view.
+  await page.evaluate(()=>window.automationFixture.holdPreflight=true);
+  await button("手动执行").click();
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
+  await nativeClose();
+  await retry.click();
+  await page.evaluate(()=>window.automationFixture.resume());
+  await modal.getByText(/未启动操作/).waitFor();
+  const {writes,starts,decisions}=await page.evaluate(()=>window.automationFixture);
+  assert.equal(writes.length,1);
+  assert.deepEqual([starts,decisions],[[],[]]);
+  await button("关闭执行中心").click();
+  await modal.waitFor({state:"detached"});
+}
+
 async function exercise(width, height, material, colorScheme) {
   const page = await browser.newPage({viewport:{width,height},colorScheme,timezoneId:"Asia/Shanghai"});
   const errors = [];
@@ -628,6 +728,8 @@ async function exercise(width, height, material, colorScheme) {
   };
   try {
     await page.goto(server.resolvedUrls.local[0]);
+    await exerciseCenterRecovery(page,modal,button,fits);
+    await page.reload();
     await exerciseAiPreflight(page,modal,button,fits);
     await page.reload();
     await exerciseMixedDraft(page,modal,button,fits);

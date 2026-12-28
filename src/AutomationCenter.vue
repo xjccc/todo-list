@@ -12,6 +12,7 @@ import UiIcon from "./UiIcon.vue";
 const props = defineProps<{ taskId: string; tasks: Task[] }>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = ref<HTMLDialogElement>();
+const unavailable = ref(false);
 const state = shallowRef<AutomationState>();
 const profile = shallowRef<Profile>();
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接" };
@@ -37,8 +38,13 @@ let generation = 0;
 let timer: number | undefined;
 
 function close() {
-  dialog.value?.close();
   emit("close");
+}
+function nativeClose() {
+  if (!dialog.value || dialog.value.open) return;
+  if (!dirty.value && !busy.value) return close();
+  // Keep the editor and pending IPC alive. Only an explicit user action can reopen it.
+  unavailable.value = true;
 }
 function discard() {
   dirty.value = discarding.value = false;
@@ -63,7 +69,11 @@ async function load() {
       if (current === generation) profile.value = result;
     } else {
       const result = await automation.list();
-      if (current === generation) state.value = result;
+      if (current === generation) {
+        // The menu item can occupy the very same position as the first approval.
+        if (!state.value && tab.value === "runs") guard();
+        state.value = result;
+      }
     }
     if (current === generation) readFailed.value = false;
   } catch {
@@ -100,7 +110,7 @@ function create(template?: Rule) {
   edit(null, makeRule(subject, template), !template);
 }
 async function write(operation: () => Promise<void>, message: string, target = tab.value) {
-  if (blocked.value) return;
+  if (blocked.value || !dialog.value?.open) return;
   generation++;
   busy.value = true;
   issue.value = notice.value = "";
@@ -137,7 +147,8 @@ async function preflight(rule: Rule, approved: number[]) {
   issue.value = notice.value = "";
   try {
     const results = await automation.desktopPreflight(rule.steps);
-    if (current !== generation || task(rule.taskId)?.completed !== false)
+    if (!dialog.value?.open || current !== generation) throw "执行中心已关闭，未启动操作。";
+    if (task(rule.taskId)?.completed !== false)
       throw "待办已变化，请重新核对。";
     const failed = results.flatMap((result, index) => result && !result.ready ? [index] : []);
     if (!failed.length) return true;
@@ -195,13 +206,30 @@ function preventRepeatedActivation(event: KeyboardEvent) {
   if (event.repeat && (event.key === "Enter" || event.key === " ") && event.target instanceof HTMLButtonElement)
     event.preventDefault();
 }
-onMounted(() => {
-  dialog.value?.showModal();
+function show() {
+  const el = dialog.value;
+  if (!el || el.open) return;
+  try { el.showModal(); }
+  catch { unavailable.value = true; return; }
+  unavailable.value = !el.open;
+  if (!el.open) return;
+  if (timer !== undefined) {
+    if (checkingRuleId.value) generation++;
+    guard();
+    return;
+  }
   void initialize();
   timer = window.setInterval(() => {
-    if (!document.hidden && tab.value === "runs") void refresh();
+    if (el.open && state.value && !document.hidden && tab.value === "runs") void refresh();
   }, 5000);
-});
+}
+function resume(taskId: string) {
+  if (props.taskId !== taskId && !dirty.value && !busy.value) return false;
+  show();
+  return true;
+}
+defineExpose({ resume });
+onMounted(show);
 onBeforeUnmount(() => {
   generation++;
   window.clearInterval(timer);
@@ -210,7 +238,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="actions-center" aria-labelledby="automation-title" @cancel.prevent="cancel"
+  <div v-if="unavailable" class="banner error" role="alert">
+    <span>{{ dirty ? "执行中心意外关闭，未保存的修改仍在。" : "执行中心暂时无法打开。" }}</span>
+    <button type="button" @click="show">重新打开执行中心</button>
+    <button v-if="!dirty && !busy" type="button" @click="close">关闭</button>
+  </div>
+  <dialog ref="dialog" class="actions-center" aria-labelledby="automation-title" @cancel.prevent="cancel" @close="nativeClose"
     @pointerdown.capture="locked && guard()" @keydown.stop="preventRepeatedActivation">
     <header>
       <UiIcon name="route" :size="19"/>
@@ -227,7 +260,7 @@ onBeforeUnmount(() => {
     <p v-if="readFailed" class="panel-error" role="alert">读取失败，请刷新后再操作。</p>
     <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
     <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
-    <div class="body" :inert="discarding">
+    <div class="body" :inert="discarding || (!!editor && locked)">
       <AutomationEditor v-if="editor" :initial="editor.initial" :tasks="tasks" :compose="editor.compose"
         :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
         :saving="busy" @dirty="dirty=true" @modify="issue=''" @save="save" @cancel="cancel" />
@@ -240,6 +273,7 @@ onBeforeUnmount(() => {
           <AutomationConnections v-if="profile" :profile="profile" :key="profile.revision" :saving="blocked" @dirty="dirty=$event" @save="saveProfile" />
           <p v-else-if="!readFailed">正在读取连接…</p>
         </template>
+        <p v-else-if="!state && !readFailed" role="status">正在读取操作和执行记录…</p>
         <div v-else-if="state && tab==='runs'" class="panel-scroll">
           <div v-if="!state.runs.length" class="empty">
             <UiIcon name="clock" :size="26"/>

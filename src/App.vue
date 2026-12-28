@@ -52,6 +52,13 @@ const now = ref(localTime());
 const view = ref<ListView>("all");
 const center = ref(false);
 const automationTask = ref<string | null>(null);
+const automationCenter = ref<InstanceType<typeof AutomationCenter>>();
+function openAutomation(taskId = "") {
+  if (menu.value) dismissMenu(true);
+  // A native close can leave a draft or an in-flight save in the existing dialog.
+  if (automationCenter.value?.resume(taskId)) return;
+  automationTask.value = taskId;
+}
 const pendingActions = ref(0);
 let pendingCheck = 0;
 async function checkPendingActions() {
@@ -1023,7 +1030,7 @@ function confirmRestore() {
           </button>
           <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
-          <button :disabled="locked" @click="dismissMenu(true); automationTask=''"><UiIcon name="route" />执行中心</button>
+          <button :disabled="locked" @click="openAutomation()"><UiIcon name="route" />执行中心</button>
           <button class="menu-divider" :disabled="locked" @click="openSettings('backup')"><UiIcon name="layers" />备份与恢复</button>
           <button v-if="nativeMaterial !== 'opaque'" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
             <UiIcon name="window" />{{ opaqueContent ? '使用系统材质' : '不透明内容' }}
@@ -1033,7 +1040,7 @@ function confirmRestore() {
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
       <div v-else-if="pendingActions > 0" class="banner" role="status">
         <span>{{ pendingActions }} 项操作待确认</span>
-        <button :disabled="locked" aria-label="查看待确认操作" @click="automationTask=''">执行中心</button>
+        <button :disabled="locked" aria-label="查看待确认操作" @click="openAutomation()">执行中心</button>
       </div>
       <section class="new-task" aria-label="添加待办">
         <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy" @click="draft.trim() ? create() : focusInput()">
@@ -1067,7 +1074,7 @@ function confirmRestore() {
         <template v-else-if="loaded">
           <ul class="task-list">
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
-              @automation="automationTask=task.id"
+              @automation="openAutomation(task.id)"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="renameTask"
@@ -1093,7 +1100,8 @@ function confirmRestore() {
       </footer>
     </template>
 
-    <AutomationCenter v-if="automationTask !== null" :task-id="automationTask" :tasks="tasks" @close="automationTask=null"/>
+    <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
+      :task-id="automationTask" :tasks="tasks" @close="automationTask=null"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"

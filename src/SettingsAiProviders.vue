@@ -3,6 +3,7 @@ import {computed,nextTick,onMounted,ref,watch} from "vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 import SmartSettings from "./SmartSettings.vue";
+import { useSmartSettings } from "./useSmartSettings";
 import {desktop} from "./desktop";
 import {defaultAiConfig,providerPresets,legacyPromptLabels} from "./assistant";
 import type {AiConfig,AiSettings} from "./assistant";
@@ -12,9 +13,7 @@ const ai=ref<AiSettings|null>(null);
 const config=ref<AiConfig>(structuredClone(defaultAiConfig));
 const key=ref("");
 const modelInput=ref<HTMLInputElement>();
-const providerBusy=ref(false);
-const smartState=ref({ dirty:false, busy:false });
-const busy=computed(()=>providerBusy.value || smartState.value.dirty || smartState.value.busy);
+const busy=ref(false);
 const readFailed=ref(false);
 const adding=ref(false);
 const confirmDelete=ref<HTMLDialogElement>();
@@ -23,7 +22,10 @@ const notice=ref("");
 const issue=ref("");
 const dirtyConfig=computed(()=>adding.value || (ai.value!==null && JSON.stringify(config.value)!==JSON.stringify(ai.value.config)));
 const editingKey=computed(()=>key.value.length>0);
-const dirty=computed(()=>dirtyConfig.value||editingKey.value);
+const providerDirty=computed(()=>dirtyConfig.value||editingKey.value);
+const smart=useSmartSettings(providerDirty);
+const { draft: smartDraft, dirty: smartDirty } = smart;
+const dirty=computed(()=>providerDirty.value || smartDirty.value);
 const keyUnavailable=computed(()=>!ai.value?.credentialSupported||ai.value.credentialSaved===null);
 const targetChanged=computed(()=>!adding.value && ai.value!==null && (
   config.value.provider!==ai.value.config.provider || config.value.baseUrl!==ai.value.config.baseUrl
@@ -56,14 +58,15 @@ const presetIndex=computed(()=>{
 });
 // Only keep drafts for the profile being edited. API keys never enter AiConfig.
 const drafts=new Map<Protocol|Preset,AiConfig>();
-watch([dirty,providerBusy,smartState],()=>emit("state",{
-  dirty:dirty.value || smartState.value.dirty,
-  busy:providerBusy.value || smartState.value.busy,
-}),{immediate:true});
+watch([dirty,busy],()=>emit("state",{dirty:dirty.value,busy:busy.value}),{immediate:true});
+watch([config,key],()=>{
+  if (!busy.value) smart.providerEdited();
+},{deep:true,flush:"sync"});
 const clone=<T,>(v:T):T=>JSON.parse(JSON.stringify(v));
-function sync(next:AiSettings){
-  if (ai.value && ai.value.config.revision !== next.config.revision) {
-    window.dispatchEvent(new Event("smart-prefs-changed"));
+function sync(next: AiSettings, confirmed = false) {
+  if (ai.value?.config.revision !== next.config.revision) {
+    smart.profileChanged(next.config.revision, confirmed);
+    if (ai.value) window.dispatchEvent(new Event("smart-prefs-changed"));
   }
   drafts.clear();
   readFailed.value=false;
@@ -72,10 +75,10 @@ function sync(next:AiSettings){
 }
 async function run(task:()=>Promise<void>){
   if(busy.value)return;
-  providerBusy.value=true;notice.value="";issue.value="";
+  busy.value=true;notice.value="";issue.value="";
   try{await task();}
   catch(error){issue.value=String(error);}
-  finally{providerBusy.value=false;}
+  finally{busy.value=false;}
 }
 function reconcile(next: AiSettings, preserveDraft: boolean) {
   if (preserveDraft && ai.value?.config.profileId === next.config.profileId &&
@@ -87,13 +90,20 @@ function reconcile(next: AiSettings, preserveDraft: boolean) {
   }
 }
 function reload() {
-  return run(async () => reconcile(await desktop.aiSettings(), readFailed.value && dirtyConfig.value));
+  return run(async () => {
+    const next = await desktop.aiSettings();
+    const same = next.config.revision === ai.value?.config.revision;
+    reconcile(next, readFailed.value && dirtyConfig.value);
+    if (same && !smartDirty.value) await smart.load(next.config.revision);
+  });
 }
 onMounted(reload);
 async function refreshAfterError(preserveDraft=false){
+  if (key.value) smart.providerEdited();
   key.value="";
   try{
     reconcile(await desktop.aiSettings(), preserveDraft);
+    if (!providerDirty.value) smart.providerEdited();
   }catch{
     // Keep the draft and its revision for recovery, but hide stale credentials and actions.
     readFailed.value=true;
@@ -121,6 +131,9 @@ function serviceOrigin(address:string){
   }
   return null;
 }
+const ready = computed(() => !adding.value && !saveAsNew.value && config.value.enabled
+  && !!config.value.model.trim() && !!serviceOrigin(config.value.baseUrl)
+  && (editingKey.value || (!targetChanged.value && ai.value?.credentialSaved === true)));
 const serviceAddress=computed({
   get:()=>config.value.baseUrl,
   set:(address:string)=>{
@@ -156,74 +169,117 @@ function selectPreset(index:number){
   const p=providerPresets[index];if(!p || !adding.value)return;
   switchProvider(p);
 }
-function cancelEdit(){if(ai.value)sync(ai.value);issue.value="";notice.value="";}
+function cancelEdit() {
+  if (busy.value || !ai.value) return;
+  sync(ai.value);
+  smart.restore();
+  const refresh = !!issue.value;
+  issue.value = notice.value = "";
+  if (refresh) void reload();
+}
 function switchProfile(id:string){
   const saved=ai.value?.config;
   if(!saved||dirty.value||id===saved.profileId)return;
   run(async()=>{sync(await desktop.switchAiProfile(id,saved.revision));notice.value="已切换服务商，不会自动发送请求。";});
 }
-async function saveSettings(){
-  let needsModel=false;
-  await run(async()=>{
-    if(!ai.value||!dirty.value)return;
-    const pendingKey=key.value;
-    if(pendingKey){
-      if(keyUnavailable.value)throw "无法确认系统凭据状态，请重新读取设置。";
-      if(!config.value.baseUrl.trim())throw "请填写服务地址。";
-      if(/\s/.test(pendingKey)||new TextEncoder().encode(pendingKey).length>4096)throw "API Key 格式无效";
+async function saveProvider(initial: AiSettings) {
+  const pendingKey = key.value;
+  if (pendingKey) {
+    if (keyUnavailable.value) throw "无法确认系统凭据状态，请重新读取设置。";
+    if (!config.value.baseUrl.trim()) throw "请填写服务地址。";
+    if (/\s/.test(pendingKey) || new TextEncoder().encode(pendingKey).length > 4096) throw "API Key 格式无效";
+  }
+  const saveConfig = dirtyConfig.value;
+  const creating = adding.value || saveAsNew.value;
+  const value = clone(config.value);
+  if (saveAsNew.value) {
+    // A locked keychain or stale profile must not silently change the destination.
+    const current = await desktop.aiSettings();
+    if (current.config.profileId !== initial.config.profileId || current.config.revision !== initial.config.revision
+        || current.credentialSaved !== true) {
+      if (key.value) smart.providerEdited();
+      key.value = "";
+      reconcile(current, true);
+      throw "原服务商或密钥状态已变化，请核对后再保存。";
     }
-    const saveConfig=dirtyConfig.value;
-    const value=clone(config.value);
-    if(saveAsNew.value){
-      // A locked keychain or a stale profile must not silently switch the active target.
-      const current=await desktop.aiSettings();
-      if(current.config.profileId!==ai.value.config.profileId || current.config.revision!==ai.value.config.revision
-          || current.credentialSaved!==true){
-        key.value="";
-        reconcile(current,true);
-        throw "原服务商或密钥状态已变化，请核对后再保存。";
-      }
-      value.profileId=operationId();
-      value.enabled=false;
+    value.profileId = operationId();
+    value.enabled = false;
+  }
+  let saved = initial;
+  if (saveConfig) {
+    try {
+      saved = creating
+        ? await desktop.addAiProfile(value, initial.config.revision)
+        : await desktop.saveAiSettings(value);
+    } catch (error) {
+      await refreshAfterError(true);
+      throw pendingKey ? String(error) + "。未写入新密钥，请重新填写。" : error;
     }
-    let saved=ai.value;
-    if(saveConfig){
-      try{
-        saved=adding.value||saveAsNew.value
-          ?await desktop.addAiProfile(value,saved.config.revision)
-          :await desktop.saveAiSettings(value);
-      }catch(error){
-        await refreshAfterError(true);
-        throw pendingKey?String(error)+"。未写入新密钥，请重新填写。":error;
-      }
-    }
+  }
+  // Bind credentials and any new consent to the exact reviewed destination.
+  const matches = (actual: AiConfig) => actual.profileId === value.profileId && actual.provider === value.provider
+    && actual.baseUrl === value.baseUrl && actual.model === value.model && actual.enabled === value.enabled;
+  if (!matches(saved.config)) {
     sync(saved);
-    if(!pendingKey){
-      notice.value="AI 设置已保存。没有发送请求。";
-      return;
-    }
-    // Bind the key only to the confirmed target and revision of this save.
-    const prefix=saveConfig?"设置已保存，":"";
-    if(saved.config.profileId!==value.profileId || saved.config.provider!==value.provider ||
-       saved.config.baseUrl!==value.baseUrl || !saved.credentialSupported || saved.credentialSaved===null){
-      throw prefix+"未写入新密钥，请核对服务商和凭据状态。";
-    }
-    try{
-      const next=await desktop.saveAiKey(pendingKey,saved.config.revision);
-      sync(next);
-      if(next.credentialSaved!==true){
-        issue.value=prefix+"无法确认新密钥是否已保存。";
-        return;
+    throw "服务商设置已变化，未写入新密钥。请重新核对。";
+  }
+  if (!pendingKey) {
+    sync(saved, true);
+    notice.value = "AI 设置已保存。没有发送请求。";
+    return;
+  }
+  const prefix = saveConfig ? "设置已保存，" : "";
+  if (!saved.credentialSupported || saved.credentialSaved === null) {
+    smart.providerEdited();
+    sync(saved);
+    throw prefix + "未写入新密钥，请核对服务商和凭据状态。";
+  }
+  let next: AiSettings;
+  try {
+    next = await desktop.saveAiKey(pendingKey, saved.config.revision);
+  } catch (error) {
+    smart.providerEdited();
+    sync(saved);
+    await refreshAfterError();
+    throw prefix + "密钥保存出错。" + String(error);
+  }
+  if (next.credentialSaved !== true || !matches(next.config)) {
+    smart.providerEdited();
+    sync(next);
+    throw prefix + "无法确认新密钥是否已保存。";
+  }
+  sync(next, true);
+  const needsModel = !next.config.model.trim();
+  notice.value = needsModel ? "密钥已保存，请填写模型名称。" :
+    saveConfig ? "AI 设置已保存，密钥已存入系统凭据库。" : "已保存至系统凭据库。";
+  return needsModel;
+}
+
+async function saveSettings() {
+  let needsModel = false;
+  await run(async () => {
+    if (!ai.value || !dirty.value) return;
+    const policy = smart.prepare(ready.value);
+    const saveProfile = providerDirty.value;
+    if (saveProfile) {
+      if (policy) await smart.checkRevision(policy);
+      try {
+        needsModel = !!(await saveProvider(ai.value));
+      } catch (error) {
+        if (policy) throw String(error) + " 识别设置未保存，请核对后重试。";
+        throw error;
       }
-      needsModel=!next.config.model.trim();
-      notice.value=needsModel?"密钥已保存，请填写模型名称。":
-        saveConfig?"AI 设置已保存，密钥已存入系统凭据库。":"已保存至系统凭据库。";
-    }catch(error){
-      await refreshAfterError();
-      throw prefix+"密钥保存出错。"+String(error);
     }
+    if (!policy) return;
+    try {
+      await smart.save(policy, ai.value.config.revision);
+    } catch (error) {
+      if (saveProfile) throw "服务商已保存，识别设置未保存。"+String(error);
+      throw error;
+    }
+    notice.value = "AI 设置已保存。没有发送请求。";
   });
-  if(needsModel){
+  if (needsModel) {
     await nextTick();
     modelInput.value?.focus();
   }
@@ -346,8 +402,10 @@ function deleteProfile(){return run(async()=>{
           </template>
         </details>
       </section>
-      <SmartSettings v-if="!adding" :profile-revision="ai.config.revision" :credential-saved="ai.credentialSaved"
-        :disabled="providerBusy || dirty" @state="smartState=$event" />
+      <SmartSettings v-if="!adding" v-model="smartDraft" :settings="smart.settings.value"
+        :dirty="smartDirty" :disabled="busy" :loading="smart.loading.value" :load-error="smart.loadError.value"
+        :ready="ready" :provider-dirty="providerDirty" :previous-prompt="smart.previousPrompt.value"
+        :provider-label="config.profileName + ' · ' + config.model" @reload="smart.load(ai.config.revision)" />
     </template>
     <p v-else-if="busy" role="status" class="muted">正在读取 AI 设置…</p>
     <template v-else>

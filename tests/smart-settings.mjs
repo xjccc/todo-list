@@ -10,7 +10,9 @@ function installSettings() {
   state.credential = true;
   state.aiConfig.enabled = true;
   state.aiConfig.model = "synthetic";
+  state.smartReads = [];
   state.smartWrites = [];
+  state.writes = [];
   const settings = {
     policy: {
       mode: "local", autoSend: false, learn: false, dailyPlan: false, revision: 0, profileRevision: 0, prompt: "",
@@ -21,11 +23,15 @@ function installSettings() {
     usage: { calls: 7, tokens: 1024, estimatedCalls: 1, costMicro: 25200, unpricedCalls: 0 },
   };
   api.invoke = async (cmd, args) => {
+    if (["save_ai_settings", "save_ai_key", "save_smart_settings"].includes(cmd)) state.writes.push(cmd);
     if (cmd === "read_smart_settings") {
       const { profileName, model, enabled, revision } = state.aiConfig;
       const data = structuredClone(settings);
+      state.smartReads.push(revision);
+      if (state.delayRead === revision) await new Promise(resolve => state.finishRead = resolve);
       data.providerLabel = profileName + " · " + model;
       data.ready = enabled;
+      if (state.staleSmart) data.policy.revision++;
       if (revision !== data.policy.profileRevision) {
         data.policy.autoSend = false;
         data.policy.prompt = "";
@@ -36,6 +42,9 @@ function installSettings() {
     if (cmd === "save_smart_settings") {
       if (state.rejectSmart) throw "识别设置已更改";
       const policy = structuredClone(args.policy);
+      if (state.delaySmart) await new Promise(resolve => state.resume = resolve);
+      if (policy.revision !== settings.policy.revision || policy.profileRevision !== state.aiConfig.revision)
+        throw "识别版本无效";
       state.smartWrites.push(policy);
       settings.policy = { ...policy, revision: policy.revision + 1 };
       return structuredClone(settings);
@@ -79,21 +88,29 @@ try {
     await button("智能混合").evaluate(el => el.scrollIntoView({block:"start"}));
     await shot("mode");
     assert.ok(await app.evaluate(el => el.scrollWidth <= el.clientWidth));
-    assert.ok(await page.getByLabel("模型名称").isDisabled());
+    const model = page.getByLabel("模型名称");
+    const key = page.getByLabel("新 API Key");
+    const save = button("保存 AI 设置");
+    const cancel = button("取消未保存修改");
+    const writes = () => page.evaluate(() => window.todoFixture.writes);
+    assert.ok(await model.isEditable());
+    assert.ok(await save.isEnabled());
+    assert.equal(await button("保存识别设置").count(), 0);
+    assert.ok(await button("新增服务商").isDisabled());
     await button("关闭").click();
     await button("继续编辑").click();
     await input("每日费用预算（元）").fill("1.23");
-    await button("保存识别设置").click();
-    await app.getByText(/请填写每千 Token/).waitFor();
+    await save.click();
+    await page.getByText(/请填写每千 Token/).waitFor();
     assert.equal(await page.evaluate(() => window.todoFixture.smartWrites.length), 0);
     await input("每千 Token 单价（元）").fill("0.025");
     await page.evaluate(() => { window.todoFixture.rejectSmart = true; });
-    await button("保存识别设置").click();
-    await app.getByText("识别设置已更改").waitFor();
+    await save.click();
+    await page.getByText("识别设置已更改").waitFor();
     assert.equal(await input("智能录入提示词").inputValue(), "下班按17点");
     await page.evaluate(() => { window.todoFixture.rejectSmart = false; });
-    await button("保存识别设置").click();
-    await app.getByText("已保存智能识别设置").waitFor();
+    await save.click();
+    await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
     const [saved] = await page.evaluate(() => window.todoFixture.smartWrites);
     assert.deepEqual(saved.limits, { maxCalls:30,rateMilli:25,budgetFen:123 });
     assert.ok(saved.autoSend && saved.learn && saved.dailyPlan && !saved.features.checklist);
@@ -101,8 +118,132 @@ try {
     await shot("usage");
     await button("AI 优先").click();
     assert.ok(!await autoSend.isChecked(), "switching modes does not reauthorize automation");
-    await app.getByRole("button", { name:"还原", exact:true }).click();
+    await model.fill("canceled");
+    await key.fill("temporary");
+    await cancel.click();
     assert.ok(await autoSend.isChecked());
+    assert.equal(await model.inputValue(), "synthetic");
+    assert.equal(await key.inputValue(), "");
+    assert.equal(await input("智能录入提示词").inputValue(), "下班按17点");
+    assert.deepEqual(await writes(), ["save_smart_settings","save_smart_settings"]);
+
+    const enabled = page.getByLabel("启用此服务商");
+    await enabled.uncheck();
+    await enabled.check();
+    assert.ok(await autoSend.isChecked());
+    assert.ok(await save.isDisabled());
+    await key.fill("temporary");
+    await key.fill("");
+    assert.ok(await autoSend.isChecked());
+    assert.equal(await input("智能录入提示词").inputValue(), "下班按17点");
+    assert.ok(await save.isDisabled());
+    await input("智能录入提示词").fill("临时提示");
+    await model.fill("temporary");
+    await model.fill("synthetic");
+    assert.equal(await input("智能录入提示词").inputValue(), "临时提示");
+    await cancel.click();
+
+    // Changing a provider or key must not silently move old auto-send consent.
+    await model.fill("reviewed-model");
+    assert.ok(!await autoSend.isChecked());
+    assert.equal(await input("智能录入提示词").inputValue(), "");
+    await autoSend.check();
+    await key.fill("new-key");
+    assert.ok(!await autoSend.isChecked());
+    await input("每日请求上限（次）").fill("12");
+    await input("每千 Token 单价（元）").fill("0");
+    await save.click();
+    await page.getByText(/请填写每千 Token/).waitFor();
+    assert.equal((await writes()).length, 2, "validate all sections before the first write");
+    await input("每千 Token 单价（元）").fill("0.029");
+    await autoSend.check();
+    await input("智能录入提示词").fill("使用新配置");
+    await page.evaluate(() => { window.todoFixture.staleSmart = true; });
+    await save.click();
+    await page.getByText(/服务商或识别设置已变更/).waitFor();
+    assert.equal((await writes()).length, 2, "a known stale policy blocks all writes");
+    await page.evaluate(() => {
+      window.todoFixture.staleSmart = false;
+      window.todoFixture.delaySmart = true;
+    });
+    await save.click();
+    await page.waitForFunction(() => !!window.todoFixture.resume);
+    assert.ok(await save.isDisabled());
+    assert.ok(await cancel.isDisabled());
+    assert.ok(await model.isDisabled());
+    assert.ok(await input("每日请求上限（次）").isDisabled());
+    await page.evaluate(() => {
+      window.todoFixture.delaySmart = false;
+      window.todoFixture.resume();
+    });
+    await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+    const combined = await page.evaluate(() => window.todoFixture.smartWrites.at(-1));
+    assert.deepEqual((await writes()).slice(2), ["save_ai_settings","save_ai_key","save_smart_settings"]);
+    assert.equal(combined.profileRevision, 2);
+    assert.equal(combined.prompt, "使用新配置");
+    assert.equal(combined.autoSend, true);
+    assert.equal(combined.limits.maxCalls, 12);
+    assert.ok(!JSON.stringify(combined).includes("new-key"));
+    assert.ok(await save.isDisabled());
+    await page.getByText(/预留值不代表实际扣费/).waitFor();
+
+    // Mixed provider/key saves load the policy for the final revision only.
+    await page.evaluate(() => {
+      window.todoFixture.smartReads = [];
+      window.todoFixture.delayRead = 2;
+    });
+    await button("刷新用量").click();
+    await page.waitForFunction(() => !!window.todoFixture.finishRead);
+    await model.fill("model-key-pair");
+    await key.fill("paired-key");
+    await save.click();
+    await page.getByText(/密钥已存入系统凭据库/).waitFor();
+    await page.evaluate(() => window.todoFixture.finishRead());
+    await page.getByText(/model-key-pair/).first().waitFor();
+    assert.deepEqual(await page.evaluate(() => window.todoFixture.smartReads), [2,4]);
+    assert.ok(!await autoSend.isChecked());
+    assert.equal(await input("智能录入提示词").inputValue(), "");
+    assert.ok(await save.isDisabled());
+    await input("每日费用预算（元）").fill("2");
+    await save.click();
+    await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+    assert.equal(await page.evaluate(() => window.todoFixture.smartWrites.at(-1).profileRevision),4);
+    const partialStart = (await writes()).length;
+
+    // A partial failure must retain unsaved choices and retry only those writes.
+    await model.fill("changed-model");
+    await input("每日请求上限（次）").fill("15");
+    await page.evaluate(() => { window.todoFixture.rejectSmart = true; });
+    await save.click();
+    await page.getByText(/服务商已保存，识别设置未保存/).waitFor();
+    assert.equal(await model.inputValue(), "changed-model");
+    assert.equal(await input("每日请求上限（次）").inputValue(), "15");
+    assert.equal(await input("智能录入提示词").inputValue(), "");
+    assert.ok(!await autoSend.isChecked());
+    await shot("partial");
+    await page.evaluate(() => { window.todoFixture.rejectSmart = false; });
+    await save.click();
+    await page.getByText("AI 设置已保存。没有发送请求。").waitFor();
+    assert.deepEqual((await writes()).slice(partialStart), ["save_ai_settings","save_smart_settings","save_smart_settings"]);
+    const retry = await page.evaluate(() => window.todoFixture.smartWrites.at(-1));
+    assert.equal(retry.profileRevision, 5);
+    assert.equal(retry.autoSend, false);
+    assert.equal(retry.prompt, "");
+
+    await key.fill("bad-key");
+    await autoSend.check();
+    await input("学习我的提醒时间").uncheck();
+    await page.evaluate(() => { window.todoFixture.failKeySave = true; });
+    await save.click();
+    await page.getByText(/密钥保存出错.*识别设置未保存/).waitFor();
+    assert.equal(await key.inputValue(), "");
+    assert.ok(!await input("学习我的提醒时间").isChecked());
+    assert.ok(!await autoSend.isChecked());
+    assert.equal((await writes()).at(-1), "save_ai_key");
+    await page.evaluate(() => { window.todoFixture.failKeySave = false; });
+    await cancel.click();
+    await page.getByRole("button",{name:"刷新用量"}).waitFor();
+    assert.ok(await input("学习我的提醒时间").isChecked());
     await button("新增服务商").click();
     await page.getByRole("combobox", { name:"快速选用接口" }).click();
     await page.getByRole("option", { name:"硅基流动" }).click();
@@ -113,7 +254,7 @@ try {
     assert.ok(await autoSend.isDisabled());
     await page.getByRole("combobox", { name:"当前服务商" }).click();
     await page.getByRole("option", { name:/DeepSeek/ }).click();
-    await app.getByText(/DeepSeek · synthetic/).waitFor();
+    await app.getByText(/DeepSeek · changed-model/).waitFor();
     assert.ok(!await autoSend.isChecked(), "switching back to a prior provider requires fresh consent");
     assert.ok(await autoSend.isEnabled());
     await button("关闭").click();

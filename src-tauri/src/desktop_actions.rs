@@ -213,20 +213,17 @@ fn capture(driver: &impl Driver, app: &str) -> std::result::Result<Capture, Prob
     // Some renderers report complete:true at a logical depth boundary.
     // Discard those refs and take one deeper snapshot of the same window.
     for depth in ["32", "48"] {
-        let snapshot: Snapshot = driver.call(
-            &[
-                "snapshot",
-                "--app",
-                app,
-                "--window-id",
-                &owner.window.id,
-                "--max-depth",
-                depth,
-                "--timeout-ms",
-                "6000",
-            ],
-            None,
-        )?;
+        let snapshot: Snapshot = driver.read(&[
+            "snapshot",
+            "--app",
+            app,
+            "--window-id",
+            &owner.window.id,
+            "--max-depth",
+            depth,
+            "--timeout-ms",
+            "6000",
+        ])?;
         if !snapshot.complete {
             break;
         }
@@ -318,18 +315,34 @@ pub fn preview(step: &Step) -> Result<String> {
 
 #[derive(Deserialize)]
 struct Receipt {
+    action: String,
     disposition: Disposition,
 }
 
 #[derive(Deserialize)]
 struct Disposition {
     delivery: String,
+    retry: String,
+}
+
+impl Disposition {
+    fn pair(&self) -> (&str, &str) {
+        (&self.delivery, &self.retry)
+    }
 }
 
 #[derive(Debug)]
 pub(crate) enum DispatchError {
     Blocked(String),
     Uncertain(String),
+}
+
+impl DispatchError {
+    fn message(self) -> String {
+        match self {
+            Self::Blocked(reason) | Self::Uncertain(reason) => reason,
+        }
+    }
 }
 
 fn dispatch(
@@ -346,20 +359,30 @@ fn dispatch(
     // Only crossing the action boundary can make the result uncertain.
     let receipt: Receipt = match step.kind {
         Kind::AppCheck => return Ok(()),
-        Kind::AppClick => driver.call(&["click", &control.reference], None),
+        Kind::AppClick => driver.invoke(&["click", &control.reference], None),
         Kind::AppFill => {
             if text.trim().is_empty() || text.chars().count() > 2000 || text.contains('\0') {
                 return Err(Blocked("请检查待填写的内容".into()));
             }
-            driver.call(&["set-value", &control.reference, "--stdin"], Some(text))
+            driver.invoke(&["set-value", &control.reference, "--stdin"], Some(text))
         }
         _ => return Err(Blocked(UNSUPPORTED.into())),
+    }?;
+    if !matches!(
+        (step.kind, receipt.action.as_str()),
+        (Kind::AppFill, "set-value") | (Kind::AppClick, "click")
+    ) {
+        return Err(Uncertain(
+            "操作回执与请求不符，请核对目标窗口，勿重复操作".into(),
+        ));
     }
-    .map_err(Uncertain)?;
-    match receipt.disposition.delivery.as_str() {
-        "delivered_verified" => Ok(()),
+    match receipt.disposition.pair() {
+        ("delivered_verified", "unsafe") => Ok(()),
         // A click only promises delivery of the event, never business success.
-        "delivered_unverified" if step.kind == Kind::AppClick => Ok(()),
+        ("delivered_unverified", "unsafe") if step.kind == Kind::AppClick => Ok(()),
+        ("delivered_unverified", "unsafe") => Err(Uncertain(
+            "填写指令已发出，但未能核实控件内容，请人工核对，勿重复操作".into(),
+        )),
         _ => Err(Uncertain(
             "应用未能证实操作结果，请手动核对，切勿重复执行".into(),
         )),

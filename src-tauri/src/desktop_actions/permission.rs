@@ -52,7 +52,7 @@ struct Permissions {
 }
 
 fn access(driver: &impl Driver) -> Result<Access> {
-    let status: Status = driver.call(&["status"], None)?;
+    let status: Status = driver.read(&["status"])?;
     if status.version != "1.4.1" || !status.state_root_privacy.ok {
         return Err("请检查内置桌面组件版本或临时目录权限".into());
     }
@@ -195,7 +195,11 @@ mod tests {
     // The read-only route may not prompt, inspect windows or send input.
     struct StatusOnly(Value);
     impl Driver for StatusOnly {
-        fn call<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Result<T> {
+        fn invoke<T: DeserializeOwned>(
+            &self,
+            args: &[&str],
+            input: Option<&str>,
+        ) -> native::Reply<T> {
             assert_eq!(args, ["status"]);
             assert!(input.is_none());
             let response = json!({"version":"2.7","ok":true,"command":"status","data":self.0});

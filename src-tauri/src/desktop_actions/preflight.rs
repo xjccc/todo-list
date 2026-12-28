@@ -41,6 +41,50 @@ pub fn preflight(steps: Vec<Probe>) -> Result<Vec<Report>> {
     Ok(check(&driver, &steps))
 }
 
+#[derive(Deserialize)]
+struct LiveCheck {
+    found: bool,
+    #[serde(rename = "ref")]
+    reference: String,
+    predicate: String,
+    observed: Observation,
+}
+
+#[derive(Deserialize)]
+struct Observation {
+    actionable: bool,
+}
+
+// A snapshot advertises possible actions. Re-resolve that exact ref with
+// the same background policy as the action, without passing any user text.
+fn actionable(driver: &impl Driver, kind: Kind, reference: &str) -> Result<()> {
+    let action = match kind {
+        Kind::AppCheck => return Ok(()),
+        Kind::AppFill => "set-value",
+        Kind::AppClick => "click",
+        _ => return Err(UNSUPPORTED.into()),
+    };
+    let live: LiveCheck = driver.read(&[
+        "wait",
+        "--element",
+        reference,
+        "--predicate",
+        "actionable",
+        "--action",
+        action,
+        "--timeout",
+        "2000",
+    ])?;
+    if !live.found
+        || live.reference != reference
+        || live.predicate != "actionable"
+        || !live.observed.actionable
+    {
+        return Err("无法核实当前控件是否可操作，请重新预检".into());
+    }
+    Ok(())
+}
+
 pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
     if let Err(detail) = ready(driver) {
         return vec![
@@ -70,10 +114,18 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
                     windows[index] = Some(view.owner.window.clone());
                     report.app = view.owner.app.name.clone();
                     match view.target(probe.kind, &probe.target) {
-                        Ok(_) => {
-                            report.ready = true;
-                            report.detail = "窗口和控件可用".into();
-                        }
+                        Ok(control) => match actionable(driver, probe.kind, &control.reference) {
+                            Ok(()) => {
+                                report.ready = true;
+                                report.detail = match probe.kind {
+                                    Kind::AppFill => "控件当前可填写，执行时会再次核对",
+                                    Kind::AppClick => "控件当前可点击，执行时会再次核对",
+                                    _ => "窗口和控件可用",
+                                }
+                                .into();
+                            }
+                            Err(detail) => report.detail = detail,
+                        },
                         Err(issue) => {
                             report.detail = issue.detail;
                             report.deferred = issue.missing;

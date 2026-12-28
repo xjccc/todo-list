@@ -1,5 +1,6 @@
 //! agent-desktop 1.4.1 CLI boundary. Never return raw output, stderr or platform
 //! error details, all of which may contain text from other applications.
+use super::{DispatchError, Disposition};
 use crate::storage::Result;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
@@ -46,32 +47,149 @@ struct Envelope<T> {
 #[derive(Deserialize)]
 struct Error {
     code: String,
+    disposition: Option<Disposition>,
+    details: Option<Details>,
 }
 
-pub(super) fn decode<T: DeserializeOwned>(command: &str, success: bool, bytes: &[u8]) -> Result<T> {
-    let reply: Envelope<T> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    if reply.version != "2.7" || reply.command != command {
-        return Err(INVALID.into());
+// Do not deserialize arbitrary application messages, field values or suggestions.
+#[derive(Deserialize)]
+struct Details {
+    kind: Option<String>,
+    // Depending on the AX API this is a number or a symbolic name.
+    ax_error: Option<serde::de::IgnoredAny>,
+    physical_delivery_started: Option<bool>,
+    last_observed: Option<Observed>,
+    last_report: Option<LastReport>,
+    #[serde(default)]
+    checks: Vec<Check>,
+}
+
+#[derive(Deserialize)]
+struct LastReport {
+    report: Option<Observed>,
+}
+
+#[derive(Deserialize)]
+struct Observed {
+    #[serde(default)]
+    checks: Vec<Check>,
+}
+
+#[derive(Deserialize)]
+struct Check {
+    check: String,
+    status: String,
+}
+
+impl Details {
+    // "wait", an action timeout and a direct refusal nest the same checks differently.
+    fn failed_check(&self) -> Option<&'static str> {
+        let checks = self
+            .last_observed
+            .as_ref()
+            .or_else(|| self.last_report.as_ref()?.report.as_ref())
+            .map_or(&self.checks, |report| &report.checks);
+        let failed = checks.iter().find(|c| c.status == "fail")?;
+        Some(match failed.check.as_str() {
+            "editable" => "控件当前不可编辑，请检查是否只读",
+            "enabled" => "控件当前未启用，请检查应用状态",
+            "supported_action" => "控件当前不支持此操作",
+            "visible" | "receives_events" => "请将目标控件移到可见区域，确保没有遮挡",
+            "stable" => "控件位置仍在变化，请等界面稳定后重新预检",
+            _ => return None,
+        })
     }
-    if !success || !reply.ok || reply.error.is_some() {
-        return Err(match reply.error.as_ref().map(|e| e.code.as_str()) {
-            Some("PERM_DENIED") => PERMISSION,
-            Some("TIMEOUT" | "APP_UNRESPONSIVE") => TIMEOUT,
-            Some("AMBIGUOUS_TARGET") => "存在多个目标，请仅保留一个匹配窗口和控件",
-            Some("APP_NOT_FOUND") => NO_APP,
-            Some("STALE_REF" | "WINDOW_NOT_FOUND") => "应用或控件已变化，请核对后重新执行",
-            Some("ACTION_NOT_SUPPORTED" | "POLICY_DENIED") => {
-                "该控件不支持后台操作，请在应用中手动处理"
-            }
-            _ => "桌面操作未能核实，请检查应用窗口、权限和操作结果",
+
+    fn may_have_acted(&self) -> bool {
+        self.kind.as_deref() == Some("post_action_verification")
+            || self.physical_delivery_started == Some(true)
+    }
+}
+
+impl Error {
+    fn reason(&self, command: &str) -> &'static str {
+        let kind = self.details.as_ref().and_then(|d| d.kind.as_deref());
+        match self.code.as_str() {
+            "PERM_DENIED" => PERMISSION,
+            "TIMEOUT" if command == "wait" || kind == Some("actionability_timeout") => self
+                .details
+                .as_ref()
+                .and_then(Details::failed_check)
+                .unwrap_or("控件尚未通过实时操作检查，请确认窗口可见、控件可用"),
+            "APP_UNRESPONSIVE" if kind == Some("live_identity_evidence") => "暂时无法核实控件身份",
+            "TIMEOUT" | "APP_UNRESPONSIVE" => TIMEOUT,
+            "AMBIGUOUS_TARGET" => "存在多个目标，请仅保留一个匹配窗口和控件",
+            "APP_NOT_FOUND" => NO_APP,
+            "STALE_REF" | "ELEMENT_NOT_FOUND" | "WINDOW_NOT_FOUND" => "应用窗口或控件已变化",
+            "SNAPSHOT_NOT_FOUND" => "找不到本次控件快照（SNAPSHOT_NOT_FOUND）",
+            "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" => "该控件不支持后台操作",
+            "INVALID_ARGS" => "命令或控件参数被拒绝（INVALID_ARGS）",
+            "TEXT_DROPPED" => "应用未完整接收文字（TEXT_DROPPED）",
+            "INTERNAL" => "内置组件内部错误（INTERNAL）",
+            "ACTION_FAILED" => match kind {
+                Some("target_disabled_app_inactive") => "目标应用在后台时禁用了控件",
+                Some("live_read_incomplete") => "无法完整读取控件的实时状态",
+                Some("post_action_verification") => "操作后回读控件失败或结果与预期不符",
+                Some("screen_locked" | "no_console_session") => "桌面已锁定或没有可用的桌面会话",
+                _ if self.details.as_ref().is_some_and(|d| d.ax_error.is_some()) => {
+                    "系统辅助功能接口返回错误（ACTION_FAILED）"
+                }
+                _ => self
+                    .details
+                    .as_ref()
+                    .and_then(Details::failed_check)
+                    .unwrap_or("应用未完成操作核验（ACTION_FAILED）"),
+            },
+            _ => "内置组件没有返回可识别的错误类型",
         }
-        .into());
     }
-    reply.data.ok_or_else(|| INVALID.into())
+
+    fn failure(&self, command: &str) -> DispatchError {
+        let action = match command {
+            "set-value" => "填写",
+            "click" => "点击",
+            _ => return DispatchError::Blocked(self.reason(command).into()),
+        };
+        let reason = self.reason(command);
+        let evidence = self.disposition.as_ref().map(Disposition::pair);
+        match evidence {
+            Some(("not_delivered", "safe"))
+                if !self.details.as_ref().is_some_and(Details::may_have_acted) =>
+            {
+                DispatchError::Blocked(format!("{action}指令未发出\n{reason}"))
+            }
+            Some(("delivered_unverified" | "delivered_verified", "unsafe")) => {
+                DispatchError::Uncertain(format!(
+                    "{action}指令已发出，结果请人工核对，勿重复操作\n{reason}"
+                ))
+            }
+            _ => DispatchError::Uncertain(format!(
+                "无法确定{action}指令是否送达，请核对，勿重复操作\n{reason}"
+            )),
+        }
+    }
+}
+
+pub(super) type Reply<T> = std::result::Result<T, DispatchError>;
+
+pub(super) fn decode<T: DeserializeOwned>(command: &str, success: bool, bytes: &[u8]) -> Reply<T> {
+    let invalid = || DispatchError::Uncertain(INVALID.into());
+    let reply: Envelope<T> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if reply.version != "2.7" || reply.command != command || success != reply.ok {
+        return Err(invalid());
+    }
+    match (reply.ok, reply.data, reply.error) {
+        (true, Some(data), None) => Ok(data),
+        (false, None, Some(error)) => Err(error.failure(command)),
+        _ => Err(invalid()),
+    }
 }
 
 pub(super) trait Driver {
-    fn call<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Result<T>;
+    fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Reply<T>;
+    fn read<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
+        self.invoke(args, None).map_err(DispatchError::message)
+    }
 }
 
 /// An isolated state root allows one snapshot and its action to share refs
@@ -119,7 +237,7 @@ impl Drop for Session {
 }
 
 impl Driver for Session {
-    fn call<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Result<T> {
+    fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Reply<T> {
         let mut cmd = Command::new(self.executable);
         // Disallow ambient session, tracing and helper overrides.
         for (key, _) in env::vars_os() {
@@ -145,13 +263,15 @@ impl Driver for Session {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        let mut child = cmd.spawn().map_err(|_| UNAVAILABLE)?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| DispatchError::Blocked(UNAVAILABLE.into()))?;
         let result = exchange(&mut child, input, DEADLINE);
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let (success, bytes) = result?;
+        let (success, bytes) = result.map_err(DispatchError::Uncertain)?;
         decode(args[0], success, &bytes)
     }
 }

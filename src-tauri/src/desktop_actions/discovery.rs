@@ -100,8 +100,8 @@ fn choices<'a>(apps: impl Iterator<Item = &'a Application>) -> Vec<Choice> {
 
 pub(super) fn applications(driver: &impl Driver) -> Result<Vec<Choice>> {
     ready(driver)?;
-    let inventory: Inventory = driver.call(&["list-apps"], None)?;
-    let windows: Vec<Window> = driver.call(&["list-windows"], None)?;
+    let inventory: Inventory = driver.read(&["list-apps"])?;
+    let windows: Vec<Window> = driver.read(&["list-windows"])?;
     Ok(choices(inventory.apps.iter().filter(|app| {
         windows.iter().any(|w| app.owns(w) && w.check().is_ok())
     })))
@@ -147,12 +147,12 @@ impl From<String> for Problem {
 }
 
 fn scoped(driver: &impl Driver, query: &str) -> Result<Vec<Window>> {
-    driver.call(&["list-windows", "--app", query], None)
+    driver.read(&["list-windows", "--app", query])
 }
 
 pub(super) fn resolve(driver: &impl Driver, query: &str) -> std::result::Result<Owner, Problem> {
     Step::validate_app(query)?;
-    let inventory: Inventory = driver.call(&["list-apps", "--app", query], None)?;
+    let inventory: Inventory = driver.read(&["list-apps", "--app", query])?;
     let windows = match scoped(driver, query) {
         Ok(windows) => windows,
         Err(error) if error == native::NO_APP => vec![],

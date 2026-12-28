@@ -12,7 +12,10 @@ struct Fixture {
     snapshot: Value,
     deeper: Option<Value>,
     commands: RefCell<Vec<Vec<String>>>,
+    live: Option<Value>,
+    returned_action: Option<&'static str>,
     delivery: &'static str,
+    retry: &'static str,
     writes: RefCell<Vec<(Vec<String>, Option<String>)>>,
 }
 
@@ -46,7 +49,10 @@ impl Fixture {
                     ]
                 }
             }),
+            live: None,
+            returned_action: None,
             delivery: "delivered_verified",
+            retry: "unsafe",
             writes: RefCell::default(),
         }
     }
@@ -61,7 +67,7 @@ impl Fixture {
 }
 
 impl Driver for Fixture {
-    fn call<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Result<T> {
+    fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> native::Reply<T> {
         self.commands
             .borrow_mut()
             .push(args.iter().map(|v| v.to_string()).collect());
@@ -80,12 +86,25 @@ impl Driver for Fixture {
                     other => panic!("unexpected depth {other}"),
                 }
             }
+            "wait" => {
+                assert!(input.is_none());
+                assert_eq!(args[1], "--element");
+                assert_eq!(&args[3..6], &["--predicate", "actionable", "--action"]);
+                assert!(matches!(args[6], "click" | "set-value"));
+                assert_eq!(&args[7..], &["--timeout", "2000"]);
+                self.live.clone().unwrap_or_else(|| {
+                    json!({
+                        "found":true, "ref":args[2], "predicate":"actionable",
+                        "observed":{"actionable":true}
+                    })
+                })
+            }
             "click" | "set-value" => {
                 self.writes.borrow_mut().push((
                     args.iter().map(|s| s.to_string()).collect(),
                     input.map(str::to_string),
                 ));
-                json!({"action":args[0],"disposition":{"delivery":self.delivery,"retry":"unsafe"}})
+                json!({"action":self.returned_action.unwrap_or(args[0]),"disposition":{"delivery":self.delivery,"retry":self.retry}})
             }
             command => panic!("unexpected command {command}"),
         };
@@ -208,13 +227,14 @@ fn malformed_responses_are_rejected_without_exposing_output() {
     let message = native::decode::<Receipt>("click", false, raw)
         .err()
         .unwrap();
-    assert!(!message.contains("private"));
+    assert!(!message.message().contains("private"));
     let denied =
         br#"{"version":"2.7","ok":false,"command":"click","error":{"code":"POLICY_DENIED"}}"#;
     assert!(
         native::decode::<Receipt>("click", false, denied)
             .err()
             .unwrap()
+            .message()
             .contains("后台操作")
     );
     let ok = br#"{"version":"2.7","ok":true,"command":"status","data":{}}"#;
@@ -701,4 +721,210 @@ fn rejected_desktop_approval_reports_scope_without_echoing_a_snapshot() {
         matches!(dispatch(&d, &step, "TL-080", &old), Err(DispatchError::Blocked(detail)) if detail == reason)
     );
     assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn preflight_checks_live_background_capability_of_each_ref_without_sending_text() {
+    let mut d = Fixture::new("Writer");
+    let plan = [
+        probe("Writer", Kind::AppFill, "#title"),
+        probe("Writer", Kind::AppClick, "保存"),
+        probe("Writer", Kind::AppCheck, "草稿"),
+    ];
+    assert!(
+        preflight::check(&d, &plan)
+            .iter()
+            .all(|report| report.ready)
+    );
+    assert_eq!(
+        d.commands
+            .borrow()
+            .iter()
+            .filter(|args| args[0] == "wait")
+            .map(|args| (args[2].as_str(), args[6].as_str()))
+            .collect::<Vec<_>>(),
+        [("@s123:e2", "set-value"), ("@s123:e1", "click")]
+    );
+    for report in [
+        json!({"found":true,"ref":"@s123:e2","predicate":"actionable","observed":{"actionable":false}}),
+        json!({"found":true,"ref":"@s123:e1","predicate":"actionable","observed":{"actionable":true}}),
+        json!({"found":true,"ref":"@s123:e2","predicate":"visible","observed":{"actionable":true}}),
+        json!({"found":false,"ref":"@s123:e2","predicate":"actionable","observed":{"actionable":true}}),
+        json!({"found":true,"ref":"@s123:e2","predicate":"actionable","observed":{}}),
+    ] {
+        d.live = Some(report);
+        let result = preflight::check(&d, &plan[..1]).remove(0);
+        assert!(!result.ready && !result.deferred && !result.detail.is_empty());
+    }
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn distinguishes_a_refused_action_from_an_uncertain_write_without_echoing_app_data() {
+    for command in ["set-value", "click"] {
+        for (code, kind, delivery, retry, blocked, label) in [
+            (
+                "ACTION_FAILED",
+                "live_read_incomplete",
+                "not_delivered",
+                "safe",
+                true,
+                "实时状态",
+            ),
+            (
+                "APP_UNRESPONSIVE",
+                "live_identity_evidence",
+                "not_delivered",
+                "safe",
+                true,
+                "控件身份",
+            ),
+            (
+                "ACTION_FAILED",
+                "target_disabled_app_inactive",
+                "not_delivered",
+                "safe",
+                true,
+                "后台",
+            ),
+            (
+                "ACTION_FAILED",
+                "post_action_verification",
+                "delivered_unverified",
+                "unsafe",
+                false,
+                "回读",
+            ),
+            (
+                "SNAPSHOT_NOT_FOUND",
+                "",
+                "not_delivered",
+                "safe",
+                true,
+                "快照",
+            ),
+            (
+                "INVALID_ARGS",
+                "",
+                "not_delivered",
+                "safe",
+                true,
+                "控件参数",
+            ),
+            (
+                "ACTION_FAILED",
+                "private-kind",
+                "delivery_uncertain",
+                "unsafe",
+                false,
+                "ACTION_FAILED",
+            ),
+            (
+                "ACTION_FAILED",
+                "",
+                "not_delivered",
+                "unsafe",
+                false,
+                "无法确定",
+            ),
+            (
+                "ACTION_FAILED",
+                "post_action_verification",
+                "not_delivered",
+                "safe",
+                false,
+                "无法确定",
+            ),
+            (
+                "private-code",
+                "private-kind",
+                "unknown",
+                "unknown",
+                false,
+                "无法确定",
+            ),
+        ] {
+            let error = json!({"version":"2.7","command":command,"ok":false,"error":{
+                "code":code,"message":"private text","platform_detail":"private info",
+                "disposition":{"delivery":delivery,"retry":retry},
+                "details":{"kind":kind,"value":"private value"}
+            }});
+            let bytes = serde_json::to_vec(&error).unwrap();
+            let result = native::decode::<Receipt>(command, false, &bytes)
+                .err()
+                .unwrap();
+            assert_eq!(matches!(result, DispatchError::Blocked(_)), blocked);
+            let reason = result.message();
+            assert!(
+                reason.contains(label) && !reason.contains("private"),
+                "{reason}"
+            );
+            assert!(matches!(
+                native::decode::<Receipt>(command, true, &bytes),
+                Err(DispatchError::Uncertain(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn contradictory_success_never_confirms_a_write() {
+    let mut d = Fixture::new("Editor");
+    d.retry = "safe";
+    for (kind, target) in [(Kind::AppFill, "标题"), (Kind::AppClick, "保存")] {
+        let step = d.step(kind, target);
+        let preview = locate(&d, &step).unwrap().0;
+        assert!(matches!(
+            dispatch(&d, &step, "样例", &preview),
+            Err(DispatchError::Uncertain(_))
+        ));
+    }
+    d.retry = "unsafe";
+    d.returned_action = Some("click");
+    let fill = d.step(Kind::AppFill, "标题");
+    assert!(matches!(
+        dispatch(&d, &fill, "样例", &locate(&d, &fill).unwrap().0),
+        Err(DispatchError::Uncertain(reason)) if reason.contains("不符")
+    ));
+    assert_eq!(d.writes.borrow().len(), 3);
+}
+
+#[test]
+fn wait_timeout_reports_only_the_known_failed_check_and_ax_names_stay_private() {
+    let wait = br#"{"version":"2.7","command":"wait","ok":false,"error":{
+        "code":"TIMEOUT","details":{"kind":"wait_timeout","last_observed":{"checks":[
+            {"check":"visible","status":"pass"},
+            {"check":"editable","status":"fail","reason":"private"}
+        ]}}
+    }}"#;
+    let detail = native::decode::<Value>("wait", false, wait)
+        .unwrap_err()
+        .message();
+    assert!(detail.contains("不可编辑") && !detail.contains("private"));
+
+    let stale = br#"{"version":"2.7","command":"set-value","ok":false,"error":{
+        "code":"STALE_REF","details":{"ax_error":"kAXErrorInvalidUIElement"},
+        "disposition":{"delivery":"not_delivered","retry":"safe"}
+    }}"#;
+    assert!(matches!(
+        native::decode::<Value>("set-value", false, stale),
+        Err(DispatchError::Blocked(reason)) if reason.contains("已变化") && !reason.contains("kAX")
+    ));
+}
+
+#[test]
+fn action_timeout_only_exposes_known_checks_and_never_overrules_dispatch() {
+    let mut response = json!({"version":"2.7","command":"click","ok":false,"error":{
+        "code":"TIMEOUT","disposition":{"delivery":"not_delivered","retry":"safe"},
+        "details":{"kind":"actionability_timeout","last_report":{"report":{"checks":[
+            {"check":"enabled","status":"fail","reason":"private"}
+        ]}}}
+    }});
+    let failure = |reply: &Value| {
+        native::decode::<Value>("click", false, &serde_json::to_vec(reply).unwrap()).unwrap_err()
+    };
+    assert!(matches!(failure(&response),
+        DispatchError::Blocked(reason) if reason.contains("未启用") && !reason.contains("private")));
+    response["error"]["details"]["physical_delivery_started"] = json!(true);
+    assert!(matches!(failure(&response), DispatchError::Uncertain(_)));
 }

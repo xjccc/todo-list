@@ -100,6 +100,14 @@ impl Driver for Keyboard {
                 assert!(!self.active.replace(true));
                 self.focus.clone()
             }
+            "is" => {
+                assert!(self.active.get());
+                assert!(matches!(
+                    args,
+                    ["is", "@s123:e2" | "@new:e5", "--property", "focused"]
+                ));
+                json!({"ref":args[1],"property":"focused","applicable":true,"result":true})
+            }
             "type" => {
                 assert!(self.active.get());
                 assert_eq!(
@@ -251,5 +259,50 @@ fn foreground_requires_the_complete_value_and_never_retries_uncertain_delivery()
             assert!(reason.contains("final_read_failed"));
         }
         assert_eq!(driver.sent.get(), 1);
+    }
+}
+
+#[test]
+fn explicit_foreground_input_rechecks_the_same_web_field_after_activation() {
+    for change in ["layout", "recipient", "selection", "unfocused", "ambiguous"] {
+        let mut driver = Keyboard::new("测试工具");
+        for (snapshot, after_focus) in [(&mut driver.initial, false), (&mut driver.focused, true)] {
+            let mut field = snapshot.snapshot["tree"]["children"][1].clone();
+            field["native_id"]["kind"] = json!("ax_dom_identifier");
+            let mut toolbar = json!({"role":"toolbar","children":[
+                {"role":"tab","states":["selected"],"name":"联系人"},
+                {"role":"statictext","name":"原收件人"}
+            ]});
+            if after_focus {
+                toolbar["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"role":"image"}));
+                match change {
+                    "recipient" => toolbar["children"][1]["name"] = json!("其他人"),
+                    "selection" => toolbar["children"][0]["states"] = json!([]),
+                    "unfocused" => snapshot.windows[0]["is_focused"] = json!(false),
+                    "ambiguous" => toolbar["children"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"role":"textfield","name":"搜索","states":["focused"]})),
+                    _ => {}
+                }
+            }
+            snapshot.snapshot["tree"]["children"] =
+                json!([toolbar,{"role":"webarea","children":[field]}]);
+        }
+        let result = driver.input(TEXT);
+        assert!(driver.active.get());
+        assert_eq!(
+            driver.sent.get(),
+            usize::from(change == "layout"),
+            "{change}"
+        );
+        if change == "layout" {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(DispatchError::Blocked(_))), "{change}");
+        }
     }
 }

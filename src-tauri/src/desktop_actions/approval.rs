@@ -28,18 +28,67 @@ impl Node {
         if matches!(self.role.as_str(), "tooltip" | "helptag" | "progressbar") {
             return self.children.is_empty();
         }
-        let anonymous = self.name.as_deref().is_none_or(str::is_empty)
-            && self.subrole.is_none()
-            && self.value.is_none()
-            && self.description.is_none()
-            && self.hint.is_none()
-            && self.placeholder.is_none();
-        anonymous
+        self.anonymous()
             && match self.role.as_str() {
                 "group" => self.children.len() <= 1 && !self.states.iter().any(|s| s == "disabled"),
                 "scrollbar" | "separator" => self.children.is_empty(),
                 _ => false,
             }
+    }
+
+    fn anonymous(&self) -> bool {
+        self.name.as_deref().is_none_or(str::is_empty)
+            && self.subrole.is_none()
+            && self.value.is_none()
+            && self.description.is_none()
+            && self.hint.is_none()
+            && self.placeholder.is_none()
+    }
+
+    // Focus can regroup several commands and expose previously absent icons.
+    // Keep all semantic descendants and anything carrying provider content.
+    fn toolbar_nodes<'a>(&'a self, nodes: &mut Vec<&'a Node>) {
+        if self.passive() && self.anonymous() {
+            if matches!(self.role.as_str(), "group" | "layoutitem")
+                && !self.states.iter().any(|s| s == "disabled")
+            {
+                for child in &self.children {
+                    child.toolbar_nodes(nodes);
+                }
+                return;
+            }
+            if self.role == "image" && self.children.is_empty() {
+                return;
+            }
+        }
+        nodes.push(self);
+    }
+
+    fn plain_command(&self) -> bool {
+        self.role == "button"
+            && self.children.is_empty()
+            && self.subrole.is_none()
+            && self.value.is_none()
+            && self.native_id.is_none()
+            && self.description.is_none()
+            && self.placeholder.is_none()
+            && self.hint.is_none()
+            && self.name.as_ref().is_some_and(|s| !s.is_empty())
+            && self.available_actions == ["Click"]
+            && self.states.iter().all(|s| s == "disabled")
+    }
+
+    fn toolbar_contents(&self) -> Vec<&Node> {
+        let mut nodes = Vec::new();
+        for child in &self.children {
+            child.toolbar_nodes(&mut nodes);
+        }
+        // Only adjacent command buttons may trade places. A tab, selection,
+        // identifier or any other semantic node remains an ordering boundary.
+        for run in nodes.chunk_by_mut(|a, b| a.plain_command() && b.plain_command()) {
+            run.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+        nodes
     }
 
     fn bind(&self, kind: Kind, hash: &mut Sha256, mut outer: Option<&mut Outer>, toolbar: bool) {
@@ -85,8 +134,18 @@ impl Node {
         if let Some(scope) = outer.as_deref_mut() {
             scope.observe(self, &states, toolbar, &token);
         }
-        for child in &self.children {
-            child.bind(kind, hash, outer.as_deref_mut(), toolbar);
+        if toolbar
+            && outer
+                .as_ref()
+                .is_some_and(|scope| scope.layout == Layout::AfterFocus)
+        {
+            for child in self.toolbar_contents() {
+                child.bind(kind, hash, outer.as_deref_mut(), toolbar);
+            }
+        } else {
+            for child in &self.children {
+                child.bind(kind, hash, outer.as_deref_mut(), toolbar);
+            }
         }
         if let Some(scope) = outer {
             scope.structure.update(b"/");
@@ -98,6 +157,7 @@ impl Node {
 // These parallel summaries let a rejected card identify the kind of change
 // without retaining or sending the surrounding labels, values or a node list.
 struct Outer {
+    layout: Layout,
     page: Sha256,
     modal: Sha256,
     selection: Sha256,
@@ -107,8 +167,9 @@ struct Outer {
 }
 
 impl Outer {
-    fn new(owner: &Sha256) -> Self {
+    fn new(owner: &Sha256, layout: Layout) -> Self {
         Self {
+            layout,
             page: owner.clone(),
             modal: owner.clone(),
             selection: owner.clone(),
@@ -166,11 +227,32 @@ fn code(hash: Sha256) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Exact,
+    AfterFocus,
+}
+
 pub(super) fn stamp(view: &Capture, kind: Kind, scoped: bool) -> Result<String> {
+    bind_view(view, kind, scoped.then_some(Layout::Exact))
+}
+
+// Only compare two live, uniquely located web fields around our own focus
+// request. Never normalize a stored approval, preflight or click this way.
+pub(super) fn check_after_focus(before: &Capture, after: &Capture) -> Result<()> {
+    let focused = |view| bind_view(view, Kind::AppFill, Some(Layout::AfterFocus));
+    let (before, after) = (focused(before)?, focused(after)?);
+    if before != after {
+        return Err(focus_reason(&before, &after));
+    }
+    Ok(())
+}
+
+fn bind_view(view: &Capture, kind: Kind, layout: Option<Layout>) -> Result<String> {
     let mut owner = Sha256::new();
     owner.update(serde_json::to_vec(&(&view.owner, kind)).map_err(|_| CHANGED)?);
     let mut context = owner.clone();
-    let mut outer = scoped.then(|| Outer::new(&owner));
+    let mut outer = layout.map(|mode| Outer::new(&owner, mode));
     view.snapshot
         .tree
         .bind(kind, &mut context, outer.as_mut(), false);
@@ -272,4 +354,9 @@ pub(crate) fn change_reason(before: &str, after: &str) -> String {
 pub(super) fn dispatch_reason(before: &str, after: &str) -> String {
     let (reason, code) = difference(before, after);
     format!("发送指令前发现{reason}，本步未执行（{code}）")
+}
+
+pub(super) fn focus_reason(before: &str, after: &str) -> String {
+    let (reason, code) = difference(before, after);
+    format!("聚焦后发现{reason}，未发送正文（{code}）")
 }

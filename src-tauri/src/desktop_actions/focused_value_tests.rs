@@ -7,6 +7,7 @@ struct WebField {
     change: &'static str,
     focused: Cell<bool>,
     confirmed_focus: Cell<bool>,
+    verified_original: Cell<bool>,
     sent: Cell<bool>,
 }
 
@@ -18,11 +19,21 @@ impl WebField {
             "available_actions":["TypeText","SetValue","SetFocus"]},
             {"role":"textfield","ref_id":"@s123:e3","name":"其他","available_actions":["SetFocus"]}
         ]}]);
+        app.snapshot["tree"]["children"].as_array_mut().unwrap().push(json!({
+            "role":"toolbar",
+            "children":[
+                {"role":"button","name":"上一页","available_actions":["Click"],"ref_id":"@s123:e8"},
+                {"role":"button","name":"下一页","available_actions":["Click"],"ref_id":"@s123:e9"},
+                {"role":"tab","name":"私人标签","states":["selected"]},
+                {"role":"statictext","name":"私人账号"}
+            ]
+        }));
         Self {
             app,
             change,
             focused: Cell::new(false),
             confirmed_focus: Cell::new(false),
+            verified_original: Cell::new(false),
             sent: Cell::new(false),
         }
     }
@@ -42,7 +53,8 @@ impl Driver for WebField {
         }
         let value = match args[0] {
             "list-windows" if args.len() == 1 => {
-                let stolen = focused && self.change == "front";
+                let stolen = focused && matches!(self.change, "front" | "front-layout")
+                    || self.change == "layout-late-front" && self.verified_original.get();
                 let mut result = json!([{"id":"w-56","pid":12,"process_instance":"current","is_focused":!stolen}]);
                 if self.change != "missing" {
                     let mut window = self.app.windows[0].clone();
@@ -65,6 +77,35 @@ impl Driver for WebField {
                         page["children"][0]["available_actions"] = json!(["TypeText", "SetFocus"])
                     }
                     _ => {}
+                }
+                let toolbar = &mut view["tree"]["children"][1];
+                let items = toolbar["children"].as_array_mut().unwrap();
+                items[0]["ref_id"] = json!("@new:e10");
+                items[1]["ref_id"] = json!("@new:e11");
+                if self.change.starts_with("layout") || self.change == "front-layout" {
+                    match self.change {
+                        "layout-account" => items[3]["name"] = json!("其他账号"),
+                        "layout-tab" => items[2]["name"] = json!("其他标签"),
+                        "layout-selection" => items[2]["states"] = json!([]),
+                        "layout-label" => items[0]["name"] = json!("其他人"),
+                        "layout-sheet" => items.push(json!({"role":"sheet"})),
+                        "layout-recipient" => items.push(json!({"role":"statictext","name":"收件人"})),
+                        "layout-action" => items.push(json!({"role":"button","name":"新操作","available_actions":["Click"]})),
+                        "layout-id" => items.push(json!({"role":"image","native_id":{"kind":"ax_identifier","value":"sensitive"}})),
+                        "layout-modal" => items.push(json!({"role":"group","states":["modal"]})),
+                        "layout-state" => items[1]["states"] = json!(["checked"]),
+                        "layout-reorder" => items.swap(0, 1),
+                        _ => {}
+                    }
+                    let buttons: Vec<_> = items.drain(..2).collect();
+                    items.insert(0, json!({"role":"group","children":buttons}));
+                    items.push(json!({"role":"image"}));
+                    if self.change == "layout-inside" {
+                        view["tree"]["children"][0]["children"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"role":"image"}));
+                    }
                 }
                 view
             }
@@ -91,9 +132,24 @@ impl Driver for WebField {
                 receipt
             }
             "is" => {
-                assert_eq!(args, ["is", "@new:e5", "--property", "focused"]);
-                self.confirmed_focus.set(true);
-                json!({"ref":args[1],"property":"focused","applicable":true,"result":self.change!="blur"})
+                assert!(matches!(
+                    args,
+                    ["is", "@new:e5" | "@s123:e2", "--property", "focused"]
+                ));
+                let original = args[1] == "@s123:e2";
+                if original {
+                    assert!(!self.confirmed_focus.get());
+                    self.verified_original.set(true);
+                } else {
+                    self.confirmed_focus.set(true);
+                }
+                let result = match self.change {
+                    "layout-lost" => !original,
+                    "layout-stale-new" => original,
+                    "blur" => false,
+                    _ => true,
+                };
+                json!({"ref":args[1],"property":"focused","applicable":true,"result":result})
             }
             "set-value" => {
                 assert!(self.confirmed_focus.get() && !self.sent.replace(true));
@@ -160,4 +216,80 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
             "{change}"
         );
     }
+}
+
+#[test]
+fn post_focus_layout_does_not_invalidate_the_same_web_target() {
+    for change in ["layout", "layout-reorder"] {
+        let d = WebField::new(change);
+        let step = d.app.step(Kind::AppFill, "#entry");
+        let preview = prepare_preview(&d, &step, TEXT).unwrap();
+        focused_value::write(&d, &step, TEXT, &preview.detail).unwrap();
+        assert!(
+            d.sent.get() && d.focused.get() && d.verified_original.get() && d.confirmed_focus.get()
+        );
+    }
+}
+
+#[test]
+fn front_window_change_takes_priority_over_simultaneous_toolbar_changes() {
+    let d = WebField::new("front-layout");
+    let step = d.app.step(Kind::AppFill, "#entry");
+    let preview = prepare_preview(&d, &step, TEXT).unwrap();
+    let Err(DispatchError::Blocked(message)) =
+        focused_value::write(&d, &step, TEXT, &preview.detail)
+    else {
+        panic!("expected rejection")
+    };
+    assert!(message.contains("FRONT_WINDOW_CHANGED"), "{message}");
+    assert!(!d.sent.get());
+}
+
+#[test]
+fn post_focus_layout_never_excuses_semantic_changes_or_a_stale_original_ref() {
+    for change in [
+        "layout-account",
+        "layout-tab",
+        "layout-selection",
+        "layout-label",
+        "layout-sheet",
+        "layout-recipient",
+        "layout-action",
+        "layout-id",
+        "layout-modal",
+        "layout-state",
+        "layout-inside",
+        "layout-lost",
+        "layout-stale-new",
+        "layout-late-front",
+    ] {
+        let d = WebField::new(change);
+        let step = d.app.step(Kind::AppFill, "#entry");
+        let preview = prepare_preview(&d, &step, TEXT).unwrap();
+        let Err(DispatchError::Blocked(message)) =
+            focused_value::write(&d, &step, TEXT, &preview.detail)
+        else {
+            panic!("allowed {change}")
+        };
+        assert!(!message.contains("私人") && !message.contains("其他"));
+        assert!(!d.sent.get(), "{change}");
+    }
+}
+
+#[test]
+fn the_same_toolbar_layout_change_before_our_focus_request_still_blocks() {
+    let mut d = WebField::new("none");
+    let step = d.app.step(Kind::AppFill, "#entry");
+    let preview = prepare_preview(&d, &step, TEXT).unwrap();
+    d.app.snapshot["tree"]["children"][1]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"image"}));
+    let Err(DispatchError::Blocked(message)) =
+        focused_value::write(&d, &step, TEXT, &preview.detail)
+    else {
+        panic!("unexpected permission");
+    };
+    assert!(message.contains("发送指令前") && message.contains("OUTER_CONTEXT_CHANGED"));
+    assert!(!d.focused.get() && !d.sent.get());
 }

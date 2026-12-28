@@ -2,7 +2,8 @@
 use super::{
     Control,
     DispatchError::{Blocked, Uncertain},
-    Driver, Kind, Receipt, Step, approval, locate,
+    Driver, Kind, Receipt, Step,
+    focused_value::{self, Field},
     native::Reply,
 };
 use serde::Deserialize;
@@ -26,22 +27,14 @@ pub(super) fn eligible(driver: &impl Driver, step: &Step, control: &Control, tex
         && super::input::empty(driver, control)
 }
 
-fn checked_field(driver: &impl Driver, step: &Step, text: &str, preview: &str) -> Reply<Control> {
-    let (current, control) = locate(driver, step).map_err(Blocked)?;
-    if current != preview {
-        return Err(Blocked(approval::dispatch_reason(preview, &current)));
-    }
-    if !eligible(driver, step, &control, text) {
+pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str) -> Reply<()> {
+    let field = Field::approved(driver, step, preview).map_err(Blocked)?;
+    if !eligible(driver, step, &field.control, text) {
         return Err(Blocked(
             "无法确认目标仍是可聚焦的空文本框，未发送正文".into(),
         ));
     }
-    Ok(control)
-}
-
-pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str) -> Reply<()> {
-    let field = checked_field(driver, step, text, preview)?;
-    let focus: Receipt = driver.invoke(&["focus", &field.reference, "--headed"], None)?;
+    let focus: Receipt = driver.invoke(&["focus", &field.control.reference, "--headed"], None)?;
     if focus.action != "focus"
         || !matches!(
             focus.disposition.pair(),
@@ -53,9 +46,19 @@ pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str
 
     // Focusing can navigate, auto-fill, or replace the field. Re-resolve the
     // approved window, document and target before handing off any text.
-    let fresh = checked_field(driver, step, text, preview)?;
+    let fresh = field.after_focus(driver, step).map_err(Blocked)?;
     if !fresh.field_focused || !fresh.window_focused {
-        return Err(Blocked("目标窗口或文本框未获得焦点，未发送正文".into()));
+        return Err(Blocked(
+            "目标窗口或文本框未获得焦点，未发送正文（FIELD_FOCUS_LOST）".into(),
+        ));
+    }
+    if fresh.web_field && fresh.in_document {
+        focused_value::live_focus(driver, &fresh).map_err(Blocked)?;
+    }
+    if !eligible(driver, step, &fresh, text) {
+        return Err(Blocked(
+            "无法确认目标仍是可聚焦的空文本框，未发送正文".into(),
+        ));
     }
     // 1.4.1's default echo pacing may resend a missing suffix. Fixed interval
     // delivers each keystroke once and rechecks the target for each unit.

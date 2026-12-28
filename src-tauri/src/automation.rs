@@ -41,8 +41,8 @@ pub fn automation_delete(database: State<Database>, expected: Rule) -> Result<()
 }
 
 #[tauri::command]
-pub fn automation_start(database: State<Database>, rule_id: String) -> Result<()> {
-    database.with(|s| s.queue_manual(&rule_id))
+pub fn automation_start(database: State<Database>, rule_id: String, expected: Rule) -> Result<()> {
+    database.with(|s| s.queue_checked(&rule_id, &expected))
 }
 
 #[tauri::command]
@@ -74,6 +74,15 @@ pub async fn desktop_info() -> Result<desktop_actions::DesktopInfo> {
     tokio::task::spawn_blocking(desktop_actions::info)
         .await
         .map_err(|_| "读取桌面应用失败")?
+}
+
+#[tauri::command]
+pub async fn desktop_preflight(
+    steps: Vec<desktop_actions::Probe>,
+) -> Result<Vec<desktop_actions::Report>> {
+    tokio::task::spawn_blocking(move || desktop_actions::preflight(steps))
+        .await
+        .map_err(|_| "桌面预检中断，请重新检查")?
 }
 
 #[tauri::command]

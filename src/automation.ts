@@ -38,7 +38,15 @@ export interface Rule {
 }
 export type Proposal = Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">;
 export type DesktopKind = "appCheck" | "appClick" | "appFill";
-export interface DesktopInfo { available: boolean; detail: string; apps: string[] }
+export interface DesktopChoice { name: string; identifier: string }
+export interface DesktopInfo { available: boolean; detail: string; apps: string[]; choices?: DesktopChoice[] }
+export interface DesktopCheck {
+  ready: boolean;
+  app: string;
+  detail: string;
+  choices: DesktopChoice[];
+  deferred?: boolean;
+}
 export interface DesktopPermission {
   state: "granted" | "denied" | "unknown" | "unavailable" | "notRequired";
   detail: string;
@@ -84,7 +92,7 @@ export const automation = {
     invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask }),
   remove: (expected: Rule) => invoke<void>("automation_delete", { expected }),
   decide: (id: number, approve: boolean) => invoke<void>("automation_decide", { id, approve }),
-  start: (ruleId: string) => invoke<void>("automation_start", { ruleId }),
+  start: (rule: Rule) => invoke<void>("automation_start", { ruleId: rule.id, expected: rule }),
   profile: () => invoke<Profile>("integration_profile"),
   saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),
   search: (projectId: string, keyword: string) => invoke<Workitem[]>("integration_search", { projectId, keyword }),
@@ -92,6 +100,7 @@ export const automation = {
   requestDesktopPermission: () => invoke<void>("request_desktop_permission"),
   desktopInfo: () => invoke<DesktopInfo>("desktop_info"),
   desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
+  desktopPreflight,
   parse: (prompt: string) => invoke<Proposal>("automation_parse", { prompt }),
   propose: (prompt: string, config: AiConfig) =>
     invoke<Proposal>("automation_propose", {
@@ -116,6 +125,42 @@ export function missingConnections(rule: Rule, profile: Profile): string[] {
 
 export function isDesktop(kind: ActionKind): kind is DesktopKind {
   return kind === "appCheck" || kind === "appClick" || kind === "appFill";
+}
+
+function validChoice(value: unknown): value is DesktopChoice {
+  return !!value && typeof value === "object"
+    && "name" in value && typeof value.name === "string" && !!value.name.trim()
+    && "identifier" in value && typeof value.identifier === "string" && !!value.identifier.trim();
+}
+
+function validCheck(value: unknown): value is DesktopCheck {
+  return !!value && typeof value === "object"
+    && "ready" in value && typeof value.ready === "boolean"
+    && "app" in value && typeof value.app === "string"
+    && "detail" in value && typeof value.detail === "string"
+    && "choices" in value && Array.isArray(value.choices) && value.choices.every(validChoice)
+    && (!value.ready || value.choices.length === 0)
+    && (!("deferred" in value) || value.deferred === false
+      || (value.deferred === true && !value.ready && value.choices.length === 0));
+}
+
+// The read-only command needs neither payload text nor connection data.
+// Restore the original position so a mixed plan reports the right step.
+async function desktopPreflight(plan: Step[]): Promise<(DesktopCheck | undefined)[]> {
+  const indexes: number[] = [];
+  const steps = plan.flatMap(({ kind, app, target }, index) => {
+    if (!isDesktop(kind)) return [];
+    indexes.push(index);
+    return [{ kind, app, target }];
+  });
+  if (!steps.length) return [];
+  const response = await invoke<unknown>("desktop_preflight", { steps });
+  const results: unknown[] = Array.isArray(response) ? [...response] : [];
+  if (results.length !== steps.length || !results.every(validCheck))
+    throw "预检结果不完整，请重新预检。";
+  const checks: (DesktopCheck | undefined)[] = [];
+  results.forEach((result, i) => { checks[indexes[i]] = result; });
+  return checks;
 }
 
 export function mustConfirm(kind: ActionKind) {

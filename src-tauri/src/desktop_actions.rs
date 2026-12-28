@@ -1,4 +1,4 @@
-//! Only exact, accessible names in an already open application are eligible.
+//! Resolve an open application, then require a unique accessible target.
 //! A confirmation binds the process, window and control, never an expiring ref.
 use crate::{
     automation_plan::{Kind, Step},
@@ -21,93 +21,14 @@ pub use permission::{DesktopPermission, permission, request_permission};
 const CHANGED: &str = "应用、窗口或控件已变化，请重新核对后执行";
 const UNSUPPORTED: &str = "请选择检查、点击或填写应用控件";
 
-#[derive(Serialize)]
-pub struct DesktopInfo {
-    available: bool,
-    detail: String,
-    apps: Vec<String>,
-}
+#[path = "desktop_actions/discovery.rs"]
+mod discovery;
+pub use discovery::{DesktopInfo, info};
+use discovery::{Owner, Problem};
 
-#[derive(Deserialize, Serialize, PartialEq)]
-struct Window {
-    app_name: String,
-    pid: u32,
-    process_instance: Option<String>,
-    id: String,
-    title: String,
-    accessible: bool,
-    minimized: Option<bool>,
-    visible: Option<bool>,
-}
-
-impl Window {
-    fn usable(&self) -> bool {
-        self.pid != 0
-            && self.pid != std::process::id()
-            && self
-                .process_instance
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-            && self.accessible
-            && self.minimized != Some(true)
-            && self.visible != Some(false)
-            && self
-                .id
-                .strip_prefix("w-")
-                .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0))
-            && Step::validate_app(&self.app_name).is_ok()
-    }
-}
-
-fn applications(driver: &impl Driver) -> Result<Vec<String>> {
-    ready(driver)?;
-    let windows: Vec<Window> = driver.call(&["list-windows"], None)?;
-    let mut apps: Vec<_> = windows
-        .into_iter()
-        .filter(Window::usable)
-        .map(|w| w.app_name)
-        .collect();
-    apps.sort();
-    apps.dedup();
-    Ok(apps)
-}
-
-pub fn info() -> Result<DesktopInfo> {
-    Ok(match Session::new().and_then(|s| applications(&s)) {
-        Ok(apps) => DesktopInfo {
-            available: true,
-            detail: "请保留一个目标应用窗口，并确保控件可见".into(),
-            apps,
-        },
-        Err(detail) => DesktopInfo {
-            available: false,
-            detail,
-            apps: vec![],
-        },
-    })
-}
-
-fn window(driver: &impl Driver, app: &str) -> Result<Window> {
-    let windows: Vec<Window> = driver.call(&["list-windows", "--app", app], None)?;
-    let mut matches = windows.into_iter().filter(|w| w.app_name == app);
-    let found = matches
-        .next()
-        .ok_or("未找到同名应用，请先打开目标窗口并核对应用名")?;
-    if matches.next().is_some() {
-        return Err("目标应用有多个窗口，请仅保留一个窗口".into());
-    }
-    if !found.accessible
-        && found.pid != std::process::id()
-        && found.visible != Some(false)
-        && found.minimized != Some(true)
-    {
-        return Err(permission::INACCESSIBLE.into());
-    }
-    if !found.usable() {
-        return Err("窗口不可操作，请还原并检查权限，不能操作待办清单自身".into());
-    }
-    Ok(found)
-}
+#[path = "desktop_actions/preflight.rs"]
+mod preflight;
+pub use preflight::{Probe, Report, preflight};
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -130,7 +51,10 @@ struct Node {
     role: String,
     subrole: Option<String>,
     name: Option<String>,
-    native_id: Option<serde_json::Value>,
+    native_id: Option<Identifier>,
+    children_count: Option<usize>,
+    #[serde(default)]
+    subtree_truncated: bool,
     ref_id: Option<String>,
     #[serde(default)]
     states: Vec<String>,
@@ -140,7 +64,58 @@ struct Node {
     children: Vec<Node>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct Identifier {
+    kind: String,
+    value: String,
+}
+
+impl Identifier {
+    fn selector(&self) -> Option<String> {
+        if !matches!(
+            self.kind.as_str(),
+            "automation_id" | "ax_identifier" | "ax_dom_identifier"
+        ) || Step::validate_target(&self.value).is_err()
+        {
+            return None;
+        }
+        let selector = format!("#{}", self.value);
+        Step::validate_target(&selector).ok().map(|_| selector)
+    }
+}
+
 impl Node {
+    fn cut_short(&self) -> bool {
+        self.subtree_truncated
+            || self.children_count.is_some_and(|n| n > self.children.len())
+            || self.children.iter().any(Node::cut_short)
+    }
+
+    fn sensitive(&self) -> bool {
+        self.states.iter().any(|s| s == "secure")
+            || self
+                .subrole
+                .as_ref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("secure"))
+    }
+
+    fn hidden(&self) -> bool {
+        self.states
+            .iter()
+            .any(|s| matches!(s.as_str(), "hidden" | "offscreen"))
+    }
+
+    // Match an explicit system control identifier without interpreting it
+    // as a selector language. Never fall back to the first eligible field.
+    fn keys(&self) -> impl Iterator<Item = String> {
+        let name = self
+            .name
+            .clone()
+            .filter(|n| !n.starts_with('#') && Step::validate_target(n).is_ok());
+        let selector = self.native_id.as_ref().and_then(Identifier::selector);
+        name.into_iter().chain(selector)
+    }
+
     fn eligible(&self, kind: Kind) -> bool {
         let has = |action: &str| self.available_actions.iter().any(|a| a == action);
         let state = |token: &str| self.states.iter().any(|s| s == token);
@@ -185,15 +160,7 @@ impl Node {
     }
 
     fn collect(&self, kind: Kind, snapshot: &str, controls: &mut Controls) {
-        if self
-            .states
-            .iter()
-            .any(|s| matches!(s.as_str(), "hidden" | "secure" | "offscreen"))
-            || self
-                .subrole
-                .as_ref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains("secure"))
-        {
+        if self.sensitive() || self.hidden() {
             return;
         }
         // The same input may survive a switch to a different conversation or
@@ -204,18 +171,18 @@ impl Node {
             .iter()
             .filter(|s| !matches!(s.as_str(), "focused" | "busy"))
             .collect();
-        controls
-            .identity
-            .update(serde_json::json!([self.role, self.name, self.native_id, states]).to_string());
-        if let Some(name) = &self.name
-            && Step::validate_target(name).is_ok()
-            && self.eligible(kind)
-        {
-            controls
-                .entries
-                .entry(name.clone())
-                .and_modify(|slot| *slot = None)
-                .or_insert_with(|| self.control(kind, snapshot));
+        let eligible = self.eligible(kind);
+        controls.identity.update(
+            serde_json::json!([self.role, self.name, self.native_id, states, eligible]).to_string(),
+        );
+        if eligible {
+            for key in self.keys() {
+                controls
+                    .entries
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| self.control(kind, snapshot));
+            }
         }
         for child in &self.children {
             child.collect(kind, snapshot, controls);
@@ -236,76 +203,115 @@ struct Controls {
     entries: BTreeMap<String, Option<Control>>,
 }
 
-fn inspect(driver: &impl Driver, app: &str, kind: Kind) -> Result<Controls> {
+struct Capture {
+    owner: Owner,
+    snapshot: Snapshot,
+}
+
+fn capture(driver: &impl Driver, app: &str) -> std::result::Result<Capture, Problem> {
+    let owner = discovery::resolve(driver, app)?;
+    // Some renderers report complete:true at a logical depth boundary.
+    // Discard those refs and take one deeper snapshot of the same window.
+    for depth in ["32", "48"] {
+        let snapshot: Snapshot = driver.call(
+            &[
+                "snapshot",
+                "--app",
+                app,
+                "--window-id",
+                &owner.window.id,
+                "--max-depth",
+                depth,
+                "--timeout-ms",
+                "6000",
+            ],
+            None,
+        )?;
+        if !snapshot.complete {
+            break;
+        }
+        if snapshot.app != owner.window.app_name
+            || snapshot.window.id != owner.window.id
+            || snapshot.window.title != owner.window.title
+            || !(3..=64).contains(&snapshot.snapshot_id.len())
+            || !snapshot
+                .snapshot_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(CHANGED.to_string().into());
+        }
+        discovery::verify(driver, app, &owner)?;
+        if !snapshot.tree.cut_short() {
+            return Ok(Capture { owner, snapshot });
+        }
+    }
+    Err(Problem::from(
+        "应用界面读取不完整，请缩小列表范围或改用更简单的窗口".to_string(),
+    ))
+}
+
+impl Capture {
+    fn controls(&self, kind: Kind) -> Result<Controls> {
+        let mut controls = Controls::default();
+        controls
+            .identity
+            .update(serde_json::to_vec(&(&self.owner, kind)).map_err(|_| CHANGED)?);
+        self.snapshot
+            .tree
+            .collect(kind, &self.snapshot.snapshot_id, &mut controls);
+        Ok(controls)
+    }
+
+    fn target(
+        &self,
+        kind: Kind,
+        target: &str,
+    ) -> std::result::Result<(Control, Sha256), preflight::TargetIssue> {
+        let mut controls = self.controls(kind)?;
+        let entry = controls
+            .entries
+            .remove(target)
+            .ok_or_else(|| preflight::missing(&self.snapshot.tree, kind, target))?
+            .ok_or_else(|| "无法唯一定位控件，请核对同名控件或选择唯一标识".to_string())?;
+        Ok((entry, controls.identity))
+    }
+}
+
+fn inspect(driver: &impl Driver, app: &str, kind: Kind) -> Result<Capture> {
     Step::validate_app(app)?;
     if !kind.is_desktop() {
         return Err(UNSUPPORTED.into());
     }
     ready(driver)?;
-    let owner = window(driver, app)?;
-    let snapshot: Snapshot = driver.call(
-        &[
-            "snapshot",
-            "--app",
-            app,
-            "--window-id",
-            &owner.id,
-            "--max-depth",
-            "32",
-            "--timeout-ms",
-            "6000",
-        ],
-        None,
-    )?;
-    if !snapshot.complete {
-        return Err("应用界面读取不完整，请缩小列表范围或改用更简单的窗口".into());
-    }
-    if snapshot.app != app
-        || snapshot.window.id != owner.id
-        || snapshot.window.title != owner.title
-        || !(3..=64).contains(&snapshot.snapshot_id.len())
-        || !snapshot
-            .snapshot_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        || window(driver, app)? != owner
-    {
-        return Err(CHANGED.into());
-    }
-    let mut controls = Controls::default();
-    controls
-        .identity
-        .update(serde_json::to_vec(&(owner, kind)).map_err(|_| CHANGED)?);
-    snapshot
-        .tree
-        .collect(kind, &snapshot.snapshot_id, &mut controls);
-    Ok(controls)
+    capture(driver, app).map_err(|p| p.detail)
 }
 
 pub fn targets(app: &str, kind: Kind) -> Result<Vec<String>> {
-    Ok(inspect(&Session::new()?, app, kind)?
+    let controls = inspect(&Session::new()?, app, kind)?.controls(kind)?;
+    let mut names: Vec<String> = controls
         .entries
         .into_iter()
         .filter_map(|(name, control)| control.map(|_| name))
-        .take(100)
-        .collect())
+        .collect();
+    names.sort_by_key(|name| name.starts_with('#'));
+    names.truncate(100);
+    Ok(names)
 }
 
 fn locate(driver: &impl Driver, step: &Step) -> Result<(String, Control)> {
     step.validate()?;
-    let mut controls = inspect(driver, &step.app, step.kind)?;
-    let control = controls
-        .entries
-        .remove(&step.target)
-        .ok_or("未找到可操作的同名控件，请检查名称、可见性和权限。密码框不可用")?
-        .ok_or("无法唯一定位控件，请核对同名控件或重新选择")?;
-    let fingerprint: String = controls.identity.finalize()[..12]
+    let capture = inspect(driver, &step.app, step.kind)?;
+    let (control, identity) = capture
+        .target(step.kind, &step.target)
+        .map_err(|issue| issue.detail)?;
+    let fingerprint: String = identity.finalize()[..12]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     let description = format!(
         "「{}」中的「{}」 · {}\n窗口与控件校验码 {}",
-        step.app, step.target, control.role, fingerprint
+        capture.owner.app.name, step.target, control.role, fingerprint
     );
     Ok((description, control))
 }

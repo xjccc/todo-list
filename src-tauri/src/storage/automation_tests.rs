@@ -467,3 +467,17 @@ fn permission_recovery_preserves_receipts_and_never_requeues_a_run() {
         .unwrap();
     assert!(!store.automations().unwrap().runs[0].permission_denied);
 }
+
+#[test]
+fn manual_preflight_cannot_enqueue_a_changed_rule() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    let mut changed = rule.clone();
+    changed.steps[0].text = "新内容".into();
+    s.change_rule(Some(&rule), Some(&changed), "").unwrap();
+    assert!(s.queue_checked(&rule.id, &rule).is_err());
+    assert!(s.queue_checked("other", &changed).is_err());
+    assert!(s.automations().unwrap().runs.is_empty());
+    s.queue_checked(&rule.id, &changed).unwrap();
+    assert_eq!(work(&s).step().text, "新内容");
+}

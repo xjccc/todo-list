@@ -10,7 +10,7 @@ let browser;
 function installAutomation() {
   const state = window.automationFixture = {
     rules:[], runs:[], writes:[], decisions:[], proposals:[], searches:[], saves:[],
-    parses:[], desktopReads:0, targetReads:[], available:true, delayTargets:false,
+    parses:[], desktopReads:0, targetReads:[], preflights:[], delayTargets:false,
     permission:{state:"denied",detail:"在「隐私与安全 → 系统与 App 保护覆盖」中为待办清单允许目标应用。未列出时点「＋」查看最近请求。"},
     permissionReads:0, requests:[], starts:[],
     profile:{organizationId:"org",hasToken:true,hasWecom:true,hasWebhook:false,revision:"rev-1"}
@@ -39,11 +39,12 @@ function installAutomation() {
         state.rules=state.rules.filter(r=>r.id!==args.expected.id);
         return;
       case "automation_start": {
-        state.starts.push(structuredClone(args));
         const rule = state.rules.find(r=>r.id===args.ruleId);
+        if (JSON.stringify(rule)!==JSON.stringify(args.expected)) throw "操作已更改，请重新核对";
+        state.starts.push(structuredClone(args));
         state.runs.push({
-          id:1,ruleId:rule.id,taskId:rule.taskId,name:rule.name,scheduledAt:"2026-12-28 23:45",
-          status:"pending",stepIndex:0,detail:"生成个人微信草稿，需自行发送 · BMS 联调",output:""
+          id:state.runs.length+1,ruleId:rule.id,taskId:rule.taskId,name:rule.name,scheduledAt:"2026-12-28 23:45",
+          status:"pending",stepIndex:0,detail:rule.steps[0].app || "生成个人微信草稿，需自行发送 · BMS 联调",output:""
         });
         return;
       }
@@ -65,12 +66,30 @@ function installAutomation() {
         return;
       case "desktop_info":
         state.desktopReads++;
-        return state.available ? {available:true,detail:"可访问",apps:["备忘录","日历"]}
-          : {available:false,detail:"请开启辅助功能权限",apps:[]};
+        return {available:true,detail:"可访问",apps:["备忘录","日历"],choices:[
+          {name:"备忘录",identifier:"org.test.notes"},{name:"日历",identifier:"日历"}
+        ]};
+      case "desktop_preflight": {
+        state.preflights.push(structuredClone(args));
+        if (state.report) return state.report;
+        const report=args.steps.map(({app,target})=>{
+          if (state.permission.state==="denied")
+            return {ready:false,app:"",detail:"待办清单缺少桌面操作权限，请检查目标应用的授权",choices:[]};
+          if (state.problem?.target===target)
+            return {ready:false,app:"",detail:state.problem.detail,choices:state.problem.choices ?? []};
+          return {ready:true,app:app==="备忘录" ? "笔记工具" : app,detail:"已定位窗口和控件",choices:[]};
+        });
+        if (!state.holdPreflight) return report;
+        return new Promise(resolve=>state.resume=()=>{
+          state.holdPreflight=false;
+          state.resume=undefined;
+          resolve(report);
+        });
+      }
       case "desktop_targets":
         state.targetReads.push(structuredClone(args));
         if (state.delayTargets) return new Promise(resolve=>state.reply=()=>resolve(["旧窗口"]));
-        return args.kind==="appCheck" ? ["日程","新建"] : ["正文"];
+        return args.kind==="appCheck" ? ["日程","新建","#entry"] : ["正文"];
       case "automation_parse": {
         state.parses.push(structuredClone(args));
         const step={kind:"openUrl",confirm:true,app:"",target:"",text:"",url:""};
@@ -89,6 +108,208 @@ function installAutomation() {
       default: return invoke(cmd,args);
     }
   };
+}
+
+async function assertReachable(button) {
+  assert.ok(await button.evaluate(el=>{
+    const {left,top,width,height}=el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(left+width/2,top+height/2));
+  }),await button.innerText()+" should be reachable without scrolling");
+}
+
+async function exercisePreviewPreflight(page, modal, button, fits) {
+  const check=button("执行前预检");
+  const first=modal.locator(".preview-step").first();
+  const calls=()=>page.evaluate(()=>window.automationFixture.preflights);
+  const steps=[
+    {kind:"appFill",app:"备忘录",target:"正文"},
+    {kind:"appClick",app:"备忘录",target:"保存"},
+  ];
+  // Explicit checks receive only desktop identifiers, never rendered input or task data.
+  assert.deepEqual(await calls(),[]);
+  await check.click();
+  await first.getByText(/待办清单缺少桌面操作权限/).waitFor();
+  assert.deepEqual(await calls(),[{steps}]);
+  assert.equal(await button("保存并启用").isEnabled(),true);
+  await page.evaluate(()=>{
+    window.automationFixture.permission={state:"granted",detail:""};
+    window.dispatchEvent(new Event("focus"));
+  });
+  await modal.getByText("已授权",{exact:true}).waitFor();
+  await first.getByText(/待办清单缺少桌面操作权限/).waitFor({state:"detached"});
+
+  // Rechecking permissions invalidates even a successful in-flight response.
+  await page.evaluate(()=>window.automationFixture.holdPreflight=true);
+  await check.evaluate(node=>{node.click();node.click();});
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
+  assert.equal((await calls()).length,2);
+  assert.equal(await button("保存并启用").isDisabled(),true);
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event("focus"));
+    window.automationFixture.resume();
+  });
+  await check.waitFor();
+  assert.equal(await modal.getByText(/已定位窗口和控件/).count(),0);
+  await check.click();
+  await first.getByText(/笔记工具/).waitFor();
+  assert.equal(await modal.getByText(/已定位窗口和控件/).count(),2);
+  assert.deepEqual(await calls(),[{steps},{steps},{steps}]);
+  assert.equal(await page.evaluate(()=>window.automationFixture.desktopReads),0);
+  await first.scrollIntoViewIfNeeded();
+  await fits("preflight-ready");
+}
+
+async function exerciseCandidateSelection(page, modal, button, fits) {
+  const row=modal.getByRole("article").filter({hasText:"操作 备忘录"});
+  await row.getByRole("button",{name:"存为模板"}).click();
+  await button("预览操作").click();
+  await page.evaluate(()=>window.automationFixture.problem={
+    target:"正文",detail:"多个应用匹配，请选择目标应用。",choices:[
+      {name:"笔记",identifier:"org.test.notes"},{name:"笔记",identifier:"org.test.notes.beta"}
+    ]
+  });
+  await button("执行前预检").click();
+  const first=modal.locator(".preview-step").first();
+  await first.getByText(/多个应用匹配/).waitFor();
+  const candidate=first.getByRole("button",{name:/org\.test\.notes\.beta/});
+  await candidate.scrollIntoViewIfNeeded();
+  await fits("preflight-choices");
+  const count=await page.evaluate(()=>window.automationFixture.preflights.length);
+  await candidate.click();
+  await modal.getByText(/已选择应用，请重新预检/).waitFor();
+  await first.getByText("org.test.notes.beta · 正文").waitFor();
+  await modal.getByText("备忘录 · 保存").waitFor();
+  assert.equal(await modal.getByText(/已定位窗口和控件/).count(),0);
+  assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),count);
+  assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),5);
+  await page.evaluate(()=>window.automationFixture.problem=undefined);
+  await button("执行前预检").click();
+  await first.getByText(/已定位窗口和控件/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights.at(-1).steps[0]),
+    {kind:"appFill",app:"org.test.notes.beta",target:"正文"});
+  await button("保存模板").click();
+  await modal.getByText("模板已保存").waitFor();
+  const template=await page.evaluate(()=>window.automationFixture.writes.at(-1).rule);
+  assert.equal(template.enabled,false);
+  assert.equal(template.steps[0].app,"org.test.notes.beta");
+  assert.equal(template.steps[0].target,"正文");
+  await button("操作").click();
+}
+
+async function exerciseManualPreflight(page, modal, fits) {
+  const startCount=()=>page.evaluate(()=>window.automationFixture.starts.length);
+  // A step that does not use the desktop must not shift the reported error to the wrong step.
+  const rule=await page.evaluate(()=>{
+    const f=window.automationFixture;
+    const rule=f.rules.find(r=>r.taskId && r.steps[0].kind==="appFill");
+    rule.steps.splice(1,0,structuredClone(f.rules.find(r=>r.steps[0].kind==="draft").steps[0]));
+    f.problem={target:"保存",detail:"窗口内未找到目标控件。若目标在网页中，当前未读到页面内容，请切到目标标签页再预检"};
+    return rule;
+  });
+  await modal.getByRole("button",{name:"刷新执行中心"}).click();
+  const row=modal.getByRole("article").filter({hasText:"操作 备忘录"});
+  const run=row.getByRole("button",{name:"手动执行"});
+  await row.getByText(/个人微信草稿/).waitFor();
+  const valid={ready:true,app:"笔记",detail:"已就绪",choices:[]};
+  for (const report of [
+    [],
+    [valid,{...valid,ready:"false"},valid],
+    [valid,valid,{...valid,choices:[{name:"笔记",identifier:"org.test.notes"}]}],
+    [valid,{...valid,ready:false,deferred:"true"},valid],
+    [valid,{...valid,deferred:true},valid],
+  ]) {
+    await page.evaluate(report=>window.automationFixture.report=report,report);
+    await run.click();
+    await modal.getByText(/预检结果不完整/).waitFor();
+    assert.equal(await startCount(),1);
+  }
+  await page.evaluate(()=>window.automationFixture.report=undefined);
+  await run.click();
+  const warning=modal.getByRole("alert").filter({hasText:"第 3 步预检未通过"});
+  await warning.waitFor();
+  assert.match(await warning.innerText(),/当前未读到页面内容，请切到目标标签页再预检/);
+  assert.ok(await warning.evaluate(el=>el.scrollHeight<=el.clientHeight+1),"预检失败说明应完整可见");
+  await assertReachable(row.getByRole("button",{name:"编辑"}));
+  await fits("preflight-blocked");
+  const calls=await page.evaluate(()=>window.automationFixture.preflights);
+  assert.deepEqual(calls.at(-1),{steps:[
+    {kind:"appFill",app:"备忘录",target:"正文"},
+    {kind:"appClick",app:"备忘录",target:"保存"},
+    {kind:"appCheck",app:"日历",target:"日程"},
+  ]});
+  assert.equal(await startCount(),1);
+  await page.evaluate(()=>{
+    window.automationFixture.problem=undefined;
+    window.automationFixture.holdPreflight=true;
+  });
+  await run.click();
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.rules.find(r=>r.taskId && r.steps[0].kind==="appFill").name+="（已更新）";
+    f.resume();
+  });
+  await modal.getByText(/操作已更改，请重新核对/).waitFor();
+  assert.equal(await startCount(),1);
+  await page.evaluate(()=>window.automationFixture.holdPreflight=true);
+  await run.evaluate(node=>{node.click();node.click();});
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
+  assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),calls.length+2);
+  assert.equal(await startCount(),1);
+  await page.evaluate(()=>window.automationFixture.resume());
+  await modal.getByText("已请求手动执行，请核对步骤").waitFor();
+  const {starts,decisions}=await page.evaluate(()=>({
+    starts:window.automationFixture.starts,decisions:window.automationFixture.decisions
+  }));
+  assert.equal(starts.length,2);
+  assert.deepEqual(starts.at(-1),{ruleId:rule.id,expected:{...rule,name:rule.name+"（已更新）"}});
+  assert.deepEqual(decisions,[{id:1,approve:true}]);
+}
+
+async function exerciseDeferredPreflight(page, modal, button, fits) {
+  const setReport=report=>page.evaluate(report=>window.automationFixture.report=report,report);
+  const startCount=()=>page.evaluate(()=>window.automationFixture.starts.length);
+  const ready={ready:true,app:"笔记",detail:"可用",choices:[]};
+  const later={...ready,ready:false,deferred:true,detail:"目标控件尚未出现"};
+  const blocked={...ready,ready:false,deferred:false,detail:"目标控件不可用"};
+  const row=modal.getByRole("article").filter({hasText:"操作 备忘录"});
+  const run=row.getByRole("button",{name:"手动执行"});
+  const proceed=row.getByRole("button",{name:"逐步检查并执行"});
+  const before=await startCount();
+  await page.evaluate(()=>window.automationFixture.runs.at(-1).status="skipped");
+  await button("操作").click();
+  await setReport([ready,later,ready]);
+  await run.click();
+  await proceed.waitFor();
+  await assertReachable(proceed);
+  await fits("preflight-deferred");
+  assert.equal(await startCount(),before);
+
+  // The user's choice never authorizes a missing first step or a hard failure.
+  await setReport([later,later,ready]);
+  await proceed.click();
+  await modal.getByRole("alert").filter({hasText:"第 1 步"}).waitFor();
+  assert.equal(await proceed.count(),0);
+  assert.equal(await startCount(),before);
+  await setReport([ready,later,blocked]);
+  await run.click();
+  await modal.getByRole("alert").filter({hasText:"目标控件不可用"}).waitFor();
+  assert.equal(await proceed.count(),0);
+  assert.equal(await startCount(),before);
+
+  await setReport([ready,later,ready]);
+  await run.click();
+  await proceed.waitFor();
+  await setReport([ready,later,later]);
+  await proceed.click();
+  await row.getByText(/第 3、4 步的控件/).waitFor();
+  assert.equal(await startCount(),before);
+  const checks=await page.evaluate(()=>window.automationFixture.preflights.length);
+  await proceed.click();
+  await modal.getByText("已请求手动执行，请核对步骤").waitFor();
+  assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),checks+1);
+  assert.equal(await startCount(),before+1);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:1,approve:true}]);
 }
 
 async function exercisePermissionRecovery(page, modal, button, fits) {
@@ -117,10 +338,7 @@ async function exercisePermissionRecovery(page, modal, button, fits) {
   assert.equal(await recheck.count(),1);
   assert.equal(await page.evaluate(()=>window.automationFixture.permissionReads),reads+1);
   assert.equal(await page.evaluate(()=>window.automationFixture.requests.length),0);
-  assert.ok(await authorize.evaluate(el=>{
-    const {left,top,width,height}=el.getBoundingClientRect();
-    return el.contains(document.elementFromPoint(left+width/2,top+height/2));
-  }),"立即授权 must be reachable in the first failed item without scrolling");
+  await assertReachable(authorize);
   await fits("permission-denied");
 
   await authorize.click();
@@ -398,19 +616,7 @@ async function exercise(width, height, material, colorScheme) {
     await fits("desktop-preview");
     await modal.getByRole("group",{name:"桌面操作权限"}).scrollIntoViewIfNeeded();
     await fits("permission-preview");
-    await page.evaluate(()=>window.automationFixture.available=false);
-    await button("检查本机应用").click();
-    await modal.getByText("请开启辅助功能权限").waitFor();
-    await page.evaluate(()=>{
-      window.automationFixture.available=true;
-      window.automationFixture.permission={state:"granted",detail:""};
-      window.dispatchEvent(new Event("focus"));
-    });
-    await modal.getByText("已授权",{exact:true}).waitFor();
-    await modal.getByText("请开启辅助功能权限").waitFor({state:"detached"});
-    assert.equal(await page.evaluate(()=>window.automationFixture.desktopReads),1);
-    await button("检查本机应用").click();
-    await modal.getByText(/应用已打开/).waitFor();
+    await exercisePreviewPreflight(page,modal,button,fits);
     await button("返回修改").click();
     await page.evaluate(()=>window.automationFixture.permission={state:"unavailable",detail:"请解锁电脑。"});
     await button("重新检测").click();
@@ -422,6 +628,9 @@ async function exercise(width, height, material, colorScheme) {
     await fits("permission-editor");
     await addStep(3,"检查应用控件");
     const third=modal.getByRole("region",{name:"操作 3"});
+    await third.getByRole("button",{name:"选应用"}).click();
+    await third.getByRole("button",{name:/备忘录/}).click();
+    assert.equal(await third.getByLabel("应用名称").inputValue(),"org.test.notes");
     await third.getByRole("button",{name:"选应用"}).click();
     await button("日历").click();
     assert.equal(await third.getByLabel("应用名称").inputValue(),"日历");
@@ -442,6 +651,9 @@ async function exercise(width, height, material, colorScheme) {
     await third.getByRole("button",{name:"选控件"}).click();
     await button("日程").waitFor();
     await fits("desktop-controls");
+    await button("#entry").click();
+    assert.equal(await third.getByLabel("控件名称").inputValue(),"#entry");
+    await third.getByRole("button",{name:"选控件"}).click();
     await button("日程").click();
     assert.equal(await third.getByLabel("控件名称").inputValue(),"日程");
     assert.equal(await third.getByRole("checkbox").count(),0);
@@ -459,10 +671,13 @@ async function exercise(width, height, material, colorScheme) {
     assert.deepEqual(result.writes.at(-1).rule.steps.map(step=>[step.kind,step.app,step.target,step.confirm]),[
       ["appFill","备忘录","正文",true],["appClick","备忘录","保存",true],["appCheck","日历","日程",true],
     ]);
+    await exerciseCandidateSelection(page,modal,button,fits);
+    await exerciseManualPreflight(page,modal,fits);
+    await exerciseDeferredPreflight(page,modal,button,fits);
     await button("关闭执行中心").click();
     await exercisePermissionRecovery(page,modal,button,fits);
     assert.deepEqual(errors,[]);
-    console.log("PASS: local and AI drafts, desktop permissions and controls, templates, credentials, approval and lost reply",width,height);
+    console.log("PASS: local and AI drafts, desktop permissions, preflight, controls, templates, credentials, approval and lost reply",width,height);
   } catch (error) {
     console.error(errors,await modal.allInnerTexts());
     throw error;

@@ -381,6 +381,7 @@ fn main() {
             automation::request_desktop_permission,
             automation::desktop_info,
             automation::desktop_targets,
+            automation::desktop_preflight,
             integrations::integration_profile,
             integrations::integration_save,
             integrations::integration_search,

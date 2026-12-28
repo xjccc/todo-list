@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import { actions, automation, makeRule, needsConnection, statuses, triggerLabel,
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { actions, automation, isDesktop, makeRule, needsConnection, statuses, triggerLabel,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import type { Task } from "./tasks";
 import AutomationEditor from "./AutomationEditor.vue";
@@ -21,6 +21,8 @@ const dirty = ref(false);
 const discarding = ref(false);
 const deleting = shallowRef<Rule>();
 const busy = ref(false);
+const checkingRuleId = ref("");
+const deferredStart = shallowRef<{ rule: Rule; indexes: number[] }>();
 const issue = ref("");
 const notice = ref("");
 const readFailed = ref(false);
@@ -51,6 +53,7 @@ function cancel() {
   else discard();
 }
 async function load() {
+  deferredStart.value = undefined;
   const current = ++generation;
   try {
     if (tab.value === "connections") {
@@ -77,6 +80,7 @@ function select(value: Tab) {
 }
 function edit(expected: Rule | null, initial: Rule, compose = false) {
   generation++;
+  deferredStart.value = undefined;
   issue.value = notice.value = "";
   editor.value = { initial, expected, compose };
 }
@@ -117,6 +121,51 @@ async function save(rule: Rule, revision: string | null, expectedTask: Task | nu
     if (rule.enabled && needsConnection(rule) && revision === null) throw Error("请先读取连接信息再保存。");
     await automation.save(rule, source.expected, revision, expectedTask);
   }, rule.taskId ? "操作已保存" : "模板已保存", rule.taskId ? "rules" : "templates");
+}
+async function preflight(rule: Rule, approved: number[]) {
+  const current = ++generation;
+  busy.value = true;
+  checkingRuleId.value = rule.id;
+  issue.value = notice.value = "";
+  try {
+    const results = await automation.desktopPreflight(rule.steps);
+    if (current !== generation || task(rule.taskId)?.completed !== false)
+      throw "待办已变化，请重新核对。";
+    const failed = results.flatMap((result, index) => result && !result.ready ? [index] : []);
+    if (!failed.length) return true;
+
+    // Only controls that can appear after step 1 may be checked later.
+    // A new missing step needs fresh consent even on the same rule.
+    const blocking = failed.find(index => !results[index]?.deferred);
+    const first = results[0]?.ready && blocking !== undefined ? blocking : failed[0];
+    if (results[0]?.ready && blocking === undefined) {
+      if (failed.every(index => approved.includes(index))) return true;
+      deferredStart.value = { rule, indexes: failed };
+    }
+    issue.value = `第 ${first + 1} 步预检未通过。${results[first]?.detail}`;
+  } catch (reason) {
+    issue.value = String(reason);
+  } finally {
+    checkingRuleId.value = "";
+    busy.value = false;
+  }
+  return false;
+}
+async function start(rule: Rule, event: MouseEvent, allowLater = false) {
+  if (blocked.value || event.detail > 1) return;
+  const approved = allowLater ? deferredStart.value : undefined;
+  if (allowLater && approved?.rule !== rule) return;
+  deferredStart.value = undefined;
+  if (rule.steps.some(step => isDesktop(step.kind))) {
+    const article = event.currentTarget instanceof Element ? event.currentTarget.closest("article") : null;
+    const ready = await preflight(rule, approved?.indexes ?? []);
+    if (!ready) {
+      await nextTick();
+      article?.scrollIntoView({ block: "end" });
+      return;
+    }
+  }
+  void write(() => automation.start(rule), "已请求手动执行，请核对步骤", "runs");
 }
 function approve(run: Run, value: boolean, event: MouseEvent) {
   if (event.detail > 1) return;
@@ -228,11 +277,17 @@ onBeforeUnmount(() => {
               <button type="button" :disabled="blocked || !!deleting" @click="edit(rule, rule)">编辑</button>
               <button v-if="!rule.taskId" type="button" :disabled="blocked || !!deleting" @click="create(rule)">套用</button>
               <template v-else>
-                <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting" @click="write(() => automation.start(rule.id), '已请求手动执行，请核对步骤', 'runs')">手动执行</button>
+                <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting" @click="start(rule, $event)">
+                  {{ checkingRuleId===rule.id ? "预检中…" : "手动执行" }}
+                </button>
                 <button type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
               </template>
               <button type="button" class="danger" :disabled="blocked || !!deleting" @click="deleting=rule">删除</button>
             </div>
+            <template v-if="deferredStart?.rule===rule && !deleting && task(rule.taskId)?.completed===false">
+              <p>如果第 {{ deferredStart.indexes.map(i => i+1).join('、') }} 步的控件稍后才出现，可在每步执行前检查并确认。仍找不到时会停止。</p>
+              <button type="button" :disabled="blocked" @click="start(rule, $event, true)">逐步检查并执行</button>
+            </template>
           </article>
         </div>
       </template>
@@ -265,6 +320,7 @@ nav button:first-child { flex: 1.55; }
 .actions-center :deep(summary) { color: var(--brand-ink); cursor: pointer; }
 .actions-center :deep(p) { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
 .actions-center :deep(.panel-error) { color: var(--danger); max-height: 16vh; overflow: auto; }
+.actions-center > .panel-error { flex-shrink: 0; max-height: 22vh; }
 .notice { color: var(--brand-ink); }
 .line { justify-content: space-between; align-items: start; }
 .line span { flex: none; color: var(--brand-ink); font-size: 12px; }

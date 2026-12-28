@@ -195,6 +195,17 @@ impl Store {
         db(tx.commit())
     }
 
+    // Preflight runs without the database lock. Compare the full rule under
+    // Database::with before enqueueing so an edit cannot swap in new actions.
+    pub fn queue_checked(&self, rule_id: &str, expected: &Rule) -> Result<()> {
+        if expected.id != rule_id
+            || load_rule(&self.connection, rule_id)?.as_ref() != Some(expected)
+        {
+            return Err("操作已变化，请刷新并重新核对后执行".into());
+        }
+        self.queue_manual(rule_id)
+    }
+
     pub fn queue_manual(&self, rule_id: &str) -> Result<()> {
         self.queue_manual_at(rule_id, &self.local_minute()?)
     }

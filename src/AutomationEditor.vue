@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
-import { actions, automation, isDesktop, makeStep, missingConnections, needsConnection, triggerLabel, triggers, type Profile, type Proposal, type Rule } from "./automation";
+import { actions, automation, isDesktop, makeStep, missingConnections, needsConnection, triggerLabel, triggers,
+  type DesktopCheck, type Profile, type Proposal, type Rule } from "./automation";
+import AutomationChoices from "./AutomationChoices.vue";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
 import AutomationLink from "./AutomationLink.vue";
@@ -36,22 +38,31 @@ const prompt = ref("");
 const message = ref("");
 const checking = ref(false);
 const appStatus = ref("");
+const checks = shallowRef<(DesktopCheck | undefined)[]>([]);
 const permissionRevision = ref(0);
-const apps = computed(() => [...new Set(rule.value.steps.filter(step => isDesktop(step.kind)).map(step => step.app))]);
+const hasDesktop = computed(() => rule.value.steps.some(step => isDesktop(step.kind)));
 function resetAppCheck() {
   permissionRevision.value++;
+  checks.value = [];
   appStatus.value = "";
 }
+function selectApp(index: number, identifier: string) {
+  if (!checks.value[index]?.choices.some(option => option.identifier === identifier)) return;
+  rule.value.steps[index].app = identifier;
+  resetAppCheck();
+  appStatus.value = "已选择应用，请重新预检。";
+}
 async function checkApps() {
-  if (checking.value) return;
+  if (checking.value || props.saving) return;
+  resetAppCheck();
   const current = permissionRevision.value;
   checking.value = true;
   try {
-    const info = await automation.desktopInfo();
+    const results = await automation.desktopPreflight(rule.value.steps);
     if (current !== permissionRevision.value) return;
-    const missing = apps.value.filter(app => !info.apps.includes(app));
-    appStatus.value = !info.available ? info.detail : missing.length ? "未找到可访问的窗口，请核对应用权限和窗口 · " + missing.join("、")
-      : "应用已打开。执行前会再次检查窗口和控件。";
+    checks.value = results;
+    const failed = results.findIndex(result => result && !result.ready);
+    appStatus.value = failed < 0 ? "预检通过，执行时会再次核对。" : `第 ${failed + 1} 步未就绪，请查看下方详情。`;
   } catch (reason) {
     if (current === permissionRevision.value) appStatus.value = String(reason);
   }
@@ -135,7 +146,7 @@ async function submit() {
   mode(true);
 }
 function confirm() {
-  if (reason.value || props.saving || !review.value) return;
+  if (reason.value || props.saving || checking.value || !review.value) return;
   emit("save", toRaw(rule.value), profile.value?.revision ?? null, rule.value.enabled ? previewTask.value ?? null : null);
 }
 function sample(value: string) {
@@ -199,7 +210,7 @@ function sample(value: string) {
         </section>
       </template>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
-        <AutomationPermission v-if="apps.length" @recheck="resetAppCheck"/>
+        <AutomationPermission v-if="hasDesktop" @recheck="resetAppCheck"/>
         <template v-if="!review">
           <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]"
             :permission-revision="permissionRevision" :index="index" :count="rule.steps.length"
@@ -207,12 +218,26 @@ function sample(value: string) {
             @remove="rule.steps.splice(index, 1)" />
         </template>
         <template v-else>
+          <div v-if="hasDesktop" class="preflight">
+            <button type="button" :disabled="checking" @click="checkApps">
+              <UiIcon name="check-square" :size="15"/>{{ checking ? "预检中…" : "执行前预检" }}
+            </button>
+            <p role="status">{{ appStatus || "仅在本机检查窗口和控件，不会填写或点击。" }}</p>
+          </div>
           <section v-for="(step, index) in rule.steps" :key="index" class="preview-step">
             <div class="row">
               <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
               <span>{{ step.confirm ? '需确认' : '自动执行' }}</span>
             </div>
             <p v-if="isDesktop(step.kind)" class="target">{{ step.app }} · {{ step.target }}</p>
+            <template v-if="checks[index]">
+              <p class="result" :class="{ warning: !checks[index].ready }">
+                <UiIcon :name="checks[index].ready ? 'check' : 'circle-alert'" :size="14"/>
+                {{ checks[index].ready ? "已就绪" : "未就绪" }}<template v-if="checks[index].app"> · {{ checks[index].app }}</template>
+              </p>
+              <p v-if="checks[index].detail">{{ checks[index].detail }}</p>
+              <AutomationChoices v-if="checks[index].choices.length" :items="checks[index].choices" @choose="selectApp(index, $event)"/>
+            </template>
             <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
             <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
             <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
@@ -223,11 +248,7 @@ function sample(value: string) {
       </div>
       <button v-if="!review && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
       <template v-if="review">
-        <template v-if="apps.length">
-          <p>请保持应用打开。应用步骤需逐次确认。<template v-if="rule.steps.some(s=>s.kind==='appClick')">点击可能发送或提交内容。</template><template v-if="rule.steps.some(s=>s.kind==='appFill')">填入会覆盖原值。</template></p>
-          <button type="button" :disabled="checking" @click="checkApps">{{ checking ? "检查中…" : "检查本机应用" }}</button>
-          <p role="status" v-if="appStatus">{{ appStatus }}</p>
-        </template>
+        <p v-if="hasDesktop">请保持应用打开。应用步骤需逐次确认。<template v-if="rule.steps.some(s=>s.kind==='appClick')">点击可能发送或提交内容。</template><template v-if="rule.steps.some(s=>s.kind==='appFill')">填入会覆盖原值。</template></p>
         <p>已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>
         <p v-if="rule.steps.some(step => /\{\{(云效|上一步)\./.test(step.text))">云效和上一步的变量将在执行时替换。</p>
       </template>
@@ -235,7 +256,7 @@ function sample(value: string) {
     <p role="alert" v-if="reason || profileIssue" class="panel-error">{{ reason || profileIssue }}</p>
     <footer>
       <button type="button" :disabled="saving || checking" @click="review ? mode(false) : emit('cancel')">{{ review ? "返回修改" : "取消" }}</button>
-      <button v-if="review" type="button" class="primary" :disabled="saving || !!reason" @click="!($event.detail > 1) && confirm()">
+      <button v-if="review" type="button" class="primary" :disabled="saving || checking || !!reason" @click="!($event.detail > 1) && confirm()">
         {{ !rule.taskId ? "保存模板" : rule.enabled ? "保存并启用" : "保存为停用" }}
       </button>
       <button v-else type="submit" class="primary" :disabled="saving || !!reason || reading">预览操作</button>
@@ -255,7 +276,10 @@ function sample(value: string) {
 .target { font-weight: 600; }
 .steps { display: grid; gap: 9px; grid-template-columns: minmax(0, 1fr); }
 .sample { white-space: pre-wrap; user-select: text; }
-.preview .warning { color: var(--warning); }
+.preflight { display: flex; gap: 8px; align-items: center; }
+.preflight button { flex: none; padding: 7px 9px; background: var(--brand-soft); }
+.preflight button, .preview-step .result { display: flex; align-items: center; gap: 4px; color: var(--brand-ink); }
+.preview .warning, .preview-step .warning { color: var(--warning); }
 .preview { background: var(--brand-soft); }
 .editor .preview, .editor .preview-step { gap: 4px; padding: 8px 10px; }
 @media (max-height: 380px) {

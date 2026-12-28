@@ -47,6 +47,7 @@
     "allow-request-desktop-permission",
     "allow-desktop-info",
     "allow-desktop-targets",
+    "allow-desktop-preflight",
     "allow-integration-profile",
     "allow-integration-save",
     "allow-integration-search",

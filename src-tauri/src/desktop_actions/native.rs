@@ -17,6 +17,7 @@ use std::{
 };
 
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+pub(super) const NO_APP: &str = "未找到运行中的目标应用，请打开窗口或使用「选应用」";
 const UNAVAILABLE: &str = "无法启动内置 agent-desktop，请检查安装包和系统权限";
 const INVALID: &str = "无法核实 agent-desktop 返回的数据，请检查安装版本";
 const TIMEOUT: &str = "桌面应用响应超时，请核对窗口和操作结果";
@@ -57,9 +58,8 @@ pub(super) fn decode<T: DeserializeOwned>(command: &str, success: bool, bytes: &
             Some("PERM_DENIED") => PERMISSION,
             Some("TIMEOUT" | "APP_UNRESPONSIVE") => TIMEOUT,
             Some("AMBIGUOUS_TARGET") => "存在多个目标，请仅保留一个匹配窗口和控件",
-            Some("STALE_REF" | "WINDOW_NOT_FOUND" | "APP_NOT_FOUND") => {
-                "应用或控件已变化，请核对后重新执行"
-            }
+            Some("APP_NOT_FOUND") => NO_APP,
+            Some("STALE_REF" | "WINDOW_NOT_FOUND") => "应用或控件已变化，请核对后重新执行",
             Some("ACTION_NOT_SUPPORTED" | "POLICY_DENIED") => {
                 "该控件不支持后台操作，请在应用中手动处理"
             }

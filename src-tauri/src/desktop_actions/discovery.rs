@@ -1,0 +1,221 @@
+//! The app inventory also returns substring matches. Only the CLI's exact
+//! window query can authorize a match. Join these two views by process lifetime,
+//! never by a localized window-owner string or a bare PID.
+use super::{CHANGED, Driver, Session, Step, native, permission, ready};
+use crate::storage::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Choice {
+    pub name: String,
+    pub identifier: String,
+}
+
+#[derive(Serialize)]
+pub struct DesktopInfo {
+    available: bool,
+    detail: String,
+    apps: Vec<String>,
+    choices: Vec<Choice>,
+}
+
+#[derive(Deserialize)]
+struct Inventory {
+    apps: Vec<Application>,
+}
+
+#[derive(Deserialize)]
+struct Application {
+    name: String,
+    pid: u32,
+    process_instance: Option<String>,
+    bundle_id: Option<String>,
+    presentation: Option<String>,
+}
+
+impl Application {
+    fn choice(&self) -> Option<Choice> {
+        if self.pid == 0
+            || self.pid == std::process::id()
+            || self.process_instance.as_deref().is_none_or(str::is_empty)
+            || Step::validate_app(&self.name).is_err()
+        {
+            return None;
+        }
+        let identifier = self.bundle_id.as_deref().unwrap_or(&self.name);
+        Step::validate_app(identifier).ok()?;
+        Some(Choice {
+            name: self.name.clone(),
+            identifier: identifier.to_owned(),
+        })
+    }
+
+    fn owns(&self, window: &Window) -> bool {
+        self.pid == window.pid && self.process_instance == window.process_instance
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct Window {
+    pub app_name: String,
+    pid: u32,
+    process_instance: Option<String>,
+    pub id: String,
+    pub title: String,
+    accessible: bool,
+    minimized: Option<bool>,
+    visible: Option<bool>,
+}
+
+impl Window {
+    fn check(&self) -> Result<()> {
+        if self.pid == 0
+            || self.pid == std::process::id()
+            || self.process_instance.as_deref().is_none_or(str::is_empty)
+            || !self
+                .id
+                .strip_prefix("w-")
+                .is_some_and(|s| s.parse::<u64>().is_ok_and(|id| id > 0))
+            || Step::validate_app(&self.app_name).is_err()
+        {
+            return Err("无法核实窗口身份，不能操作待办清单自身".into());
+        }
+        if self.minimized == Some(true) || self.visible == Some(false) {
+            return Err("窗口已最小化或不可见，请还原到当前桌面".into());
+        }
+        if !self.accessible {
+            return Err(permission::INACCESSIBLE.into());
+        }
+        Ok(())
+    }
+}
+
+fn choices<'a>(apps: impl Iterator<Item = &'a Application>) -> Vec<Choice> {
+    let mut items: Vec<_> = apps.filter_map(Application::choice).collect();
+    items.sort_by(|a, b| a.identifier.cmp(&b.identifier));
+    items.dedup_by(|a, b| a.identifier == b.identifier);
+    items.sort();
+    items
+}
+
+pub(super) fn applications(driver: &impl Driver) -> Result<Vec<Choice>> {
+    ready(driver)?;
+    let inventory: Inventory = driver.call(&["list-apps"], None)?;
+    let windows: Vec<Window> = driver.call(&["list-windows"], None)?;
+    Ok(choices(inventory.apps.iter().filter(|app| {
+        windows.iter().any(|w| app.owns(w) && w.check().is_ok())
+    })))
+}
+
+pub fn info() -> Result<DesktopInfo> {
+    let result = Session::new().and_then(|s| applications(&s));
+    let available = result.is_ok();
+    let (choices, detail) = match result {
+        Ok(items) if items.is_empty() => (items, "未找到可访问的窗口，请打开或还原目标应用".into()),
+        Ok(items) => (items, "选择已打开的应用，请仅保留一个目标窗口".into()),
+        Err(detail) => (Vec::new(), detail),
+    };
+    let mut apps: Vec<_> = choices.iter().map(|c| c.name.clone()).collect();
+    apps.dedup();
+    Ok(DesktopInfo {
+        available,
+        detail,
+        apps,
+        choices,
+    })
+}
+
+#[derive(Serialize)]
+pub(super) struct Owner {
+    pub app: Choice,
+    pub window: Window,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Problem {
+    pub detail: String,
+    pub choices: Vec<Choice>,
+}
+
+impl From<String> for Problem {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            choices: vec![],
+        }
+    }
+}
+
+fn scoped(driver: &impl Driver, query: &str) -> Result<Vec<Window>> {
+    driver.call(&["list-windows", "--app", query], None)
+}
+
+pub(super) fn resolve(driver: &impl Driver, query: &str) -> std::result::Result<Owner, Problem> {
+    Step::validate_app(query)?;
+    let inventory: Inventory = driver.call(&["list-apps", "--app", query], None)?;
+    let windows = match scoped(driver, query) {
+        Ok(windows) => windows,
+        Err(error) if error == native::NO_APP => vec![],
+        Err(error) => return Err(error.into()),
+    };
+    if windows.is_empty() {
+        let candidates = choices(
+            inventory
+                .apps
+                .iter()
+                .filter(|a| a.presentation.as_deref() != Some("background")),
+        );
+        let running = candidates.iter().any(|c| {
+            c.name.eq_ignore_ascii_case(query) || c.identifier.eq_ignore_ascii_case(query)
+        });
+        let detail = if running {
+            "应用已运行，但没有可见窗口，请打开或还原目标窗口"
+        } else if !candidates.is_empty() {
+            "没有精确匹配的窗口，请选择应用或还原窗口后再预检"
+        } else {
+            native::NO_APP
+        };
+        return Err(Problem {
+            detail: detail.into(),
+            choices: if running { vec![] } else { candidates },
+        });
+    }
+    if windows.len() > 1 {
+        let candidates = choices(
+            inventory
+                .apps
+                .iter()
+                .filter(|a| windows.iter().any(|w| a.owns(w))),
+        );
+        return Err(if candidates.len() > 1 {
+            Problem {
+                detail: "找到多个应用，请明确选择目标".into(),
+                choices: candidates,
+            }
+        } else {
+            Problem::from("同一应用有多个窗口或实例，请仅保留一个目标窗口".to_string())
+        });
+    }
+    let window = windows
+        .into_iter()
+        .next()
+        .ok_or_else(|| CHANGED.to_string())?;
+    window.check()?;
+    let mut owners = inventory.apps.iter().filter(|a| a.owns(&window));
+    let app = owners
+        .next()
+        .and_then(Application::choice)
+        .ok_or_else(|| CHANGED.to_string())?;
+    if owners.next().is_some() {
+        return Err(CHANGED.to_string().into());
+    }
+    Ok(Owner { app, window })
+}
+
+pub(super) fn verify(driver: &impl Driver, query: &str, owner: &Owner) -> Result<()> {
+    let windows = scoped(driver, query)?;
+    if windows.as_slice() != std::slice::from_ref(&owner.window) {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}

@@ -7,8 +7,11 @@ use std::cell::RefCell;
 // optional session fields and the action's delivery disposition.
 struct Fixture {
     status: Value,
+    apps: Value,
     windows: Value,
     snapshot: Value,
+    deeper: Option<Value>,
+    commands: RefCell<Vec<Vec<String>>>,
     delivery: &'static str,
     writes: RefCell<Vec<(Vec<String>, Option<String>)>>,
 }
@@ -24,10 +27,13 @@ impl Fixture {
         }
         Self {
             status,
+            apps: json!({"apps":[{"name":app,"pid":2147483646,"process_instance":"instance-a"}]}),
             windows: json!([{
                 "id":"w-41","app_name":app, "title":"private document", "pid":2147483646,
                 "process_instance":"instance-a","is_focused":false,"accessible":true,"visible":true
             }]),
+            deeper: None,
+            commands: RefCell::default(),
             snapshot: json!({
                 "app":app, "window":{"id":"w-41","title":"private document"},
                 "snapshot_id":"s123", "complete":true, "tree":{
@@ -56,14 +62,23 @@ impl Fixture {
 
 impl Driver for Fixture {
     fn call<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Result<T> {
+        self.commands
+            .borrow_mut()
+            .push(args.iter().map(|v| v.to_string()).collect());
         let data = match args[0] {
             "status" => self.status.clone(),
+            "list-apps" => self.apps.clone(),
             "list-windows" => self.windows.clone(),
             "snapshot" => {
                 assert_eq!(args[1], "--app");
-                assert_eq!(args[2], self.windows[0]["app_name"].as_str().unwrap());
+                assert!(!args[2].is_empty());
                 assert_eq!(&args[3..5], &["--window-id", "w-41"]);
-                self.snapshot.clone()
+                assert_eq!(args[5], "--max-depth");
+                match args[6] {
+                    "32" => self.snapshot.clone(),
+                    "48" => self.deeper.as_ref().unwrap_or(&self.snapshot).clone(),
+                    other => panic!("unexpected depth {other}"),
+                }
             }
             "click" | "set-value" => {
                 self.writes.borrow_mut().push((
@@ -84,7 +99,7 @@ fn fill_resolves_a_new_ref_and_pipes_only_rendered_text() {
     for app in ["写作", "Editor.exe"] {
         let mut d = Fixture::new(app);
         let step = d.step(Kind::AppFill, "标题");
-        assert_eq!(applications(&d).unwrap(), [app]);
+        assert_eq!(discovery::applications(&d).unwrap()[0].identifier, app);
         let (description, _) = locate(&d, &step).unwrap();
         for hidden in ["sensitive", "private document", "@s123", "instance-a"] {
             assert!(!description.contains(hidden));
@@ -161,8 +176,14 @@ fn refuses_other_windows_processes_permissions_and_partial_trees() {
 fn picker_and_execution_reject_the_same_ineligible_controls() {
     let mut d = Fixture::new("Editor.exe");
     let step = d.step(Kind::AppFill, "标题");
-    let picker = inspect(&d, &step.app, step.kind).unwrap();
-    assert_eq!(picker.entries.keys().collect::<Vec<_>>(), ["标题"]);
+    let picker = inspect(&d, &step.app, step.kind)
+        .unwrap()
+        .controls(step.kind)
+        .unwrap();
+    assert_eq!(
+        picker.entries.keys().collect::<Vec<_>>(),
+        ["#title", "标题"]
+    );
     for state in ["secure", "offscreen", "hidden", "readonly", "disabled"] {
         d.snapshot["tree"]["children"][1]["states"] = json!([state]);
         assert!(locate(&d, &step).is_err());
@@ -243,4 +264,314 @@ fn a_granted_session_with_an_inaccessible_window_still_offers_recovery() {
     d.windows[0]["minimized"] = json!(true);
     let mut detail = dispatch(&d, &step, "", &preview).unwrap_err();
     assert!(!permission_failure(&mut detail));
+}
+
+fn probe(app: &str, kind: Kind, target: &str) -> Probe {
+    Probe {
+        app: app.into(),
+        kind,
+        target: target.into(),
+    }
+}
+
+#[test]
+fn scoped_window_joins_the_same_process_even_when_all_names_differ() {
+    // The v1.4.1 CLI matches a verified executable alias, but its window
+    // owner comes from CoreGraphics and its inventory name from NSWorkspace.
+    for (query, display, owner, bundle) in [
+        (
+            "Safari",
+            "Safari浏览器",
+            "Safari浏览器",
+            Some("com.apple.Safari"),
+        ),
+        ("studio", "绘图工作室", "工具窗口", Some("org.fixture.draw")),
+        (
+            "org.fixture.draw",
+            "绘图工作室",
+            "工具窗口",
+            Some("org.fixture.draw"),
+        ),
+        ("EDITOR", "Editor.exe", "editor.exe", None),
+    ] {
+        let mut d = Fixture::new(owner);
+        d.apps["apps"][0]["name"] = json!(display);
+        d.apps["apps"][0]["bundle_id"] = json!(bundle);
+        let mut step = d.step(Kind::AppFill, "标题");
+        step.app = query.into();
+        let preview = locate(&d, &step).unwrap().0;
+        assert!(preview.contains(display));
+        assert_eq!(
+            d.commands
+                .borrow()
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            [
+                "status",
+                "list-apps",
+                "list-windows",
+                "snapshot",
+                "list-windows"
+            ]
+        );
+        for args in &d.commands.borrow()[1..] {
+            assert_eq!(&args[1..3], &["--app", query]);
+        }
+        assert_eq!(
+            discovery::applications(&d).unwrap()[0].identifier,
+            bundle.unwrap_or(display)
+        );
+        dispatch(&d, &step, "test", &preview).unwrap();
+        assert_eq!(d.writes.borrow().len(), 1);
+        d.apps["apps"][0]["bundle_id"] = json!("org.other.new");
+        assert!(dispatch(&d, &step, "test", &preview).is_err());
+        assert_eq!(d.writes.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn windows_must_match_process_lifetime_and_partial_names_are_suggestions_only() {
+    let probe = probe("Notes", Kind::AppFill, "标题");
+    for (key, value) in [
+        ("pid", json!(44)),
+        ("process_instance", json!("restarted")),
+        ("process_instance", Value::Null),
+    ] {
+        let mut d = Fixture::new("Notes");
+        d.apps["apps"][0][key] = value;
+        assert!(discovery::applications(&d).unwrap().is_empty());
+        assert!(!preflight::check(&d, std::slice::from_ref(&probe))[0].ready);
+        assert!(!d.commands.borrow().iter().any(|a| a[0] == "snapshot"));
+    }
+    let mut d = Fixture::new("Notes Beta");
+    d.windows = json!([]);
+    let report = preflight::check(&d, std::slice::from_ref(&probe)).remove(0);
+    assert!(!report.ready);
+    assert_eq!(report.choices[0].identifier, "Notes Beta");
+    d.apps["apps"][0]["name"] = json!("Notes");
+    let report = preflight::check(&d, std::slice::from_ref(&probe)).remove(0);
+    assert!(!report.ready && report.detail.contains("窗口") && report.choices.is_empty());
+    d.apps = json!({"apps":[]});
+    let report = preflight::check(&d, &[probe]).remove(0);
+    assert!(!report.ready && report.detail == native::NO_APP);
+    assert!(!d.commands.borrow().iter().any(|a| a[0] == "snapshot"));
+}
+
+#[test]
+fn ambiguous_apps_require_explicit_identity_and_never_select_the_first_window() {
+    let mut d = Fixture::new("记事");
+    let mut app = d.apps["apps"][0].clone();
+    app["pid"] = json!(41);
+    app["bundle_id"] = json!("org.fixture.b");
+    d.apps["apps"][0]["bundle_id"] = json!("org.fixture.a");
+    d.apps["apps"].as_array_mut().unwrap().push(app);
+    let mut w = d.windows[0].clone();
+    w["pid"] = json!(41);
+    w["id"] = json!("w-42");
+    d.windows.as_array_mut().unwrap().push(w);
+    let steps = [probe("记事", Kind::AppFill, "标题")];
+    let report = preflight::check(&d, &steps).remove(0);
+    assert!(!report.ready);
+    assert_eq!(report.choices.len(), 2);
+    assert_ne!(report.choices[0].identifier, report.choices[1].identifier);
+    d.windows[1]["pid"] = d.windows[0]["pid"].clone();
+    let report = preflight::check(&d, &steps).remove(0);
+    assert!(!report.ready && report.choices.is_empty() && report.detail.contains("多个窗口"));
+    assert!(!d.commands.borrow().iter().any(|a| a[0] == "snapshot"));
+}
+
+#[test]
+fn localized_web_controls_use_one_read_only_capture_and_do_not_fall_back_to_toolbar() {
+    let mut d = Fixture::new("Safari浏览器");
+    let draft = crate::automation_language::parse(
+        "在「Safari」的「待办验收框」填入「TL-080」，点击「核对验收码」",
+    )
+    .unwrap();
+    let probes = draft
+        .steps
+        .iter()
+        .map(|s| probe(&s.app, s.kind, &s.target))
+        .collect::<Vec<_>>();
+    let toolbar = json!({"name":"智能搜索栏","role":"textfield","available_actions":["SetValue"],"ref_id":"@s123:e1"});
+    d.snapshot["tree"]["children"] = json!([toolbar]);
+    let reports = preflight::check(&d, &probes);
+    assert!(
+        reports
+            .iter()
+            .all(|r| !r.ready && r.detail.contains("未读到页面"))
+    );
+    assert!(locate(&d, &draft.steps[0]).is_err());
+    let page = json!({"role":"webarea","children":[
+        {"role":"textfield","name":"待办验收框","ref_id":"@s123:e2","native_id":{"kind":"ax_dom_identifier","value":"entry"},"available_actions":["SetValue"],"value":"private content"},
+        {"role":"button","name":"核对验收码","ref_id":"@s123:e3","native_id":{"kind":"ax_dom_identifier","value":"check"},"available_actions":["Click"]}
+    ]});
+    d.snapshot["tree"]["children"] = json!([toolbar, page]);
+    d.commands.borrow_mut().clear();
+    let reports = preflight::check(&d, &probes);
+    assert!(reports.iter().all(|r| r.ready && r.app == "Safari浏览器"));
+    let public = serde_json::to_string(&reports).unwrap();
+    for term in ["@s123", "private", "TL-080", "智能搜索栏", "instance-a"] {
+        assert!(!public.contains(term));
+    }
+    assert_eq!(
+        d.commands
+            .borrow()
+            .iter()
+            .filter(|a| a[0] == "snapshot")
+            .count(),
+        1
+    );
+    assert_eq!(locate(&d, &draft.steps[0]).unwrap().1.reference, "@s123:e2");
+    let field = &mut d.snapshot["tree"]["children"][1]["children"][0];
+    field["name"] = Value::Null;
+    assert!(!preflight::check(&d, &probes)[0].ready);
+    let selectors = [
+        probe("Safari", Kind::AppFill, "#entry"),
+        probe("Safari", Kind::AppClick, "#check"),
+    ];
+    assert!(preflight::check(&d, &selectors).iter().all(|r| r.ready));
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn native_identifiers_do_not_override_visibility_capability_or_ambiguity() {
+    let mut d = Fixture::new("forms.exe");
+    let probes = [probe("forms", Kind::AppFill, "#title")];
+    let field = d.snapshot["tree"]["children"][1].clone();
+    let doc = json!({"role":"document","children":[field]});
+    for state in ["readonly", "disabled", "offscreen", "hidden", "secure"] {
+        d.snapshot["tree"]["children"] = json!([doc]);
+        d.snapshot["tree"]["children"][0]["children"][0]["states"] = json!([state]);
+        let report = preflight::check(&d, &probes).remove(0);
+        assert!(!report.ready);
+        if state == "offscreen" {
+            assert!(report.detail.contains("滚动"));
+        }
+        if state == "readonly" {
+            assert!(report.detail.contains("只读"));
+        }
+    }
+    d.snapshot["tree"]["children"] = json!([field, field]);
+    assert!(!preflight::check(&d, &probes)[0].ready);
+    d.snapshot["tree"]["children"] = json!([field]);
+    d.snapshot["tree"]["children"][0]["available_actions"] = json!(["TypeText"]);
+    assert!(!preflight::check(&d, &probes)[0].ready);
+    d.snapshot["tree"]["children"][0] = field;
+    d.snapshot["tree"]["children"][0]["native_id"]["kind"] = json!("runtime_id");
+    assert!(!preflight::check(&d, &probes)[0].ready);
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn depth_boundary_consumes_only_fresh_refs_and_never_approves_a_partial_view() {
+    let mut d = Fixture::new("文档");
+    let step = d.step(Kind::AppClick, "保存");
+    let mut deep = d.snapshot.clone();
+    deep["snapshot_id"] = json!("s987");
+    deep["tree"]["children"][0]["ref_id"] = json!("@s987:e8");
+    d.deeper = Some(deep);
+    d.snapshot["tree"]["children"][3]["children_count"] = json!(2);
+    assert_eq!(locate(&d, &step).unwrap().1.reference, "@s987:e8");
+    d.deeper = None;
+    assert!(locate(&d, &step).is_err());
+    d.snapshot["tree"]["children"][3]["children_count"] = json!(0);
+    d.snapshot["tree"]["children"][3]["subtree_truncated"] = json!(true);
+    assert!(locate(&d, &step).is_err());
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn preflight_bounds_privacy_and_permission_failures_are_checked_before_reading_windows() {
+    assert!(
+        serde_json::from_value::<Probe>(
+            json!({"kind":"appFill","app":"App","target":"Input","text":"secret"})
+        )
+        .is_err()
+    );
+    for probes in [
+        vec![],
+        vec![probe("App", Kind::Webhook, "Input")],
+        vec![probe("--invalid", Kind::AppFill, "Input")],
+        vec![probe("App", Kind::AppFill, "")],
+        (0..9)
+            .map(|_| probe("App", Kind::AppFill, "Input"))
+            .collect(),
+    ] {
+        assert!(preflight(probes).is_err());
+    }
+    let mut d = Fixture::new("Editor");
+    d.status["permissions"]["accessibility"]["state"] = json!("denied");
+    let reports = preflight::check(
+        &d,
+        &[
+            probe("Editor", Kind::AppFill, "标题"),
+            probe("Editor", Kind::AppClick, "保存"),
+        ],
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|r| !r.ready && r.detail == native::PERMISSION)
+    );
+    assert_eq!(*d.commands.borrow(), [vec!["status"]]);
+}
+
+#[test]
+fn a_later_missing_control_may_appear_after_a_confirmed_action_but_is_not_ready() {
+    let d = Fixture::new("Editor.exe");
+    let reports = preflight::check(
+        &d,
+        &[
+            probe("Editor", Kind::AppFill, "下一页"),
+            probe("Editor", Kind::AppClick, "保存"),
+            probe("editor.exe", Kind::AppFill, "下一页"),
+            probe("Editor", Kind::AppFill, "私密"),
+        ],
+    );
+    assert!(!reports[0].deferred);
+    assert!(reports[1].ready && !reports[1].deferred);
+    assert!(!reports[2].ready && reports[2].deferred);
+    assert!(!reports[3].ready && !reports[3].deferred);
+    assert!(locate(&d, &d.step(Kind::AppFill, "下一页")).is_err());
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn an_identifier_never_matches_an_unrelated_field_named_like_a_selector() {
+    let mut d = Fixture::new("Editor");
+    let step = d.step(Kind::AppFill, "#title");
+    let mut field = d.snapshot["tree"]["children"][1].clone();
+    let mut other = field.clone();
+    other["name"] = json!("#title");
+    other["ref_id"] = json!("@s123:e9");
+    other["native_id"]["value"] = json!("other");
+    d.snapshot["tree"]["children"] = json!([other, field]);
+    let (preview, control) = locate(&d, &step).unwrap();
+    assert_eq!(control.reference, "@s123:e2");
+    field["states"] = json!(["readonly"]);
+    for children in [json!([other, field]), json!([other])] {
+        d.snapshot["tree"]["children"] = children;
+        assert!(locate(&d, &step).is_err());
+        assert!(dispatch(&d, &step, "abc", &preview).is_err());
+    }
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn approval_is_invalid_after_same_name_fields_exchange_write_capabilities() {
+    let mut d = Fixture::new("Editor");
+    let field = d.snapshot["tree"]["children"][1].clone();
+    let mut other = field.clone();
+    other["ref_id"] = json!("@s123:e9");
+    for name in ["标题", "#title"] {
+        let step = d.step(Kind::AppFill, name);
+        d.snapshot["tree"]["children"] = json!([field, other]);
+        d.snapshot["tree"]["children"][1]["available_actions"] = json!([]);
+        let preview = locate(&d, &step).unwrap().0;
+        d.snapshot["tree"]["children"][0]["available_actions"] = json!([]);
+        d.snapshot["tree"]["children"][1]["available_actions"] = json!(["SetValue"]);
+        assert_eq!(dispatch(&d, &step, "abc", &preview).unwrap_err(), CHANGED);
+    }
+    assert!(d.writes.borrow().is_empty());
 }

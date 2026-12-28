@@ -42,6 +42,7 @@ fn main() {
             "request_desktop_permission",
             "desktop_info",
             "desktop_targets",
+            "desktop_preflight",
             "integration_profile",
             "integration_save",
             "integration_search",

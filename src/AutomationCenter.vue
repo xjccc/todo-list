@@ -340,7 +340,10 @@ onBeforeUnmount(() => {
                   :aria-describedby="'foreground-'+run.id" @change="toggleForeground(run)">
                 仅本次前台输入
               </label>
-              <p :id="'foreground-'+run.id">勾选后会切到目标窗口，仅在空的普通文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。输入完成后切回待办，不要更换标签页或接收人。</p>
+              <p :id="'foreground-'+run.id">
+                <template v-if="foregroundSelected(run)">本次改用前台输入。确认后会切到目标窗口，仅在普通空文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。完成后切回待办，保持标签页和接收人不变。</template>
+                <template v-else>勾选并确认后会切到目标窗口模拟输入。</template>
+              </p>
             </template>
             <footer v-if="run.status==='pending'">
               <button type="button" :disabled="blocked" @click="approve(run, false, $event)">跳过</button>

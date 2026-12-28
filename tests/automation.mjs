@@ -695,16 +695,18 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
 }
 
 async function exerciseForegroundChoice(page, modal, button, fits) {
-  const detail="填入「正文」 · TL-080 · 仅本次前台输入";
-  await page.evaluate(detail=>{
+  const target="「编辑器」中的「#entry」 · textfield\n窗口与控件校验码 0123456789abcdef01234567 0123456789abcdef01234567 -";
+  const detail=target+"\n默认后台插入，仅向空文本框写入，应用可能自动保存\nTL-080";
+  const replacement=target+"\n默认后台替换，应用可能自动保存\nTL-080";
+  await page.evaluate(({detail,replacement})=>{
     const run={ruleId:"input",taskId:"local",scheduledAt:"2026-12-28 13:22",status:"pending",
       stepIndex:0,detail,output:"",permissionDenied:false};
     window.automationFixture.runs=[
       {foregroundAvailable:true},{foregroundAvailable:true},{foregroundAvailable:true},
-      {foregroundAvailable:false},{},{foregroundAvailable:"true"},
+      {foregroundAvailable:false,detail:replacement},{},{foregroundAvailable:"true"},
       {foregroundAvailable:true,status:"unknown"},{foregroundAvailable:true,status:"running"}
     ].map((fields,i)=>({...run,...fields,id:8-i,name:"记录 "+(8-i)}));
-  },detail);
+  },{detail,replacement});
   const choice=modal.getByRole("checkbox",{name:"仅本次前台输入",exact:true});
   const confirm=button("确认前台输入");
   const decisions=()=>page.evaluate(()=>window.automationFixture.decisions);
@@ -724,8 +726,13 @@ async function exerciseForegroundChoice(page, modal, button, fits) {
     await modal.getByText(name,{exact:true}).waitFor();
   };
   await open();
+  const first=modal.locator("article").first();
+  assert.equal(await first.locator(".output").textContent(),detail);
+  assert.deepEqual(await first.locator("footer button").allInnerTexts(),["跳过","确认执行"]);
+  await fits("background-insert");
   await choice.first().check();
   assert.equal(await confirm.isDisabled(),true);
+  await first.getByText(/本次改用前台输入/).waitFor();
   await refresh("同一条");
   assert.equal(await choice.first().isChecked(),true);
   await choice.nth(1).check();
@@ -740,7 +747,7 @@ async function exerciseForegroundChoice(page, modal, button, fits) {
 
   // Restoring old content or eligibility must never restore old consent.
   for (const [change,restore] of [
-    [{detail:"替换内容"},{detail}], [{id:9},{id:8}], [{foregroundAvailable:false},{foregroundAvailable:true}]
+    [{detail:replacement},{detail}], [{id:9},{id:8}], [{foregroundAvailable:false},{foregroundAvailable:true}]
   ]) {
     await choice.first().check();
     await refresh("已变化",change);
@@ -761,12 +768,14 @@ async function exerciseForegroundChoice(page, modal, button, fits) {
   const request={id:8,approve:true,foreground:true,expectedDetail:detail};
   assert.deepEqual(await decisions(),[request,request]);
   assert.equal(await choice.first().isChecked(),false);
-  await button("确认执行").first().click();
-  await modal.getByText("已执行",{exact:true}).nth(1).waitFor();
+  await clickTwiceAtSamePoint(page,button("确认执行").first(),modal.getByText("已执行",{exact:true}).nth(1));
+  assert.deepEqual(await decisions(),[request,request,{id:7,approve:true}]);
   await choice.first().check();
   await button("跳过").first().click();
   await modal.getByText("已跳过",{exact:true}).waitFor();
   assert.deepEqual(await decisions(),[request,request,{id:7,approve:true},{id:6,approve:false}]);
+  assert.equal(await first.locator(".output").textContent(),replacement);
+  assert.equal(await first.getByRole("checkbox").count(),0);
   await button("关闭执行中心").click();
 }
 
@@ -788,7 +797,9 @@ async function exerciseForegroundReturn(page, modal, button, fits) {
   await card.getByText("前台输入已完成，请切回待办清单核对下一步").waitFor();
   assert.equal(await card.getByRole("button").count(),0);
   await fits("return-waiting");
-  await page.clock.runFor(800);
+  // Freeze before the reply. On a busy runner the 600 ms guard can expire
+  // between checking the disabled button and simulating the activating click.
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+2000));
 
   // Activation requests only a fresh listing. Hold the reply so neither
   // the menu guard nor the activating click can approve the next step.
@@ -810,6 +821,7 @@ async function exerciseForegroundReturn(page, modal, button, fits) {
   await confirm.evaluate(el=>el.click());
   await page.clock.runFor(700);
   assert.equal(await confirm.isEnabled(),true);
+  await page.clock.resume();
   await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
   assert.equal(await confirm.isEnabled(),true);
   assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[]);

@@ -281,7 +281,7 @@ impl Step {
             Kind::Finish => "按云效状态完成本地待办，重复待办将按原规则生成下一期".into(),
             Kind::AppCheck => "检查控件是否存在，未找到则停止".into(),
             Kind::AppClick => "点击控件，可能立即触发应用内操作".into(),
-            Kind::AppFill => format!("替换输入框的内容，应用可能自动保存\n{text}"),
+            Kind::AppFill => format!("默认后台替换，应用可能自动保存\n{text}"),
             Kind::Draft => format!("生成个人微信草稿，需自行发送\n{text}"),
             Kind::OpenUrl => format!("用 Chrome 打开 {}", self.url),
             Kind::Fill => format!(

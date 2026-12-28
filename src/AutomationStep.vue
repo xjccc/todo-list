@@ -15,7 +15,7 @@ const textLabels: Partial<Record<ActionKind, string>> = {
 const notes: Partial<Record<ActionKind, string>> = {
   draft: "生成后在执行中心复制，到微信核对联系人并发送。",
   appCheck: "找不到指定控件或出现重名时，将停止后续步骤。",
-  appFill: "会替换目标输入框的内容，请确认后再执行。",
+  appFill: "优先向支持后台插入的空文本框写入。若显示后台替换，原有内容会被覆盖，请先核对。",
   appClick: "点击可能发送消息或提交数据，请核对目标。",
   openUrl: "在 Google Chrome 中打开此 HTTPS 地址。",
   fill: "字段填 name 或 id。复制结果到 Chrome 扩展，在同一地址确认后预填空白文本框，不会提交。",

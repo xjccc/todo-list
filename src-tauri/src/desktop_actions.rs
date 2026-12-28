@@ -31,6 +31,8 @@ pub(crate) use approval::change_reason;
 
 #[path = "desktop_actions/foreground.rs"]
 mod foreground;
+#[path = "desktop_actions/input.rs"]
+mod input;
 
 #[path = "desktop_actions/preflight.rs"]
 mod preflight;
@@ -122,15 +124,19 @@ impl Node {
         name.into_iter().chain(selector)
     }
 
+    fn has_action(&self, action: &str) -> bool {
+        self.available_actions.iter().any(|a| a == action)
+    }
+
     fn eligible(&self, kind: Kind) -> bool {
-        let has = |action: &str| self.available_actions.iter().any(|a| a == action);
         let state = |token: &str| self.states.iter().any(|s| s == token);
         match kind {
             Kind::AppCheck => !matches!(self.role.as_str(), "application" | "window"),
-            Kind::AppClick => has("Click") && !state("disabled"),
+            Kind::AppClick => self.has_action("Click") && !state("disabled"),
             Kind::AppFill => {
                 matches!(self.role.as_str(), "textfield" | "combobox")
-                    && has("SetValue")
+                    && (self.has_action("SetValue")
+                        || (self.role == "textfield" && self.has_action("TypeText")))
                     && !state("readonly")
                     && !state("disabled")
             }
@@ -138,7 +144,13 @@ impl Node {
         }
     }
 
-    fn control(&self, kind: Kind, snapshot: &str, in_document: bool) -> Option<Control> {
+    fn control(
+        &self,
+        kind: Kind,
+        snapshot: &str,
+        in_document: bool,
+        in_cell: bool,
+    ) -> Option<Control> {
         if self.role.is_empty()
             || self.role.len() > 40
             || !self
@@ -162,10 +174,11 @@ impl Node {
         Some(Control {
             reference,
             role: self.role.clone(),
-            can_focus: self
-                .available_actions
-                .iter()
-                .any(|action| action == "SetFocus"),
+            can_focus: self.has_action("SetFocus"),
+            can_replace: self.has_action("SetValue"),
+            // macOS may send paced key events to a focused cell editor.
+            // Only use whole-text insertion outside tables' cell editors.
+            can_insert: self.role == "textfield" && !in_cell && self.has_action("TypeText"),
             focused: self.states.iter().any(|state| state == "focused"),
             in_document,
         })
@@ -175,7 +188,14 @@ impl Node {
         matches!(self.role.as_str(), "webarea" | "document")
     }
 
-    fn collect(&self, kind: Kind, snapshot: &str, controls: &mut Controls, inside: bool) {
+    fn collect(
+        &self,
+        kind: Kind,
+        snapshot: &str,
+        controls: &mut Controls,
+        inside: bool,
+        in_cell: bool,
+    ) {
         if self.sensitive() || self.hidden() {
             return;
         }
@@ -189,11 +209,17 @@ impl Node {
                     .entries
                     .entry(key)
                     .and_modify(|slot| *slot = None)
-                    .or_insert_with(|| self.control(kind, snapshot, inside));
+                    .or_insert_with(|| self.control(kind, snapshot, inside, in_cell));
             }
         }
         for child in &self.children {
-            child.collect(kind, snapshot, controls, inside);
+            child.collect(
+                kind,
+                snapshot,
+                controls,
+                inside,
+                in_cell || self.role == "cell",
+            );
         }
     }
 }
@@ -202,6 +228,8 @@ struct Control {
     reference: String,
     role: String,
     can_focus: bool,
+    can_replace: bool,
+    can_insert: bool,
     focused: bool,
     in_document: bool,
 }
@@ -261,9 +289,13 @@ fn capture(driver: &impl Driver, app: &str) -> std::result::Result<Capture, Prob
 impl Capture {
     fn controls(&self, kind: Kind) -> Controls {
         let mut controls = Controls::default();
-        self.snapshot
-            .tree
-            .collect(kind, &self.snapshot.snapshot_id, &mut controls, false);
+        self.snapshot.tree.collect(
+            kind,
+            &self.snapshot.snapshot_id,
+            &mut controls,
+            false,
+            false,
+        );
         controls
     }
 
@@ -323,16 +355,26 @@ fn locate(driver: &impl Driver, step: &Step) -> Result<(String, Control)> {
 pub(crate) struct Preview {
     pub detail: String,
     pub foreground_available: bool,
+    pub insert: bool,
 }
 
-pub(crate) fn preview(step: &Step, foreground_text: Option<&str>) -> Result<Preview> {
-    let session = Session::new()?;
-    let (detail, control) = locate(&session, step)?;
-    Ok(Preview {
+fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Preview> {
+    let (detail, control) = locate(driver, step)?;
+    let mut preview = Preview {
         detail,
-        foreground_available: foreground_text
-            .is_some_and(|text| foreground::eligible(&session, step, &control, text)),
-    })
+        foreground_available: false,
+        insert: false,
+    };
+    if step.kind == Kind::AppFill {
+        let choice = input::choice(driver, &control, Some(text))?;
+        preview.insert = choice.insert;
+        preview.foreground_available = step.confirm && choice.foreground;
+    }
+    Ok(preview)
+}
+
+pub(crate) fn preview(step: &Step, text: &str) -> Result<Preview> {
+    prepare_preview(&Session::new()?, step, text)
 }
 
 #[derive(Deserialize)]
@@ -383,6 +425,9 @@ fn dispatch(
         Kind::AppCheck => return Ok(()),
         Kind::AppClick => driver.invoke(&["click", &control.reference], None),
         Kind::AppFill => {
+            if !control.can_replace {
+                return Err(Blocked("目标已不支持后台替换，未发送正文".into()));
+            }
             if text.trim().is_empty() || text.chars().count() > 2000 || text.contains('\0') {
                 return Err(Blocked("请检查待填写的内容".into()));
             }
@@ -414,14 +459,17 @@ fn dispatch(
 pub(crate) fn perform(
     step: &Step,
     text: &str,
-    preview: &str,
+    preview: &Preview,
     foreground: bool,
 ) -> std::result::Result<(), DispatchError> {
     let session = Session::new().map_err(DispatchError::Blocked)?;
     if foreground {
-        return foreground::input(&session, step, text, preview);
+        return foreground::input(&session, step, text, &preview.detail);
     }
-    dispatch(&session, step, text, preview)
+    if preview.insert {
+        return input::insert(&session, step, text, &preview.detail);
+    }
+    dispatch(&session, step, text, &preview.detail)
 }
 
 #[cfg(test)]

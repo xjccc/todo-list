@@ -54,7 +54,7 @@ fn focus_cannot_send_text_but_typing_may_have_done_so() {
         Err(DispatchError::Blocked(reason)) if reason.contains("未发送正文")));
     let refused = failure("type", "not_delivered", "safe", json!({}));
     assert!(
-        matches!(refused, DispatchError::Blocked(reason) if reason.contains("前台输入指令未发出"))
+        matches!(refused, DispatchError::Blocked(reason) if reason.contains("后台插入指令未发出"))
     );
     let unknown = failure("type", "delivery_uncertain", "unsafe", json!({}));
     assert!(matches!(unknown, DispatchError::Uncertain(reason) if reason.contains("勿重复")));
@@ -65,4 +65,27 @@ fn focus_cannot_send_text_but_typing_may_have_done_so() {
         json!({"physical_delivery_started":true}),
     );
     assert!(matches!(inconsistent, DispatchError::Uncertain(_)));
+}
+
+#[test]
+fn typing_errors_name_only_the_requested_mode() {
+    for (headed, expected) in [(true, "前台输入"), (false, "后台插入")] {
+        let reply = json!({"version":"2.7","command":"type","ok":false,"error":{
+            "code":"ACTION_FAILED","disposition":{"delivery":"delivered_unverified","retry":"unsafe"},
+            "details":{"kind":"post_action_verification","post_state":{"role":"textfield","value":"private"},
+                "after_action":{"action":"type","disposition":{"delivery":"delivered_unverified","retry":"unsafe"}}}
+        }});
+        let error = super::decode_reply::<Value>(
+            "type",
+            headed,
+            false,
+            &serde_json::to_vec(&reply).unwrap(),
+        )
+        .unwrap_err();
+        let DispatchError::Uncertain(reason) = error else {
+            panic!("unverified input must stop")
+        };
+        assert!(reason.starts_with(expected) && reason.contains("内容与预期不符"));
+        assert!(!reason.contains("private"));
+    }
 }

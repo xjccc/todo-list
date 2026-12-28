@@ -1,6 +1,8 @@
 //! The request excludes message text, credentials and trigger data. A probe
 //! neither queues work nor issues an approval, even when every control exists.
-use super::{Driver, Kind, Node, Session, Step, UNSUPPORTED, capture, discovery::Choice, ready};
+use super::{
+    Control, Driver, Kind, Node, Session, Step, UNSUPPORTED, capture, discovery::Choice, ready,
+};
 use crate::storage::Result;
 use serde::{Deserialize, Serialize};
 
@@ -57,13 +59,7 @@ struct Observation {
 
 // A snapshot advertises possible actions. Re-resolve that exact ref with
 // the same background policy as the action, without passing any user text.
-fn actionable(driver: &impl Driver, kind: Kind, reference: &str) -> Result<()> {
-    let action = match kind {
-        Kind::AppCheck => return Ok(()),
-        Kind::AppFill => "set-value",
-        Kind::AppClick => "click",
-        _ => return Err(UNSUPPORTED.into()),
-    };
+pub(super) fn actionable(driver: &impl Driver, action: &str, reference: &str) -> Result<()> {
     let live: LiveCheck = driver.read(&[
         "wait",
         "--element",
@@ -83,6 +79,25 @@ fn actionable(driver: &impl Driver, kind: Kind, reference: &str) -> Result<()> {
         return Err("无法核实当前控件是否可操作，请重新预检".into());
     }
     Ok(())
+}
+
+fn check_control(driver: &impl Driver, kind: Kind, control: &Control) -> Result<&'static str> {
+    match kind {
+        Kind::AppFill => {
+            let choice = super::input::choice(driver, control, None)?;
+            if choice.insert {
+                return Ok("当前可后台插入，执行时会再次核对");
+            }
+            actionable(driver, "set-value", &control.reference)?;
+            Ok("控件当前可填写，执行时会再次核对")
+        }
+        Kind::AppClick => {
+            actionable(driver, "click", &control.reference)?;
+            Ok("控件当前可点击，执行时会再次核对")
+        }
+        Kind::AppCheck => Ok("窗口和控件可用"),
+        _ => Err(UNSUPPORTED.into()),
+    }
 }
 
 pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
@@ -114,15 +129,10 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
                     windows[index] = Some(view.owner.window.clone());
                     report.app = view.owner.app.name.clone();
                     match view.target(probe.kind, &probe.target) {
-                        Ok(control) => match actionable(driver, probe.kind, &control.reference) {
-                            Ok(()) => {
+                        Ok(control) => match check_control(driver, probe.kind, &control) {
+                            Ok(detail) => {
                                 report.ready = true;
-                                report.detail = match probe.kind {
-                                    Kind::AppFill => "控件当前可填写，执行时会再次核对",
-                                    Kind::AppClick => "控件当前可点击，执行时会再次核对",
-                                    _ => "窗口和控件可用",
-                                }
-                                .into();
+                                report.detail = detail.into();
                             }
                             Err(detail) => report.detail = detail,
                         },

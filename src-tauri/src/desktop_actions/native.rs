@@ -156,7 +156,7 @@ impl Error {
         }
     }
 
-    fn reason(&self, command: &str) -> &'static str {
+    fn reason(&self, command: &str, headed: bool) -> &'static str {
         let kind = self.details.as_ref().and_then(|d| d.kind.as_deref());
         match self.code.as_str() {
             "PERM_DENIED" => PERMISSION,
@@ -171,7 +171,9 @@ impl Error {
             "APP_NOT_FOUND" => NO_APP,
             "STALE_REF" | "ELEMENT_NOT_FOUND" | "WINDOW_NOT_FOUND" => "应用窗口或控件已变化",
             "SNAPSHOT_NOT_FOUND" => "找不到本次控件快照（SNAPSHOT_NOT_FOUND）",
-            "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" if matches!(command, "focus" | "type") => {
+            "ACTION_NOT_SUPPORTED" | "POLICY_DENIED"
+                if command == "focus" || (command == "type" && headed) =>
+            {
                 "该控件不支持前台输入"
             }
             "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" => "该控件不支持后台操作",
@@ -196,15 +198,16 @@ impl Error {
         }
     }
 
-    fn failure(&self, command: &str) -> DispatchError {
+    fn failure(&self, command: &str, headed: bool) -> DispatchError {
         let action = match command {
             "set-value" => "填写",
-            "type" => "前台输入",
+            "type" if headed => "前台输入",
+            "type" => "后台插入",
             "click" => "点击",
-            "focus" => return focus_failure(self.reason(command)),
-            _ => return DispatchError::Blocked(self.reason(command).into()),
+            "focus" => return focus_failure(self.reason(command, headed)),
+            _ => return DispatchError::Blocked(self.reason(command, headed).into()),
         };
-        let reason = self.reason(command);
+        let reason = self.reason(command, headed);
         let evidence = self.disposition.as_ref().map(Disposition::pair);
         match evidence {
             Some(("not_delivered", "safe"))
@@ -239,7 +242,17 @@ fn uncertain(command: &str, reason: String) -> DispatchError {
 
 pub(super) type Reply<T> = std::result::Result<T, DispatchError>;
 
+#[cfg(test)]
 pub(super) fn decode<T: DeserializeOwned>(command: &str, success: bool, bytes: &[u8]) -> Reply<T> {
+    decode_reply(command, false, success, bytes)
+}
+
+fn decode_reply<T: DeserializeOwned>(
+    command: &str,
+    headed: bool,
+    success: bool,
+    bytes: &[u8],
+) -> Reply<T> {
     let invalid = || uncertain(command, INVALID.into());
     let reply: Envelope<T> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if reply.version != "2.7" || reply.command != command || success != reply.ok {
@@ -247,7 +260,7 @@ pub(super) fn decode<T: DeserializeOwned>(command: &str, success: bool, bytes: &
     }
     match (reply.ok, reply.data, reply.error) {
         (true, Some(data), None) => Ok(data),
-        (false, None, Some(error)) => Err(error.failure(command)),
+        (false, None, Some(error)) => Err(error.failure(command, headed)),
         _ => Err(invalid()),
     }
 }
@@ -339,7 +352,7 @@ impl Driver for Session {
             let _ = child.wait();
         }
         let (success, bytes) = result.map_err(|reason| uncertain(args[0], reason))?;
-        decode(args[0], success, &bytes)
+        decode_reply(args[0], args.contains(&"--headed"), success, &bytes)
     }
 }
 

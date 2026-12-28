@@ -106,23 +106,25 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     }
     let desktop_preview = if step.kind.is_desktop() {
         let target = step.clone();
-        // Only probe the empty value to offer foreground input or to recheck
-        // that choice. A default approval needs no keyboard eligibility check.
-        let foreground_text = (step.kind == Kind::AppFill
-            && (work.run.status == "queued" || work.foreground))
-            .then(|| text.clone());
-        let preview = tokio::task::spawn_blocking(move || {
-            desktop_actions::preview(&target, foreground_text.as_deref())
-        })
-        .await
-        .map_err(|_| "读取应用控件失败")??;
+        // Bind the method to the displayed approval, then recompute it on
+        // confirmation. Never infer the method by parsing user-supplied text.
+        let payload = text.clone();
+        let preview =
+            tokio::task::spawn_blocking(move || desktop_actions::preview(&target, &payload))
+                .await
+                .map_err(|_| "读取应用控件失败")??;
         detail.push_str(&preview.detail);
         detail.push('\n');
         Some(preview)
     } else {
         None
     };
-    detail.push_str(&step.describe(&text));
+    if desktop_preview.as_ref().is_some_and(|p| p.insert) {
+        detail.push_str("默认后台插入，仅向空文本框写入，应用可能自动保存\n");
+        detail.push_str(&text);
+    } else {
+        detail.push_str(&step.describe(&text));
+    }
     Ok(Preparation::Ready(Prepared {
         detail,
         text,
@@ -155,7 +157,7 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             let target = step.clone();
             let foreground = work.foreground;
             let delivery = tokio::task::spawn_blocking(move || {
-                desktop_actions::perform(&target, &text, &preview.detail, foreground)
+                desktop_actions::perform(&target, &text, &preview, foreground)
             })
             .await
             .map_err(|_| "桌面操作中断，请核对应用内结果")?;

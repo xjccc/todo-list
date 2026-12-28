@@ -90,7 +90,7 @@ impl Driver for Fixture {
                 assert!(input.is_none());
                 assert_eq!(args[1], "--element");
                 assert_eq!(&args[3..6], &["--predicate", "actionable", "--action"]);
-                assert!(matches!(args[6], "click" | "set-value"));
+                assert!(matches!(args[6], "click" | "set-value" | "type"));
                 assert_eq!(&args[7..], &["--timeout", "2000"]);
                 self.live.clone().unwrap_or_else(|| {
                     json!({
@@ -483,7 +483,19 @@ fn native_identifiers_do_not_override_visibility_capability_or_ambiguity() {
     assert!(!preflight::check(&d, &probes)[0].ready);
     d.snapshot["tree"]["children"] = json!([field]);
     d.snapshot["tree"]["children"][0]["available_actions"] = json!(["TypeText"]);
+    // A snapshot alone cannot authorize live insertion into this control.
+    d.live = Some(
+        json!({"found":false,"ref":"@s123:e2","predicate":"actionable",
+        "observed":{"actionable":false}}),
+    );
     assert!(!preflight::check(&d, &probes)[0].ready);
+    assert!(
+        d.commands
+            .borrow()
+            .iter()
+            .any(|args| args[0] == "wait" && args[6] == "type")
+    );
+    d.live = None;
     d.snapshot["tree"]["children"][0] = field;
     d.snapshot["tree"]["children"][0]["native_id"]["kind"] = json!("runtime_id");
     assert!(!preflight::check(&d, &probes)[0].ready);
@@ -936,3 +948,6 @@ fn action_timeout_only_exposes_known_checks_and_never_overrules_dispatch() {
 
 #[path = "foreground_tests.rs"]
 mod foreground_tests;
+
+#[path = "input_tests.rs"]
+mod input_tests;

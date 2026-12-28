@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { actions, automation, isDesktop, makeRule, needsConnection, statuses, triggerLabel,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
+import { useActivationGuard } from "./useActivationGuard";
 import type { Task } from "./tasks";
 import AutomationEditor from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
@@ -29,7 +30,8 @@ const readFailed = ref(false);
 const task = (id: string) => props.tasks.find(t => t.id === id);
 const rules = computed(() => state.value?.rules.filter(rule => tab.value === "templates"
   ? !rule.taskId : rule.taskId && (!props.taskId || rule.taskId === props.taskId)) ?? []);
-const blocked = computed(() => busy.value || readFailed.value);
+const { locked, guard } = useActivationGuard();
+const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
 let generation = 0;
 let timer: number | undefined;
@@ -84,6 +86,11 @@ function edit(expected: Rule | null, initial: Rule, compose = false) {
   issue.value = notice.value = "";
   editor.value = { initial, expected, compose };
 }
+function requestDelete(rule: Rule, event: MouseEvent) {
+  if (blocked.value || deleting.value || event.detail > 1) return;
+  deleting.value = rule;
+  guard();
+}
 function create(template?: Rule) {
   const subject = props.taskId ? task(props.taskId) : props.tasks.find(t => !t.completed);
   if (!subject || subject.completed) {
@@ -108,6 +115,7 @@ async function write(operation: () => Promise<void>, message: string, target = t
     deleting.value = undefined;
   } finally {
     if (!editor.value && !dirty.value) await load();
+    guard();
     busy.value = false;
   }
 }
@@ -141,6 +149,7 @@ async function preflight(rule: Rule, approved: number[]) {
     if (results[0]?.ready && blocking === undefined) {
       if (failed.every(index => approved.includes(index))) return true;
       deferredStart.value = { rule, indexes: failed };
+      guard();
     }
     issue.value = `第 ${first + 1} 步预检未通过。${results[first]?.detail}`;
   } catch (reason) {
@@ -168,7 +177,7 @@ async function start(rule: Rule, event: MouseEvent, allowLater = false) {
   void write(() => automation.start(rule), "已请求手动执行，请核对步骤", "runs");
 }
 function approve(run: Run, value: boolean, event: MouseEvent) {
-  if (event.detail > 1) return;
+  if (blocked.value || event.detail > 1) return;
   void write(() => automation.decide(run.id, value), value ? "已确认，等待执行结果" : "已跳过");
 }
 async function copy(run: Run) {
@@ -202,7 +211,7 @@ onBeforeUnmount(() => {
 
 <template>
   <dialog ref="dialog" class="actions-center" aria-labelledby="automation-title" @cancel.prevent="cancel"
-    @keydown.stop="preventRepeatedActivation">
+    @pointerdown.capture="locked && guard()" @keydown.stop="preventRepeatedActivation">
     <header>
       <UiIcon name="route" :size="19"/>
       <h2 id="automation-title">{{ editor || taskId ? "自定义操作" : "执行中心" }}</h2>
@@ -271,7 +280,7 @@ onBeforeUnmount(() => {
             </p>
             <footer v-if="deleting?.id===rule.id">
               <button type="button" @click="deleting=undefined" :disabled="busy">取消</button>
-              <button type="button" class="danger" :disabled="blocked" @click="write(() => automation.remove(rule), '已删除')">确认删除</button>
+              <button type="button" class="danger" :disabled="blocked" @click="$event.detail <= 1 && write(() => automation.remove(rule), '已删除')">确认删除</button>
             </footer>
             <div v-else class="buttons">
               <button type="button" :disabled="blocked || !!deleting" @click="edit(rule, rule)">编辑</button>
@@ -282,7 +291,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
               </template>
-              <button type="button" class="danger" :disabled="blocked || !!deleting" @click="deleting=rule">删除</button>
+              <button type="button" class="danger" :disabled="blocked || !!deleting" @click="requestDelete(rule, $event)">删除</button>
             </div>
             <template v-if="deferredStart?.rule===rule && !deleting && task(rule.taskId)?.completed===false">
               <p>如果第 {{ deferredStart.indexes.map(i => i+1).join('、') }} 步的控件稍后才出现，可在每步执行前检查并确认。仍找不到时会停止。</p>

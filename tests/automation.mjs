@@ -18,7 +18,13 @@ function installAutomation() {
   const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
   api.invoke = async (cmd, args) => {
     switch (cmd) {
-      case "automation_list": return structuredClone({rules:state.rules,runs:state.runs});
+      case "automation_list": {
+        // Pending first, newest first, as in storage/automation.rs. Approving
+        // one item can move another item's button to the same screen position.
+        const runs = [...state.runs].sort((a,b)=>
+          Number(b.status==="pending")-Number(a.status==="pending") || b.id-a.id);
+        return structuredClone({rules:state.rules,runs});
+      }
       case "automation_pending": return state.runs.filter(run => run.status==="pending").length;
       case "integration_profile": return structuredClone(state.profile);
       case "integration_save":
@@ -93,6 +99,8 @@ function installAutomation() {
       case "automation_parse": {
         state.parses.push(structuredClone(args));
         const step={kind:"openUrl",confirm:true,app:"",target:"",text:"",url:""};
+        if (args.prompt==="跟进时打开 https://example.org/later")
+          return {name:"打开网页",trigger:"followUp",offsetMinutes:0,steps:[{...step,url:"https://example.org/later"}]};
         if (args.prompt.startsWith("https://"))
           return {name:"打开网页",trigger:"manual",offsetMinutes:0,steps:args.prompt.split("\n").map(url=>({...step,url}))};
         if (args.prompt==="截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」")
@@ -104,6 +112,7 @@ function installAutomation() {
       }
       case "automation_propose":
         state.proposals.push(structuredClone(args));
+        if (state.proposal) return structuredClone(state.proposal);
         return {name:"提醒测试",trigger:"due",offsetMinutes:-45,steps:[{...state.rules[0].steps[0],confirm:true}]};
       default: return invoke(cmd,args);
     }
@@ -117,43 +126,231 @@ async function assertReachable(button) {
   }),await button.innerText()+" should be reachable without scrolling");
 }
 
+// Two separate activations at the same point (both detail=1), as can happen
+// when the next screen replaces the button underneath a desktop controller.
+async function clickTwiceAtSamePoint(page, control, next) {
+  await control.click({trial:true});
+  const {x,y,width,height}=await control.boundingBox();
+  await page.mouse.click(x+width/2,y+height/2);
+  await next.waitFor();
+  await page.mouse.click(x+width/2,y+height/2);
+}
+
+async function assertBlockedAfterGuard(page, save) {
+  // The 600 ms click guard alone must not make an invalid plan look blocked.
+  await page.waitForTimeout(700);
+  assert.equal(await save.isDisabled(),true);
+}
+
+const safariSteps=[
+  {kind:"appFill",app:"Safari",target:"#entry"},
+  {kind:"appClick",app:"Safari",target:"#check"},
+];
+async function proposeDesktopPlan(page, modal, button, mixed=false) {
+  const empty={confirm:true,text:"",url:"",field:"",app:"",target:"",projectId:"",typeId:"",assignee:"",pipelineId:"",repo:"",tag:""};
+  const steps=[{...empty,...safariSteps[0],text:"TL-080"},{...empty,...safariSteps[1]}];
+  if (mixed) {
+    steps[1].target="";
+    steps.splice(1,0,{...empty,kind:"openUrl",url:"https://example.org/"});
+  }
+  await page.evaluate(({steps,mixed})=>{
+    window.todoFixture.credential=true;
+    Object.assign(window.todoFixture.aiConfig,{enabled:true,model:"example"});
+    const f=window.automationFixture;
+    f.permission={state:"granted",detail:""};
+    f.holdPreflight=!mixed;
+    f.proposal={name:"TL-080-AI-109",trigger:"manual",offsetMinutes:0,steps};
+  },{steps,mixed});
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  const prompt=mixed ? "先填入 TL-080，打开网页，再点一下" : "手动执行，在 Safari 的 #entry 填入 TL-080，再点击 #check";
+  await modal.getByLabel("描述自动化需求").fill(prompt);
+  await modal.getByText("用 AI 起草操作").click();
+  await button("确认发送并起草").evaluate(node=>{node.click();node.click();});
+  const rows=modal.locator(".preview-step");
+  await rows.nth(steps.length-1).waitFor();
+  assert.equal(await rows.count(),steps.length);
+  assert.equal(await button("预览操作").count(),0);
+  assert.deepEqual(await modal.locator("footer button").allInnerTexts(),["保存并启用"]);
+  await assertReachable(button("保存并启用"));
+  await assertReachable(button("返回修改"));
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.proposals.map(({prompt,approved})=>({prompt,approved}))),
+    [{prompt,approved:true}]);
+  return rows;
+}
+
+async function exerciseAiPreflight(page, modal, button, fits) {
+  const rows=await proposeDesktopPlan(page,modal,button);
+  const save=button("保存并启用");
+  const probes=()=>page.evaluate(()=>window.automationFixture.preflights);
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
+  assert.equal(await rows.filter({hasText:"预检中"}).count(),2);
+  assert.deepEqual(await probes(),[{steps:safariSteps}]);
+  // Resolve after the initial 600 ms guard. The incoming report needs
+  // its own protection against a click already headed for the footer.
+  await assertBlockedAfterGuard(page,save);
+  const {x,y,width,height}=await save.boundingBox();
+  await page.evaluate(()=>window.automationFixture.resume());
+  await rows.nth(1).getByText(/已就绪/).waitFor();
+  // Keep pressing beyond the first guard interval. Each press must renew it.
+  for (let press=0;press<6;press++) {
+    if (press) await page.waitForTimeout(180);
+    await page.mouse.click(x+width/2,y+height/2);
+  }
+  assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),0);
+  assert.equal(await save.isDisabled(),true);
+  assert.equal(await rows.filter({hasText:"已就绪"}).count(),2);
+  assert.equal(await rows.filter({hasText:"需确认"}).count(),2);
+  assert.match(await rows.first().innerText(),/#entry[\s\S]*TL-080/);
+  assert.match(await rows.last().innerText(),/#check/);
+  await modal.locator("footer button.primary:enabled").waitFor();
+  await fits("ai-preflight-ready");
+
+  await page.evaluate(()=>window.automationFixture.permission={state:"denied",detail:"请授权。"});
+  await button("重新检测").click();
+  await rows.first().getByText(/待办清单缺少桌面操作权限/).waitFor();
+  assert.equal(await rows.filter({hasText:"未就绪"}).count(),2);
+  await assertBlockedAfterGuard(page,save);
+  await fits("ai-preflight-denied");
+  await page.evaluate(()=>window.automationFixture.permission={state:"granted",detail:""});
+  await button("重新检测").click();
+  await rows.first().getByText(/已就绪/).waitFor();
+
+  await button("返回修改").click();
+  await clickTwiceAtSamePoint(page,button("预览操作"),rows.last().getByText(/已就绪/));
+  assert.equal(await save.isDisabled(),true);
+  await modal.locator("footer button.primary:enabled").waitFor();
+  assert.deepEqual(await probes(),Array(4).fill({steps:safariSteps}));
+  assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),0);
+  await save.evaluate(node=>{node.click();node.click();});
+  await modal.getByText("操作已保存").waitFor();
+  // The same position can now land on Delete in the rules list.
+  await button("删除").evaluate(node=>node.click());
+  assert.equal(await button("确认删除").count(),0);
+  const {writes,starts,decisions,proposals,parses,proposal}=await page.evaluate(()=>window.automationFixture);
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].rule.enabled,true);
+  assert.deepEqual(writes[0].rule.steps,proposal.steps);
+  assert.equal(proposals.length,1);
+  assert.deepEqual([parses,starts,decisions],[[],[],[]]);
+
+  await clickTwiceAtSamePoint(page,button("手动执行"),button("确认执行"));
+  assert.deepEqual(await probes(),Array(5).fill({steps:safariSteps}));
+  assert.equal(await page.evaluate(()=>window.automationFixture.starts.length),1);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[]);
+
+  // One confirmation must not approve the next pending record.
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.runs=[1,2,3].map(id=>({...f.runs[0],id}));
+  });
+  await button("刷新执行中心").click();
+  const approve=button("确认执行");
+  await approve.nth(2).waitFor();
+  await approve.first().click();
+  await modal.getByText("模拟回执丢失").waitFor();
+  await clickTwiceAtSamePoint(page,approve.first(),modal.getByText("已执行",{exact:true}).nth(1));
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:3,approve:true},{id:2,approve:true}]);
+  assert.equal(await approve.count(),1);
+
+  await button("操作").click();
+  await button("删除").click();
+  await button("确认删除").evaluate(node=>node.click());
+  assert.equal(await page.evaluate(()=>window.automationFixture.rules.length),1);
+  await button("确认删除").click();
+  await modal.getByText("已删除",{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.rules),[]);
+}
+
+async function exerciseMixedDraft(page, modal, button, fits) {
+  const rows=await proposeDesktopPlan(page,modal,button,true);
+  const save=button("保存并启用");
+  await rows.last().getByText(/待补全/).waitFor();
+  await assertBlockedAfterGuard(page,save);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights),[{steps:[safariSteps[0]]}]);
+  await rows.last().scrollIntoViewIfNeeded();
+  await fits("ai-preflight-incomplete");
+  await button("返回修改").click();
+  await modal.getByLabel("控件名称").last().fill("#check");
+  await page.evaluate(()=>window.automationFixture.problem={target:"#check",detail:"控件不可用"});
+  await button("预览操作").click();
+  await rows.last().getByText(/控件不可用/).waitFor();
+  assert.match(await rows.first().innerText(),/已就绪/);
+  assert.match(await rows.nth(1).innerText(),/打开网页/);
+  assert.match(await rows.last().innerText(),/未就绪/);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights.at(-1)),{steps:safariSteps});
+  await assertBlockedAfterGuard(page,save);
+
+  const ready={ready:true,app:"Safari",detail:"可用",choices:[]};
+  const later={...ready,ready:false,deferred:true,detail:"控件尚未出现"};
+  const retry=async report=>{
+    await page.evaluate(report=>window.automationFixture.report=report,report);
+    await button("重新预检").click();
+  };
+  await retry([ready,later]);
+  await rows.last().getByText(/执行时检查/).waitFor();
+  await modal.locator("footer button.primary:enabled").waitFor();
+  await retry([later,ready]);
+  await rows.first().getByText(/未就绪/).waitFor();
+  await assertBlockedAfterGuard(page,save);
+  await retry([]);
+  await modal.getByText(/预检结果不完整/).first().waitFor();
+  await assertBlockedAfterGuard(page,save);
+  assert.equal(await rows.filter({hasText:"已就绪"}).count(),0);
+
+  await button("返回修改").click();
+  await modal.getByLabel("启用操作").uncheck();
+  await button("预览操作").click();
+  await button("保存为停用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const {writes,starts,decisions,proposals}=await page.evaluate(()=>window.automationFixture);
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].rule.enabled,false);
+  assert.equal(proposals.length,1);
+  assert.deepEqual([starts,decisions],[[],[]]);
+}
+
 async function exercisePreviewPreflight(page, modal, button, fits) {
-  const check=button("执行前预检");
+  const check=button("重新预检");
   const first=modal.locator(".preview-step").first();
   const calls=()=>page.evaluate(()=>window.automationFixture.preflights);
   const steps=[
     {kind:"appFill",app:"备忘录",target:"正文"},
     {kind:"appClick",app:"备忘录",target:"保存"},
   ];
-  // Explicit checks receive only desktop identifiers, never rendered input or task data.
-  assert.deepEqual(await calls(),[]);
-  await check.click();
+  // Automatic checks receive only desktop identifiers. A future task can
+  // still be scheduled if its application is not available at authoring time.
   await first.getByText(/待办清单缺少桌面操作权限/).waitFor();
   assert.deepEqual(await calls(),[{steps}]);
-  assert.equal(await button("保存并启用").isEnabled(),true);
+  await modal.locator("footer button.primary:enabled").waitFor();
+  assert.ok(await button("保存并启用").isEnabled());
   await page.evaluate(()=>{
     window.automationFixture.permission={state:"granted",detail:""};
     window.dispatchEvent(new Event("focus"));
   });
   await modal.getByText("已授权",{exact:true}).waitFor();
   await first.getByText(/待办清单缺少桌面操作权限/).waitFor({state:"detached"});
+  await first.getByText(/笔记工具/).waitFor();
+  assert.deepEqual(await calls(),[{steps},{steps}]);
 
   // Rechecking permissions invalidates even a successful in-flight response.
   await page.evaluate(()=>window.automationFixture.holdPreflight=true);
   await check.evaluate(node=>{node.click();node.click();});
   await page.waitForFunction(()=>!!window.automationFixture.resume);
-  assert.equal((await calls()).length,2);
+  assert.equal((await calls()).length,3);
   assert.equal(await button("保存并启用").isDisabled(),true);
   await page.evaluate(()=>{
+    window.automationFixture.problem={target:"正文",detail:"窗口已关闭"};
     window.dispatchEvent(new Event("focus"));
     window.automationFixture.resume();
   });
-  await check.waitFor();
-  assert.equal(await modal.getByText(/已定位窗口和控件/).count(),0);
+  await first.getByText("窗口已关闭").waitFor();
+  assert.equal(await first.getByText(/已定位窗口和控件/).count(),0);
+  await page.evaluate(()=>window.automationFixture.problem=undefined);
   await check.click();
   await first.getByText(/笔记工具/).waitFor();
   assert.equal(await modal.getByText(/已定位窗口和控件/).count(),2);
-  assert.deepEqual(await calls(),[{steps},{steps},{steps}]);
+  assert.deepEqual(await calls(),Array(5).fill({steps}));
   assert.equal(await page.evaluate(()=>window.automationFixture.desktopReads),0);
   await first.scrollIntoViewIfNeeded();
   await fits("preflight-ready");
@@ -162,28 +359,30 @@ async function exercisePreviewPreflight(page, modal, button, fits) {
 async function exerciseCandidateSelection(page, modal, button, fits) {
   const row=modal.getByRole("article").filter({hasText:"操作 备忘录"});
   await row.getByRole("button",{name:"存为模板"}).click();
-  await button("预览操作").click();
   await page.evaluate(()=>window.automationFixture.problem={
     target:"正文",detail:"多个应用匹配，请选择目标应用。",choices:[
       {name:"笔记",identifier:"org.test.notes"},{name:"笔记",identifier:"org.test.notes.beta"}
     ]
   });
-  await button("执行前预检").click();
+  await button("预览操作").click();
   const first=modal.locator(".preview-step").first();
   await first.getByText(/多个应用匹配/).waitFor();
   const candidate=first.getByRole("button",{name:/org\.test\.notes\.beta/});
   await candidate.scrollIntoViewIfNeeded();
   await fits("preflight-choices");
   const count=await page.evaluate(()=>window.automationFixture.preflights.length);
+  await page.evaluate(()=>{
+    window.automationFixture.problem=undefined;
+    window.automationFixture.holdPreflight=true;
+  });
   await candidate.click();
-  await modal.getByText(/已选择应用，请重新预检/).waitFor();
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
   await first.getByText("org.test.notes.beta · 正文").waitFor();
   await modal.getByText("备忘录 · 保存").waitFor();
   assert.equal(await modal.getByText(/已定位窗口和控件/).count(),0);
-  assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),count);
+  assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),count+1);
   assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),5);
-  await page.evaluate(()=>window.automationFixture.problem=undefined);
-  await button("执行前预检").click();
+  await page.evaluate(()=>window.automationFixture.resume());
   await first.getByText(/已定位窗口和控件/).waitFor();
   assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights.at(-1).steps[0]),
     {kind:"appFill",app:"org.test.notes.beta",target:"正文"});
@@ -252,6 +451,7 @@ async function exerciseManualPreflight(page, modal, fits) {
   await modal.getByText(/操作已更改，请重新核对/).waitFor();
   assert.equal(await startCount(),1);
   await page.evaluate(()=>window.automationFixture.holdPreflight=true);
+  await run.click({trial:true});
   await run.evaluate(node=>{node.click();node.click();});
   await page.waitForFunction(()=>!!window.automationFixture.resume);
   assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),calls.length+2);
@@ -395,7 +595,9 @@ async function exercise(width, height, material, colorScheme) {
   page.setDefaultTimeout(12000);
   page.setDefaultNavigationTimeout(45000);
   page.on("pageerror",error=>errors.push(error.message));
-  await page.clock.setFixedTime(new Date("2026-12-27T06:40:00Z"));
+  // Keep timestamps advancing so Vue can distinguish a later pointer event
+  // from one dispatched before a nested capture listener was attached.
+  await page.clock.install({time:new Date("2026-12-27T06:40:00Z")});
   // Install in a single script so the automation mock wraps the base IPC
   // deterministically even if the browser reorders independent init scripts.
   await page.addInitScript({content:`
@@ -426,6 +628,10 @@ async function exercise(width, height, material, colorScheme) {
   };
   try {
     await page.goto(server.resolvedUrls.local[0]);
+    await exerciseAiPreflight(page,modal,button,fits);
+    await page.reload();
+    await exerciseMixedDraft(page,modal,button,fits);
+    await page.reload();
     await button("任务操作：BMS 联调").click();
     await button("自定义操作…").click();
     await modal.getByLabel("描述自动化需求").waitFor();
@@ -555,7 +761,11 @@ async function exercise(width, height, material, colorScheme) {
     await modal.getByText("用 AI 起草操作").click();
     assert.equal(await intent.inputValue(),"提前45分钟准备催办消息");
     await button("确认发送并起草").click();
-    await modal.getByText(/已填入建议/).waitFor();
+    await modal.locator(".preview-step").waitFor();
+    await modal.getByText("提醒测试",{exact:true}).waitFor();
+    await modal.getByText(/截止前 45 分钟/).waitFor();
+    assert.equal(await button("预览操作").count(),0);
+    await button("返回修改").click();
     assert.equal(await modal.getByLabel("操作名称").inputValue(),"提醒测试");
     assert.equal(await modal.getByLabel("相差分钟").inputValue(),"45");
     assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),4);
@@ -580,11 +790,12 @@ async function exercise(width, height, material, colorScheme) {
     assert.match(await modal.getByLabel("消息正文").inputValue(),/云效.编号/);
     await button("预览操作").click();
     await modal.getByText(/请配置Webhook/).waitFor();
-    assert.equal(await button("保存并启用").isDisabled(),true);
+    await assertBlockedAfterGuard(page,button("保存并启用"));
     await button("返回修改").click();
     await button("移除第 6 步").click();
     await button("预览操作").click();
     await modal.getByText(/会向外部服务发送数据/).waitFor();
+    await modal.locator("footer button.primary:enabled").waitFor();
     assert.equal(await button("保存并启用").isEnabled(),true);
     await fits("outgoing");
     await page.keyboard.press("Escape");
@@ -592,6 +803,16 @@ async function exercise(width, height, material, colorScheme) {
 
     await page.evaluate(()=>window.todoFixture.credential=false);
     await button("添加操作").click();
+    // A valid local command can still lack the required task schedule.
+    const followUp="跟进时打开 https://example.org/later";
+    await intent.fill(followUp);
+    await button("生成预览").click();
+    await modal.getByText(/请先设置跟进时间/).waitFor();
+    await modal.getByText("https://example.org/later",{exact:true}).waitFor();
+    await assertBlockedAfterGuard(page,button("保存并启用"));
+    await button("返回修改").click();
+    await button("重新描述").click();
+    assert.equal(await intent.inputValue(),followUp);
     const links="https://example.org/one\nhttps://example.org/two";
     await intent.fill(links);
     await button("生成预览").click();
@@ -663,8 +884,8 @@ async function exercise(width, height, material, colorScheme) {
     await modal.getByText("操作已保存").waitFor();
     const result=await page.evaluate(()=>{ const {proposals,parses,targetReads,writes}=window.automationFixture; return {proposals,parses,targetReads,writes}; });
     assert.equal(result.proposals.length,1);
-    assert.equal(result.parses.length,3);
-    assert.deepEqual(result.parses[1],{prompt:links});
+    assert.equal(result.parses.length,4);
+    assert.deepEqual(result.parses.slice(1,3),[{prompt:followUp},{prompt:links}]);
     assert.deepEqual(result.targetReads.at(-1),{app:"日历",kind:"appCheck"});
     assert.equal(result.writes.length,5);
     assert.equal(result.writes.at(-1).expectedRevision,null);

@@ -2,6 +2,7 @@
 import { onMounted, ref, shallowRef } from "vue";
 import type { AiConfig } from "./assistant";
 import { automation, type Proposal } from "./automation";
+import { useActivationGuard } from "./useActivationGuard";
 import { desktop } from "./desktop";
 import UiIcon from "./UiIcon.vue";
 
@@ -14,6 +15,7 @@ const examples = [
 ] as const;
 const input = ref<HTMLTextAreaElement>();
 const busy = ref(false);
+const { locked, guard } = useActivationGuard();
 const error = ref("");
 const ai = shallowRef<AiConfig>();
 const aiMessage = ref("");
@@ -41,13 +43,14 @@ async function readAi(event: Event) {
 }
 async function generate(source: "local" | "ai") {
   const text = prompt.value.trim();
-  if (!text || busy.value) return;
+  if (!text || busy.value || (source === "ai" && locked.value)) return;
   busy.value = true;
   error.value = "";
   try {
     if (source === "local") emit("draft", await automation.parse(text), true);
     else if (ai.value) emit("draft", await automation.propose(text, ai.value), false);
   } catch (reason) {
+    if (source === "ai") guard();
     error.value = String(reason);
   } finally { busy.value = false; }
 }
@@ -76,7 +79,7 @@ async function generate(source: "local" | "ai") {
         <summary><UiIcon name="sparkles" :size="15"/> 用 AI 起草操作</summary>
         <p v-if="ai">仅将上方描述发送给 {{ ai.profileName }} · {{ ai.model }}，可能产生费用。请勿填写密钥等敏感信息。</p>
         <p v-else>{{ aiMessage }}</p>
-        <button v-if="ai" class="wide" type="button" :disabled="!prompt.trim() || busy" @click="generate('ai')">确认发送并起草</button>
+        <button v-if="ai" class="wide" type="button" :disabled="!prompt.trim() || busy || locked" @pointerdown="locked && guard()" @click="generate('ai')">确认发送并起草</button>
       </details>
     </div>
     <p role="alert" v-if="error" class="panel-error">{{ error }}</p>

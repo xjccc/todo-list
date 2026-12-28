@@ -108,12 +108,14 @@ export const automation = {
     }),
 };
 
-export function needsConnection(rule: Rule) {
+type ConnectionPlan = Pick<Rule, "steps" | "workitemId">;
+
+export function needsConnection(rule: ConnectionPlan) {
   return !!rule.workitemId || rule.steps.some(s =>
     ["createWorkitem", "pipeline", "wecom", "webhook"].includes(s.kind));
 }
 
-export function missingConnections(rule: Rule, profile: Profile): string[] {
+export function missingConnections(rule: ConnectionPlan, profile: Profile): string[] {
   const kinds = rule.steps.map(step => step.kind);
   const required: string[] = [];
   if ((rule.workitemId || kinds.includes("createWorkitem") || kinds.includes("pipeline")) &&
@@ -146,10 +148,11 @@ function validCheck(value: unknown): value is DesktopCheck {
 
 // The read-only command needs neither payload text nor connection data.
 // Restore the original position so a mixed plan reports the right step.
-async function desktopPreflight(plan: Step[]): Promise<(DesktopCheck | undefined)[]> {
+async function desktopPreflight(plan: readonly (Step | undefined)[]): Promise<(DesktopCheck | undefined)[]> {
   const indexes: number[] = [];
-  const steps = plan.flatMap(({ kind, app, target }, index) => {
-    if (!isDesktop(kind)) return [];
+  const steps = plan.flatMap((step, index) => {
+    if (!step || !isDesktop(step.kind)) return [];
+    const { kind, app, target } = step;
     indexes.push(index);
     return [{ kind, app, target }];
   });

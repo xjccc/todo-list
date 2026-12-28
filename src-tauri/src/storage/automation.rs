@@ -14,6 +14,7 @@ pub struct Run {
     pub status: String,
     pub step_index: usize,
     pub detail: String,
+    pub permission_denied: bool,
     pub output: String,
 }
 
@@ -39,15 +40,22 @@ impl Work {
 }
 
 fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    let status: String = row.get("status")?;
+    let mut detail: String = row.get("detail")?;
+    // Normalize only terminal receipts for display. Never rewrite the stored
+    // detail or the exact preview used for pending / approved comparisons.
+    let permission_denied = matches!(status.as_str(), "failed" | "unknown")
+        && crate::desktop_actions::permission_failure(&mut detail);
     Ok(Run {
         id: row.get("id")?,
         rule_id: row.get("rule_id")?,
         task_id: row.get("task_id")?,
         name: row.get("name")?,
         scheduled_at: row.get("scheduled_at")?,
-        status: row.get("status")?,
+        status,
         step_index: row.get::<_, u8>("step_index")? as usize,
-        detail: row.get("detail")?,
+        detail,
+        permission_denied,
         output: row.get("output")?,
     })
 }

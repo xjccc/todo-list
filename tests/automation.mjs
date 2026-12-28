@@ -11,6 +11,8 @@ function installAutomation() {
   const state = window.automationFixture = {
     rules:[], runs:[], writes:[], decisions:[], proposals:[], searches:[], saves:[],
     parses:[], desktopReads:0, targetReads:[], available:true, delayTargets:false,
+    permission:{state:"denied",detail:"在「隐私与安全 → 系统与 App 保护覆盖」中为待办清单允许目标应用。未列出时点「＋」查看最近请求。"},
+    permissionReads:0, requests:[], starts:[],
     profile:{organizationId:"org",hasToken:true,hasWecom:true,hasWebhook:false,revision:"rev-1"}
   };
   const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
@@ -37,6 +39,7 @@ function installAutomation() {
         state.rules=state.rules.filter(r=>r.id!==args.expected.id);
         return;
       case "automation_start": {
+        state.starts.push(structuredClone(args));
         const rule = state.rules.find(r=>r.id===args.ruleId);
         state.runs.push({
           id:1,ruleId:rule.id,taskId:rule.taskId,name:rule.name,scheduledAt:"2026-12-28 23:45",
@@ -51,6 +54,15 @@ function installAutomation() {
         run.output=args.approve ? "BMS 联调草稿" : "";
         throw "模拟回执丢失";
       }
+      case "desktop_permission":
+        state.permissionReads++;
+        if (state.failProbe) throw "模拟权限状态读取失败";
+        return structuredClone(state.permission);
+      case "request_desktop_permission":
+        state.requests.push(structuredClone(args ?? {}));
+        if (state.failRequest) throw "模拟系统设置启动失败";
+        if (state.holdRequest) return new Promise(resolve=>state.releaseRequest=resolve);
+        return;
       case "desktop_info":
         state.desktopReads++;
         return state.available ? {available:true,detail:"可访问",apps:["备忘录","日历"]}
@@ -77,6 +89,86 @@ function installAutomation() {
       default: return invoke(cmd,args);
     }
   };
+}
+
+async function exercisePermissionRecovery(page, modal, button, fits) {
+  const authorize = button("立即授权"), recheck = button("重新检测");
+  const card = modal.getByRole("group",{name:"桌面操作权限"});
+  const status = text => card.getByText(text,{exact:true}).waitFor();
+  const writes = () => page.evaluate(()=>{
+    const {starts,decisions,writes} = window.automationFixture;
+    return {starts:starts.length,decisions:decisions.length,writes:writes.length};
+  });
+  // The backend classifies legacy permission receipts without changing their outcome.
+  const before = await writes();
+  const reads = await page.evaluate(()=>{
+    const f = window.automationFixture;
+    f.permission = {state:"denied",detail:"在「隐私与安全性 → 辅助功能」中开启「待办清单」。"};
+    f.runs = [2,1].map(id=>({
+      id,ruleId:f.rules.at(-1).id,taskId:"local",name:"操作 Safari",scheduledAt:"2026-12-27 22:18",
+      status:"failed",stepIndex:0,detail:"执行时未获桌面操作权限。",output:"",permissionDenied:true
+    }));
+    return f.permissionReads;
+  });
+  await button("更多设置").click();
+  await button("执行中心").click();
+  await status("未授权");
+  assert.equal(await authorize.count(),1);
+  assert.equal(await recheck.count(),1);
+  assert.equal(await page.evaluate(()=>window.automationFixture.permissionReads),reads+1);
+  assert.equal(await page.evaluate(()=>window.automationFixture.requests.length),0);
+  assert.ok(await authorize.evaluate(el=>{
+    const {left,top,width,height}=el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(left+width/2,top+height/2));
+  }),"立即授权 must be reachable in the first failed item without scrolling");
+  await fits("permission-denied");
+
+  await authorize.click();
+  await modal.getByText(/返回后将自动检测/).waitFor();
+  await status("未授权");
+  await recheck.click();
+  await status("未授权");
+
+  // A double click must request only once, even if focus returns before the IPC reply.
+  await page.evaluate(()=>window.automationFixture.holdRequest=true);
+  await authorize.evaluate(node=>{node.click();node.click();});
+  await page.waitForFunction(()=>!!window.automationFixture.releaseRequest);
+  assert.equal(await page.evaluate(()=>window.automationFixture.requests.length),2);
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.holdRequest=false;
+    window.dispatchEvent(new Event("focus"));
+    f.permission={state:"granted",detail:"仅对允许的应用生效。可在「系统与 App 保护覆盖」核对目标应用。"};
+    f.releaseRequest();
+  });
+  await status("已授权");
+  await button("权限设置").waitFor();
+  assert.equal(await authorize.count(),0);
+  assert.equal(await modal.getByText("执行失败",{exact:true}).count(),2);
+  await card.scrollIntoViewIfNeeded();
+  await fits("permission-granted");
+
+  await page.evaluate(()=>window.automationFixture.failProbe=true);
+  await recheck.click();
+  await status("暂不可用");
+  assert.equal(await authorize.count(),0);
+  await page.evaluate(()=>{
+    window.automationFixture.failProbe=false;
+    window.automationFixture.failRequest=true;
+    window.automationFixture.permission={state:"unknown",detail:"请检查待办清单权限。"};
+  });
+  await recheck.click();
+  await status("待确认");
+  await authorize.click();
+  await modal.getByText(/无法打开系统设置/).waitFor();
+  await page.evaluate(()=>window.automationFixture.permission={state:"notRequired",detail:""});
+  await recheck.click();
+  await status("无需授权");
+  assert.equal(await authorize.count(),0);
+  assert.equal(await button("权限设置").count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.requests),[{},{},{}]);
+  assert.deepEqual(await writes(),before);
+  await button("关闭执行中心").click();
 }
 
 async function exercise(width, height, material, colorScheme) {
@@ -294,6 +386,7 @@ async function exercise(width, height, material, colorScheme) {
     await intent.fill("");
     await button("操作应用").click();
     await fits("desktop-intent");
+    assert.equal(await page.evaluate(()=>window.automationFixture.permissionReads),0);
     await button("生成预览").click();
     await modal.getByText("截止前 10 分钟 · 2026-12-29 00:05").waitFor();
     await modal.getByText("备忘录 · 正文").waitFor();
@@ -301,14 +394,32 @@ async function exercise(width, height, material, colorScheme) {
     assert.equal(await modal.getByText("需确认",{exact:true}).count(),2);
     assert.equal(await modal.locator(".sample").innerText(),"BMS 联调");
     assert.equal(await page.evaluate(()=>window.automationFixture.desktopReads),0);
+    await button("立即授权").waitFor();
     await fits("desktop-preview");
+    await modal.getByRole("group",{name:"桌面操作权限"}).scrollIntoViewIfNeeded();
+    await fits("permission-preview");
     await page.evaluate(()=>window.automationFixture.available=false);
     await button("检查本机应用").click();
     await modal.getByText("请开启辅助功能权限").waitFor();
-    await page.evaluate(()=>window.automationFixture.available=true);
+    await page.evaluate(()=>{
+      window.automationFixture.available=true;
+      window.automationFixture.permission={state:"granted",detail:""};
+      window.dispatchEvent(new Event("focus"));
+    });
+    await modal.getByText("已授权",{exact:true}).waitFor();
+    await modal.getByText("请开启辅助功能权限").waitFor({state:"detached"});
+    assert.equal(await page.evaluate(()=>window.automationFixture.desktopReads),1);
     await button("检查本机应用").click();
     await modal.getByText(/应用已打开/).waitFor();
     await button("返回修改").click();
+    await page.evaluate(()=>window.automationFixture.permission={state:"unavailable",detail:"请解锁电脑。"});
+    await button("重新检测").click();
+    await modal.getByText("请解锁电脑。").waitFor();
+    assert.equal(await button("立即授权").count(),0);
+    await page.evaluate(()=>window.automationFixture.permission={state:"granted",detail:""});
+    await button("重新检测").click();
+    await modal.getByText("已授权",{exact:true}).waitFor();
+    await fits("permission-editor");
     await addStep(3,"检查应用控件");
     const third=modal.getByRole("region",{name:"操作 3"});
     await third.getByRole("button",{name:"选应用"}).click();
@@ -326,6 +437,10 @@ async function exercise(width, height, material, colorScheme) {
     await third.getByRole("button",{name:"选控件"}).click();
     await button("日程").waitFor();
     assert.equal(await button("旧窗口").count(),0);
+    await button("重新检测").click();
+    await button("日程").waitFor({state:"detached"});
+    await third.getByRole("button",{name:"选控件"}).click();
+    await button("日程").waitFor();
     await fits("desktop-controls");
     await button("日程").click();
     assert.equal(await third.getByLabel("控件名称").inputValue(),"日程");
@@ -345,8 +460,9 @@ async function exercise(width, height, material, colorScheme) {
       ["appFill","备忘录","正文",true],["appClick","备忘录","保存",true],["appCheck","日历","日程",true],
     ]);
     await button("关闭执行中心").click();
+    await exercisePermissionRecovery(page,modal,button,fits);
     assert.deepEqual(errors,[]);
-    console.log("PASS: local and AI drafts, desktop controls, templates, credentials, approval and lost reply",width,height);
+    console.log("PASS: local and AI drafts, desktop permissions and controls, templates, credentials, approval and lost reply",width,height);
   } catch (error) {
     console.error(errors,await modal.allInnerTexts());
     throw error;

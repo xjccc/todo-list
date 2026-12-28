@@ -38,6 +38,8 @@ fn main() {
             "automation_decide",
             "automation_propose",
             "automation_parse",
+            "desktop_permission",
+            "request_desktop_permission",
             "desktop_info",
             "desktop_targets",
             "integration_profile",

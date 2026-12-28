@@ -39,6 +39,10 @@ export interface Rule {
 export type Proposal = Pick<Rule, "name" | "trigger" | "offsetMinutes" | "steps">;
 export type DesktopKind = "appCheck" | "appClick" | "appFill";
 export interface DesktopInfo { available: boolean; detail: string; apps: string[] }
+export interface DesktopPermission {
+  state: "granted" | "denied" | "unknown" | "unavailable" | "notRequired";
+  detail: string;
+}
 export const statuses = {
   queued: "待处理", approved: "已确认",
   pending: "待确认", running: "执行中", succeeded: "已执行", failed: "执行失败",
@@ -53,6 +57,7 @@ export interface Run {
   status: keyof typeof statuses;
   stepIndex: number;
   detail: string;
+  permissionDenied: boolean;
   output: string;
 }
 export interface AutomationState { rules: Rule[]; runs: Run[] }
@@ -83,6 +88,8 @@ export const automation = {
   profile: () => invoke<Profile>("integration_profile"),
   saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),
   search: (projectId: string, keyword: string) => invoke<Workitem[]>("integration_search", { projectId, keyword }),
+  desktopPermission: () => invoke<DesktopPermission>("desktop_permission"),
+  requestDesktopPermission: () => invoke<void>("request_desktop_permission"),
   desktopInfo: () => invoke<DesktopInfo>("desktop_info"),
   desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
   parse: (prompt: string) => invoke<Proposal>("automation_parse", { prompt }),

@@ -43,6 +43,8 @@
     "allow-automation-decide",
     "allow-automation-propose",
     "allow-automation-parse",
+    "allow-desktop-permission",
+    "allow-request-desktop-permission",
     "allow-desktop-info",
     "allow-desktop-targets",
     "allow-integration-profile",

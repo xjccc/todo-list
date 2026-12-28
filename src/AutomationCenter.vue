@@ -5,6 +5,7 @@ import { actions, automation, makeRule, needsConnection, statuses, triggerLabel,
 import type { Task } from "./tasks";
 import AutomationEditor from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
+import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{ taskId: string; tasks: Task[] }>();
@@ -27,6 +28,7 @@ const task = (id: string) => props.tasks.find(t => t.id === id);
 const rules = computed(() => state.value?.rules.filter(rule => tab.value === "templates"
   ? !rule.taskId : rule.taskId && (!props.taskId || rule.taskId === props.taskId)) ?? []);
 const blocked = computed(() => busy.value || readFailed.value);
+const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
 let generation = 0;
 let timer: number | undefined;
 
@@ -192,6 +194,7 @@ onBeforeUnmount(() => {
             <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
             <p>{{ run.scheduledAt }} · 第 {{ run.stepIndex+1 }} 步</p>
             <div v-if="run.detail" class="output">{{ run.detail }}</div>
+            <AutomationPermission v-if="run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
             <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
             <footer v-if="run.status==='pending'">

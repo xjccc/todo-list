@@ -4,7 +4,7 @@ import AutomationDesktop from "./AutomationDesktop.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
-defineProps<{ index: number; count: number; linked: boolean }>();
+defineProps<{ index: number; count: number; linked: boolean; permissionRevision: number }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
 const options = (Object.keys(actions) as ActionKind[]).map(value => ({ value, label: actions[value] }));
@@ -45,7 +45,7 @@ function insertVariable(variable: string) {
         <button type="button" :aria-label="'移除第 '+(index+1)+' 步'" @click="emit('remove')"><UiIcon name="trash" :size="15"/></button>
       </template>
     </div>
-    <AutomationDesktop v-if="isDesktop(step.kind)" v-model="step"/>
+    <AutomationDesktop v-if="isDesktop(step.kind)" v-model="step" :permission-revision="permissionRevision"/>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
       <input type="url" required v-model.trim="step.url" placeholder="https://" maxlength="4096" pattern="[Hh][Tt][Tt][Pp][Ss]://.+">
     </label>

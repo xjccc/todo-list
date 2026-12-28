@@ -377,6 +377,8 @@ fn main() {
             automation::automation_decide,
             assistant::automation_propose,
             automation::automation_parse,
+            automation::desktop_permission,
+            automation::request_desktop_permission,
             automation::desktop_info,
             automation::desktop_targets,
             integrations::integration_profile,

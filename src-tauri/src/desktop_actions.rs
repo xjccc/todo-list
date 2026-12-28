@@ -10,8 +10,13 @@ use std::collections::BTreeMap;
 
 #[path = "desktop_actions/native.rs"]
 mod native;
+#[path = "desktop_actions/permission.rs"]
+mod permission;
 pub use native::init;
 use native::{Driver, Session};
+pub(crate) use permission::permission_failure;
+use permission::ready;
+pub use permission::{DesktopPermission, permission, request_permission};
 
 const CHANGED: &str = "应用、窗口或控件已变化，请重新核对后执行";
 const UNSUPPORTED: &str = "请选择检查、点击或填写应用控件";
@@ -54,23 +59,6 @@ impl Window {
     }
 }
 
-fn ready(driver: &impl Driver) -> Result<()> {
-    let data: serde_json::Value = driver.call(&["status"], None)?;
-    if data["version"] != "1.4.1" || data["state_root_privacy"]["ok"] != true {
-        return Err("请检查内置 agent-desktop 版本或临时目录权限".into());
-    }
-    if data["session"]["state"]
-        .as_str()
-        .is_some_and(|s| s != "unlocked")
-    {
-        return Err("请解锁电脑，并使用当前登录的桌面".into());
-    }
-    if data["permissions"]["accessibility"]["state"] != "granted" {
-        return Err(native::PERMISSION.into());
-    }
-    Ok(())
-}
-
 fn applications(driver: &impl Driver) -> Result<Vec<String>> {
     ready(driver)?;
     let windows: Vec<Window> = driver.call(&["list-windows"], None)?;
@@ -107,6 +95,13 @@ fn window(driver: &impl Driver, app: &str) -> Result<Window> {
         .ok_or("未找到同名应用，请先打开目标窗口并核对应用名")?;
     if matches.next().is_some() {
         return Err("目标应用有多个窗口，请仅保留一个窗口".into());
+    }
+    if !found.accessible
+        && found.pid != std::process::id()
+        && found.visible != Some(false)
+        && found.minimized != Some(true)
+    {
+        return Err(permission::INACCESSIBLE.into());
     }
     if !found.usable() {
         return Err("窗口不可操作，请还原并检查权限，不能操作待办清单自身".into());

@@ -229,3 +229,18 @@ fn switched_document_or_selection_invalidates_approval_but_focus_and_hidden_cont
     assert!(dispatch(&d, &step, "样例", &updated).is_err());
     assert!(d.writes.borrow().is_empty());
 }
+
+#[test]
+fn a_granted_session_with_an_inaccessible_window_still_offers_recovery() {
+    let mut d = Fixture::new("Safari");
+    let step = d.step(Kind::AppClick, "保存");
+    let preview = locate(&d, &step).unwrap().0;
+    d.windows[0]["accessible"] = json!(false);
+    let mut detail = dispatch(&d, &step, "", &preview).unwrap_err();
+    assert!(permission_failure(&mut detail));
+    assert!(detail.contains("窗口"));
+    assert!(d.writes.borrow().is_empty());
+    d.windows[0]["minimized"] = json!(true);
+    let mut detail = dispatch(&d, &step, "", &preview).unwrap_err();
+    assert!(!permission_failure(&mut detail));
+}

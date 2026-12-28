@@ -4195,6 +4195,7 @@ name = "todo-list"
 version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
+ "core-foundation 0.10.1",
  "keyring",
  "minisign-verify",
  "objc2",

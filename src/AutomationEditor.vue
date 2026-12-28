@@ -4,6 +4,7 @@ import { actions, automation, isDesktop, makeStep, missingConnections, needsConn
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
 import AutomationLink from "./AutomationLink.vue";
+import AutomationPermission from "./AutomationPermission.vue";
 import AutomationStep from "./AutomationStep.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
@@ -35,16 +36,25 @@ const prompt = ref("");
 const message = ref("");
 const checking = ref(false);
 const appStatus = ref("");
+const permissionRevision = ref(0);
 const apps = computed(() => [...new Set(rule.value.steps.filter(step => isDesktop(step.kind)).map(step => step.app))]);
+function resetAppCheck() {
+  permissionRevision.value++;
+  appStatus.value = "";
+}
 async function checkApps() {
   if (checking.value) return;
+  const current = permissionRevision.value;
   checking.value = true;
   try {
     const info = await automation.desktopInfo();
+    if (current !== permissionRevision.value) return;
     const missing = apps.value.filter(app => !info.apps.includes(app));
-    appStatus.value = !info.available ? info.detail : missing.length ? "未找到运行中的应用 · " + missing.join("、")
+    appStatus.value = !info.available ? info.detail : missing.length ? "未找到可访问的窗口，请核对应用权限和窗口 · " + missing.join("、")
       : "应用已打开。执行前会再次检查窗口和控件。";
-  } catch (reason) { appStatus.value = String(reason); }
+  } catch (reason) {
+    if (current === permissionRevision.value) appStatus.value = String(reason);
+  }
   finally { checking.value = false; }
 }
 function edit() {
@@ -93,7 +103,7 @@ const reason = computed(() => {
   return "";
 });
 function mode(value: boolean) {
-  appStatus.value = "";
+  resetAppCheck();
   if (value) previewTask.value = task.value && structuredClone(toRaw(task.value));
   review.value = value;
   if (!value) emit("modify");
@@ -172,12 +182,6 @@ function sample(value: string) {
           <label class="checklabel" v-if="rule.taskId"><input class="switch" type="checkbox" v-model="rule.enabled">启用操作</label>
         </section>
         <AutomationLink v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
-        <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
-          <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]"
-            :index="index" :count="rule.steps.length" :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
-            @remove="rule.steps.splice(index, 1)" />
-        </div>
-        <button v-if="rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
       </template>
       <template v-else>
         <section class="preview">
@@ -193,18 +197,32 @@ function sample(value: string) {
           <p v-if="profile && rule.steps.some(s=>s.kind==='wecom')">企微机器人{{ profile.hasWecom ? '已配置' : '未配置' }}</p>
           <p v-if="profile && rule.steps.some(s=>s.kind==='webhook')">Webhook {{ profile.hasWebhook ? '已配置' : '未配置' }}</p>
         </section>
-        <section v-for="(step, index) in rule.steps" :key="index" class="preview-step">
-          <div class="row">
-            <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
-            <span>{{ step.confirm ? '需确认' : '自动执行' }}</span>
-          </div>
-          <p v-if="isDesktop(step.kind)" class="target">{{ step.app }} · {{ step.target }}</p>
-          <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
-          <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
-          <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
-          <p v-if="step.url">{{ step.url }} {{ step.field }}</p>
-          <div class="sample" v-if="step.text">{{ sample(step.text) }}</div>
-        </section>
+      </template>
+      <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
+        <AutomationPermission v-if="apps.length" @recheck="resetAppCheck"/>
+        <template v-if="!review">
+          <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]"
+            :permission-revision="permissionRevision" :index="index" :count="rule.steps.length"
+            :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
+            @remove="rule.steps.splice(index, 1)" />
+        </template>
+        <template v-else>
+          <section v-for="(step, index) in rule.steps" :key="index" class="preview-step">
+            <div class="row">
+              <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
+              <span>{{ step.confirm ? '需确认' : '自动执行' }}</span>
+            </div>
+            <p v-if="isDesktop(step.kind)" class="target">{{ step.app }} · {{ step.target }}</p>
+            <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
+            <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
+            <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
+            <p v-if="step.url">{{ step.url }} {{ step.field }}</p>
+            <div class="sample" v-if="step.text">{{ sample(step.text) }}</div>
+          </section>
+        </template>
+      </div>
+      <button v-if="!review && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
+      <template v-if="review">
         <template v-if="apps.length">
           <p>请保持应用打开。应用步骤需逐次确认。<template v-if="rule.steps.some(s=>s.kind==='appClick')">点击可能发送或提交内容。</template><template v-if="rule.steps.some(s=>s.kind==='appFill')">填入会覆盖原值。</template></p>
           <button type="button" :disabled="checking" @click="checkApps">{{ checking ? "检查中…" : "检查本机应用" }}</button>

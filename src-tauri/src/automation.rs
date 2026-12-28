@@ -56,6 +56,20 @@ pub fn automation_parse(prompt: String) -> Result<crate::automation_ai::Draft> {
 }
 
 #[tauri::command]
+pub async fn desktop_permission() -> Result<desktop_actions::DesktopPermission> {
+    tokio::task::spawn_blocking(desktop_actions::permission)
+        .await
+        .map_err(|_| "无法检测桌面操作权限".into())
+}
+
+#[tauri::command]
+pub async fn request_desktop_permission() -> Result<()> {
+    tokio::task::spawn_blocking(desktop_actions::request_permission)
+        .await
+        .map_err(|_| "无法打开系统权限设置")?
+}
+
+#[tauri::command]
 pub async fn desktop_info() -> Result<desktop_actions::DesktopInfo> {
     tokio::task::spawn_blocking(desktop_actions::info)
         .await

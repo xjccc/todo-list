@@ -431,3 +431,39 @@ async fn missing_desktop_runtime_stops_before_confirmation_or_a_followup() {
     })
     .unwrap();
 }
+
+#[test]
+fn permission_recovery_preserves_receipts_and_never_requeues_a_run() {
+    let legacy = "请在“系统设置 → 隐私与安全性 → 辅助功能”授权待办清单或 agent-desktop 后重试";
+    let (mut store, rule) = fresh();
+    store.change_rule(None, Some(&rule), "").unwrap();
+    for (status, prefix) in [("failed", ""), ("unknown", "已确认的内容\n")] {
+        store.queue_manual("rule").unwrap();
+        let job = work(&store);
+        let original = format!("{prefix}{legacy}");
+        store.end_action(job.run.id, status, &original, "").unwrap();
+        let row = store.automations().unwrap().runs.remove(0);
+        assert_eq!(row.status, status);
+        assert_eq!(row.detail, format!("{prefix}执行时未获桌面操作权限。"));
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["permissionDenied"],
+            true
+        );
+        let saved: String = store
+            .connection
+            .query_row(
+                "SELECT detail FROM automation_runs WHERE id=?1",
+                [row.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, original);
+        assert!(store.next_work().unwrap().is_none());
+    }
+    store.queue_manual("rule").unwrap();
+    let job = work(&store);
+    store
+        .end_action(job.run.id, "failed", "操作超时", "")
+        .unwrap();
+    assert!(!store.automations().unwrap().runs[0].permission_denied);
+}

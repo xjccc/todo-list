@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { automation, isDesktop, type Step } from "./automation";
 
 const step = defineModel<Step>({ required: true });
+const props = defineProps<{ permissionRevision: number }>();
 type Field = "app" | "target";
 const picker = ref<Field>();
 const items = ref<string[]>([]);
@@ -20,7 +21,7 @@ function close() {
   items.value = [];
 }
 // Moving steps can reuse this editor for a different target.
-watch([step, () => step.value.app, () => step.value.target], close, { flush: "sync" });
+watch([step, () => step.value.app, () => step.value.target, () => props.permissionRevision], close, { flush: "sync" });
 onBeforeUnmount(close);
 
 async function show(field: Field) {

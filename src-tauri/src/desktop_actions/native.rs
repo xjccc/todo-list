@@ -23,8 +23,7 @@ const TIMEOUT: &str = "桌面应用响应超时，请核对窗口和操作结果
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(12);
 #[cfg(target_os = "macos")]
-pub(super) const PERMISSION: &str =
-    "请在“系统设置 → 隐私与安全性 → 辅助功能”授权待办清单或 agent-desktop 后重试";
+pub(super) const PERMISSION: &str = "待办清单缺少桌面操作权限，请检查目标应用的授权";
 #[cfg(not(target_os = "macos"))]
 pub(super) const PERMISSION: &str = "无法访问应用，请解锁桌面并确认应用与待办清单权限级别相同";
 

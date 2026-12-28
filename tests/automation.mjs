@@ -65,6 +65,10 @@ function installAutomation() {
       case "automation_decide": {
         state.decisions.push(structuredClone(args));
         const run = state.runs.find(r=>r.id===args.id);
+        if (state.rejectDecision) {
+          state.rejectDecision=false;
+          throw "待确认内容已变化";
+        }
         run.status=args.approve ? "succeeded" : "skipped";
         run.output=args.approve ? "BMS 联调草稿" : "";
         throw "模拟回执丢失";
@@ -689,6 +693,82 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
   await modal.waitFor({state:"detached"});
 }
 
+async function exerciseForegroundChoice(page, modal, button, fits) {
+  const detail="填入「正文」 · TL-080 · 仅本次前台输入";
+  await page.evaluate(detail=>{
+    const run={ruleId:"input",taskId:"local",scheduledAt:"2026-12-28 13:22",status:"pending",
+      stepIndex:0,detail,output:"",permissionDenied:false};
+    window.automationFixture.runs=[
+      {foregroundAvailable:true},{foregroundAvailable:true},{foregroundAvailable:true},
+      {foregroundAvailable:false},{},{foregroundAvailable:"true"},
+      {foregroundAvailable:true,status:"unknown"},{foregroundAvailable:true,status:"running"}
+    ].map((fields,i)=>({...run,...fields,id:8-i,name:"记录 "+(8-i)}));
+  },detail);
+  const choice=modal.getByRole("checkbox",{name:"仅本次前台输入",exact:true});
+  const confirm=button("确认前台输入");
+  const decisions=()=>page.evaluate(()=>window.automationFixture.decisions);
+  const open=async ()=>{
+    await button("更多设置").click();
+    await button("执行中心").click();
+    await choice.first().waitFor();
+    assert.equal(await choice.count(),3);
+    assert.equal(await choice.first().isChecked(),false);
+    assert.equal(await confirm.count(),0);
+  };
+  const refresh=async (name,changes={})=>{
+    await page.evaluate(({name,changes})=>{
+      Object.assign(window.automationFixture.runs[0],{name},changes);
+    },{name,changes});
+    await button("刷新执行中心").click();
+    await modal.getByText(name,{exact:true}).waitFor();
+  };
+  await open();
+  await choice.first().check();
+  assert.equal(await confirm.isDisabled(),true);
+  await refresh("同一条");
+  assert.equal(await choice.first().isChecked(),true);
+  await choice.nth(1).check();
+  assert.equal(await choice.first().isChecked(),false);
+  assert.equal(await confirm.count(),1);
+  await button("操作").click();
+  await button("执行记录").click();
+  assert.equal(await confirm.count(),0);
+  await choice.first().check();
+  await button("关闭执行中心").click();
+  await open();
+
+  // Restoring old content or eligibility must never restore old consent.
+  for (const [change,restore] of [
+    [{detail:"替换内容"},{detail}], [{id:9},{id:8}], [{foregroundAvailable:false},{foregroundAvailable:true}]
+  ]) {
+    await choice.first().check();
+    await refresh("已变化",change);
+    assert.equal(await confirm.count(),0);
+    await refresh("已还原",restore);
+    assert.equal(await choice.first().isChecked(),false);
+  }
+  assert.deepEqual(await decisions(),[]);
+  await choice.first().check();
+  await confirm.click({trial:true});
+  await fits("foreground");
+  await page.evaluate(()=>window.automationFixture.rejectDecision=true);
+  await confirm.click();
+  await modal.getByText("待确认内容已变化").waitFor();
+  assert.equal(await choice.first().isChecked(),false);
+  await choice.first().check();
+  await clickTwiceAtSamePoint(page,confirm,modal.getByText("已执行",{exact:true}));
+  const request={id:8,approve:true,foreground:true,expectedDetail:detail};
+  assert.deepEqual(await decisions(),[request,request]);
+  assert.equal(await choice.first().isChecked(),false);
+  await button("确认执行").first().click();
+  await modal.getByText("已执行",{exact:true}).nth(1).waitFor();
+  await choice.first().check();
+  await button("跳过").first().click();
+  await modal.getByText("已跳过",{exact:true}).waitFor();
+  assert.deepEqual(await decisions(),[request,request,{id:7,approve:true},{id:6,approve:false}]);
+  await button("关闭执行中心").click();
+}
+
 async function exercise(width, height, material, colorScheme) {
   const page = await browser.newPage({viewport:{width,height},colorScheme,timezoneId:"Asia/Shanghai"});
   const errors = [];
@@ -729,6 +809,8 @@ async function exercise(width, height, material, colorScheme) {
   try {
     await page.goto(server.resolvedUrls.local[0]);
     await exerciseCenterRecovery(page,modal,button,fits);
+    await page.reload();
+    await exerciseForegroundChoice(page,modal,button,fits);
     await page.reload();
     await exerciseAiPreflight(page,modal,button,fits);
     await page.reload();

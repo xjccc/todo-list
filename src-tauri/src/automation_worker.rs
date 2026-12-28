@@ -44,7 +44,7 @@ struct Prepared {
     text: String,
     ai: Option<Config>,
     connection: Option<Connections>,
-    desktop_preview: Option<String>,
+    desktop_preview: Option<desktop_actions::Preview>,
 }
 
 async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
@@ -106,10 +106,17 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     }
     let desktop_preview = if step.kind.is_desktop() {
         let target = step.clone();
-        let preview = tokio::task::spawn_blocking(move || desktop_actions::preview(&target))
-            .await
-            .map_err(|_| "读取应用控件失败")??;
-        detail.push_str(&preview);
+        // Only probe the empty value to offer foreground input or to recheck
+        // that choice. A default approval needs no keyboard eligibility check.
+        let foreground_text = (step.kind == Kind::AppFill
+            && (work.run.status == "queued" || work.foreground))
+            .then(|| text.clone());
+        let preview = tokio::task::spawn_blocking(move || {
+            desktop_actions::preview(&target, foreground_text.as_deref())
+        })
+        .await
+        .map_err(|_| "读取应用控件失败")??;
+        detail.push_str(&preview.detail);
         detail.push('\n');
         Some(preview)
     } else {
@@ -146,8 +153,9 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
         Kind::AppCheck | Kind::AppClick | Kind::AppFill => {
             let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
             let target = step.clone();
+            let foreground = work.foreground;
             let delivery = tokio::task::spawn_blocking(move || {
-                desktop_actions::perform(&target, &text, &preview)
+                desktop_actions::perform(&target, &text, &preview.detail, foreground)
             })
             .await
             .map_err(|_| "桌面操作中断，请核对应用内结果")?;
@@ -239,7 +247,13 @@ pub async fn process(db: &Database, requests: &Requests, work: Work) -> Result<(
         Err(reason) => return db.with(|s| s.end_action(id, "failed", &reason, "")),
     };
     // The task or rule may have been changed while reading the external status.
-    if !db.with(|s| s.authorize(&work, &prepared.detail, &s.local_minute()?))? {
+    let can_type = prepared
+        .desktop_preview
+        .as_ref()
+        .is_some_and(|p| p.foreground_available);
+    if !db
+        .with(|s| s.authorize_with_input(&work, &prepared.detail, &s.local_minute()?, can_type))?
+    {
         return Ok(());
     }
     let outcome = perform(db, requests, &work, prepared).await;

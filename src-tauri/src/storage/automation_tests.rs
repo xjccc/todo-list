@@ -481,3 +481,156 @@ fn manual_preflight_cannot_enqueue_a_changed_rule() {
     s.queue_checked(&rule.id, &changed).unwrap();
     assert_eq!(work(&s).step().text, "新内容");
 }
+
+const INPUT_DETAIL: &str = "窗口 A\n待填写的原文\n本次已确认前台输入";
+
+fn queue_inputs(store: &mut Store, mut rule: Rule) -> Rule {
+    let input: Step = serde_json::from_str(
+        r##"{"kind":"appFill","confirm":true,"app":"编辑器","target":"#entry","text":"本次已确认前台输入"}"##,
+    ).unwrap();
+    rule.steps = vec![input.clone(), input];
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    rule
+}
+
+fn offer_input(store: &mut Store, available: bool) -> i64 {
+    let queued = work(store);
+    assert!(!queued.foreground);
+    assert!(
+        !store
+            .authorize_with_input(&queued, INPUT_DETAIL, START, available)
+            .unwrap()
+    );
+    let run = store.automations().unwrap().runs.remove(0);
+    assert_eq!(run.status, "pending");
+    assert_eq!(run.id, queued.run.id);
+    assert_eq!(
+        serde_json::to_value(&run).unwrap()["foregroundAvailable"],
+        available
+    );
+    run.id
+}
+
+#[test]
+fn foreground_input_is_bound_to_one_exact_preview_and_not_the_next_step() {
+    let (mut store, rule) = fresh();
+    let saved = queue_inputs(&mut store, rule);
+    let id = offer_input(&mut store, true);
+    assert!(store.decide_foreground(id, "窗口 B").is_err());
+    assert!(
+        store
+            .decide_foreground(id, &format!("{INPUT_DETAIL} "))
+            .is_err()
+    );
+    assert_eq!(store.pending_actions().unwrap(), 1);
+    store.decide_foreground(id, INPUT_DETAIL).unwrap();
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    assert!(store.decide(id, true).is_err());
+    let approved = work(&store);
+    assert!(approved.foreground);
+    assert!(!approved.run.foreground_available);
+    assert!(
+        store
+            .authorize_with_input(&approved, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .authorize_with_input(&approved, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    let run = store.automations().unwrap().runs.remove(0);
+    assert_eq!(run.status, "running");
+    assert_eq!(run.detail, format!("{INPUT_DETAIL}\n本次已确认前台输入"));
+    store.succeed(&approved, "已核对").unwrap();
+    let second = offer_input(&mut store, true);
+    assert_ne!(id, second);
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    store.decide(second, true).unwrap();
+    let normal = work(&store);
+    assert!(!normal.foreground);
+    assert!(store.authorize(&normal, INPUT_DETAIL, START).unwrap());
+    assert_eq!(store.automations().unwrap().rules, vec![saved]);
+}
+
+#[test]
+fn foreground_input_requires_an_eligible_live_offer() {
+    let (mut store, mut rule) = fresh();
+    rule.steps[0].confirm = true;
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let draft = work(&store);
+    assert!(
+        !store
+            .authorize_with_input(&draft, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    assert!(!store.automations().unwrap().runs[0].foreground_available);
+    assert!(store.decide_foreground(draft.run.id, INPUT_DETAIL).is_err());
+    store.decide(draft.run.id, false).unwrap();
+    let (mut store, rule) = fresh();
+    queue_inputs(&mut store, rule);
+    let first = offer_input(&mut store, false);
+    assert!(store.decide_foreground(first, INPUT_DETAIL).is_err());
+    store.decide(first, false).unwrap();
+    store.queue_manual("rule").unwrap();
+    let next = offer_input(&mut store, true);
+    assert_ne!(first, next);
+    assert!(store.decide_foreground(first, INPUT_DETAIL).is_err());
+    store.decide(next, false).unwrap();
+    assert!(store.decide_foreground(next, INPUT_DETAIL).is_err());
+    assert!(store.next_work().unwrap().is_none());
+}
+
+#[test]
+fn foreground_input_cannot_downgrade_after_change_or_loss_of_consent() {
+    for (detail, available, lost) in [
+        ("窗口 B", true, false),
+        (INPUT_DETAIL, false, false),
+        (INPUT_DETAIL, true, true),
+    ] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let id = offer_input(&mut store, true);
+        store.decide_foreground(id, INPUT_DETAIL).unwrap();
+        if lost {
+            store
+                .connection
+                .execute("DELETE FROM input_approvals", [])
+                .unwrap();
+        }
+        let approved = work(&store);
+        assert!(
+            !store
+                .authorize_with_input(&approved, detail, START, available)
+                .unwrap()
+        );
+        assert!(store.next_work().unwrap().is_none());
+        let run = store.automations().unwrap().runs.remove(0);
+        assert_eq!(run.status, "failed");
+        assert!(run.detail.contains("未执行"));
+    }
+}
+
+#[test]
+fn foreground_input_is_never_resumed_after_reopening_v6() {
+    let path = crate::storage::tests::fresh_path();
+    {
+        let mut store = Store::open(&path).unwrap();
+        let rule = fixture(&mut store);
+        queue_inputs(&mut store, rule);
+        let id = offer_input(&mut store, true);
+        store.decide_foreground(id, INPUT_DETAIL).unwrap();
+    }
+    {
+        let mut store = Store::open(&path).unwrap();
+        store.recover_actions().unwrap();
+        let id = offer_input(&mut store, true);
+        store.decide(id, true).unwrap();
+        let approved = work(&store);
+        assert!(!approved.foreground);
+        assert!(store.authorize(&approved, INPUT_DETAIL, START).unwrap());
+    }
+    std::fs::remove_file(path).unwrap();
+}

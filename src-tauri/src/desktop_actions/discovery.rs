@@ -62,6 +62,9 @@ pub(super) struct Window {
     process_instance: Option<String>,
     pub id: String,
     pub title: String,
+    // Focus must be checked after activation, never bound into a pending approval.
+    #[serde(skip_serializing)]
+    pub is_focused: Option<bool>,
     accessible: bool,
     minimized: Option<bool>,
     visible: Option<bool>,

@@ -401,6 +401,7 @@ impl Store {
             last_action_scan: None,
         };
         store.initialize()?;
+        store.init_input_approvals()?;
         Ok(store)
     }
 

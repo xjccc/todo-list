@@ -66,6 +66,7 @@ export interface Run {
   stepIndex: number;
   detail: string;
   permissionDenied: boolean;
+  foregroundAvailable?: boolean;
   output: string;
 }
 export interface AutomationState { rules: Rule[]; runs: Run[] }
@@ -91,7 +92,10 @@ export const automation = {
   save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null) =>
     invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask }),
   remove: (expected: Rule) => invoke<void>("automation_delete", { expected }),
-  decide: (id: number, approve: boolean) => invoke<void>("automation_decide", { id, approve }),
+  decide: (id: number, approve: boolean, foregroundDetail?: string) =>
+    invoke<void>("automation_decide", approve && foregroundDetail !== undefined
+      ? { id, approve, foreground: true, expectedDetail: foregroundDetail }
+      : { id, approve }),
   start: (rule: Rule) => invoke<void>("automation_start", { ruleId: rule.id, expected: rule }),
   profile: () => invoke<Profile>("integration_profile"),
   saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),

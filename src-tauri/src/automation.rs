@@ -46,7 +46,20 @@ pub fn automation_start(database: State<Database>, rule_id: String, expected: Ru
 }
 
 #[tauri::command]
-pub fn automation_decide(database: State<Database>, id: i64, approve: bool) -> Result<()> {
+pub fn automation_decide(
+    database: State<Database>,
+    id: i64,
+    approve: bool,
+    foreground: Option<bool>,
+    expected_detail: Option<String>,
+) -> Result<()> {
+    if foreground == Some(true) {
+        if !approve {
+            return Err("仅确认执行时可选择前台输入".into());
+        }
+        let detail = expected_detail.as_deref().ok_or("请重新核对前台输入内容")?;
+        return database.with(|s| s.decide_foreground(id, detail));
+    }
     database.with(|s| s.decide(id, approve))
 }
 

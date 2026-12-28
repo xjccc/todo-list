@@ -34,6 +34,7 @@ const rules = computed(() => state.value?.rules.filter(rule => tab.value === "te
 const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
+const foreground = shallowRef<Pick<Run, "id" | "detail">>();
 let generation = 0;
 let timer: number | undefined;
 
@@ -72,6 +73,10 @@ async function load() {
       if (current === generation) {
         // The menu item can occupy the very same position as the first approval.
         if (!state.value && tab.value === "runs") guard();
+        if (foreground.value && !result.runs.some(foregroundSelected)) {
+          foreground.value = undefined;
+          guard();
+        }
         state.value = result;
       }
     }
@@ -85,6 +90,7 @@ function refresh() {
 }
 function select(value: Tab) {
   if (busy.value || dirty.value || deleting.value) return;
+  if (tab.value !== value) foreground.value = undefined;
   tab.value = value;
   profile.value = undefined;
   issue.value = notice.value = "";
@@ -187,9 +193,23 @@ async function start(rule: Rule, event: MouseEvent, allowLater = false) {
   }
   void write(() => automation.start(rule), "已请求手动执行，请核对步骤", "runs");
 }
+function canUseForeground(run: Run) {
+  return run.status === "pending" && run.foregroundAvailable === true && typeof run.detail === "string";
+}
+function foregroundSelected(run: Run) {
+  const choice = foreground.value;
+  return !!choice && choice.id === run.id && choice.detail === run.detail && canUseForeground(run);
+}
+function toggleForeground(run: Run) {
+  if (blocked.value || !canUseForeground(run)) return;
+  foreground.value = foregroundSelected(run) ? undefined : { id: run.id, detail: run.detail };
+  guard();
+}
 function approve(run: Run, value: boolean, event: MouseEvent) {
-  if (blocked.value || event.detail > 1) return;
-  void write(() => automation.decide(run.id, value), value ? "已确认，等待执行结果" : "已跳过");
+  if (blocked.value || event.detail > 1 || !state.value?.runs.includes(run)) return;
+  const detail = value && foregroundSelected(run) ? run.detail : undefined;
+  foreground.value = undefined;
+  void write(() => automation.decide(run.id, value, detail), value ? "已确认，等待执行结果" : "已跳过");
 }
 async function copy(run: Run) {
   issue.value = notice.value = "";
@@ -209,6 +229,7 @@ function preventRepeatedActivation(event: KeyboardEvent) {
 function show() {
   const el = dialog.value;
   if (!el || el.open) return;
+  foreground.value = undefined;
   try { el.showModal(); }
   catch { unavailable.value = true; return; }
   unavailable.value = !el.open;
@@ -289,9 +310,19 @@ onBeforeUnmount(() => {
             <AutomationPermission v-if="run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
             <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
+            <template v-if="canUseForeground(run)">
+              <label class="checklabel">
+                <input type="checkbox" :disabled="blocked" :checked="foregroundSelected(run)"
+                  :aria-describedby="'foreground-'+run.id" @change="toggleForeground(run)">
+                仅本次前台输入
+              </label>
+              <p :id="'foreground-'+run.id">勾选后会切到目标窗口，仅在空的普通文本框模拟输入。请勿切换窗口或键入。不会清空内容或自动补发。</p>
+            </template>
             <footer v-if="run.status==='pending'">
               <button type="button" :disabled="blocked" @click="approve(run, false, $event)">跳过</button>
-              <button type="button" class="primary" :disabled="blocked" @click="approve(run, true, $event)">确认执行</button>
+              <button type="button" class="primary" :disabled="blocked" @click="approve(run, true, $event)">
+                {{ foregroundSelected(run) ? "确认前台输入" : "确认执行" }}
+              </button>
             </footer>
           </article>
         </div>

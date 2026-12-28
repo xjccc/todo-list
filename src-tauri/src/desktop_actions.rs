@@ -29,6 +29,9 @@ use discovery::{Owner, Problem};
 mod approval;
 pub(crate) use approval::change_reason;
 
+#[path = "desktop_actions/foreground.rs"]
+mod foreground;
+
 #[path = "desktop_actions/preflight.rs"]
 mod preflight;
 pub use preflight::{Probe, Report, preflight};
@@ -159,6 +162,11 @@ impl Node {
         Some(Control {
             reference,
             role: self.role.clone(),
+            can_focus: self
+                .available_actions
+                .iter()
+                .any(|action| action == "SetFocus"),
+            focused: self.states.iter().any(|state| state == "focused"),
             in_document,
         })
     }
@@ -193,6 +201,8 @@ impl Node {
 struct Control {
     reference: String,
     role: String,
+    can_focus: bool,
+    focused: bool,
     in_document: bool,
 }
 
@@ -270,6 +280,7 @@ impl Capture {
             .ok_or_else(|| "无法唯一定位控件，请核对同名控件或选择唯一标识".to_string())?;
         // Only a single visible outer document defines a safe boundary.
         entry.in_document &= controls.documents == 1;
+        entry.focused &= self.owner.window.is_focused == Some(true);
         Ok(entry)
     }
 }
@@ -309,8 +320,19 @@ fn locate(driver: &impl Driver, step: &Step) -> Result<(String, Control)> {
     Ok((description, control))
 }
 
-pub fn preview(step: &Step) -> Result<String> {
-    locate(&Session::new()?, step).map(|(detail, _)| detail)
+pub(crate) struct Preview {
+    pub detail: String,
+    pub foreground_available: bool,
+}
+
+pub(crate) fn preview(step: &Step, foreground_text: Option<&str>) -> Result<Preview> {
+    let session = Session::new()?;
+    let (detail, control) = locate(&session, step)?;
+    Ok(Preview {
+        detail,
+        foreground_available: foreground_text
+            .is_some_and(|text| foreground::eligible(&session, step, &control, text)),
+    })
 }
 
 #[derive(Deserialize)]
@@ -393,8 +415,12 @@ pub(crate) fn perform(
     step: &Step,
     text: &str,
     preview: &str,
+    foreground: bool,
 ) -> std::result::Result<(), DispatchError> {
     let session = Session::new().map_err(DispatchError::Blocked)?;
+    if foreground {
+        return foreground::input(&session, step, text, preview);
+    }
     dispatch(&session, step, text, preview)
 }
 

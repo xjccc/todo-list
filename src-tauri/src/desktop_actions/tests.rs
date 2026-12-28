@@ -928,3 +928,6 @@ fn action_timeout_only_exposes_known_checks_and_never_overrules_dispatch() {
     response["error"]["details"]["physical_delivery_started"] = json!(true);
     assert!(matches!(failure(&response), DispatchError::Uncertain(_)));
 }
+
+#[path = "foreground_tests.rs"]
+mod foreground_tests;

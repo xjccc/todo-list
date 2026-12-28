@@ -15,6 +15,7 @@ pub struct Run {
     pub step_index: usize,
     pub detail: String,
     pub permission_denied: bool,
+    pub foreground_available: bool,
     pub output: String,
 }
 
@@ -31,6 +32,7 @@ pub struct Work {
     pub binding: String,
     pub previous: String,
     pub force_confirm: bool,
+    pub foreground: bool,
 }
 
 impl Work {
@@ -56,6 +58,7 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         step_index: row.get::<_, u8>("step_index")? as usize,
         detail,
         permission_denied,
+        foreground_available: row.get("foreground_available")?,
         output: row.get("output")?,
     })
 }
@@ -86,6 +89,18 @@ fn load_rule(c: &Connection, id: &str) -> Result<Option<Rule>> {
 }
 
 impl Store {
+    // The choice lives on this connection only. NULL is an offer, 0 and 1 are
+    // explicit, one-step decisions. Losing the row can never select a mode.
+    pub(super) fn init_input_approvals(&self) -> Result<()> {
+        db(self.connection.execute_batch(
+            "CREATE TEMP TABLE input_approvals(id INTEGER PRIMARY KEY, detail TEXT NOT NULL, foreground INTEGER);
+             CREATE TEMP TRIGGER clear_input_approval AFTER UPDATE OF status ON main.automation_runs
+             WHEN NEW.status!='approved' BEGIN
+                 DELETE FROM input_approvals WHERE id=NEW.id;
+             END;",
+        ))
+    }
+
     pub fn automations(&self) -> Result<Listing> {
         let mut statement = db(self
             .connection
@@ -95,7 +110,10 @@ impl Store {
             .map(|r| json(serde_json::from_str(&db(r)?)))
             .collect::<Result<Vec<Rule>>>()?;
         let mut recent = db(self.connection.prepare(
-            "SELECT * FROM automation_runs
+            "SELECT *, status='pending' AND EXISTS(
+                SELECT 1 FROM input_approvals i WHERE i.id=automation_runs.id
+                AND i.detail=automation_runs.detail AND i.foreground IS NULL
+            ) AS foreground_available FROM automation_runs
             WHERE status IN ('pending','queued','approved','running','watching')
                OR id IN (SELECT id FROM automation_runs ORDER BY id DESC LIMIT 100)
             ORDER BY (status='pending') DESC, id DESC",
@@ -226,16 +244,46 @@ impl Store {
         Ok(())
     }
 
-    pub fn decide(&self, id: i64, approve: bool) -> Result<()> {
+    pub fn decide(&mut self, id: i64, approve: bool) -> Result<()> {
+        self.record_decision(id, approve, None)
+    }
+
+    pub fn decide_foreground(&mut self, id: i64, expected_detail: &str) -> Result<()> {
+        self.record_decision(id, true, Some(expected_detail))
+    }
+
+    fn record_decision(
+        &mut self,
+        id: i64,
+        approve: bool,
+        foreground_detail: Option<&str>,
+    ) -> Result<()> {
+        let tx = db(self.connection.transaction())?;
         let status = if approve { "approved" } else { "skipped" };
-        if db(self.connection.execute(
-            "UPDATE automation_runs SET status=?2 WHERE id=?1 AND status='pending'",
-            params![id, status],
+        if db(tx.execute(
+            "UPDATE automation_runs SET status=?2 WHERE id=?1 AND status='pending' AND stopped=0
+             AND (?3 IS NULL OR (detail=?3 AND EXISTS(
+                 SELECT 1 FROM input_approvals WHERE id=?1 AND detail=?3 AND foreground IS NULL
+             )))",
+            params![id, status, foreground_detail],
         ))? != 1
         {
             return Err("该操作已处理或已失效".into());
         }
-        Ok(())
+        if approve {
+            let selected = foreground_detail.is_some();
+            let saved = db(tx.execute(
+                "INSERT OR REPLACE INTO input_approvals(id,detail,foreground)
+                 SELECT a.id,a.detail,?2 FROM automation_runs a JOIN automation_rules r ON r.id=a.rule_id
+                 WHERE a.id=?1 AND json_extract(r.config,'$.steps['||a.step_index||'].kind')='appFill'
+                 AND json_extract(r.config,'$.steps['||a.step_index||'].confirm')=1",
+                params![id, selected],
+            ))?;
+            if selected && saved != 1 {
+                return Err("前台输入授权已失效，请重新核对".into());
+            }
+        }
+        db(tx.commit())
     }
 
     pub fn recover_actions(&mut self) -> Result<()> {
@@ -276,7 +324,7 @@ impl Store {
     }
 
     pub fn next_work(&self) -> Result<Option<Work>> {
-        let row=db(self.connection.query_row("SELECT a.*,r.config,r.binding,
+        let row=db(self.connection.query_row("SELECT a.*,0 AS foreground_available,r.config,r.binding,
             (SELECT output FROM automation_runs WHERE rule_id=a.rule_id AND occurrence=a.occurrence AND step_index=a.step_index-1) AS previous_output
             FROM automation_runs a JOIN automation_rules r ON a.rule_id=r.id
             WHERE a.status IN ('queued','approved') OR (a.status='watching' AND a.next_poll<=unixepoch())
@@ -308,7 +356,9 @@ impl Store {
             )?;
             return Ok(None);
         };
+        let foreground = run.status == "approved" && self.input_decision(&run)? == Some(true);
         Ok(Some(Work {
+            foreground,
             run,
             task,
             rule,
@@ -318,28 +368,77 @@ impl Store {
         }))
     }
 
+    fn input_decision(&self, run: &Run) -> Result<Option<bool>> {
+        db(self.connection.query_row(
+            "SELECT foreground FROM input_approvals WHERE id=?1 AND detail=?2 AND foreground IS NOT NULL",
+            params![run.id, run.detail],
+            |row| row.get(0),
+        ).optional())
+    }
+
+    #[cfg(test)]
+    pub fn authorize(&mut self, work: &Work, detail: &str, now: &str) -> Result<bool> {
+        self.authorize_with_input(work, detail, now, false)
+    }
+
     // An approval authorizes the displayed content, never a new payload.
-    pub fn authorize(&self, work: &Work, detail: &str, now: &str) -> Result<bool> {
+    pub fn authorize_with_input(
+        &mut self,
+        work: &Work,
+        detail: &str,
+        now: &str,
+        foreground_available: bool,
+    ) -> Result<bool> {
         let run = &work.run;
         let approved = run.status == "approved";
         let late = run.scheduled_at.as_str() < now && run.step_index == 0;
         let confirmation = work.force_confirm || work.step().confirm || late;
-        if approved && detail != run.detail {
-            let reason = if work.step().kind.is_desktop() {
+        let fill = work.step().kind == Kind::AppFill && work.step().confirm;
+        let available = fill && foreground_available;
+        let refusal = if approved && detail != run.detail {
+            Some(if work.step().kind.is_desktop() {
                 crate::desktop_actions::change_reason(&run.detail, detail)
             } else {
                 "确认后内容发生变化，请重新发起并核对"
-            };
-            self.end_action(run.id, "failed", reason, "")?;
+            })
+        } else if (work.foreground && (!approved || !available))
+            || (approved && fill && self.input_decision(run)? != Some(work.foreground))
+        {
+            Some("本次输入授权已失效或前台输入不可用，未执行，请重新核对")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            db(self.connection.execute(
+                "UPDATE automation_runs SET status='failed',detail=detail||char(10)||?1
+                 WHERE id=?2 AND status=?3 AND stopped=0",
+                params![reason, run.id, run.status],
+            ))?;
             return Ok(false);
         }
         let dispatch = approved || !confirmation;
         let new_status = if dispatch { "running" } else { "pending" };
-        let count = db(self.connection.execute(
-            "UPDATE automation_runs SET status=?1,detail=?2
-            WHERE id=?3 AND status=?4 AND stopped=0",
-            params![new_status, detail, run.id, run.status],
+        let tx = db(self.connection.transaction())?;
+        let count = db(tx.execute(
+            "UPDATE automation_runs SET status=?1,
+                detail=CASE WHEN ?5 THEN ?2||char(10)||'本次已确认前台输入' ELSE ?2 END
+             WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6",
+            params![
+                new_status,
+                detail,
+                run.id,
+                run.status,
+                work.foreground,
+                run.detail
+            ],
         ))?;
+        if count == 1 && !dispatch && available {
+            db(tx.execute(
+                "INSERT INTO input_approvals(id,detail) VALUES(?1,?2)",
+                params![run.id, detail],
+            ))?;
+        }
+        db(tx.commit())?;
         Ok(count == 1 && dispatch)
     }
 

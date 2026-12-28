@@ -58,10 +58,24 @@ struct Details {
     // Depending on the AX API this is a number or a symbolic name.
     ax_error: Option<serde::de::IgnoredAny>,
     physical_delivery_started: Option<bool>,
+    after_action: Option<AfterAction>,
+    post_state: Option<PostState>,
     last_observed: Option<Observed>,
     last_report: Option<LastReport>,
     #[serde(default)]
     checks: Vec<Check>,
+}
+
+#[derive(Deserialize)]
+struct AfterAction {
+    action: Option<String>,
+    disposition: Option<Disposition>,
+}
+
+// --stdin strips the field value. The role remains on a successful read.
+#[derive(Deserialize)]
+struct PostState {
+    role: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +121,41 @@ impl Details {
 }
 
 impl Error {
+    fn verification_reason(&self, command: &str) -> &'static str {
+        const UNKNOWN: &str = "未能核实操作后的回读结果（ACTION_FAILED）";
+        let Some(details) = &self.details else {
+            return UNKNOWN;
+        };
+        let Some(initial) = &details.after_action else {
+            return UNKNOWN;
+        };
+        if !matches!(command, "set-value" | "type")
+            || initial.action.as_deref() != Some(command)
+            || self.disposition.as_ref().map(Disposition::pair)
+                != Some(("delivered_unverified", "unsafe"))
+        {
+            return UNKNOWN;
+        }
+        // agent-desktop 1.4.1 verification_error attaches post_state only
+        // when it actually read a state and the requested change did not match.
+        let verified = match initial.disposition.as_ref().map(Disposition::pair) {
+            Some(("delivered_verified", "unsafe")) => true,
+            Some(("delivered_unverified", "unsafe")) => false,
+            _ => return UNKNOWN,
+        };
+        let Some(state) = &details.post_state else {
+            return "操作后回读控件失败，无法确认内容（ACTION_FAILED）";
+        };
+        if !matches!(state.role.as_deref(), Some("textfield" | "combobox")) {
+            return UNKNOWN;
+        }
+        if verified {
+            "初次核对一致，随后回读的控件内容已变化（ACTION_FAILED）"
+        } else {
+            "回读的控件内容与预期不符（ACTION_FAILED）"
+        }
+    }
+
     fn reason(&self, command: &str) -> &'static str {
         let kind = self.details.as_ref().and_then(|d| d.kind.as_deref());
         match self.code.as_str() {
@@ -122,6 +171,9 @@ impl Error {
             "APP_NOT_FOUND" => NO_APP,
             "STALE_REF" | "ELEMENT_NOT_FOUND" | "WINDOW_NOT_FOUND" => "应用窗口或控件已变化",
             "SNAPSHOT_NOT_FOUND" => "找不到本次控件快照（SNAPSHOT_NOT_FOUND）",
+            "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" if matches!(command, "focus" | "type") => {
+                "该控件不支持前台输入"
+            }
             "ACTION_NOT_SUPPORTED" | "POLICY_DENIED" => "该控件不支持后台操作",
             "INVALID_ARGS" => "命令或控件参数被拒绝（INVALID_ARGS）",
             "TEXT_DROPPED" => "应用未完整接收文字（TEXT_DROPPED）",
@@ -129,7 +181,7 @@ impl Error {
             "ACTION_FAILED" => match kind {
                 Some("target_disabled_app_inactive") => "目标应用在后台时禁用了控件",
                 Some("live_read_incomplete") => "无法完整读取控件的实时状态",
-                Some("post_action_verification") => "操作后回读控件失败或结果与预期不符",
+                Some("post_action_verification") => self.verification_reason(command),
                 Some("screen_locked" | "no_console_session") => "桌面已锁定或没有可用的桌面会话",
                 _ if self.details.as_ref().is_some_and(|d| d.ax_error.is_some()) => {
                     "系统辅助功能接口返回错误（ACTION_FAILED）"
@@ -147,7 +199,9 @@ impl Error {
     fn failure(&self, command: &str) -> DispatchError {
         let action = match command {
             "set-value" => "填写",
+            "type" => "前台输入",
             "click" => "点击",
+            "focus" => return focus_failure(self.reason(command)),
             _ => return DispatchError::Blocked(self.reason(command).into()),
         };
         let reason = self.reason(command);
@@ -170,10 +224,23 @@ impl Error {
     }
 }
 
+// Focus can move the cursor, but its process never receives the user's text.
+fn focus_failure(reason: &str) -> DispatchError {
+    DispatchError::Blocked(format!("未能确认控件已聚焦，未发送正文\n{reason}"))
+}
+
+fn uncertain(command: &str, reason: String) -> DispatchError {
+    if command == "focus" {
+        focus_failure(&reason)
+    } else {
+        DispatchError::Uncertain(reason)
+    }
+}
+
 pub(super) type Reply<T> = std::result::Result<T, DispatchError>;
 
 pub(super) fn decode<T: DeserializeOwned>(command: &str, success: bool, bytes: &[u8]) -> Reply<T> {
-    let invalid = || DispatchError::Uncertain(INVALID.into());
+    let invalid = || uncertain(command, INVALID.into());
     let reply: Envelope<T> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if reply.version != "2.7" || reply.command != command || success != reply.ok {
         return Err(invalid());
@@ -271,7 +338,7 @@ impl Driver for Session {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let (success, bytes) = result.map_err(DispatchError::Uncertain)?;
+        let (success, bytes) = result.map_err(|reason| uncertain(args[0], reason))?;
         decode(args[0], success, &bytes)
     }
 }
@@ -320,3 +387,7 @@ fn exchange(
     }
     Err(TIMEOUT.into())
 }
+
+#[cfg(test)]
+#[path = "receipt_tests.rs"]
+mod receipt_tests;

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { actions, automation, isDesktop, makeRule, needsConnection, statuses, triggerLabel,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
+import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
 import type { Task } from "./tasks";
 import AutomationEditor from "./AutomationEditor.vue";
@@ -36,6 +37,15 @@ const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
 const foreground = shallowRef<Pick<Run, "id" | "detail">>();
 const windowFocused = ref(document.hasFocus());
+const loadingApprovals = ref(false);
+const checks = useApprovalChecks(state, (run, allowForeground) => {
+  if (!allowForeground && foreground.value?.id === run.id) foreground.value = undefined;
+  guard();
+});
+function approvalBlocked(run: Run) {
+  const check = checks.current(run);
+  return blocked.value || loadingApprovals.value || check?.pending === true || !!check?.error;
+}
 let generation = 0;
 let timer: number | undefined;
 
@@ -66,7 +76,9 @@ function hasNewApproval(previous: Run[], current: Run[]) {
   const pending = new Map(previous.filter(run => run.status === "pending").map(run => [run.id, run.detail]));
   return current.some(run => run.status === "pending" && pending.get(run.id) !== run.detail);
 }
-async function load() {
+async function load(review = false) {
+  loadingApprovals.value = review && tab.value === "runs";
+  if (tab.value !== "runs") checks.clear();
   deferredStart.value = undefined;
   const current = ++generation;
   try {
@@ -83,15 +95,20 @@ async function load() {
           guard();
         }
         state.value = result;
+        if (loadingApprovals.value && dialog.value?.open) checks.review(result.runs);
+        else checks.retain(result.runs);
       }
     }
     if (current === generation) readFailed.value = false;
   } catch {
     if (current === generation) readFailed.value = true;
+  } finally {
+    if (current === generation) loadingApprovals.value = false;
   }
 }
-function refresh() {
-  if (!busy.value && !editor.value && !deleting.value && !dirty.value) void load();
+function refresh(review = true) {
+  if (!review && loadingApprovals.value) return;
+  if (!busy.value && !editor.value && !deleting.value && !dirty.value) void load(review);
 }
 function onWindowBlur() {
   windowFocused.value = false;
@@ -101,7 +118,7 @@ function onWindowFocus() {
   windowFocused.value = true;
   if (!dialog.value?.open || !state.value || tab.value !== "runs" || editor.value) return;
   if (returning && !locked.value && state.value.runs.some(run => run.status === "pending")) guard();
-  refresh();
+  refresh(returning);
 }
 function select(value: Tab) {
   if (busy.value || dirty.value || deleting.value) return;
@@ -132,6 +149,7 @@ function create(template?: Rule) {
 }
 async function write(operation: () => Promise<void>, message: string, target = tab.value) {
   if (blocked.value || !dialog.value?.open) return;
+  const enteringRuns = target === "runs" && tab.value !== "runs";
   generation++;
   busy.value = true;
   issue.value = notice.value = "";
@@ -145,7 +163,7 @@ async function write(operation: () => Promise<void>, message: string, target = t
     issue.value = String(reason);
     deleting.value = undefined;
   } finally {
-    if (!editor.value && !dirty.value) await load();
+    if (!editor.value && !dirty.value) await load(enteringRuns || loadingApprovals.value);
     guard();
     busy.value = false;
   }
@@ -209,22 +227,24 @@ async function start(rule: Rule, event: MouseEvent, allowLater = false) {
   void write(() => automation.start(rule), "已请求手动执行，请核对步骤", "runs");
 }
 function canUseForeground(run: Run) {
-  return run.status === "pending" && run.foregroundAvailable === true && typeof run.detail === "string";
+  return run.status === "pending" && run.foregroundAvailable === true
+    && typeof run.detail === "string" && checks.current(run)?.foreground !== false;
 }
 function foregroundSelected(run: Run) {
   const choice = foreground.value;
   return !!choice && choice.id === run.id && choice.detail === run.detail && canUseForeground(run);
 }
 function toggleForeground(run: Run) {
-  if (blocked.value || !canUseForeground(run)) return;
+  if (approvalBlocked(run) || !canUseForeground(run)) return;
   foreground.value = foregroundSelected(run) ? undefined : { id: run.id, detail: run.detail };
   guard();
 }
 function approve(run: Run, value: boolean, event: MouseEvent) {
   if (blocked.value || event.detail > 1 || !state.value?.runs.includes(run)) return;
-  const detail = value && foregroundSelected(run) ? run.detail : undefined;
+  if (value && approvalBlocked(run)) return;
+  const useForeground = value && foregroundSelected(run);
   foreground.value = undefined;
-  void write(() => automation.decide(run.id, value, detail), value ? "已确认，等待执行结果" : "已跳过");
+  void write(() => automation.decide(run, value, useForeground), value ? "已确认，等待执行结果" : "已跳过");
 }
 async function copy(run: Run) {
   issue.value = notice.value = "";
@@ -234,7 +254,7 @@ async function copy(run: Run) {
   } catch { issue.value = "无法访问剪贴板，请选中结果手动复制。"; }
 }
 async function initialize() {
-  await load();
+  await load(true);
   if (props.taskId && state.value && !editor.value && !rules.value.length && tab.value === "rules") create();
 }
 function preventRepeatedActivation(event: KeyboardEvent) {
@@ -251,12 +271,13 @@ function show() {
   if (!el.open) return;
   if (timer !== undefined) {
     if (checkingRuleId.value) generation++;
+    if (tab.value === "runs") refresh();
     guard();
     return;
   }
   void initialize();
   timer = window.setInterval(() => {
-    if (el.open && state.value && !document.hidden && tab.value === "runs") void refresh();
+    if (el.open && state.value && !document.hidden && tab.value === "runs") refresh(false);
   }, 5000);
 }
 function resume(taskId: string) {
@@ -290,7 +311,7 @@ onBeforeUnmount(() => {
     <header>
       <UiIcon name="route" :size="19"/>
       <h2 id="automation-title">{{ editor || taskId ? "自定义操作" : "执行中心" }}</h2>
-      <button v-if="!editor" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh"><UiIcon name="refresh" :size="16"/></button>
+      <button v-if="!editor" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh()"><UiIcon name="refresh" :size="16"/></button>
       <button type="button" autofocus :disabled="busy" :aria-label="editor ? '返回操作列表' : '关闭执行中心'" @click="cancel">
         <UiIcon :name="editor ? 'chevron-left' : 'x'"/>
       </button>
@@ -330,13 +351,15 @@ onBeforeUnmount(() => {
             <div v-if="run.status==='queued' && run.waitingForFocus===true" class="notice" role="status">
               {{ windowFocused ? "正在核对下一步…" : "前台输入已完成，请切回待办清单核对下一步" }}
             </div>
-            <div v-else-if="run.detail" class="output">{{ run.detail }}</div>
+            <div v-else-if="checks.current(run)?.error" class="check-error" role="alert">{{ checks.current(run)?.error }}</div>
+            <div v-else-if="checks.current(run)?.pending" class="notice" role="status">正在核对当前窗口和控件…</div>
+            <div v-if="run.detail && !run.waitingForFocus" class="output">{{ checks.display(run, task(run.taskId)?.title) }}</div>
             <AutomationPermission v-if="run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
             <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
             <template v-if="canUseForeground(run)">
               <label class="checklabel">
-                <input type="checkbox" :disabled="blocked" :checked="foregroundSelected(run)"
+                <input type="checkbox" :disabled="approvalBlocked(run)" :checked="foregroundSelected(run)"
                   :aria-describedby="'foreground-'+run.id" @change="toggleForeground(run)">
                 仅本次前台输入
               </label>
@@ -347,7 +370,7 @@ onBeforeUnmount(() => {
             </template>
             <footer v-if="run.status==='pending'">
               <button type="button" :disabled="blocked" @click="approve(run, false, $event)">跳过</button>
-              <button type="button" class="primary" :disabled="blocked" @click="approve(run, true, $event)">
+              <button type="button" class="primary" :disabled="approvalBlocked(run)" @click="approve(run, true, $event)">
                 {{ foregroundSelected(run) ? "确认前台输入" : "确认执行" }}
               </button>
             </footer>
@@ -426,6 +449,7 @@ nav button:first-child { flex: 1.55; }
 .line { justify-content: space-between; align-items: start; }
 .line span { flex: none; color: var(--brand-ink); font-size: 12px; }
 .pending { background: var(--brand-soft); border-color: var(--selection-border); }
+.check-error { color: var(--danger); font-size: 12px; line-height: 1.48; }
 .output { white-space: pre-wrap; user-select: text; }
 .buttons { flex-wrap: wrap; }
 .buttons button { font-size: 12px; padding: 5px 8px; }

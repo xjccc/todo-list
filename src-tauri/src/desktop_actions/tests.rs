@@ -735,7 +735,7 @@ fn rejected_desktop_approval_reports_scope_without_echoing_a_snapshot() {
     );
     assert!(change_reason(&format!("{old}\nA"), &format!("{updated}\nB")).contains("操作内容"));
     assert!(
-        matches!(dispatch(&d, &step, "TL-080", &old), Err(DispatchError::Blocked(detail)) if detail == reason)
+        matches!(dispatch(&d, &step, "TL-080", &old), Err(DispatchError::Blocked(detail)) if detail.contains("发送指令前") && detail.contains("WINDOW_CHANGED"))
     );
     assert!(d.writes.borrow().is_empty());
 }

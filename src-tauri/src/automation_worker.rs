@@ -134,6 +134,34 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     }))
 }
 
+// Read-only verification of a card that may have outlived the window state.
+// pending_desktop rejects connected rules and non-desktop steps before prepare.
+// Do not replace the original approval, claim work, or hold SQLite during I/O.
+// A successful check returns whether the optional foreground mode is still
+// available. Losing focus capability alone does not change background input.
+pub(crate) async fn recheck_pending(db: &Database, id: i64, expected: &str) -> Result<bool> {
+    let pending = || db.with(|s| s.pending_desktop(id, expected));
+    let original = pending()?;
+    let Preparation::Ready(fresh) = prepare(db, &original).await? else {
+        return Err("待确认条件已变化，请重新核对".into());
+    };
+    let latest = pending()?;
+    if original.task != latest.task
+        || original.rule != latest.rule
+        || original.previous != latest.previous
+        || original.run.step_index != latest.run.step_index
+    {
+        return Err("待办或操作已变化，请刷新后核对".into());
+    }
+    if expected != fresh.detail {
+        return Err(desktop_actions::recheck_reason(expected, &fresh.detail));
+    }
+    Ok(latest.run.foreground_available
+        && fresh
+            .desktop_preview
+            .is_some_and(|p| p.foreground_available))
+}
+
 enum Preparation {
     Skip(String),
     Ready(Prepared),

@@ -35,6 +35,7 @@ fn main() {
             "automation_save",
             "automation_delete",
             "automation_start",
+            "automation_recheck",
             "automation_decide",
             "automation_propose",
             "automation_parse",

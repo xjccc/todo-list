@@ -7,6 +7,13 @@ use crate::automation_plan::{Kind, Rule, Step, Trigger};
 // work has no next_poll. This wake condition is never a pipeline timestamp.
 const ON_MAIN_FOCUS: i64 = -1;
 
+#[derive(PartialEq)]
+enum Decision {
+    Skip,
+    Approve,
+    Foreground,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -253,34 +260,50 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn decide(&mut self, id: i64, approve: bool) -> Result<()> {
-        self.record_decision(id, approve, None)
+        let detail: String = db(self.connection.query_row(
+            "SELECT detail FROM automation_runs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        ))?;
+        self.decide_checked(id, approve, &detail)
+    }
+
+    pub fn decide_checked(&mut self, id: i64, approve: bool, expected_detail: &str) -> Result<()> {
+        let decision = if approve {
+            Decision::Approve
+        } else {
+            Decision::Skip
+        };
+        self.record_decision(id, decision, expected_detail)
     }
 
     pub fn decide_foreground(&mut self, id: i64, expected_detail: &str) -> Result<()> {
-        self.record_decision(id, true, Some(expected_detail))
+        self.record_decision(id, Decision::Foreground, expected_detail)
     }
 
     fn record_decision(
         &mut self,
         id: i64,
-        approve: bool,
-        foreground_detail: Option<&str>,
+        decision: Decision,
+        expected_detail: &str,
     ) -> Result<()> {
         let tx = db(self.connection.transaction())?;
+        let approve = decision != Decision::Skip;
+        let selected = decision == Decision::Foreground;
         let status = if approve { "approved" } else { "skipped" };
         if db(tx.execute(
             "UPDATE automation_runs SET status=?2 WHERE id=?1 AND status='pending' AND stopped=0
-             AND (?3 IS NULL OR (detail=?3 AND EXISTS(
+             AND detail=?3 AND (NOT ?4 OR EXISTS(
                  SELECT 1 FROM input_approvals WHERE id=?1 AND detail=?3 AND foreground IS NULL
-             )))",
-            params![id, status, foreground_detail],
+             ))",
+            params![id, status, expected_detail, selected],
         ))? != 1
         {
             return Err("该操作已处理或已失效".into());
         }
         if approve {
-            let selected = foreground_detail.is_some();
             let saved = db(tx.execute(
                 "INSERT OR REPLACE INTO input_approvals(id,detail,foreground)
                  SELECT a.id,a.detail,?2 FROM automation_runs a JOIN automation_rules r ON r.id=a.rule_id
@@ -337,6 +360,67 @@ impl Store {
         self.next_work_with_focus(true)
     }
 
+    // Rechecking a displayed card never claims work or records a failure.
+    // Read this exact pending step under Database::with, not the queue head.
+    pub fn pending_desktop(&self, id: i64, expected_detail: &str) -> Result<Work> {
+        const STALE: &str = "待确认步骤已变化，请重新核对";
+        let query = "SELECT a.*,r.config,r.binding,coalesce(p.output,'') AS previous_output,
+                    EXISTS(SELECT 1 FROM input_approvals i
+                           WHERE i.id=a.id AND i.detail=a.detail AND i.foreground IS NULL) AS foreground_available
+             FROM automation_runs a JOIN automation_rules r ON r.id=a.rule_id AND r.task_id=a.task_id
+             LEFT JOIN automation_runs p ON p.rule_id=a.rule_id AND p.occurrence=a.occurrence
+                AND p.step_index=a.step_index-1 AND p.task_id=a.task_id AND p.status='succeeded'
+                AND a.step_index>0 AND p.stopped=0
+             WHERE a.id=?1 AND a.status='pending' AND a.stopped=0 AND a.detail=?2
+                AND (a.step_index=0 OR p.id IS NOT NULL)";
+        let (run, config, binding, previous) = db(self
+            .connection
+            .query_row(query, params![id, expected_detail], |row| {
+                Ok((
+                    read_run(row)?,
+                    row.get::<_, String>("config")?,
+                    row.get("binding")?,
+                    row.get("previous_output")?,
+                ))
+            })
+            .optional())?
+        .ok_or(STALE)?;
+        let rule: Rule = serde_json::from_str(&config).map_err(|_| STALE)?;
+        if rule.connected()
+            || !rule
+                .steps
+                .get(run.step_index)
+                .is_some_and(|step| step.kind.is_desktop() && step.confirm)
+        {
+            return Err("仅可核对未关联外部连接的桌面步骤".into());
+        }
+        let task = self.task_for_work(&run, &rule)?.ok_or(STALE)?;
+        Ok(Work {
+            run,
+            task,
+            rule,
+            binding,
+            previous,
+            force_confirm: true,
+            foreground: false,
+        })
+    }
+
+    fn task_for_work(&self, run: &Run, rule: &Rule) -> Result<Option<Task>> {
+        if !rule.enabled
+            || rule.id != run.rule_id
+            || rule.task_id != run.task_id
+            || rule.steps.get(run.step_index).is_none()
+            || rule.validate().is_err()
+        {
+            return Ok(None);
+        }
+        db(self
+            .connection
+            .query_row("SELECT * FROM tasks WHERE id=?1", [&run.task_id], read_task)
+            .optional())
+    }
+
     // Waiting for the user must not hold up another rule or a pipeline poll.
     pub fn next_work_with_focus(&self, main_focused: bool) -> Result<Option<Work>> {
         let row=db(self.connection.query_row("SELECT a.*,0 AS foreground_available,r.config,r.binding,
@@ -353,17 +437,7 @@ impl Store {
             self.end_action(run.id, "failed", "本机操作配置格式异常", &run.output)?;
             return Ok(None);
         };
-        let task = db(self
-            .connection
-            .query_row("SELECT * FROM tasks WHERE id=?1", [&run.task_id], read_task)
-            .optional())?;
-        let Some(task) = task.filter(|_| {
-            rule.enabled
-                && rule.id == run.rule_id
-                && rule.task_id == run.task_id
-                && rule.steps.get(run.step_index).is_some()
-                && rule.validate().is_ok()
-        }) else {
+        let Some(task) = self.task_for_work(&run, &rule)? else {
             self.end_action(
                 run.id,
                 "unknown",
@@ -415,12 +489,12 @@ impl Store {
             Some(if work.step().kind.is_desktop() {
                 crate::desktop_actions::change_reason(&run.detail, detail)
             } else {
-                "确认后内容发生变化，请重新发起并核对"
+                "确认后内容发生变化，请重新发起并核对".to_string()
             })
         } else if (work.foreground && (!approved || !available))
             || (approved && fill && self.input_decision(run)? != Some(work.foreground))
         {
-            Some("本次输入授权已失效或前台输入不可用，未执行，请重新核对")
+            Some("本次输入授权已失效或前台输入不可用，未执行，请重新核对".to_string())
         } else {
             None
         };

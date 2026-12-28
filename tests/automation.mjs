@@ -9,7 +9,7 @@ let browser;
 
 function installAutomation() {
   const state = window.automationFixture = {
-    rules:[], runs:[], writes:[], decisions:[], proposals:[], searches:[], saves:[],
+    rules:[], runs:[], writes:[], decisions:[], rechecks:[], proposals:[], searches:[], saves:[],
     parses:[], desktopReads:0, targetReads:[], preflights:[], delayTargets:false,
     permission:{state:"denied",detail:"在「隐私与安全 → 系统与 App 保护覆盖」中为待办清单允许目标应用。未列出时点「＋」查看最近请求。"},
     permissionReads:0, requests:[], starts:[],
@@ -63,10 +63,22 @@ function installAutomation() {
         });
         return;
       }
+      case "automation_recheck": {
+        state.rechecks.push(structuredClone(args));
+        const error=state.checkError;
+        if (state.holdCheck) {
+          state.holdCheck=false;
+          await new Promise(resolve=>state.releaseCheck=resolve);
+        }
+        if (error) throw error;
+        if (state.malformedCheck) return "true";
+        const run=state.runs.find(r=>r.id===args.id);
+        return run?.foregroundAvailable===true && state.canFocus!==false;
+      }
       case "automation_decide": {
         state.decisions.push(structuredClone(args));
         const run = state.runs.find(r=>r.id===args.id);
-        if (state.rejectDecision) {
+        if (state.rejectDecision || run.status!=="pending" || args.expectedDetail!==run.detail) {
           state.rejectDecision=false;
           throw "待确认内容已变化";
         }
@@ -263,7 +275,7 @@ async function exerciseAiPreflight(page, modal, button, fits) {
   await approve.first().click();
   await modal.getByText("模拟回执丢失").waitFor();
   await clickTwiceAtSamePoint(page,approve.first(),modal.getByText("已执行",{exact:true}).nth(1));
-  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:3,approve:true},{id:2,approve:true}]);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[3,2].map(id=>({id,approve:true,expectedDetail:"Safari"})));
   assert.equal(await approve.count(),1);
 
   await button("操作").click();
@@ -476,7 +488,7 @@ async function exerciseManualPreflight(page, modal, fits) {
   }));
   assert.equal(starts.length,2);
   assert.deepEqual(starts.at(-1),{ruleId:rule.id,expected:{...rule,name:rule.name+"（已更新）"}});
-  assert.deepEqual(decisions,[{id:1,approve:true}]);
+  assert.deepEqual(decisions,[{id:1,approve:true,expectedDetail:"生成个人微信草稿，需自行发送 · BMS 联调"}]);
 }
 
 async function exerciseDeferredPreflight(page, modal, button, fits) {
@@ -522,7 +534,7 @@ async function exerciseDeferredPreflight(page, modal, button, fits) {
   await modal.getByText("已请求手动执行，请核对步骤").waitFor();
   assert.equal(await page.evaluate(()=>window.automationFixture.preflights.length),checks+1);
   assert.equal(await startCount(),before+1);
-  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:1,approve:true}]);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:1,approve:true,expectedDetail:"生成个人微信草稿，需自行发送 · BMS 联调"}]);
 }
 
 async function exercisePermissionRecovery(page, modal, button, fits) {
@@ -694,10 +706,164 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
   await modal.waitFor({state:"detached"});
 }
 
+const approvalStamp="窗口与控件校验码 0123456789abcdef01234567 0123456789abcdef01234567.v2.012345.123456.234567.345678.456789 0123456789abcdef01234567\n";
+
+async function exerciseApprovalRecheck(page, modal, button, fits) {
+  const target="BMS 联调 · 第 1/3 步\n「浏览器」中的「#entry」 · textfield\n";
+  const content="默认后台插入，仅向空文本框写入，应用可能自动保存\nTL-080";
+  const detail=target+approvalStamp+content;
+  const error="重新核对时发现文档外的选中项已变化，请核对标签页和接收人（OUTER_CONTEXT_CHANGED）";
+  await page.evaluate(({detail,error})=>{
+    const f=window.automationFixture;
+    const rule={id:"input",taskId:"local",name:"TL-080-AI-111",enabled:true,trigger:"manual",
+      steps:[{kind:"appFill",target:"#entry"},{kind:"draft"},{kind:"appClick",target:"#check"}]};
+    const run={id:9,ruleId:rule.id,taskId:"local",name:rule.name,scheduledAt:"2026-12-28 23:18",
+      status:"pending",stepIndex:0,detail,output:"",foregroundAvailable:true};
+    f.rules=[rule,{...rule,id:"linked",workitemId:"item1"},{...rule,id:"mixed",steps:[{kind:"appFill"},{kind:"webhook"}]}];
+    f.runs=[run,...[{ruleId:"linked"},{ruleId:"mixed"},{ruleId:"deleted"},{status:"unknown"},
+      {status:"approved"},{stepIndex:1},{taskId:"other"}].map((fields,i)=>({...run,...fields,id:i+1,name:"其他记录 "+i}))];
+    f.holdCheck=true;
+    f.checkError=error;
+  },{detail,error});
+  const open=async()=>{
+    await button("更多设置").click();
+    await button("执行中心").click();
+    await modal.getByText("TL-080-AI-111",{exact:true}).waitFor();
+  };
+  const card=modal.getByRole("article").filter({hasText:"TL-080-AI-111"});
+  const confirm=card.getByRole("button",{name:"确认执行"});
+  const skip=card.getByRole("button",{name:"跳过"});
+  const choice=card.getByRole("checkbox");
+  const check=card.getByText(/正在核对当前窗口/);
+  const alert=card.getByRole("alert");
+  const assertOnlyReads=async count=>{
+    const {starts,decisions,writes,rechecks}=await page.evaluate(()=>window.automationFixture);
+    assert.deepEqual([starts,decisions,writes],[[],[],[]]);
+    assert.deepEqual(rechecks,Array(count).fill({id:9,expectedDetail:detail}));
+  };
+  await open();
+  await check.waitFor();
+  assert.equal(await card.locator(".output").textContent(),target+content);
+  await assertBlockedAfterGuard(page,confirm);
+  assert.equal(await choice.isDisabled(),true);
+  await assertOnlyReads(1);
+
+  // Reopening serializes a fresh read. The old reply cannot enable or
+  // disable the current card, even when the id and text match exactly.
+  await button("关闭执行中心").click();
+  await page.evaluate(()=>window.automationFixture.checkError="");
+  await open();
+  await check.waitFor();
+  await assertOnlyReads(1);
+  await page.evaluate(()=>window.automationFixture.releaseCheck());
+  await confirm.click({trial:true});
+  assert.equal(await alert.count(),0);
+  await assertOnlyReads(2);
+  await choice.check();
+  await page.evaluate(error=>{
+    window.automationFixture.checkError=error;
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  },error);
+  await alert.waitFor();
+  assert.match(await alert.innerText(),/OUTER_CONTEXT_CHANGED.*恢复原窗口/);
+  assert.equal(await choice.isChecked(),false);
+  await skip.click({trial:true});
+  assert.equal(await confirm.isDisabled(),true);
+  await confirm.evaluate(el=>el.click());
+  await alert.scrollIntoViewIfNeeded();
+  await fits("recheck-changed");
+
+  const listReads=await page.evaluate(()=>window.automationFixture.listReads);
+  await page.clock.fastForward(11000);
+  await page.waitForFunction(before=>window.automationFixture.listReads>before,listReads);
+  await assertOnlyReads(3);
+  assert.equal(await confirm.isDisabled(),true);
+
+  await page.evaluate(()=>window.automationFixture.checkError="");
+  await button("刷新执行中心").click();
+  await confirm.click({trial:true});
+  await assertOnlyReads(4);
+  await fits("recheck-restored");
+  // Never hide stamp-shaped payload lines. A mismatched target or title
+  // invalidates even the apparent metadata line, leaving the full text intact.
+  const forged=detail+"\n"+approvalStamp+"正文仍可见";
+  for (const [raw,visible] of [
+    [forged,target+content+"\n"+approvalStamp+"正文仍可见"],
+    [detail.replace("#entry","#other")], [detail.replace("BMS","Other")],
+    [detail.replace(".v2.",".v6.")],
+  ]) {
+    await page.evaluate(raw=>window.automationFixture.runs[0].detail=raw,raw);
+    await button("刷新执行中心").click();
+    await page.waitForFunction(raw=>window.automationFixture.rechecks.at(-1)?.expectedDetail===raw,raw);
+    await confirm.click({trial:true});
+    assert.equal(await card.locator(".output").textContent(),visible ?? raw);
+  }
+  await button("操作").click();
+  await page.evaluate(forged=>{
+    const f=window.automationFixture;
+    f.checkError="重新核对时发现旧版待确认记录已失效，请跳过后重新发起（APPROVAL_EXPIRED）";
+    f.runs[0].detail=forged;
+  },forged);
+  await button("执行记录").click();
+  await alert.waitFor();
+  assert.match(await alert.innerText(),/跳过后重新发起/);
+  assert.doesNotMatch(await alert.innerText(),/恢复原窗口/);
+  assert.equal(await confirm.isDisabled(),true);
+  await skip.click();
+  await card.getByText("已跳过",{exact:true}).waitFor();
+  const {starts,decisions,rechecks}=await page.evaluate(()=>window.automationFixture);
+  assert.equal(rechecks.length,9);
+  assert.equal(rechecks.at(-1).expectedDetail,forged);
+  assert.deepEqual(starts,[]);
+  assert.deepEqual(decisions,[{id:9,approve:false,expectedDetail:forged}]);
+  await button("关闭执行中心").click();
+
+  // A new card can lose only its optional keyboard path. The original
+  // offer in SQLite must not revive the choice when the list is polled.
+  await page.evaluate(detail=>{
+    const f=window.automationFixture;
+    f.runs=[{...f.runs[0],id:10,status:"pending",detail,output:""}];
+    f.checkError="";
+  },detail);
+  await open();
+  for (const restore of [true,false]) {
+    await choice.check();
+    await page.evaluate(()=>window.automationFixture.canFocus=false);
+    await button("刷新执行中心").click();
+    await choice.waitFor({state:"detached"});
+    await confirm.click({trial:true});
+    assert.equal(await alert.count(),0);
+    if (restore) {
+      const before=await page.evaluate(()=>window.automationFixture.listReads);
+      await page.evaluate(()=>window.automationFixture.canFocus=true);
+      await page.clock.fastForward(11000);
+      await page.waitForFunction(n=>window.automationFixture.listReads>n,before);
+      assert.equal(await choice.count(),0);
+      assert.equal(await page.evaluate(()=>window.automationFixture.rechecks.length),11);
+      await page.evaluate(()=>window.automationFixture.malformedCheck=true);
+      await button("刷新执行中心").click();
+      await card.getByText(/窗口核对结果不完整/).waitFor();
+      assert.equal(await confirm.isDisabled(),true);
+      await page.evaluate(()=>window.automationFixture.malformedCheck=false);
+      await button("刷新执行中心").click();
+      await choice.waitFor();
+      assert.equal(await choice.isChecked(),false);
+    }
+  }
+  await fits("recheck-background-only");
+  assert.equal(await page.evaluate(()=>window.automationFixture.decisions.length),1);
+  await confirm.click();
+  await card.getByText("已执行",{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions.at(-1)),
+    {id:10,approve:true,expectedDetail:detail});
+  await button("关闭执行中心").click();
+}
+
 async function exerciseForegroundChoice(page, modal, button, fits) {
-  const target="「编辑器」中的「#entry」 · textfield\n窗口与控件校验码 0123456789abcdef01234567 0123456789abcdef01234567 -";
-  const detail=target+"\n默认后台插入，仅向空文本框写入，应用可能自动保存\nTL-080";
-  const replacement=target+"\n默认后台替换，应用可能自动保存\nTL-080";
+  const target="「编辑器」中的「#entry」 · textfield\n"+approvalStamp;
+  const detail=target+"默认后台插入，仅向空文本框写入，应用可能自动保存\nTL-080";
+  const replacement=target+"默认后台替换，应用可能自动保存\nTL-080";
   await page.evaluate(({detail,replacement})=>{
     const run={ruleId:"input",taskId:"local",scheduledAt:"2026-12-28 13:22",status:"pending",
       stepIndex:0,detail,output:"",permissionDenied:false};
@@ -769,11 +935,11 @@ async function exerciseForegroundChoice(page, modal, button, fits) {
   assert.deepEqual(await decisions(),[request,request]);
   assert.equal(await choice.first().isChecked(),false);
   await clickTwiceAtSamePoint(page,button("确认执行").first(),modal.getByText("已执行",{exact:true}).nth(1));
-  assert.deepEqual(await decisions(),[request,request,{id:7,approve:true}]);
+  assert.deepEqual(await decisions(),[request,request,{id:7,approve:true,expectedDetail:detail}]);
   await choice.first().check();
   await button("跳过").first().click();
   await modal.getByText("已跳过",{exact:true}).waitFor();
-  assert.deepEqual(await decisions(),[request,request,{id:7,approve:true},{id:6,approve:false}]);
+  assert.deepEqual(await decisions(),[request,request,{id:7,approve:true,expectedDetail:detail},{id:6,approve:false,expectedDetail:detail}]);
   assert.equal(await first.locator(".output").textContent(),replacement);
   assert.equal(await first.getByRole("checkbox").count(),0);
   await button("关闭执行中心").click();
@@ -836,7 +1002,7 @@ async function exerciseForegroundReturn(page, modal, button, fits) {
     if (f.listReads!==before) throw Error("不应在操作标签重载执行记录");
   });
   const {decisions,starts,writes}=await page.evaluate(()=>window.automationFixture);
-  assert.deepEqual(decisions,[{id:2,approve:true}]);
+  assert.deepEqual(decisions,[{id:2,approve:true,expectedDetail:"点击 #check"}]);
   assert.deepEqual([starts,writes],[[],[]]);
   await button("关闭执行中心").click();
 }
@@ -881,6 +1047,8 @@ async function exercise(width, height, material, colorScheme) {
   try {
     await page.goto(server.resolvedUrls.local[0]);
     await exerciseCenterRecovery(page,modal,button,fits);
+    await page.reload();
+    await exerciseApprovalRecheck(page,modal,button,fits);
     await page.reload();
     await exerciseForegroundChoice(page,modal,button,fits);
     await page.reload();
@@ -970,7 +1138,7 @@ async function exercise(width, height, material, colorScheme) {
     await button("确认执行").click();
     await modal.getByText("模拟回执丢失").waitFor();
     await modal.getByText("BMS 联调草稿").waitFor();
-    assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:1,approve:true}]);
+    assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[{id:1,approve:true,expectedDetail:"生成个人微信草稿，需自行发送 · BMS 联调"}]);
     await button("关闭执行中心").click();
     await button("查看待确认操作").waitFor({state:"detached"});
     await button("更多设置").click();

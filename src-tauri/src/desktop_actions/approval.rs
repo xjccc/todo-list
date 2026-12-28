@@ -1,44 +1,69 @@
-//! Bind the entire visible document and its surrounding selection. A browser
-//! toolbar can refresh while the user is approving a step in another window.
+//! Bind the full document and its surrounding context. The compact hints are
+//! diagnostic only: authorization always compares the entire rendered detail.
 use super::{CHANGED, Capture, Kind, Node, Result};
 use sha2::{Digest, Sha256};
 
 const LABEL: &str = "\n窗口与控件校验码 ";
 
 impl Node {
-    // Never prune a branch, a selection or a modal. Even skipped leaves
-    // participate in global target resolution and duplicate detection.
-    fn incidental(&self) -> bool {
-        self.children.is_empty()
+    // v1.4.1 advertises these affordances even on non-interactive elements.
+    // Unknown actions, references, identifiers and semantic states fail closed.
+    fn passive(&self) -> bool {
+        self.ref_id.is_none()
             && self.native_id.is_none()
-            && self.available_actions.is_empty()
-            && matches!(self.role.as_str(), "tooltip" | "helptag" | "progressbar")
+            && self
+                .available_actions
+                .iter()
+                .all(|a| matches!(a.as_str(), "ScrollTo" | "RightClick" | "SetFocus"))
             && self
                 .states
                 .iter()
                 .all(|s| matches!(s.as_str(), "focused" | "busy" | "disabled"))
     }
 
-    fn bind(&self, kind: Kind, hash: &mut Sha256, document: Option<&mut Sha256>, toolbar: bool) {
+    fn presentation_only(&self) -> bool {
+        if !self.passive() {
+            return false;
+        }
+        if matches!(self.role.as_str(), "tooltip" | "helptag" | "progressbar") {
+            return self.children.is_empty();
+        }
+        let anonymous = self.name.as_deref().is_none_or(str::is_empty)
+            && self.subrole.is_none()
+            && self.value.is_none()
+            && self.description.is_none()
+            && self.hint.is_none()
+            && self.placeholder.is_none();
+        anonymous
+            && match self.role.as_str() {
+                "group" => self.children.len() <= 1 && !self.states.iter().any(|s| s == "disabled"),
+                "scrollbar" | "separator" => self.children.is_empty(),
+                _ => false,
+            }
+    }
+
+    fn bind(&self, kind: Kind, hash: &mut Sha256, mut outer: Option<&mut Outer>, toolbar: bool) {
         if self.sensitive() || self.hidden() {
             return;
         }
-        // The document's position among other visible controls remains bound.
-        // Nested documents, including frames, are part of the outer document.
-        if self.document()
-            && let Some(page) = document
-        {
-            hash.update(b"<document>");
-            self.bind(kind, page, None, false);
-            return;
+        if let Some(scope) = outer.as_deref_mut() {
+            if self.document() {
+                hash.update(b"<document>");
+                scope.structure.update(b"<document>");
+                // Bind every visible node inside, including nested documents.
+                self.bind(kind, &mut scope.page, None, false);
+                return;
+            }
+            if self.presentation_only() {
+                // Unwrap, never discard children. Global resolution and duplicate
+                // checks have already inspected the original tree.
+                if let Some(child) = self.children.first() {
+                    child.bind(kind, hash, outer, toolbar);
+                }
+                return;
+            }
         }
-        if document.is_some() && self.incidental() {
-            return;
-        }
-        // Navigation buttons may become enabled as loading finishes. Their
-        // identity (including account labels) must still match. A matching
-        // second target anywhere in the window already blocked resolution.
-        let outside_button = document.is_some() && toolbar && self.role == "button";
+        let outside_button = outer.is_some() && toolbar && self.role == "button";
         let mut states: Vec<_> = self
             .states
             .iter()
@@ -46,27 +71,91 @@ impl Node {
             .filter(|s| !outside_button || s.as_str() != "disabled")
             .collect();
         states.sort_unstable();
-        hash.update(
-            serde_json::json!([
-                self.role,
-                self.subrole,
-                self.name,
-                self.native_id,
-                states,
-                !outside_button && self.eligible(kind)
-            ])
-            .to_string(),
-        );
-        let mut document = document;
+        let token = serde_json::json!([
+            self.role,
+            self.subrole,
+            self.name,
+            self.native_id,
+            states,
+            !outside_button && self.eligible(kind)
+        ])
+        .to_string();
+        hash.update(&token);
+        let toolbar = toolbar || self.role == "toolbar";
+        if let Some(scope) = outer.as_deref_mut() {
+            scope.observe(self, &states, toolbar, &token);
+        }
         for child in &self.children {
-            child.bind(
-                kind,
-                hash,
-                document.as_deref_mut(),
-                toolbar || self.role == "toolbar",
-            );
+            child.bind(kind, hash, outer.as_deref_mut(), toolbar);
+        }
+        if let Some(scope) = outer {
+            scope.structure.update(b"/");
         }
         hash.update(b"/");
+    }
+}
+
+// These parallel summaries let a rejected card identify the kind of change
+// without retaining or sending the surrounding labels, values or a node list.
+struct Outer {
+    page: Sha256,
+    modal: Sha256,
+    selection: Sha256,
+    structure: Sha256,
+    identity: Sha256,
+    toolbar: Sha256,
+}
+
+impl Outer {
+    fn new(owner: &Sha256) -> Self {
+        Self {
+            page: owner.clone(),
+            modal: owner.clone(),
+            selection: owner.clone(),
+            structure: owner.clone(),
+            identity: owner.clone(),
+            toolbar: owner.clone(),
+        }
+    }
+
+    fn observe(&mut self, node: &Node, states: &[&String], toolbar: bool, token: &str) {
+        self.structure
+            .update(serde_json::json!([node.role, node.subrole]).to_string());
+        self.identity
+            .update(serde_json::json!([node.name, node.native_id]).to_string());
+        if matches!(
+            node.role.as_str(),
+            "dialog" | "alertdialog" | "sheet" | "popover"
+        ) || states.iter().any(|s| s.as_str() == "modal")
+        {
+            self.modal.update(token);
+        }
+        if states.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "selected" | "checked" | "pressed" | "indeterminate"
+            )
+        }) {
+            self.selection.update(token);
+        }
+        if toolbar {
+            self.toolbar.update(token);
+        }
+    }
+
+    fn finish(self, bound: &mut String) -> String {
+        bound.push_str(".v2");
+        for field in [
+            self.modal,
+            self.selection,
+            self.structure,
+            self.identity,
+            self.toolbar,
+        ] {
+            bound.push('.');
+            bound.push_str(&code(field)[..6]);
+        }
+        code(self.page)
     }
 }
 
@@ -81,19 +170,27 @@ pub(super) fn stamp(view: &Capture, kind: Kind, scoped: bool) -> Result<String> 
     let mut owner = Sha256::new();
     owner.update(serde_json::to_vec(&(&view.owner, kind)).map_err(|_| CHANGED)?);
     let mut context = owner.clone();
-    let mut page = scoped.then(|| owner.clone());
+    let mut outer = scoped.then(|| Outer::new(&owner));
     view.snapshot
         .tree
-        .bind(kind, &mut context, page.as_mut(), false);
-    let page = page.map(code).unwrap_or_else(|| "-".into());
-    Ok(format!("{LABEL}{} {} {page}", code(owner), code(context)))
+        .bind(kind, &mut context, outer.as_mut(), false);
+    let mut bound = code(context);
+    let page = if let Some(scope) = outer {
+        scope.finish(&mut bound)
+    } else {
+        "-".into()
+    };
+    Ok(format!("{LABEL}{} {bound} {page}", code(owner)))
 }
 
-// Only diagnose an already rejected approval. Never grant access based on
-// these fields. In particular, a payload may itself contain similar text.
-pub(crate) fn change_reason(before: &str, after: &str) -> &'static str {
-    const OTHER: &str =
-        "确认后操作内容已变化，本步未执行，请重新发起并核对（APPROVAL_CONTENT_CHANGED）";
+// Never infer authority from a parsed label: a user payload may also contain it.
+// Classify an already rejected comparison using fixed, non-sensitive messages.
+fn difference(before: &str, after: &str) -> (&'static str, &'static str) {
+    const OTHER: (&str, &str) = ("操作内容已变化，请核对填写方式", "APPROVAL_CONTENT_CHANGED");
+    const EXPIRED: (&str, &str) = (
+        "旧版确认卡已失效，请核对原步骤后跳过旧卡",
+        "APPROVAL_EXPIRED",
+    );
     let (Some((head, old)), Some((new_head, new))) =
         (before.split_once(LABEL), after.split_once(LABEL))
     else {
@@ -101,27 +198,78 @@ pub(crate) fn change_reason(before: &str, after: &str) -> &'static str {
     };
     let (old, tail) = old.split_once('\n').unwrap_or((old, ""));
     let (new, new_tail) = new.split_once('\n').unwrap_or((new, ""));
+    let old: Vec<_> = old.split_whitespace().collect();
+    let new: Vec<_> = new.split_whitespace().collect();
+    // A legacy document stamp cannot be restored by changing windows.
+    // Whole-window cards (page "-") still use the original format.
+    if let [_, context, page] = &old[..]
+        && *page != "-"
+        && !context.contains(".v2.")
+    {
+        return EXPIRED;
+    }
     if head != new_head || tail != new_tail {
         return OTHER;
     }
-    let old: Vec<_> = old.split_whitespace().collect();
-    let new: Vec<_> = new.split_whitespace().collect();
     match (&old[..], &new[..]) {
-        ([_], [_, _, _]) => {
-            "旧版待确认记录已失效，本步未执行，请重新发起并核对（APPROVAL_EXPIRED）"
-        }
-        ([a, _, _], [b, _, _]) if a != b => {
-            "确认后应用或窗口已变化，本步未执行，请核对目标窗口（WINDOW_CHANGED）"
-        }
-        ([_, _, a], [_, _, b]) if a != b => {
-            "确认后文档或控件已变化，本步未执行，请核对当前页面和目标控件（DOCUMENT_CHANGED）"
-        }
+        ([_], [_, _, _]) => EXPIRED,
+        ([a, _, _], [b, _, _]) if a != b => ("应用或窗口已变化", "WINDOW_CHANGED"),
+        ([_, _, a], [_, _, b]) if a != b => ("文档或控件已变化", "DOCUMENT_CHANGED"),
         ([_, a, "-"], [_, b, "-"]) if a != b => {
-            "确认后窗口内的控件或选中项已变化，本步未执行，请核对标签页和接收人（WINDOW_CONTEXT_CHANGED）"
+            ("窗口内的控件或选中项已变化", "WINDOW_CONTEXT_CHANGED")
         }
         ([_, a, _], [_, b, _]) if a != b => {
-            "确认后窗口内的控件或选中项已变化，本步未执行，请核对标签页和接收人（OUTER_CONTEXT_CHANGED）"
+            let (Some((_, a)), Some((_, b))) = (a.split_once(".v2."), b.split_once(".v2.")) else {
+                return EXPIRED;
+            };
+            (outer_difference(a, b), "OUTER_CONTEXT_CHANGED")
         }
         _ => OTHER,
     }
+}
+
+fn outer_difference(before: &str, after: &str) -> &'static str {
+    let old: Vec<_> = before.split('.').collect();
+    let new: Vec<_> = after.split('.').collect();
+    let ([modal, selection, structure, identity, toolbar], [m, s, tree, id, bar]) =
+        (&old[..], &new[..])
+    else {
+        return "文档外的控件已变化";
+    };
+    if modal != m {
+        "文档外的对话框或弹层已变化"
+    } else if selection != s {
+        "文档外的选中项已变化，请核对标签页和接收人"
+    } else if structure != tree {
+        if toolbar != bar {
+            "工具栏和外层结构已变化"
+        } else {
+            "文档外的控件结构已变化"
+        }
+    } else if identity != id {
+        if toolbar != bar {
+            "工具栏控件的名称或标识已变化"
+        } else {
+            "文档外的名称或标识已变化，请核对接收人"
+        }
+    } else if toolbar != bar {
+        "工具栏控件的状态已变化"
+    } else {
+        "文档外的控件状态或操作能力已变化"
+    }
+}
+
+pub(crate) fn recheck_reason(before: &str, after: &str) -> String {
+    let (reason, code) = difference(before, after);
+    format!("重新核对时发现{reason}（{code}）")
+}
+
+pub(crate) fn change_reason(before: &str, after: &str) -> String {
+    let (reason, code) = difference(before, after);
+    format!("确认后复核时发现{reason}，本步未执行（{code}）")
+}
+
+pub(super) fn dispatch_reason(before: &str, after: &str) -> String {
+    let (reason, code) = difference(before, after);
+    format!("发送指令前发现{reason}，本步未执行（{code}）")
 }

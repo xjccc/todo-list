@@ -2,7 +2,7 @@
 use super::{
     Control,
     DispatchError::{Blocked, Uncertain},
-    Driver, Kind, Receipt, Step, change_reason, locate,
+    Driver, Kind, Receipt, Step, approval, locate,
     native::Reply,
 };
 use serde::Deserialize;
@@ -29,7 +29,7 @@ pub(super) fn eligible(driver: &impl Driver, step: &Step, control: &Control, tex
 fn checked_field(driver: &impl Driver, step: &Step, text: &str, preview: &str) -> Reply<Control> {
     let (current, control) = locate(driver, step).map_err(Blocked)?;
     if current != preview {
-        return Err(Blocked(change_reason(preview, &current).into()));
+        return Err(Blocked(approval::dispatch_reason(preview, &current)));
     }
     if !eligible(driver, step, &control, text) {
         return Err(Blocked(

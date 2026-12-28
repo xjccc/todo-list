@@ -2,7 +2,7 @@
 use super::{
     Control,
     DispatchError::{Blocked, Uncertain},
-    Driver, Kind, Step, change_reason, locate,
+    Driver, Kind, Step, approval, locate,
     native::Reply,
     preflight,
 };
@@ -138,7 +138,7 @@ impl InsertReceipt {
 pub(super) fn insert(driver: &impl Driver, step: &Step, text: &str, preview: &str) -> Reply<()> {
     let (current, control) = locate(driver, step).map_err(Blocked)?;
     if current != preview {
-        return Err(Blocked(change_reason(preview, &current).into()));
+        return Err(Blocked(approval::dispatch_reason(preview, &current)));
     }
     if step.kind != Kind::AppFill || !step.confirm || !control.can_insert || !single_line(text) {
         return Err(Blocked("后台插入条件已变化，未发送正文".into()));

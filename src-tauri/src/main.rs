@@ -374,6 +374,7 @@ fn main() {
             automation::automation_save,
             automation::automation_delete,
             automation::automation_start,
+            automation::automation_recheck,
             automation::automation_decide,
             assistant::automation_propose,
             automation::automation_parse,

@@ -93,10 +93,16 @@ export const automation = {
   save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null) =>
     invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask }),
   remove: (expected: Rule) => invoke<void>("automation_delete", { expected }),
-  decide: (id: number, approve: boolean, foregroundDetail?: string) =>
-    invoke<void>("automation_decide", approve && foregroundDetail !== undefined
-      ? { id, approve, foreground: true, expectedDetail: foregroundDetail }
-      : { id, approve }),
+  async recheck(run: Run) {
+    const result = await invoke<unknown>("automation_recheck", { id: run.id, expectedDetail: run.detail });
+    if (typeof result !== "boolean") throw "窗口核对结果不完整。";
+    return result;
+  },
+  decide: (run: Run, approve: boolean, foreground: boolean) =>
+    invoke<void>("automation_decide", {
+      id: run.id, approve, expectedDetail: run.detail,
+      ...(approve && foreground ? { foreground: true } : {}),
+    }),
   start: (rule: Rule) => invoke<void>("automation_start", { ruleId: rule.id, expected: rule }),
   profile: () => invoke<Profile>("integration_profile"),
   saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),

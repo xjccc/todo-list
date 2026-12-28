@@ -516,6 +516,138 @@ fn offer_input(store: &mut Store, available: bool) -> i64 {
 }
 
 #[test]
+fn a_delayed_click_cannot_approve_or_skip_a_changed_card() -> Result<()> {
+    let (mut store, rule) = fresh();
+    queue_inputs(&mut store, rule);
+    let id = offer_input(&mut store, true);
+    let changed = format!("{INPUT_DETAIL} ");
+    store
+        .connection
+        .execute(
+            "UPDATE automation_runs SET detail=?1 WHERE id=?2",
+            params![changed, id],
+        )
+        .unwrap();
+    let writes = store.connection.total_changes();
+    assert!(store.pending_desktop(id, INPUT_DETAIL).is_err());
+    assert!(store.decide_checked(id, true, INPUT_DETAIL).is_err());
+    assert!(store.decide_checked(id, false, INPUT_DETAIL).is_err());
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    assert!(store.decide_foreground(id, &changed).is_err());
+    assert_eq!(store.connection.total_changes(), writes);
+    assert!(
+        !store
+            .pending_desktop(id, &changed)?
+            .run
+            .foreground_available
+    );
+    store.decide_checked(id, false, &changed)?;
+    assert!(store.pending_desktop(id, &changed).is_err());
+    assert!(store.decide_checked(id, true, &changed).is_err());
+    assert!(store.next_work()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn pending_inspection_never_consumes_an_offer_or_survives_an_edit() -> Result<()> {
+    let (mut store, mut saved) = fresh();
+    saved.steps = vec![input_step()];
+    store.change_rule(None, Some(&saved), "")?;
+    store.queue_due(START)?;
+    assert!(!work(&store).force_confirm);
+    let id = offer_input(&mut store, true);
+    let writes = store.connection.total_changes();
+    let pending = store.pending_desktop(id, INPUT_DETAIL)?;
+    assert_eq!(pending.run.status, "pending");
+    assert!(pending.previous.is_empty());
+    assert!(pending.force_confirm && pending.run.foreground_available && !pending.foreground);
+    assert_eq!(pending.rule, saved);
+    assert_eq!(pending.task.id, saved.task_id);
+    assert!(store.next_work()?.is_none());
+    assert_eq!(store.connection.total_changes(), writes);
+    let mut changed = saved.clone();
+    changed.steps[0].target = "#other".into();
+    store.change_rule(Some(&saved), Some(&changed), "")?;
+    assert!(store.pending_desktop(id, INPUT_DETAIL).is_err());
+    assert!(store.decide_checked(id, true, INPUT_DETAIL).is_err());
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    assert_eq!(store.automations()?.runs[0].status, "cancelled");
+    Ok(())
+}
+
+#[test]
+fn invalid_pending_rows_are_rejected_without_repairing_or_claiming_work() -> Result<()> {
+    for update in [
+        "UPDATE automation_runs SET stopped=1",
+        "UPDATE automation_runs SET step_index=1",
+        "UPDATE automation_rules SET task_id='other'",
+        "UPDATE automation_rules SET config='{}'",
+        "UPDATE automation_rules SET config=json_set(config,'$.enabled',json('false'))",
+        "UPDATE automation_rules SET config=json_set(config,'$.steps[0].confirm',json('false'))",
+    ] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let id = offer_input(&mut store, true);
+        db(store.connection.execute(update, []))?;
+        let writes = store.connection.total_changes();
+        assert!(store.pending_desktop(id, INPUT_DETAIL).is_err(), "{update}");
+        assert_eq!(store.connection.total_changes(), writes);
+        assert_eq!(store.pending_actions()?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_inspection_rejects_non_desktop_and_connected_rules_without_writes() -> Result<()> {
+    for connected in [false, true] {
+        let (mut store, mut rule) = fresh();
+        if connected {
+            rule.steps = vec![input_step()];
+            rule.workitem_id = "123".into();
+        }
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let id = offer_input(&mut store, false);
+        let writes = store.connection.total_changes();
+        assert!(store.pending_desktop(id, INPUT_DETAIL).is_err());
+        assert_eq!(store.connection.total_changes(), writes);
+        store.decide_checked(id, false, INPUT_DETAIL)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_inspection_of_step_two_never_replays_the_fill() -> Result<()> {
+    let (mut store, rule) = fresh();
+    finish_fill(&mut store, rule, false, click());
+    let queued = work(&store);
+    let id = queued.run.id;
+    assert!(store.pending_desktop(id, "").is_err());
+    assert!(!store.authorize(&queued, "点击确认", START)?);
+    let writes = store.connection.total_changes();
+    for _ in 0..2 {
+        let pending = store.pending_desktop(id, "点击确认")?;
+        assert_eq!(pending.run.step_index, 1);
+        assert_eq!(pending.step().kind, Kind::AppClick);
+        assert_eq!(pending.previous, "已核对输入内容");
+    }
+    assert!(store.next_work()?.is_none());
+    assert_eq!(store.connection.total_changes(), writes);
+    store.decide_checked(id, true, "点击确认")?;
+    assert!(store.pending_desktop(id, "点击确认").is_err());
+    assert!(store.decide_checked(id, true, "点击确认").is_err());
+    let approved = work(&store);
+    assert_eq!(approved.step().kind, Kind::AppClick);
+    assert!(store.authorize(&approved, "点击确认", START)?);
+    store.succeed(&approved, "已点击")?;
+    assert!(store.next_work()?.is_none());
+    let runs = store.automations()?.runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].output, "已核对输入内容");
+    Ok(())
+}
+
+#[test]
 fn foreground_input_is_bound_to_one_exact_preview_and_not_the_next_step() {
     let (mut store, rule) = fresh();
     let saved = queue_inputs(&mut store, rule);

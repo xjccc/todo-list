@@ -27,7 +27,7 @@ use discovery::{Owner, Problem};
 
 #[path = "desktop_actions/approval.rs"]
 mod approval;
-pub(crate) use approval::change_reason;
+pub(crate) use approval::{change_reason, recheck_reason};
 
 #[path = "desktop_actions/foreground.rs"]
 mod foreground;
@@ -60,6 +60,12 @@ struct Node {
     subrole: Option<String>,
     name: Option<String>,
     native_id: Option<Identifier>,
+    // Presence alone keeps a group with provider content from being treated
+    // as an empty layout wrapper. Never decode or retain the contents.
+    value: Option<serde::de::IgnoredAny>,
+    description: Option<serde::de::IgnoredAny>,
+    hint: Option<serde::de::IgnoredAny>,
+    placeholder: Option<serde::de::IgnoredAny>,
     children_count: Option<usize>,
     #[serde(default)]
     subtree_truncated: bool,
@@ -418,7 +424,7 @@ fn dispatch(
     use DispatchError::{Blocked, Uncertain};
     let (observed, control) = locate(driver, step).map_err(Blocked)?;
     if observed != preview {
-        return Err(Blocked(change_reason(preview, &observed).into()));
+        return Err(Blocked(approval::dispatch_reason(preview, &observed)));
     }
     // Only crossing the action boundary can make the result uncertain.
     let receipt: Receipt = match step.kind {

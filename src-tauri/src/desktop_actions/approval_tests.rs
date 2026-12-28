@@ -133,3 +133,123 @@ fn web_form_approvals_survive_unrelated_toolbar_updates_and_use_fresh_refs_once(
     }
     Ok(())
 }
+
+#[test]
+fn passive_chrome_never_breaks_an_approval_or_exempts_real_changes() {
+    for (app, document, identifier) in [
+        ("应用", "webarea", "ax_dom_identifier"),
+        ("Test.exe", "document", "automation_id"),
+    ] {
+        let mut fixture = Fixture::new(app);
+        for (kind, target) in [(Kind::AppFill, "#entry"), (Kind::AppClick, "#check")] {
+            let step = fixture.step(kind, target);
+            show_page(&mut fixture, document, identifier, "s01", false);
+            let initial = locate(&fixture, &step).unwrap().0;
+            let nodes = fixture.snapshot["tree"]["children"].clone();
+            for passive in [
+                json!({"role":"group"}),
+                json!({"role":"scrollbar","states":["disabled"]}),
+                json!({"role":"separator","available_actions":["RightClick"]}),
+                json!({"role":"tooltip","name":"临时提示","available_actions":["ScrollTo"]}),
+                json!({"role":"helptag","available_actions":["RightClick","SetFocus"]}),
+                json!({"role":"group","children":[{"role":"progressbar","name":"50%","available_actions":["SetFocus"]}]}),
+            ] {
+                fixture.snapshot["tree"]["children"] = json!([
+                    nodes[0],passive,{"role":"group","available_actions":["ScrollTo"],"children":[nodes[1]]}
+                ]);
+                assert_eq!(initial, locate(&fixture, &step).unwrap().0, "{passive}");
+            }
+            for protected in [
+                json!({"role":"tooltip","states":["selected"]}),
+                json!({"role":"progressbar","ref_id":"@s01:e6"}),
+                json!({"role":"tooltip","available_actions":["Click"]}),
+                json!({"role":"group","states":["modal"]}),
+                json!({"role":"group","name":"本人"}),
+                json!({"role":"group","description":"收件人"}),
+                json!({"role":"group","value":"重要内容"}),
+                json!({"role":"group","hint":"标签页"}),
+                json!({"role":"group","subrole":"AXTabButton"}),
+                json!({"role":"group","native_id":{"kind":identifier,"value":"me"}}),
+                json!({"role":"group","available_actions":["SetValue"]}),
+                json!({"role":"scrollbar","available_actions":["Scroll"]}),
+                json!({"role":"separator","name":"工作空间"}),
+                json!({"role":"group","children":[{"role":"tab","states":["selected"]}]}),
+                json!({"role":"group","children":[{"role":"status","name":"接收人"}]}),
+                json!({"role":"group","children":[nodes[1]["children"][0].clone()]}),
+            ] {
+                fixture.snapshot["tree"]["children"] = json!([nodes[0], protected, nodes[1]]);
+                assert!(
+                    dispatch(&fixture, &step, "TL-080", &initial).is_err(),
+                    "{protected}"
+                );
+            }
+            // Identical presentation changes inside the document stay bound.
+            fixture.snapshot["tree"]["children"] = nodes;
+            fixture.snapshot["tree"]["children"][1]["children"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"group"}));
+            let changed = locate(&fixture, &step).unwrap().0;
+            assert!(change_reason(&initial, &changed).contains("DOCUMENT_CHANGED"));
+        }
+        assert!(fixture.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn rejected_cards_report_the_boundary_and_only_redacted_change_categories() {
+    let mut d = Fixture::new("Browser");
+    let step = d.step(Kind::AppFill, "#entry");
+    show_page(&mut d, "webarea", "ax_dom_identifier", "s123", false);
+    d.snapshot["tree"]["children"][0]["children"][0]["name"] = json!("private-toolbar");
+    let children = d.snapshot["tree"]["children"].as_array_mut().unwrap();
+    children.push(json!({"role":"statictext","name":"private-recipient","states":[]}));
+    children.push(json!({"role":"tab","name":"private-tab","states":["selected"]}));
+    let original = d.snapshot.clone();
+    let before = locate(&d, &step).unwrap().0;
+    for (path, replacement, clue) in [
+        (
+            "/0/children/0/name",
+            json!("other-account"),
+            "工具栏控件的名称或标识",
+        ),
+        (
+            "/0/children/0/states",
+            json!(["expanded"]),
+            "工具栏控件的状态",
+        ),
+        ("/2/name", json!("other-person"), "文档外的名称或标识"),
+        ("/2/role", json!("status"), "文档外的控件结构"),
+        ("/2/states", json!(["disabled"]), "控件状态或操作能力"),
+        ("/3/states", json!([]), "选中项"),
+        ("/3/states", json!(["modal"]), "对话框或弹层"),
+    ] {
+        d.snapshot = original.clone();
+        *d.snapshot["tree"]["children"].pointer_mut(path).unwrap() = replacement;
+        let after = locate(&d, &step).unwrap().0;
+        let Err(DispatchError::Blocked(at_send)) = dispatch(&d, &step, "TL-080", &before) else {
+            panic!("stale control was not blocked");
+        };
+        for (message, phase) in [
+            (recheck_reason(&before, &after), "重新核对"),
+            (change_reason(&before, &after), "确认后复核"),
+            (at_send, "发送指令前"),
+        ] {
+            assert!(
+                message.contains(clue) && message.contains(phase),
+                "{message}"
+            );
+            assert!(message.contains("OUTER_CONTEXT_CHANGED"));
+            assert!(!message.contains("private") && !message.contains("other-"));
+        }
+    }
+    let (prefix, rest) = before.split_once(".v2.").unwrap();
+    let legacy = format!("{prefix} {}", rest.split_once(' ').unwrap().1);
+    assert!(recheck_reason(&legacy, &before).contains("APPROVAL_EXPIRED"));
+    let different = format!("changed {before}\nother input method");
+    assert!(recheck_reason(&legacy, &different).contains("APPROVAL_EXPIRED"));
+    let window = "\n窗口与控件校验码 owner context -";
+    let changed = window.replace("context", "changed");
+    assert!(recheck_reason(window, &changed).contains("WINDOW_CONTEXT_CHANGED"));
+    assert!(d.writes.borrow().is_empty());
+}

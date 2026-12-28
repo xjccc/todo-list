@@ -40,6 +40,7 @@
     "allow-automation-save",
     "allow-automation-delete",
     "allow-automation-start",
+    "allow-automation-recheck",
     "allow-automation-decide",
     "allow-automation-propose",
     "allow-automation-parse",

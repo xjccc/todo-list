@@ -784,6 +784,47 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
 
 const approvalStamp="窗口与控件校验码 0123456789abcdef01234567 0123456789abcdef01234567.v2.012345.123456.234567.345678.456789 0123456789abcdef01234567\n";
 
+async function exerciseApprovalHistory(page, modal, button, fits) {
+  const target="BMS 联调 · 第 1/1 步\n「网页应用」中的「#entry」 · textfield\n";
+  const content="后台定位填写，先在应用内聚焦，再向空文本框写入一次。应用可能切换窗口或自动保存\nTL-080";
+  const detail=target+approvalStamp+content;
+  await page.evaluate(detail=>{
+    const f=window.automationFixture;
+    f.acceptDecision=true;
+    f.rules=[{id:"fill",taskId:"local",name:"填写验收",steps:[{kind:"appFill",target:"#entry"}]}];
+    f.runs=[{id:1,ruleId:"fill",taskId:"local",name:"填写验收",scheduledAt:"2026-12-29 01:49",
+      status:"pending",stepIndex:0,detail,output:""}];
+  },detail);
+  await button("更多设置").click();
+  await button("执行中心").click();
+  const card=modal.getByRole("article");
+  await button("确认执行").click();
+  await card.getByText("已确认",{exact:true}).waitFor();
+  const failure="前台窗口已变化，未发送正文（FRONT_WINDOW_CHANGED）";
+  await page.evaluate(reason=>{
+    const run=window.automationFixture.runs[0];
+    run.status="failed";
+    run.detail+="\n"+reason;
+  },failure);
+  await page.clock.fastForward(5500);
+  await card.getByText("执行失败",{exact:true}).waitFor();
+  assert.equal(await modal.getByText(/等待执行结果/).count(),0);
+  assert.equal(await card.locator(".output").textContent(),target+content+"\n"+failure);
+  await fits("history-failed");
+  const forged=detail+"\n"+approvalStamp+"原文";
+  await page.evaluate(detail=>{
+    const f=window.automationFixture;
+    f.runs=[{...f.runs[0],id:2,status:"succeeded",detail,output:"已核对输入内容"}];
+  },forged);
+  await button("刷新执行中心").click();
+  await card.getByText("已执行",{exact:true}).waitFor();
+  assert.equal(await card.locator(".output").first().textContent(),target+content+"\n"+approvalStamp+"原文");
+  const {rechecks,decisions}=await page.evaluate(()=>window.automationFixture);
+  assert.deepEqual(rechecks,[{id:1,expectedDetail:detail}]);
+  assert.deepEqual(decisions,[{id:1,approve:true,expectedDetail:detail}]);
+  await button("关闭执行中心").click();
+}
+
 async function exerciseApprovalRecheck(page, modal, button, fits) {
   const target="BMS 联调 · 第 1/3 步\n「浏览器」中的「#entry」 · textfield\n";
   const content="默认后台插入，仅向空文本框写入，应用可能自动保存\nTL-080";
@@ -1143,6 +1184,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseControlStates(page,modal,button,addStep,fits);
     await page.reload();
     await exerciseCenterRecovery(page,modal,button,fits);
+    await page.reload();
+    await exerciseApprovalHistory(page,modal,button,fits);
     await page.reload();
     await exerciseApprovalRecheck(page,modal,button,fits);
     await page.reload();

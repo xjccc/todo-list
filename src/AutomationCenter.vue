@@ -147,7 +147,7 @@ function create(template?: Rule) {
   }
   edit(null, makeRule(subject, template), !template);
 }
-async function write(operation: () => Promise<void>, message: string, target = tab.value) {
+async function write(operation: () => Promise<void>, message = "", target = tab.value) {
   if (blocked.value || !dialog.value?.open) return;
   const enteringRuns = target === "runs" && tab.value !== "runs";
   generation++;
@@ -244,7 +244,8 @@ function approve(run: Run, value: boolean, event: MouseEvent) {
   if (value && approvalBlocked(run)) return;
   const useForeground = value && foregroundSelected(run);
   foreground.value = undefined;
-  void write(() => automation.decide(run, value, useForeground), value ? "已确认，等待执行结果" : "已跳过");
+  // The refreshed card owns the decision status, including fast completions.
+  void write(() => automation.decide(run, value, useForeground));
 }
 async function copy(run: Run) {
   issue.value = notice.value = "";

@@ -20,7 +20,6 @@ export function useApprovalChecks(
 ) {
   const byId = computed(() => new Map(state.value?.rules.map(rule => [rule.id, rule])));
   function localRule(run: Run) {
-    if (run.status !== "pending") return;
     const rule = byId.value.get(run.ruleId);
     const step = rule?.steps[run.stepIndex];
     if (rule && rule.taskId === run.taskId && step && isDesktop(step.kind) && !needsConnection(rule)) return rule;
@@ -64,7 +63,7 @@ export function useApprovalChecks(
   function review(runs: Run[]) {
     retain(runs);
     for (const run of runs) {
-      if (!localRule(run)) {
+      if (run.status !== "pending" || !localRule(run)) {
         checks.delete(run.id);
         continue;
       }

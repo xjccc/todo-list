@@ -2,9 +2,10 @@
 import { computed } from "vue";
 import type { ActionKind, Step } from "./automation";
 import { sessionOptions, sundayToken, tableChannels, type TableChannel } from "./sessionSteps";
+import AutomationMaterials from "./AutomationMaterials.vue";
 import UiSelect from "./UiSelect.vue";
 
-defineProps<{ previous?: ActionKind }>();
+defineProps<{ taskId: string; previous?: ActionKind }>();
 const step = defineModel<Step>({ required: true });
 const channel = computed<TableChannel>({
   get: () => step.value.via ?? "cli",
@@ -34,10 +35,7 @@ const sections = computed({
       <input type="date" v-model="step.target" min="1900-01-01" max="9998-12-31">
     </label>
     <p>留空时按待办截止日期计算所在周。没有截止日期时使用执行日。</p>
-    <label>待办标题关键词（可选）
-      <input v-model.trim="step.field" maxlength="64" placeholder="例如 #工作，留空不读取其他待办">
-    </label>
-    <p v-if="step.field">筛选标题含「{{ step.field }}」的本周事项和下周安排。执行前列出要发送的资料。</p>
+    <AutomationMaterials v-model="step" :task-id="taskId"/>
     <p v-if="previous==='appRead'">在指令中插入「上一步.结果」可引用刚读取的控件原文，发送前需单独确认。</p>
   </template>
   <template v-else-if="step.kind==='feishuTable'">

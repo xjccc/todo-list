@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { acceptsPrevious, actions, automation, isDesktop, isDesktopState, missingConnections, needsConnection,
   needsDesktopPermission, textLabel, triggerLabel,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
@@ -12,6 +12,7 @@ import AutomationChoices from "./AutomationChoices.vue";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
+const AutomationMaterials = defineAsyncComponent(() => import("./AutomationMaterials.vue"));
 const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean }>();
 const rule = defineModel<Rule>({ required: true });
 const emit = defineEmits<{ modify: []; save: [revision: string | null] }>();
@@ -185,7 +186,7 @@ function sample(value: string) {
         <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
         <template v-if="step.kind==='session'">
           <p class="target">{{ sessionOptions.find(option => option.value === step.app)?.label }} · {{ step.target || task?.dueDate || "执行日" }} 所在周</p>
-          <p>{{ step.field ? "待办标题含「" + step.field + "」" : "不读取其他待办" }}</p>
+          <AutomationMaterials v-if="plugins?.session" :model-value="step" :task-id="rule.taskId" readonly/>
           <p v-if="rule.steps[index-1]?.kind==='appRead' && step.text.includes('{{上一步.结果}}')" class="warning">会发送上一步读取的控件原文。请在执行时单独核对。</p>
           <p>确认后发送给模型，可能产生费用。{{ rule.steps[index+1]?.kind==='feishuTable' ? "会话将按下一步的列名和分区整理内容。" : "" }}</p>
         </template>

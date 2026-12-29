@@ -47,6 +47,7 @@
     "allow-automation-plugins",
     "allow-automation-set-plugins",
     "allow-automation-parse",
+    "allow-session-candidates",
     "allow-desktop-permission",
     "allow-request-desktop-permission",
     "allow-desktop-info",

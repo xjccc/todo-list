@@ -42,6 +42,7 @@ fn main() {
             "automation_plugins",
             "automation_set_plugins",
             "automation_parse",
+            "session_candidates",
             "desktop_permission",
             "request_desktop_permission",
             "desktop_info",

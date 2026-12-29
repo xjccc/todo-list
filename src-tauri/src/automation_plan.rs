@@ -84,11 +84,23 @@ pub enum TableChannel {
     Chrome,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionSource {
+    Week,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<TableChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SessionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub material: String,
     pub kind: Kind,
     #[serde(default = "require_confirmation")]
     pub confirm: bool,
@@ -400,7 +412,7 @@ impl Rule {
     }
 }
 
-fn valid_label(value: &str, limit: usize) -> bool {
+pub(crate) fn valid_label(value: &str, limit: usize) -> bool {
     !value.is_empty()
         && value.trim() == value
         && value.chars().count() <= limit
@@ -442,6 +454,11 @@ impl Step {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.kind != Kind::Session
+            && (self.source.is_some() || self.source_ids.is_some() || !self.material.is_empty())
+        {
+            return Err("仅新建会话可指定待办来源或补充材料".into());
+        }
         if self.via.is_some() && self.kind != Kind::FeishuTable {
             return Err("仅飞书表格可指定填写渠道".into());
         }
@@ -478,9 +495,7 @@ impl Step {
                     if !matches!(self.app.as_str(), "codex" | "provider") || !self.url.is_empty() {
                         return Err("请选择本机 Codex 或已配置的 AI 服务商".into());
                     }
-                    if !self.field.is_empty() && !valid_label(&self.field, 64) {
-                        return Err("待办筛选词需为明确的单行文字，最多 64 字".into());
-                    }
+                    crate::storage::session_sources::validate(self)?;
                     if !self.target.is_empty() {
                         crate::session::week(&self.target)?;
                     }

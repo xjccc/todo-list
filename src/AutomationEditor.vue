@@ -152,7 +152,7 @@ function confirm(revision: string | null) {
       <AutomationLink v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
         <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
-        <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]"
+        <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]" :task-id="rule.taskId"
           :plugins="plugins" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />

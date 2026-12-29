@@ -20,7 +20,7 @@ export function weeklyDraft(service: string, channel: TableChannel): Proposal {
     name: "整理周报并填写飞书", trigger: "manual", offsetMinutes: 0,
     steps: [
       {
-        ...makeStep("session"), app: service, field: "业务",
+        ...makeStep("session"), app: service, source: "week",
         text: "按业务成果合并同一任务的进展，分别整理本周工作与已有安排的下周计划。只写有依据的阶段和完成日期，缺少信息留空，不把勾选完成当作上线。",
       },
       {
@@ -58,6 +58,12 @@ export function sessionIssue(step: Step, previous?: ActionKind): string {
       return "日期需为 1900 至 9998 年的有效日期";
     if (step.field.includes("{{")) return "待办关键词不支持变量";
     if (Array.from(step.field).length > 64) return "待办关键词最多 64 字";
+    if (step.source !== undefined && step.source !== "week") return "请重新选择待办资料来源";
+    if (step.sourceIds && !(step.source || step.field)) return "请重新选择待办范围";
+    if (step.sourceIds && (step.sourceIds.length > 100 || new Set(step.sourceIds).size !== step.sourceIds.length))
+      return "最多勾选 100 条不同待办";
+    if (step.material && (!step.material.trim() || Array.from(step.material).length > 2000 || /\{\{|\}\}/.test(step.material)))
+      return "补充资料限 2000 字，不支持空白或变量";
     if (!step.text.trim()) return "请填写会话指令";
     return "";
   }

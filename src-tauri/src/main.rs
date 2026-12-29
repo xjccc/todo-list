@@ -385,6 +385,7 @@ fn main() {
             automation::automation_plugins,
             automation::automation_set_plugins,
             automation::automation_parse,
+            automation::session_candidates,
             automation::desktop_permission,
             automation::request_desktop_permission,
             automation::desktop_info,

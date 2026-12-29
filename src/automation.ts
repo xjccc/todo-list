@@ -25,6 +25,9 @@ export function textLabel(kind: ActionKind) {
 export interface Step {
   kind: ActionKind;
   via?: "chrome";
+  source?: "week";
+  sourceIds?: string[];
+  material?: string;
   confirm: boolean;
   text: string;
   url: string;

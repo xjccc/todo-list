@@ -1,7 +1,10 @@
 //! Store just the local event times missing from Task. They are never synthesized
 //! from a due date, copied from a previous occurrence, or added to backup JSON.
-use super::{Result, Store, Task, db, json, valid_date};
+use super::{Result, Store, Task, db, json, valid_date, validate_id};
+use crate::automation_plan::{Step, valid_label};
 use rusqlite::{Row, Transaction, params};
+use serde::Serialize;
+use std::collections::HashSet;
 
 const MAX_SOURCE_CHARS: usize = 4_000;
 
@@ -49,7 +52,7 @@ pub(super) fn recover_activity(tx: &Transaction<'_>, task: &Task) -> Result<()> 
     Ok(())
 }
 
-// An explicit filter and a full outgoing preview remain necessary. This only
+// Explicit scope and a full outgoing preview remain necessary. This only
 // screens common links, credentials and opaque strings in otherwise free text.
 fn private_title(title: &str) -> bool {
     let folded = title.to_ascii_lowercase();
@@ -91,11 +94,8 @@ fn private_title(title: &str) -> bool {
             .any(|w| w[1] == b'.' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphabetic())
 }
 
-fn project(row: &Row<'_>, monday: &str, sunday: &str, next_sunday: &str) -> Result<Option<String>> {
-    let title: String = db(row.get("title"))?;
-    if private_title(&title) {
-        return Ok(None);
-    }
+fn project(row: &Row<'_>, title: &str, week: &[String; 3]) -> Result<String> {
+    let [monday, sunday, next_sunday] = week.each_ref().map(String::as_str);
     let checked: bool = db(row.get("completed"))?;
     let mut item = serde_json::json!({"标题":title,"当前勾选":checked});
     let change = if checked {
@@ -146,30 +146,126 @@ fn project(row: &Row<'_>, monday: &str, sunday: &str, next_sunday: &str) -> Resu
     {
         item["云效编号"] = number.into();
     }
-    json(serde_json::to_string(&item)).map(Some)
+    json(serde_json::to_string(&item))
+}
+
+#[derive(Serialize)]
+struct Candidate {
+    id: String,
+    title: String,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
+    in_range: usize,
+    matched: usize,
+    excluded: usize,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Candidates {
+    start: String,
+    end: String,
+    next: String,
+    #[serde(flatten)]
+    counts: Counts,
+    eligible: Vec<Candidate>,
+}
+
+fn validate_keyword(keyword: &str) -> Result<()> {
+    if !keyword.is_empty() && !valid_label(keyword, 64) {
+        return Err("待办筛选词需为明确的单行文字，最多 64 字".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate(step: &Step) -> Result<()> {
+    validate_keyword(&step.field)?;
+    if let Some(ids) = &step.source_ids {
+        if step.source.is_none() && step.field.is_empty() {
+            return Err("请先明确选择按周选材或标题关键词".into());
+        }
+        if ids.is_empty() && step.material.is_empty() {
+            return Err("请至少勾选一条待办，或补充材料".into());
+        }
+        if ids.len() > 100 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+            return Err("请勾选不重复的待办，最多 100 条".into());
+        }
+        for id in ids {
+            validate_id(id)?;
+        }
+    }
+    let extra = &step.material;
+    if !extra.is_empty()
+        && (extra.trim().is_empty()
+            || extra.chars().count() > 2000
+            || extra.contains("{{")
+            || extra.contains("}}")
+            || extra.lines().any(private_title))
+    {
+        return Err("补充材料最多 2000 字，请移除链接、变量和敏感内容".into());
+    }
+    Ok(())
 }
 
 impl Store {
-    pub(crate) fn session_source(
+    pub(crate) fn session_candidates(
         &self,
-        keyword: &str,
+        task_id: &str,
         date: &str,
-        exclude_task_id: &str,
-    ) -> Result<String> {
-        let keyword = keyword.trim();
-        if keyword.is_empty() {
-            return Ok(String::new());
+        keyword: &str,
+    ) -> Result<Candidates> {
+        validate_keyword(keyword)?;
+        if !task_id.is_empty() {
+            validate_id(task_id)?;
         }
-        let [monday, sunday, next_sunday] = crate::session::week(date)?;
-        // Only project the approved fields. The SQL filter is literal, so '*',
-        // '%' and '_' cannot turn a restricted query into a whole-list export.
+        let day = if !date.is_empty() {
+            date.to_owned()
+        } else {
+            let due: Option<String> = db(self.connection.query_row(
+                "SELECT (SELECT due_date FROM tasks WHERE id=?1)",
+                [task_id],
+                |row| row.get(0),
+            ))?;
+            match due {
+                Some(day) => day,
+                None => self.local_minute()?[..10].to_owned(),
+            }
+        };
+        let week = crate::session::week(&day)?;
+        let mut eligible = Vec::new();
+        let counts = self.scan_week(task_id, keyword, &week, |_, candidate| {
+            eligible.push(candidate);
+            Ok(())
+        })?;
+        let [start, end, next] = week;
+        Ok(Candidates {
+            start,
+            end,
+            next,
+            counts,
+            eligible,
+        })
+    }
+
+    // Preview and dispatch use exactly the same date, keyword and privacy rules.
+    // Only dispatch projects facts, and only for tasks selected by the user.
+    fn scan_week(
+        &self,
+        exclude_task_id: &str,
+        keyword: &str,
+        week: &[String; 3],
+        mut visit: impl FnMut(&Row<'_>, Candidate) -> Result<()>,
+    ) -> Result<Counts> {
+        let [monday, sunday, next_sunday] = week;
         let mut query = db(self.connection.prepare(
-            "SELECT t.title,t.completed,substr(a.entered_at,1,10) AS entered,substr(a.changed_at,1,10) AS changed,
+            "SELECT t.id,t.title,instr(t.title,?2)>0 AS matched,t.completed,substr(a.entered_at,1,10) AS entered,substr(a.changed_at,1,10) AS changed,
                     t.due_date,t.plan_date,t.focus_date,substr(t.waiting_until,1,10) AS follow_up,
                     b.preview->>'$.item.number' AS number,b.status,b.preview->>'$.date' AS linked,b.finished_day
              FROM tasks t LEFT JOIN task_activity a ON a.task_id=t.id
              LEFT JOIN bug_links b ON b.task_id=t.id
-             WHERE t.id<>?1 AND instr(t.title,?2)>0 AND (
+             WHERE t.id<>?1 AND (
                substr(a.entered_at,1,10) BETWEEN ?3 AND ?4
                OR substr(a.changed_at,1,10) BETWEEN ?3 AND ?4
                OR b.preview->>'$.date' BETWEEN ?3 AND ?4
@@ -187,31 +283,84 @@ impl Store {
             sunday,
             next_sunday
         ]))?;
-        let mut text = String::new();
-        let mut skipped = 0;
+        let mut counts = Counts::default();
         while let Some(row) = db(rows.next())? {
-            if let Some(item) = project(row, &monday, &sunday, &next_sunday)? {
-                text.push_str(&item);
-                text.push('\n');
-                if text.len() > MAX_SOURCE_CHARS * 4 {
-                    break;
-                }
-            } else {
-                skipped += 1;
+            counts.in_range += 1;
+            if !db(row.get::<_, bool>("matched"))? {
+                continue;
             }
+            counts.matched += 1;
+            let title = db(row.get::<_, String>("title"))?;
+            if private_title(&title) {
+                counts.excluded += 1;
+                continue;
+            }
+            visit(
+                row,
+                Candidate {
+                    id: db(row.get("id"))?,
+                    title,
+                },
+            )?;
+        }
+        Ok(counts)
+    }
+
+    pub(crate) fn session_source(
+        &self,
+        step: &Step,
+        date: &str,
+        exclude_task_id: &str,
+    ) -> Result<String> {
+        const TOO_LONG: &str = "材料超过 4000 字，请减少勾选或缩小标题关键词范围";
+        validate(step)?;
+        // No source and no keyword is the original instruction-only mode.
+        if step.source.is_none() && step.field.is_empty() {
+            return Ok(String::new());
+        }
+        let mut pending = step
+            .source_ids
+            .as_ref()
+            .map(|ids| ids.iter().collect::<HashSet<_>>());
+        if pending.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(String::new());
+        }
+        let week = crate::session::week(date)?;
+        let mut text = String::new();
+        let counts = self.scan_week(exclude_task_id, &step.field, &week, |row, candidate| {
+            if let Some(ids) = &mut pending
+                && !ids.remove(&candidate.id)
+            {
+                return Ok(());
+            }
+            text.push_str(&project(row, &candidate.title, &week)?);
+            text.push('\n');
+            if text.len() > MAX_SOURCE_CHARS * 4 {
+                return Err(TOO_LONG.into());
+            }
+            Ok(())
+        })?;
+        if pending.is_some_and(|ids| !ids.is_empty()) {
+            return Err("已选待办移出当前范围、被删除或含敏感内容，请重新选择材料".into());
         }
         if text.is_empty() {
-            return Err(
-                "指定周次没有可用的匹配待办，请核对关键词、日期或标题中的链接与敏感内容".into(),
-            );
-        }
-        if skipped > 0 {
-            text.push_str(&format!(
-                "另有 {skipped} 条疑似包含链接或敏感信息，已排除。"
+            if !step.material.is_empty() {
+                return Ok(text);
+            }
+            let [start, end, next] = week;
+            return Err(format!(
+                "{start} 至 {end}（含截至 {next} 的安排），范围内 {} 条，匹配 {} 条，敏感排除 {} 条。请调整日期、关键词或补充材料",
+                counts.in_range, counts.matched, counts.excluded
             ));
         }
-        if text.chars().count() > MAX_SOURCE_CHARS {
-            return Err("筛选结果超过 4000 字，请缩小标题关键词范围".into());
+        if counts.excluded > 0 && step.source_ids.is_none() {
+            text.push_str(&format!(
+                "另有 {} 条疑似包含链接或敏感信息，已排除。",
+                counts.excluded
+            ));
+        }
+        if text.chars().count() + step.material.chars().count() > MAX_SOURCE_CHARS {
+            return Err(TOO_LONG.into());
         }
         Ok(text)
     }
@@ -222,6 +371,10 @@ mod tests {
     use super::*;
     use crate::storage::Mutation;
     use std::path::Path;
+
+    fn filtered(keyword: &str) -> Step {
+        serde_json::from_value(serde_json::json!({"kind":"session","app":"provider","text":"整理","field":keyword.trim()})).unwrap()
+    }
 
     fn fresh() -> Store {
         Store::open(Path::new(":memory:")).unwrap()
@@ -238,7 +391,7 @@ mod tests {
             due_time: None,
         };
         let task = store.apply("new", day, &new)?.remove(0);
-        let source = |store: &Store| store.session_source("业务", day, "");
+        let source = |store: &Store| store.session_source(&filtered("业务"), day, "");
         let first = source(&store)?;
         assert!(first.contains("录入") && !first.contains("勾选日期"));
         let complete = Mutation::Complete {
@@ -297,7 +450,7 @@ mod tests {
              DELETE FROM task_activity;
              INSERT INTO task_activity(task_id,changed_at) VALUES('a','2026-12-27 23:59:59');",
         ))?;
-        let source = |keyword: &str| store.session_source(keyword, "2026-12-27", "mine");
+        let source = |keyword: &str| store.session_source(&filtered(keyword), "2026-12-27", "mine");
         assert_eq!(source("  ")?, "");
         for pattern in ["%", "_", "*", "本任务", "历史", "过远"] {
             assert!(source(pattern).is_err());
@@ -321,7 +474,7 @@ mod tests {
                VALUES ('x','revision','https://example.invalid','secret','{"item":{"number":"DEMO-23","title":"private"},"date":"2026-12-21"}',
                 1,'2026-12-23','已完成','private');"#
         ))?;
-        let text = store.session_source("业务", "2026-12-24", "")?;
+        let text = store.session_source(&filtered("业务"), "2026-12-24", "")?;
         for fact in ["DEMO-23", "已完成", "2026-12-21", "2026-12-23"] {
             assert!(text.contains(fact));
         }
@@ -353,7 +506,7 @@ mod tests {
             ))?;
         }
         let day = &store.local_minute()?[..10];
-        let text = store.session_source("业务", day, "")?;
+        let text = store.session_source(&filtered("业务"), day, "")?;
         assert!(text.contains("Task-12") && text.contains("7 条"));
         for index in 8..10 {
             db(store.connection.execute(
@@ -363,10 +516,175 @@ mod tests {
         }
         assert!(
             store
-                .session_source("业务", day, "")
+                .session_source(&filtered("业务"), day, "")
                 .unwrap_err()
                 .contains("4000")
         );
         Ok(())
+    }
+
+    #[test]
+    fn literal_business_filter_on_a_realistic_title() -> Result<()> {
+        let store = fresh();
+        db(store.connection.execute_batch(
+            "INSERT INTO tasks(id,title,completed,due_date) VALUES
+              ('bug','修复列表状态',0,'2026-12-27');
+             DELETE FROM task_activity;",
+        ))?;
+        let message = store
+            .session_source(&filtered("业务"), "2026-12-27", "mine")
+            .unwrap_err();
+        assert!(message.contains("范围内 1 条，匹配 0 条"), "{message}");
+        let mut step = filtered("");
+        assert!(
+            store
+                .session_source(&step, "2026-12-27", "mine")?
+                .is_empty()
+        );
+        step.source = Some(crate::automation_plan::SessionSource::Week);
+        assert!(
+            store
+                .session_source(&step, "2026-12-27", "mine")?
+                .contains("修复列表状态")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_preview_matches_dispatch_without_exposing_excluded_titles() -> Result<()> {
+        let store = fresh();
+        db(store.connection.execute_batch(
+            "INSERT INTO tasks(id,title,completed,due_date) VALUES
+              ('mine','周报',0,'2026-12-27'),
+              ('a','计划测试',0,'2027-01-03'),
+              ('b','修复状态',0,'2026-12-21'),
+              ('x','测试密码',0,'2026-12-24'),
+              ('outside','过远',0,'2027-01-04');
+             DELETE FROM task_activity;",
+        ))?;
+        let view = store.session_candidates("mine", "", "测试")?;
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({
+                "start": "2026-12-21", "end":"2026-12-27", "next":"2027-01-03",
+                "inRange":3,"matched":2,"excluded":1,"eligible":[{"id":"a","title":"计划测试"}]
+            })
+        );
+        assert!(store.session_candidates("mine", "2026-02-29", "").is_err());
+        assert!(store.session_candidates("mine", "", "{{变量}}").is_err());
+        assert!(store.session_candidates("", "", "").is_ok());
+
+        let mut step = filtered("");
+        step.source = Some(crate::automation_plan::SessionSource::Week);
+        step.source_ids = Some(vec!["b".into()]);
+        let read = |step: &Step| store.session_source(step, "2026-12-27", "mine");
+        let text = read(&step)?;
+        assert!(text.contains("修复状态") && !text.contains("测试") && !text.contains("周报"));
+        step.material = "补充说明".into();
+        for stale in ["mine", "x", "outside", "unknown"] {
+            step.source_ids = Some(vec!["b".into(), stale.into()]);
+            assert!(read(&step).is_err());
+        }
+        step.source_ids = Some(vec![]);
+        assert!(read(&step)?.is_empty());
+        step.material.clear();
+        assert!(step.validate().is_err());
+        assert!(read(&step).is_err());
+
+        let mut manual = filtered("未匹配");
+        manual.material = "补充说明".into();
+        assert!(read(&manual)?.is_empty());
+        manual.field.clear();
+        assert!(read(&manual)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn selection_and_manual_material_are_validated_before_saving() {
+        let mut step = filtered("工作");
+        step.material = "回归测试\n下周计划跟进".into();
+        assert!(step.validate().is_ok());
+        for invalid in [
+            "   ",
+            "正常\nhttps://example.invalid",
+            "{{待办.标题}}",
+            "api_key",
+            "正文\nBearer demo",
+            &"字".repeat(2001),
+        ] {
+            step.material = invalid.to_owned();
+            assert!(step.validate().is_err());
+        }
+        step.material.clear();
+        for ids in [
+            vec!["x".into(), "x".into()],
+            vec!["x?y".into()],
+            (0..101).map(|i| i.to_string()).collect(),
+        ] {
+            step.source_ids = Some(ids);
+            assert!(step.validate().is_err());
+        }
+        step.source_ids = Some(vec!["task".into()]);
+        assert!(step.validate().is_ok());
+        step.field.clear();
+        assert!(step.validate().is_err());
+        let other: Step =
+            serde_json::from_str(r#"{"kind":"draft","text":"内容","source":"week"}"#).unwrap();
+        assert!(other.validate().is_err());
+    }
+
+    #[test]
+    fn approved_session_is_blocked_if_selected_material_changes() -> Result<()> {
+        use crate::{Database, automation_plan::Rule, plugins::Plugins, session};
+        let database = Database::new(":memory:".into());
+        let work = database.with(|store| {
+            db(store.connection.execute_batch(
+                "INSERT INTO tasks(id,title,completed,due_date) VALUES
+                  ('mine','周报',0,'2026-12-27'),
+                  ('task','回归测试',0,'2026-12-23'),
+                  ('x','家庭安排',0,'2026-12-22');",
+            ))?;
+            store.update_plugins(
+                Plugins::default(),
+                Plugins {
+                    session: true,
+                    ..Plugins::default()
+                },
+            )?;
+            let rule: Rule = serde_json::from_value(serde_json::json!({
+                "id": "report", "taskId": "mine", "name": "周汇总", "enabled": true,
+                "trigger": "manual", "offsetMinutes": 0, "workitemId": "", "requireStatus": "",
+                "steps": [{
+                    "kind": "session", "app": "provider", "text": "整理", "source": "week",
+                    "sourceIds": ["task"], "material": "补充说明"
+                }]
+            }))
+            .unwrap();
+            store.change_rule(None, Some(&rule), "")?;
+            store.queue_checked("report", &rule)?;
+            Ok(store.next_work()?.unwrap())
+        })?;
+        let prompt = session::request(&database, &work, "整理")?.prompt;
+        assert!(
+            prompt.contains("回归测试")
+                && prompt.contains("补充说明")
+                && !prompt.contains("家庭安排")
+        );
+        let approved = database.with(|store| {
+            assert!(!store.authorize(&work, &prompt, &store.local_minute()?)?);
+            store.decide_checked(work.run.id, true, &prompt)?;
+            db(store
+                .connection
+                .execute("UPDATE tasks SET title='测试变更' WHERE id='task'", []))?;
+            Ok(store.next_work()?.unwrap())
+        })?;
+        let latest = session::request(&database, &approved, "整理")?.prompt;
+        assert!(latest.contains("测试变更") && !latest.contains("回归测试"));
+        database.with(|store| {
+            assert!(!store.authorize(&approved, &latest, &store.local_minute()?)?);
+            assert_eq!(store.automations()?.runs[0].status, "failed");
+            assert!(store.next_work()?.is_none());
+            Ok(())
+        })
     }
 }

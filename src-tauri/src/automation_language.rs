@@ -2,7 +2,7 @@
 //! sequence when a clause is ambiguous, and never fall back to a network call.
 use crate::{
     automation_ai::Draft,
-    automation_plan::{Kind, Step, Trigger},
+    automation_plan::{Kind, SessionSource, Step, Trigger},
     storage::Result,
 };
 
@@ -123,6 +123,9 @@ fn content(raw: &str) -> Result<String> {
 fn new_step(kind: Kind) -> Step {
     Step {
         via: None,
+        source: None,
+        source_ids: None,
+        material: String::new(),
         kind,
         confirm: true,
         app: String::new(),
@@ -360,7 +363,21 @@ fn session_action(input: &str) -> Result<Option<Step>> {
             step.text = instruction.into();
             step.app = app.into();
             while !rest.is_empty() {
-                if let Some(keyword) = rest.strip_prefix("筛选").filter(|_| step.field.is_empty())
+                if let Some(tail) = rest
+                    .strip_prefix("按周选材")
+                    .filter(|_| step.source.is_none())
+                {
+                    step.source = Some(SessionSource::Week);
+                    rest = tail.trim_start();
+                } else if let Some(text) = rest
+                    .strip_prefix("补充")
+                    .filter(|_| step.material.is_empty())
+                {
+                    let (material, tail) = quoted(text)?;
+                    step.material = material.into();
+                    rest = tail;
+                } else if let Some(keyword) =
+                    rest.strip_prefix("筛选").filter(|_| step.field.is_empty())
                 {
                     let (field, tail) = quoted(keyword)?;
                     step.field = field.into();
@@ -488,6 +505,24 @@ pub fn parse(prompt: &str) -> Result<Draft> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_sources_are_explicit_and_manual_material_stays_user_provided() {
+        let input = "新建 Codex 会话「整理业务任务」按周选材 日期「2026-12-27」补充「整理联调结果，跟进进度」";
+        let draft = parse(input).unwrap();
+        let step = &draft.steps[0];
+        assert_eq!(step.source, Some(SessionSource::Week));
+        assert_eq!(step.material, "整理联调结果，跟进进度");
+        assert!(step.field.is_empty() && step.source_ids.is_none());
+        assert!(crate::automation_ai::parse(&serde_json::to_string(&draft).unwrap()).is_err());
+        let explicit = parse("新建 AI 会话「整理」按周选材 筛选「周会」").unwrap();
+        let generated =
+            crate::automation_ai::parse(&serde_json::to_string(&explicit).unwrap()).unwrap();
+        assert_eq!(generated.steps, explicit.steps);
+        for invalid in ["按周选材", "补充「另一条」"] {
+            assert!(parse(&format!("{input}{invalid}")).is_err());
+        }
+    }
 
     #[test]
     fn local_draft_preserves_context_and_quoted_punctuation() {

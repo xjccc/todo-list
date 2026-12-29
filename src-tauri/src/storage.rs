@@ -21,7 +21,7 @@ mod repeat;
 #[path = "storage/schedule.rs"]
 mod schedule;
 #[path = "storage/session_sources.rs"]
-mod session_sources;
+pub(crate) mod session_sources;
 #[cfg(test)]
 #[path = "storage/smart_tests.rs"]
 mod smart_tests;

@@ -8,7 +8,7 @@ import UiSelect from "./UiSelect.vue";
 
 const AutomationSession = defineAsyncComponent(() => import("./AutomationSession.vue"));
 const AutomationDesktop = defineAsyncComponent(() => import("./AutomationDesktop.vue"));
-const props = defineProps<{ plugins?: Plugins; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
+const props = defineProps<{ plugins?: Plugins; taskId: string; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
 const inactive = computed(() => {
@@ -61,7 +61,7 @@ function insertVariable(variable: string) {
     </div>
     <p v-if="inactive" class="caution">请从「执行中心 → 插件」启用对应插件，再编辑此步骤。</p>
     <AutomationDesktop v-else-if="spec" v-model="step" :permission-revision="permissionRevision"/>
-    <AutomationSession v-else-if="step.kind==='session' || step.kind==='feishuTable'" v-model="step" :previous="previous"/>
+    <AutomationSession v-else-if="step.kind==='session' || step.kind==='feishuTable'" v-model="step" :task-id="taskId" :previous="previous"/>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
       <input type="url" required v-model.trim="step.url" placeholder="https://" maxlength="4096" pattern="[Hh][Tt][Tt][Pp][Ss]://.+">
     </label>

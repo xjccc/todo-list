@@ -11,7 +11,7 @@ function installAutomation() {
   const state = window.automationFixture = {
     plugins:{desktop:true,session:false,feishu:false}, pluginWrites:[],
     rules:[], runs:[], writes:[], decisions:[], rechecks:[], proposals:[], searches:[], saves:[],
-    parses:[], desktopReads:0, targetReads:[], preflights:[], delayTargets:false,
+    parses:[], desktopReads:0, targetReads:[], preflights:[], delayTargets:false, materialReads:[],
     permission:{state:"denied",detail:"在「隐私与安全 → 系统与 App 保护覆盖」中为待办清单允许目标应用。未列出时点「＋」查看最近请求。"},
     permissionReads:0, requests:[], starts:[],
     profile:{organizationId:"org",hasToken:true,hasWecom:true,hasWebhook:false,revision:"rev-1"}
@@ -45,6 +45,18 @@ function installAutomation() {
         return;
       }
       case "automation_pending": return state.runs.filter(run => run.status==="pending").length;
+      case "session_candidates": {
+        state.materialReads.push(structuredClone(args));
+        const week=args.date==="2026-12-27"
+          ? {start:"2026-12-21",end:"2026-12-27",next:"2027-01-03"}
+          : {start:"2026-12-28",end:"2027-01-03",next:"2027-01-10"};
+        const rows=[{id:"patch",title:"BMS 修复"},{id:"test",title:"BMS 联测"},{id:"other",title:"预约"}];
+        const eligible=rows.filter(row=>row.title.includes(args.keyword));
+        const excluded=args.keyword ? 0 : 1;
+        if (args.keyword==="慢请求") await new Promise(resolve=>state.replyMaterials=resolve);
+        if (args.keyword==="无效回执") return {...week,matched:1,eligible:[{id:args.taskId,title:"当前任务"}],excluded:0,inRange:4};
+        return {...week,inRange:4,matched:eligible.length+excluded,eligible,excluded};
+      }
       case "integration_profile": return structuredClone(state.profile);
       case "integration_save":
         state.saves.push(structuredClone(args));
@@ -225,8 +237,35 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   await modal.getByText(/有且仅有一个可见的同名链接/).waitFor();
   await modal.getByText(/原生 HTML 表格/).waitFor();
   await fits("chrome-settings");
-  await modal.getByLabel("待办标题关键词").fill("BMS");
+  const keywords=modal.getByLabel("待办标题关键词");
+  assert.equal(await keywords.inputValue(),"");
+  assert.equal(await modal.getByLabel("按周选取待办").isChecked(),true);
   await modal.getByLabel("参考日期").fill("2026-12-27");
+  await modal.getByText(/2026-12-21 至 2026-12-27/).waitFor();
+  await modal.getByText("范围内 4 条 · 匹配 4 条 · 排除 1 条").waitFor();
+  await keywords.fill("无效回执");
+  await modal.getByText(/待办预览不完整/).waitFor();
+  await keywords.fill("慢请求");
+  await page.waitForFunction(()=>!!window.automationFixture.replyMaterials);
+  await keywords.fill("业务");
+  await modal.getByText(/标题没有匹配「业务」/).waitFor();
+  await button("清除关键词，按周选取").click();
+  await modal.getByText("跟随匹配结果 · 已选 3 条").waitFor();
+  await page.evaluate(()=>window.automationFixture.replyMaterials());
+  await modal.getByText("跟随匹配结果 · 已选 3 条").click();
+  await modal.getByLabel("预约").uncheck();
+  await modal.getByText("仅用勾选项 · 已选 2 条").waitFor();
+  await modal.getByLabel("BMS 联测").uncheck();
+  await keywords.fill("联测");
+  await modal.getByText(/有 1 条已勾选待办不在当前范围/).waitFor();
+  await keywords.fill("BMS");
+  await modal.getByText("仅用勾选项 · 已选 1 条").waitFor();
+  await modal.getByText("仅用勾选项 · 已选 1 条").click();
+  assert.equal(await modal.getByLabel("BMS 修复").isChecked(),true);
+  assert.equal(await modal.getByLabel("BMS 联测").isChecked(),false);
+  await modal.getByText("仅用勾选项 · 已选 1 条").scrollIntoViewIfNeeded();
+  await fits("weekly-selection");
+  await modal.getByLabel("补充资料").fill("已完成适配");
   await modal.getByLabel("文档内标题").fill("演示成员");
   const link=modal.getByLabel("飞书链接");
   for (const invalid of [wiki+"?foo=bar",wiki.replace("wiki","sheets")]) {
@@ -240,11 +279,16 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   await button("预览操作").click();
   await rows.last().getByText("20261227-周报 · 演示成员").waitFor();
   await rows.last().getByText(/待办清单直接控制 Mac/).waitFor();
+  await rows.first().getByText("仅用勾选项 · 已选 1 条").click();
+  await rows.first().getByText("BMS 修复",{exact:true}).waitFor();
+  assert.equal(await rows.first().getByText("BMS 联测",{exact:true}).count(),0);
+  await rows.first().getByText("补充资料 · 已完成适配").waitFor();
   assert.equal(await rows.getByText("需确认").count(),2);
   await fits("chrome-review");
   const draft=await data();
   assert.deepEqual([draft.proposals,draft.parses,draft.writes,draft.starts,draft.decisions],[[],[],[],[],[]]);
   assert.deepEqual([draft.permissionReads,draft.desktopReads,draft.preflights],[0,0,[]]);
+  assert.deepEqual(draft.materialReads.at(-1),{taskId:"local",date:"2026-12-27",keyword:"BMS"});
   await save.click();
   await modal.getByText("操作已保存").waitFor();
   const {rule}=(await data()).writes[0];
@@ -254,6 +298,9 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
     ["feishuTable",true,"演示成员","{{周日}}-周报","chrome"],
   ]);
   assert.equal(rule.steps[1].url,wiki);
+  assert.equal(rule.steps[0].source,"week");
+  assert.deepEqual(rule.steps[0].sourceIds,["patch"]);
+  assert.equal(rule.steps[0].material,"已完成适配");
   assert.equal(rule.steps[1].repo,"");
   await button("手动执行").click();
   await button("确认发送并新建会话").click();
@@ -316,6 +363,57 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   assert.equal(await modal.locator(".copy-rows").count(),0);
   assert.equal(await button("复制结果").count(),0);
   assert.equal((await data()).copied,result.copied);
+}
+
+async function exerciseMaterialFallback(page, modal, button, fits) {
+  const data = () => page.evaluate(() => window.automationFixture);
+  const save = button("保存并启用");
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.plugins.session=true;
+    f.rules=[{id:"older",name:"旧周报",taskId:"local",enabled:true,trigger:"manual",offsetMinutes:0,
+      steps:[{kind:"session",app:"codex",field:"业务",target:"2026-12-27",text:"整理材料",confirm:true}]}];
+  });
+  await button("更多设置").click();
+  await button("执行中心").click();
+  await button("操作").click();
+  await button("编辑").click();
+  const empty=modal.getByText(/标题没有匹配「业务」。\s*可手动补充资料/);
+  await empty.waitFor();
+  await empty.scrollIntoViewIfNeeded();
+  await fits("empty-week");
+  await button("预览操作").click();
+  await empty.waitFor();
+  await modal.locator("footer button.primary:enabled").waitFor();
+  await button("返回修改").click();
+  await modal.getByLabel("补充资料").fill("上周完成联调");
+  await button("预览操作").click();
+  await modal.getByText(/当前仅使用补充资料/).waitFor();
+  await modal.getByText("补充资料 · 上周完成联调").waitFor();
+  await save.click();
+  await modal.getByText("操作已保存").waitFor();
+  const legacy=(await data()).writes[0].rule.steps[0];
+  assert.equal(legacy.source,undefined);
+  assert.equal(legacy.field,"业务");
+  assert.equal(legacy.material,"上周完成联调");
+  await button("编辑").click();
+  await modal.getByLabel("待办标题关键词").fill("");
+  assert.equal(await modal.getByLabel("按周选取待办").isChecked(),false);
+  await modal.getByLabel("补充资料").fill("{{待办.标题}}");
+  await button("预览操作").click();
+  await modal.getByText(/补充资料限 2000 字/).waitFor();
+  await assertBlockedAfterGuard(page,save);
+  await button("返回修改").click();
+  await modal.getByLabel("补充资料").fill("仅整理手动资料");
+  await button("预览操作").click();
+  await modal.getByText("不读取其他待办").waitFor();
+  await save.click();
+  await modal.getByText("操作已保存").waitFor();
+  const state=await data();
+  assert.ok(state.materialReads.every(query=>query.keyword==="业务"));
+  const manual=state.writes[1].rule.steps[0];
+  assert.deepEqual([manual.source,manual.sourceIds,manual.field,manual.material],[undefined,undefined,"","仅整理手动资料"]);
+  assert.deepEqual([state.starts,state.proposals,state.decisions],[[],[],[]]);
 }
 
 async function exerciseSessions(page, modal, button, pick, fits) {
@@ -446,9 +544,9 @@ async function exercisePlugins(page, modal, button, fits) {
   await button("返回修改").click();
   assert.equal(await button("选应用").count(),0);
   const loaded=await page.evaluate(()=>performance.getEntriesByType("resource").map(entry=>entry.name));
-  assert.equal(loaded.some(url=>/Automation(Desktop|Session)\.vue/.test(url)),false);
+  assert.equal(loaded.some(url=>/Automation(Desktop|Session|Materials)\.vue/.test(url)),false);
   const snapshot=await data();
-  assert.deepEqual([snapshot.permissionReads,snapshot.preflights,snapshot.writes,snapshot.starts],[0,[],[],[]]);
+  assert.deepEqual([snapshot.permissionReads,snapshot.preflights,snapshot.writes,snapshot.starts,snapshot.materialReads],[0,[],[],[],[]]);
 }
 
 async function exerciseWorkflow(page, modal, button, pick, fits) {
@@ -1821,6 +1919,8 @@ async function exercise(width, height, material, colorScheme) {
     await exercisePlugins(page,modal,button,fits);
     await page.reload();
     await exerciseChromeWeekly(page,modal,button,pick,fits);
+    await page.reload();
+    await exerciseMaterialFallback(page,modal,button,fits);
     await page.reload();
     await exerciseSessions(page,modal,button,pick,fits);
     await page.reload();

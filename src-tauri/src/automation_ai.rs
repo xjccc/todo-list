@@ -39,7 +39,7 @@ pub(crate) fn prompt(plugins: crate::plugins::Plugins) -> String {
         instructions.push_str(DESKTOP);
     }
     if plugins.session {
-        instructions.push_str("session 新建独立文字会话。app 必须是 provider 当前 AI 或用户指定的 codex 本机 Codex CLI，text 是整理要求。仅在用户明确指定待办关键词时用 field 填写标题关键词，否则留空。target 可为用户给定的 YYYY-MM-DD 报告日期，默认取待办截止日或本次执行日。若明确要求处理上一步结果，在 text 中使用 {{上一步.结果}}。");
+        instructions.push_str("session 新建独立文字会话。app 必须是 provider 当前 AI 或用户指定的 codex 本机 Codex CLI，text 是整理要求。仅在用户明确要求按周汇总待办时设置 source 为 week，仅在用户给出标题关键词时填 field。业务任务、工作成果等描述不能当作字面关键词。否则省略 source 和 field。不要生成 sourceIds 或 material。target 可为用户给定的 YYYY-MM-DD 报告日期，默认取待办截止日或本次执行日。若明确要求处理上一步结果，在 text 中使用 {{上一步.结果}}。");
         if plugins.feishu {
             instructions.push_str(r#"feishuTable 仅紧跟 session。url 取用户给出的飞书 wiki 或 sheets 链接，app 填写定位标题或工作表名，target 是精确页面名，可用 {{周日}} 表示当周周日 YYYYMMDD。field 为两行，每行用 | 分隔，第一行列名，第二行分区名。周报可用 "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划"。表格内容由新会话生成，无需 text。明确要求通过 Chrome 填写时在 feishuTable 增加 "via":"chrome"，仅支持飞书 wiki。否则省略 via。模型只生成行，不要增加浏览器或桌面点击步骤。"#);
         }
@@ -74,6 +74,12 @@ pub fn parse(raw: &str) -> Result<Draft> {
     }
     for step in &mut draft.steps {
         step.confirm = true;
+        if !step.material.is_empty() || step.source_ids.is_some() {
+            return Err("AI 草案不能代选待办或代填补充材料，请在编辑时自行选择".into());
+        }
+        if step.source.is_some() && step.kind != Kind::Session {
+            return Err("仅新建会话可指定待办来源".into());
+        }
         if step.kind == Kind::AppToggle && !step.text.is_empty() {
             return Err("反转开关只接受明确控件，不接受额外参数".into());
         }

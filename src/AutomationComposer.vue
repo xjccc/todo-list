@@ -87,7 +87,7 @@ async function generate(source: "local" | "ai") {
         </div>
         <template v-if="!prompt.trim() && !replacing && plugins">
           <p v-if="!plugins.session || !plugins.feishu">使用周报前，请在「插件」开启新建会话和飞书表格。</p>
-          <p v-else>AI 只整理内容。待办清单通过 Mac 上的 Chrome 或飞书 CLI 写入，预览后单独确认。</p>
+          <p v-else>周报按周选取本机待办，可勾选或手动补充。向 AI 发送资料和写入飞书前分别确认。</p>
         </template>
         <p v-if="replacing">生成后会替换名称、触发方式和步骤。保存前可修改。</p>
         <p v-else class="local">在本机解析，预览时不会执行。</p>

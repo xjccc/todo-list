@@ -123,6 +123,21 @@ pub fn automation_parse(
 }
 
 #[tauri::command]
+pub fn session_candidates(
+    database: State<Database>,
+    task_id: String,
+    date: String,
+    keyword: String,
+) -> Result<crate::storage::session_sources::Candidates> {
+    database.with(|store| {
+        if !Plugins::read(store)?.session {
+            return Err("新建会话插件已停用".into());
+        }
+        store.session_candidates(&task_id, &date, &keyword)
+    })
+}
+
+#[tauri::command]
 pub async fn desktop_permission(
     database: State<'_, Database>,
 ) -> Result<desktop_actions::DesktopPermission> {

@@ -44,7 +44,7 @@ const sections = computed({
       <UiSelect label="写入方式" v-model="channel" :options="tableChannels"/>
     </label>
     <template v-if="channel==='chrome'">
-      <p>待办清单直接操作 Chrome。模型只整理内容，无需桌面操作插件或飞书 CLI。</p>
+      <p>待办清单直接操作 Chrome，模型只整理内容。无需飞书 CLI。</p>
       <details>
         <summary>Mac 上的 Chrome 设置</summary>
         <p>请在 Google Chrome 的普通窗口登录飞书并核对账号。待办优先复用唯一匹配的标签，只有一个普通窗口时才会新开标签。请关闭隐身窗口。</p>
@@ -70,7 +70,11 @@ const sections = computed({
       <input required v-model.trim="sections" placeholder="本周工作|下周计划">
     </label>
     <p>列名和分区名分别用竖线 | 分隔。</p>
-    <p v-if="channel==='chrome'">仅支持可核对的原生 HTML 表格和其中的输入框或明确可编辑单元格。遇到画布或定位不明时停止。会话成功后可在「执行记录」复制生成的行。</p>
+    <template v-if="channel==='chrome'">
+      <p>核对后可填写原生 HTML 表格，包括同源内嵌表格。</p>
+      <p>可逐格定位的无障碍网格支持分区粘贴。需启用「桌面操作」，单独确认后会激活 Chrome，向目标单元格发送粘贴事件。不会使用系统剪贴板。</p>
+      <p>若画布无法读取单元格，可在执行记录粘入原表，核对空行后分区复制。</p>
+    </template>
     <p v-else>请先登录飞书 CLI（lark-cli），允许读取文档和编辑目标表格。</p>
   </template>
 </template>

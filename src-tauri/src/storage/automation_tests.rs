@@ -1053,3 +1053,34 @@ fn enabling_does_not_replay_events_from_a_disabled_interval() {
     assert!(store.next_work().unwrap().is_none());
     assert_eq!(store.automations().unwrap().runs[0].status, "skipped");
 }
+
+#[test]
+fn grid_permissions_do_not_survive_plugin_toggle_or_rule_stop() -> Result<()> {
+    for pending in [true, false] {
+        let (mut store, mut rule) = fresh();
+        rule.steps[0].confirm = true;
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let work1 = work(&store);
+        let id = work1.run.id;
+        assert!(!store.authorize_grid(&work1, "grid", DUE)?);
+        if !pending {
+            store.decide(id, true)?;
+            let approved = work(&store);
+            assert!(store.authorize_grid(&approved, "grid", DUE)?);
+            store.check_grid(id)?;
+        }
+        let enabled = Plugins::default();
+        let off = Plugins {
+            desktop: false,
+            ..enabled
+        };
+        store.update_plugins(enabled, off)?;
+        store.update_plugins(off, enabled)?;
+        assert!(store.check_grid(id).is_err());
+        if pending {
+            assert!(store.decide(id, true).is_err());
+        }
+    }
+    Ok(())
+}

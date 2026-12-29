@@ -20,6 +20,10 @@ pub(crate) enum Delivery {
 }
 
 impl Delivery {
+    pub(crate) fn needs_desktop(&self) -> bool {
+        matches!(self, Self::Chrome(plan) if plan.desktop.is_some())
+    }
+
     pub fn detail(&self) -> &str {
         match self {
             Self::Direct(plan) => &plan.detail,
@@ -101,11 +105,17 @@ pub(crate) fn locate(url: String, title: String, heading: String, layout: &str) 
     ))
 }
 
-pub(crate) fn preview(step: &Step, title: &str, rows: &str, allow_open: bool) -> Result<Delivery> {
+pub(crate) fn preview(
+    step: &Step,
+    title: &str,
+    rows: &str,
+    allow_open: bool,
+    desktop: bool,
+) -> Result<Delivery> {
     let request = from_rows(&step.url, title, &step.app, &step.field, rows)?;
     match step.via {
         Some(TableChannel::Chrome) => {
-            chrome::preview(request, allow_open).map(|p| Delivery::Chrome(Box::new(p)))
+            chrome::preview(request, allow_open, desktop).map(|p| Delivery::Chrome(Box::new(p)))
         }
         None => inspect(&Live, request).map(|p| Delivery::Direct(Box::new(p))),
     }
@@ -181,10 +191,10 @@ fn inspect(api: &impl Api, request: Request) -> Result<Plan> {
     })
 }
 
-pub(crate) fn apply(plan: Delivery) -> Result<String> {
+pub(crate) fn apply(plan: Delivery, grid_active: impl Fn() -> Result<()>) -> Result<String> {
     match plan {
         Delivery::Direct(plan) => commit(&Live, *plan),
-        Delivery::Chrome(plan) => chrome::apply(*plan),
+        Delivery::Chrome(plan) => chrome::apply(*plan, grid_active),
     }
 }
 

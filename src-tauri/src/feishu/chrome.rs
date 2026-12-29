@@ -5,7 +5,10 @@ use super::{
     grid::{Sheet, Write},
     validate_chrome,
 };
-use crate::storage::Result;
+use crate::{desktop_actions::GridWindow, storage::Result};
+
+#[path = "grid_delivery.rs"]
+mod grid_delivery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{thread, time::Duration};
@@ -60,16 +63,27 @@ type Driver<'a> = &'a dyn Fn(Value) -> Result<Reply>;
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    #[serde(default)]
+    mode: Option<GridMode>,
+    #[serde(default)]
+    anchor: Option<String>,
     title: String,
     cells: Vec<Vec<String>>,
     writable: Vec<Vec<bool>>,
     stamp: String,
 }
 
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum GridMode {
+    Paste,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Page {
     Grid(Snapshot),
+    Selected { selected: usize },
     Link { link: String },
     Error { error: String },
 }
@@ -78,13 +92,14 @@ impl Page {
     fn grid(self) -> Result<Snapshot> {
         match self {
             Self::Grid(page) => Ok(page),
-            Self::Link { .. } => Err(CHANGED.into()),
+            Self::Link { .. } | Self::Selected { .. } => Err(CHANGED.into()),
             Self::Error { error } => Err(match error.as_str() {
                 "CANVAS" => {
-                    "目标为画布或内嵌表格，无法逐格核实。请从会话结果复制分区，或改用飞书表格接口"
+                    "已找到目标标题，画布或内嵌表格未提供完整可核对的单元格。未写入，请在上一步「核对原表空行」按分区处理"
                 }
                 "AMBIGUOUS" => "网页存在多个同名目标或表格，请核对页面",
                 "NOT_FOUND" => "未找到指定页面、标题或表格，请核对链接并等待内容加载",
+                "TEXT" => "检测到不适合表格粘贴的公式、引号或控制字符，未写入",
                 "OPTION" => "生成的值与网页下拉选项不匹配，未填写",
                 "UNWRITABLE" => "目标含非空、只读或无法核实的单元格",
                 "CHANGED" => CHANGED,
@@ -160,8 +175,7 @@ impl Tab {
         request: &Request,
         change: Option<(&[Write], &str, bool)>,
     ) -> Result<Page> {
-        let mut payload = json!({"url":self.url,"title":request.title,"heading":request.heading,
-            "headers":request.layout.headers,"sections":request.layout.sections});
+        let mut payload = self.payload(request);
         let mut op = "read";
         if let Some((writes, expected, dry_run)) = change {
             payload["writes"] = json!(writes);
@@ -171,6 +185,15 @@ impl Tab {
                 op = "write";
             }
         }
+        self.query(driver, op, payload)
+    }
+
+    fn payload(&self, request: &Request) -> Value {
+        json!({"url":self.url,"title":request.title,"heading":request.heading,
+            "headers":request.layout.headers,"sections":request.layout.sections})
+    }
+
+    fn query(&self, driver: Driver, op: &str, payload: Value) -> Result<Page> {
         let code = format!("({PAGE})({payload})");
         let reply = send(
             driver,
@@ -189,13 +212,24 @@ pub(crate) struct Preview {
     tab: Tab,
     before: Snapshot,
     writes: Vec<Write>,
+    pub(super) desktop: Option<GridWindow>,
 }
 
-pub(super) fn preview(request: Request, allow_open: bool) -> Result<Preview> {
-    prepare(&invoke, request, allow_open)
+pub(super) fn preview(request: Request, allow_open: bool, desktop: bool) -> Result<Preview> {
+    inspect(&invoke, request, allow_open, desktop)
 }
 
+#[cfg(test)]
 fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview> {
+    inspect(driver, request, allow_open, false)
+}
+
+fn inspect(
+    driver: Driver,
+    request: Request,
+    allow_open: bool,
+    desktop_enabled: bool,
+) -> Result<Preview> {
     let (entry, page) = Tab::inspect(driver, &request, &request.url, allow_open)?;
     let (entry, tab, page) = if let Page::Link { link } = page {
         if request.title.is_empty()
@@ -215,6 +249,11 @@ fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview
         || (!request.title.is_empty() && request.title != before.title)
         || before.stamp.is_empty()
         || before.stamp.len() > 512_000
+        || before.mode.is_some() != before.anchor.is_some()
+        || before
+            .anchor
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 512_000)
         || before.writable.len() != before.cells.len()
         || before
             .writable
@@ -226,12 +265,37 @@ fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview
     let (writes, lines) = Sheet::page_plan(&request, &before.cells)?;
     for write in &writes {
         for (col, value) in write.cells.iter().enumerate() {
-            if !value.is_empty() && !before.writable[write.index][col + 1] {
+            if (before.mode.is_some() || !value.is_empty())
+                && !before.writable[write.index][col + 1]
+            {
                 return Err("目标空行包含不可编辑的列，未写入。可复制会话结果".into());
             }
         }
     }
+    let desktop = if !writes.is_empty() && before.mode.is_some() {
+        if !desktop_enabled {
+            return Err(
+                "该网格需要桌面操作插件进行分区粘贴，未写入。也可在上一步手动核对空行".into(),
+            );
+        }
+        grid_delivery::validate(&writes)?;
+        let mut payload = tab.payload(&request);
+        payload["check"] = json!(writes);
+        if tab.query(driver, "grid", payload)?.grid()? != before {
+            return Err(CHANGED.into());
+        }
+        let pid = tab
+            .id
+            .split('/')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .ok_or(INVALID)?;
+        Some(GridWindow::inspect(pid)?)
+    } else {
+        None
+    };
     if !writes.is_empty()
+        && desktop.is_none()
         && tab
             .evaluate(driver, &request, Some((&writes, &before.stamp, true)))?
             .grid()?
@@ -239,9 +303,21 @@ fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview
     {
         return Err(CHANGED.into());
     }
-    let digest = fingerprint(json!([entry, tab, before, request.layout, request.rows]));
+    let digest = fingerprint(json!([
+        entry,
+        tab,
+        before,
+        request.layout,
+        request.rows,
+        desktop
+    ]));
+    let method = if desktop.is_some() {
+        "分区粘贴 · 确认后将切到 Chrome，按分区向已选空格发送粘贴事件，不改系统剪贴板。请勿切窗。\n"
+    } else {
+        ""
+    };
     let detail = format!(
-        "Google Chrome · 请核对当前登录的飞书账号\n{}\n{} → {}\n{} · 仅填空行，页面可能自动保存\n{}\n核对标识 {digest}",
+        "{method}Google Chrome · 请核对当前登录的飞书账号\n{}\n{} → {}\n{} · 仅填空行，页面可能自动保存\n{}\n核对标识 {digest}",
         tab.url,
         before.title,
         request.heading,
@@ -254,10 +330,16 @@ fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview
         tab,
         before,
         writes,
+        desktop,
     })
 }
 
-pub(super) fn apply(plan: Preview) -> Result<String> {
+pub(super) fn apply(plan: Preview, active: impl Fn() -> Result<()>) -> Result<String> {
+    if let Some(desktop) = &plan.desktop {
+        active()?;
+        desktop.activate()?;
+        return grid_delivery::paste(&invoke, &plan, active);
+    }
     commit(&invoke, plan)
 }
 
@@ -415,3 +497,7 @@ mod tests {
         assert_ne!(normal.detail, latest.detail);
     }
 }
+
+#[cfg(test)]
+#[path = "grid_tests.rs"]
+mod grid_tests;

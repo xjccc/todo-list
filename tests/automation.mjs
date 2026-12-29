@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { exercisePastedGrid } from "./pasted-grid.mjs";
 
 const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:15",completed:false,createdOrder:1}];
 const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false}, logLevel:"error" });
@@ -332,6 +333,7 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   const result=await data();
   assert.equal(result.copied,"复测\t\t复测回归\t");
   assert.equal(result.decisions.length,1);
+  await exercisePastedGrid(modal, data);
 
   // An older receipt must not acquire the current template's column order.
   await page.evaluate(()=>{

@@ -119,7 +119,12 @@ impl Store {
     pub(super) fn init_input_approvals(&self) -> Result<()> {
         flow_grants::init(&self.connection)?;
         db(self.connection.execute_batch(
-            "CREATE TEMP TABLE input_approvals(id INTEGER PRIMARY KEY, detail TEXT NOT NULL, foreground INTEGER);
+            "CREATE TEMP TABLE grid_approvals(id INTEGER PRIMARY KEY);
+             CREATE TEMP TRIGGER clear_grid_approval AFTER UPDATE ON main.automation_runs
+             WHEN NEW.stopped=1 OR NEW.status NOT IN ('pending','approved','running') BEGIN
+                 DELETE FROM grid_approvals WHERE id=NEW.id;
+             END;
+             CREATE TEMP TABLE input_approvals(id INTEGER PRIMARY KEY, detail TEXT NOT NULL, foreground INTEGER);
              CREATE TEMP TRIGGER clear_input_approval AFTER UPDATE OF status ON main.automation_runs
              WHEN NEW.status!='approved' BEGIN
                  DELETE FROM input_approvals WHERE id=NEW.id;
@@ -199,6 +204,17 @@ impl Store {
              ON CONFLICT(name) DO UPDATE SET value=excluded.value",
             params![SETTING, json(serde_json::to_string(&plugins))?],
         ))?;
+        // The page determines the delivery mode only during preparation.
+        // Revoke just the grids, leaving direct HTML table writes independent.
+        if expected.desktop && !plugins.desktop {
+            db(tx.execute(
+                "UPDATE automation_runs SET stopped=1,
+                status=CASE WHEN status='running' THEN 'running' ELSE 'skipped' END,
+                detail=detail||char(10)||'桌面操作插件已停用，不再继续粘贴'
+                WHERE id IN (SELECT id FROM grid_approvals) AND stopped=0",
+                [],
+            ))?;
+        }
         {
             let mut active = db(tx.prepare(
                 "SELECT DISTINCT r.id,r.config FROM automation_rules r
@@ -560,6 +576,45 @@ impl Store {
         foreground_available: bool,
     ) -> Result<bool> {
         self.authorize_preview(work, detail, now, foreground_available, None)
+    }
+
+    pub fn authorize_grid(&mut self, work: &Work, detail: &str, now: &str) -> Result<bool> {
+        let id = work.run.id;
+        if !Plugins::read(self)?.desktop
+            || (work.run.status == "approved"
+                && !db(self.connection.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM grid_approvals WHERE id=?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                ))?)
+        {
+            self.end_action(id, "failed", "桌面粘贴授权已失效，未写入", "")?;
+            return Ok(false);
+        }
+        let dispatch = self.authorize_preview(work, detail, now, false, None)?;
+        if work.run.status == "queued" && !dispatch {
+            db(self.connection.execute(
+                "INSERT INTO grid_approvals
+                SELECT id FROM automation_runs WHERE id=?1 AND status='pending' AND stopped=0",
+                [id],
+            ))?;
+        }
+        Ok(dispatch)
+    }
+
+    pub fn check_grid(&self, id: i64) -> Result<()> {
+        let active = db(self.connection.query_row(
+            "SELECT EXISTS (
+            SELECT 1 FROM automation_runs JOIN grid_approvals USING(id)
+            WHERE id=?1 AND status='running' AND stopped=0)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        ))?;
+        if active && Plugins::read(self)?.desktop {
+            Ok(())
+        } else {
+            Err("本次粘贴已停止，请核对已填写的行，勿重复操作".into())
+        }
     }
 
     pub fn authorize_preview(

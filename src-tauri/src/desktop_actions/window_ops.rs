@@ -17,6 +17,9 @@ use command::Action;
 #[path = "window_ops/receipt.rs"]
 mod receipt;
 
+#[path = "window_ops/grid_paste.rs"]
+pub(crate) mod grid_paste;
+
 pub(crate) fn validate(kind: Kind, app: &str, text: &str) -> Result<()> {
     Step::validate_app(app)?;
     Action::parse(kind, app, text).map(|_| ())

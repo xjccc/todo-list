@@ -43,7 +43,7 @@ function browser(options = {}) {
       events.push("open " + id);
       for (let n = 0; n < (options.newTabs ?? 1); n++) items.push(makeTab(id + items.length + 1, url));
     };
-    return { id: () => id, mode: () => options.incognito === index ? "incognito" : "normal", tabs };
+    return { activeTab: () => items[options.activeTab ?? 0], id: () => id, mode: () => options.incognito === index ? "incognito" : "normal", tabs };
   });
   function send(request) {
     const stdin = typeof request === "string" ? request : JSON.stringify(request);
@@ -55,6 +55,7 @@ function browser(options = {}) {
       ObjC: { import() {}, unwrap: value => value },
       $: {
         NSUTF8StringEncoding: 4,
+        NSWorkspace: { sharedWorkspace: { frontmostApplication: { processIdentifier: options.front ?? pid } } },
         NSFileHandle: { fileHandleWithStandardInput: { readDataToEndOfFile: stdin } },
         NSString: { alloc: { initWithDataEncoding: (data, encoding) => encoding === 4 ? data : "" } },
         NSRunningApplication: {
@@ -150,4 +151,18 @@ test("a write executes once, even if the receipt is lost or the page navigates",
 test("permission failures identify the setting and never echo Apple event contents", () => {
   assert.match(rejected(write, { denied: -1743 }, ["execute 101"]), /自动化/);
   assert.match(rejected(write, { denied: 12 }, ["execute 101"]), /JavaScript/);
+});
+
+test("grid approval needs the selected tab and pasting needs foreground Chrome", () => {
+  const grid = { ...read, op: "grid" };
+  const select = { ...read, op: "select" };
+  for (const job of [grid, select]) {
+    rejected(job, { windows: [[url, other]], activeTab: 1 });
+    rejected({ ...job, tab: "770/200/201" }, { windows: [[other], [url]], activeTab: 1 });
+  }
+  const background = browser({ front: 1000 });
+  assert.equal(background.send(grid).tab, tab);
+  rejected(select, { front: 1000 });
+  rejected({ ...select, tab: "770/200/201" }, { windows: [[other], [url]] });
+  assert.equal(browser().send(select).tab, tab);
 });

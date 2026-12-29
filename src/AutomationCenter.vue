@@ -14,6 +14,7 @@ import AutomationConnections from "./AutomationConnections.vue";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
+const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue"));
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const props = defineProps<{ taskId: string; tasks: Task[] }>();
 const emit = defineEmits<{ close: [] }>();
@@ -42,7 +43,7 @@ const rules = computed(() => state.value?.rules.filter(rule => tab.value === "te
 const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const tableCopies = computed(() => {
-  const copies = new Map<number, SectionCopy[]>();
+  const copies = new Map<number, { groups: SectionCopy[]; layout: string }>();
   if (!state.value || tab.value !== "runs") return copies;
   const byId = new Map(state.value.rules.map(rule => [rule.id, rule]));
   for (const run of state.value.runs) {
@@ -52,7 +53,7 @@ const tableCopies = computed(() => {
     const table = rule.steps[run.stepIndex + 1];
     if (table?.kind === "feishuTable") {
       const sameLayout = run.detail.endsWith("\n表格列与分区\n" + table.field);
-      copies.set(run.id, sameLayout ? sectionCopies(run.output, table.field) : []);
+      copies.set(run.id, { layout: table.field, groups: sameLayout ? sectionCopies(run.output, table.field) : [] });
     }
   }
   return copies;
@@ -430,10 +431,9 @@ onBeforeUnmount(() => {
             <AutomationPermission v-if="plugins?.desktop && run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
             <template v-if="tableCopies.has(run.id)">
-              <p v-if="tableCopies.get(run.id)?.length">按分区复制，不含分区名和表头。请核对列顺序，手动粘贴到对应分区的连续空白行。</p>
+              <AutomationGrid v-if="tableCopies.get(run.id)?.groups.length"
+                v-bind="tableCopies.get(run.id)!" @copy="copy"/>
               <p v-else class="warning">行格式不匹配或包含公式等不安全内容，已停用复制。</p>
-              <button v-for="group in tableCopies.get(run.id)" :key="group.section" type="button" class="copy-rows"
-                @click="copy(group.text)">复制{{ group.section }}（{{ group.count }} 行）</button>
             </template>
             <button type="button" v-else-if="run.output" @click="copy(run.output)">复制结果</button>
             <template v-if="canUseInput(run, 'backgroundOnly') || canUseInput(run, 'foreground')">
@@ -559,7 +559,6 @@ article p.warning { color: var(--warning); }
 .flow-preview strong { color: var(--brand-ink); }
 .flow-preview ol { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; user-select: text; }
 .check-error { color: var(--danger); font-size: 12px; line-height: 1.48; }
-.copy-rows { overflow-wrap: anywhere; color: var(--brand-ink); }
 .output { white-space: pre-wrap; user-select: text; }
 .buttons { flex-wrap: wrap; }
 .buttons button { font-size: 12px; padding: 5px 8px; }

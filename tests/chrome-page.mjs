@@ -1,3 +1,4 @@
+import { gridCases } from "./chrome-grid.mjs";
 // Run the same fixed expression used by Chrome in an isolated local fixture.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -149,6 +150,7 @@ try {
   assert.equal(await page.locator("textarea").first().inputValue(), "恢复草稿");
   assert.equal(await page.locator("input").last().inputValue(), "");
   assert.equal((await events()).filter(e => e === "submit" || e === "click").length, 0);
+  await gridCases({ page, render, invoke, form, request, writes, before });
   console.log("Chrome 本地合成表格通过定位、分区、下拉、空行保护、单次填写与回读验证。");
 } finally {
   await browser.close();

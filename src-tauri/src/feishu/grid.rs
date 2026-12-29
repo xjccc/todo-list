@@ -215,7 +215,7 @@ fn blank(v: &Value) -> bool {
     v.is_null() || v == ""
 }
 
-fn date(text: &str) -> Option<Date> {
+pub(super) fn date(text: &str) -> Option<Date> {
     let normalized = text.trim_end_matches('日').replace(['/', '年', '月'], "-");
     let mut parts = normalized.split('-');
     let year = parts.next()?;

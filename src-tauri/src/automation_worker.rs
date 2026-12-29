@@ -131,8 +131,9 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         let title = session::title(work)?;
         let rows = work.previous.clone();
         let allow_open = work.run.status == "queued";
+        let desktop = db.with(|s| Plugins::read(s))?.desktop;
         let plan = tokio::task::spawn_blocking(move || {
-            feishu::preview(&target, &title, &rows, allow_open)
+            feishu::preview(&target, &title, &rows, allow_open, desktop)
         })
         .await
         .map_err(|_| "飞书预览中断，未填写")??;
@@ -312,9 +313,13 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
         }
         Kind::FeishuTable => {
             let plan = p.table.ok_or("缺少已确认的写入预览")?;
-            tokio::task::spawn_blocking(move || feishu::apply(plan))
-                .await
-                .map_err(|_| "飞书填写中断，请核对实际表格")??
+            let id = work.run.id;
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || {
+                feishu::apply(plan, || db.with(|s| s.check_grid(id)))
+            })
+            .await
+            .map_err(|_| "飞书填写中断，请核对实际表格")??
         }
         Kind::CreateWorkitem => {
             client()?
@@ -399,6 +404,13 @@ pub async fn process_with_focus(
         .as_ref()
         .is_some_and(|p| p.foreground_available);
     if !db.with(|s| {
+        if prepared
+            .table
+            .as_ref()
+            .is_some_and(feishu::Delivery::needs_desktop)
+        {
+            return s.authorize_grid(&work, &prepared.detail, &s.local_minute()?);
+        }
         s.authorize_preview(
             &work,
             &prepared.detail,

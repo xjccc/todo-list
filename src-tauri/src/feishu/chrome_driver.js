@@ -15,7 +15,7 @@ function request() {
     if (r.allowOpen !== undefined && typeof r.allowOpen !== "boolean") return null;
     return r.tab == null && r.code == null ? r : null;
   }
-  if ((r.op === "read" || r.op === "write") && typeof r.tab === "string" && binding.test(r.tab)
+  if ((r.op === "read" || r.op === "write" || r.op === "select" || r.op === "grid") && typeof r.tab === "string" && binding.test(r.tab)
       && typeof r.code === "string" && r.code.trim()) return r;
   return null;
 }
@@ -57,6 +57,11 @@ function dispatch(r) {
   if (!binding.test(tab) || match.tab.url() !== r.url) return changed;
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
+  if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
+    return { error: "请先在 Chrome 窗口选中目标表格标签，再核对填写内容" };
+  }
+  if (r.op === "select" && ($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
+      || windows[0].id() !== match.win.id())) return changed;
 
   // Also check the committed URL inside the renderer, after Apple event delivery.
   const javascript = "location.href === " + JSON.stringify(r.url) + " && (\n" + r.code + "\n)";

@@ -226,7 +226,7 @@ impl Action {
 
 // --app on macOS can mark an app's last focused window as focused even
 // while another application is in front. Check the desktop-wide inventory.
-fn frontmost(driver: &impl Driver, window: &Window) -> Result<bool> {
+pub(super) fn frontmost(driver: &impl Driver, window: &Window) -> Result<bool> {
     let all: Vec<Window> = driver.read(&["list-windows"])?;
     let mut focused = all.iter().filter(|w| w.is_focused == Some(true));
     Ok(focused

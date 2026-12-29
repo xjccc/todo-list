@@ -195,7 +195,10 @@ function sample(value: string) {
           <p>{{ step.url }}</p>
           <p>列名 · {{ step.field.split("\n")[0].replaceAll("|", "、") }}</p>
           <p>分区 · {{ step.field.split("\n")[1]?.replaceAll("|", "、") }}</p>
-          <p v-if="step.via==='chrome'">待办清单直接控制 Mac 上已登录的 Chrome，模型只整理内容。定位不到可编辑表格时停止，可从会话执行记录复制结果。</p>
+          <template v-if="step.via==='chrome'">
+            <p>待办清单直接控制 Mac 上已登录的 Chrome，模型只整理内容。无法定位单元格时可在执行记录核对原表、分区复制。</p>
+            <p class="warning">若需按分区粘贴到网格，须启用「桌面操作」。单独确认后会激活 Chrome，无需系统剪贴板。</p>
+          </template>
           <p v-else>用飞书 CLI 读取目标表格。</p>
           <p>核对差异并单独确认后，只写空白行。</p>
         </template>

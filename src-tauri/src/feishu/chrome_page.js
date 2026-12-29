@@ -1,6 +1,6 @@
 (payload) => {
   // This expression runs synchronously in the selected tab. The host passes
-  // data only. Never click, navigate, focus a field or synthesize a key.
+  // data only. Only an approved grid paste may select a cell.
   const fail = code => { throw code; };
   const require = (ok, code = "UNAVAILABLE") => { if (!ok) fail(code); };
   const visible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]')
@@ -36,15 +36,29 @@
       return { link: link.href };
     }
     const label = unique(labels.filter(h => caption(h) === heading));
-    const tables = [];
-    for (const el of document.querySelectorAll(headings + ',table,iframe,canvas,[role="grid"],[role="table"]')) {
+    const surface = 'table,iframe,canvas,[role="grid"],[role="table"]';
+    const surfaces = [];
+    for (const el of document.querySelectorAll(headings + "," + surface)) {
       if (!(label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) || !visible(el)) continue;
       if (el.matches(headings)) {
         if (level(el) <= level(label)) break;
-      } else if (el instanceof HTMLTableElement) tables.push(el);
-      else fail("CANVAS");
+      } else if (!el.parentElement?.closest(surface)) surfaces.push(el);
     }
-    return { label, table: unique(tables) };
+    const outer = unique(surfaces);
+    if (outer.tagName !== "IFRAME") return { label, table: outer };
+    const doc = outer.contentDocument;
+    require(doc && doc.defaultView.origin === window.origin, "CANVAS");
+    const inner = [...doc.querySelectorAll(surface)].filter(el => visible(el) && !el.parentElement?.closest(surface));
+    const table = unique(inner, "CANVAS");
+    require(!table.matches("iframe"), "CANVAS");
+    return { label, table };
+  }
+
+  function binding(label, table) {
+    const doc = table.ownerDocument;
+    const frame = doc.defaultView.frameElement;
+    return [location.href, performance.timeOrigin, document.title, payload.title, payload.heading,
+      path(label), frame && [path(frame), doc.URL, doc.defaultView.performance.timeOrigin], path(table)];
   }
 
   function readCell(td) {
@@ -59,7 +73,7 @@
     }
     require(visible(el) && !el.shadowRoot && !td.parentElement.isContentEditable);
     const enabled = !disabled(el);
-    if (el instanceof HTMLSelectElement) {
+    if (el.tagName === "SELECT") {
       require(!el.multiple && el.size <= 1 && !el.isContentEditable);
       const options = [...el.options].map(option => [option.label, option.value, !disabled(option)
         && !option.closest("[hidden]") && !!option.value]);
@@ -68,7 +82,7 @@
       return { el, value, options,
         selected: el.selectedIndex, writable: enabled };
     }
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    if (el.matches("input,textarea")) {
       require((el.type === "text" || el.type === "textarea") && !el.hasAttribute("list")
         && !el.isContentEditable && ["", "off"].includes(el.autocomplete), "UNWRITABLE");
       return { el, value: el.value, max: el.maxLength, writable: enabled && !el.readOnly };
@@ -123,9 +137,103 @@
         ? [identity(f.el), f.max, f.options, f.selected] : null)]);
     }
     require(!remaining && section === sections.length);
-    const stamp = JSON.stringify([url, performance.timeOrigin, document.title, title, heading, path(label),
-      path(table), first, structure, cells, writable]);
+    const stamp = JSON.stringify([binding(label, table), first, structure, cells, writable]);
     return { fields, result: { title: title || document.title, cells, writable, stamp } };
+  }
+
+  // A canvas can expose an accessibility grid alongside its pixels. Require
+  // the complete rectangle. Never infer an empty cell from an absent node.
+  function inspectGrid(label, table) {
+    const { headers, sections, title } = payload;
+    const rows = [...table.querySelectorAll('[role="row"]')];
+    const width = headers.length + 1;
+    const count = (el, name, expected) => !el.hasAttribute(name) || el.getAttribute(name) === String(expected);
+    require(rows.length >= 2 && rows.length <= 500 && table.getAttribute("aria-rowcount") === String(rows.length)
+      && table.getAttribute("aria-colcount") === String(width) && !table.querySelector('table,iframe,[role="grid"],[role="table"]'), "CANVAS");
+    const fields = [], cells = [], writable = [];
+    let section = 0, remaining = 0, merged = false;
+    for (const [i, row] of rows.entries()) {
+      require(visible(row) && count(row, "aria-rowindex", i + 1), "CANVAS");
+      const line = [...row.querySelectorAll('[role="gridcell"],[role="cell"],[role="rowheader"],[role="columnheader"]')];
+      if (remaining) {
+        line.unshift(null);
+        remaining--;
+      }
+      require(line.length === width, "CANVAS");
+      const text = line.map((el, col) => {
+        if (!el) return "";
+        require(el.matches("div,span,td,th") && visible(el) && el.closest('[role="row"]') === row && !el.isContentEditable
+          && !el.childElementCount && !el.shadowRoot && count(el, "aria-colindex", col + 1)
+          && count(el, "aria-rowindex", i + 1) && count(el, "aria-colspan", 1)
+          && ((!col && i) || count(el, "aria-rowspan", 1))
+          && !el.matches("[aria-labelledby],[aria-valuetext],[aria-valuenow],[data-formula],[data-value],[data-actual-value],[aria-haspopup],[aria-controls]"), "CANVAS");
+        const value = el.textContent;
+        require(!el.hasAttribute("aria-label") || el.getAttribute("aria-label") === value, "CANVAS");
+        return value;
+      });
+      if (!i) require(headers.every((h, j) => text[j + 1] === h), "CANVAS");
+      else if (text[0]) {
+        require(text[0] === sections[section++], "CANVAS");
+        const span = Number(line[0].getAttribute("aria-rowspan") ?? "1");
+        require(Number.isInteger(span) && span >= 1 && i + span <= rows.length, "CANVAS");
+        remaining = span - 1;
+        merged = span > 1;
+      } else require(section > 0 && (!line[0] || (!merged && count(line[0], "aria-rowspan", 1))), "CANVAS");
+      fields.push(line);
+      cells.push(text);
+      writable.push(line.map((el, j) => !!i && !!j && !disabled(el) && el.hasAttribute("tabindex")
+        && el.matches('[role="gridcell"],[role="cell"]') && !!el.closest('[aria-readonly="false"]')));
+    }
+    require(section === sections.length && !remaining, "CANVAS");
+    const anchor = JSON.stringify([binding(label, table), fields.map(row => row.map(el => el && identity(el))), writable]);
+    return { fields, result: { mode: "paste", title: title || document.title, anchor,
+      cells, writable, stamp: JSON.stringify([anchor, cells]) } };
+  }
+
+  function gridText(rows, result, start) {
+    require(Array.isArray(rows) && rows.length > 0 && rows.length <= 50, "UNWRITABLE");
+    return rows.map(({ index, cells }, offset) => {
+      require(Number.isInteger(index) && index > 0 && index < result.cells.length
+        && (!start || (start + offset === index && (!offset || !result.cells[index][0])))
+        && result.cells[index].slice(1).every(v => v === "") && result.writable[index].slice(1).every(Boolean)
+        && Array.isArray(cells) && cells.length === payload.headers.length && cells[0], "UNWRITABLE");
+      require(cells.every(v => typeof v === "string" && v.trim() === v && [...v].length <= 1000
+        && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(v)
+        && !/^["'=+@-]/.test(v.normalize("NFKC").trimStart())), "TEXT");
+      return cells.join("\t");
+    }).join("\n");
+  }
+
+  function grid(label, table) {
+    const { select, expected, batch, check } = payload;
+    const { fields, result } = inspectGrid(label, table);
+    if (check !== undefined) gridText(check, result);
+    if (select === undefined) return result;
+    require(expected === result.stamp, "CHANGED");
+    require(Number.isInteger(select) && select > 0 && select < fields.length
+      && result.writable[select].slice(1).every(Boolean)
+      && result.cells[select].slice(1).every(value => value === ""), "UNWRITABLE");
+    const cell = fields[select][1];
+    const doc = table.ownerDocument;
+    if (batch === undefined) {
+      cell.focus({ preventScroll: true });
+      require(cell.isConnected && doc.activeElement === cell && inspectGrid(label, table).result.stamp === expected, "CHANGED");
+      if (cell.getAttribute("aria-selected") !== "true") cell.click();
+    }
+    const chosen = table.querySelectorAll('[aria-selected="true"]');
+    const live = locate(payload.title, payload.heading, true);
+    require(live.table === table && live.label === label && doc.hasFocus() && doc.activeElement === cell
+      && chosen.length === 1 && chosen[0] === cell && inspectGrid(label, table).result.stamp === expected, "CHANGED");
+    if (batch !== undefined) {
+      // System keys can land in a different tab between commands. Scope the
+      // paste to this verified node, without reading or changing the clipboard.
+      const data = new doc.defaultView.DataTransfer();
+      data.setData("text/plain", gridText(batch, result, select));
+      cell.dispatchEvent(new doc.defaultView.ClipboardEvent("paste", {
+        clipboardData: data, bubbles: true, cancelable: true, composed: true,
+      }));
+    }
+    return { selected: select };
   }
 
   function planWrites(writes, fields, cells, width) {
@@ -166,7 +274,7 @@
     const guard = new MutationObserver(() => {});
     guard.observe(table, { subtree: true, childList: true, characterData: true, attributes: true });
     try {
-      el.dispatchEvent(new Event(choice !== undefined ? "change" : "input", { bubbles: true }));
+      el.dispatchEvent(new el.ownerDocument.defaultView.Event(choice !== undefined ? "change" : "input", { bubbles: true }));
       require(!guard.takeRecords().length, "CHANGED");
     } finally {
       guard.disconnect();
@@ -180,10 +288,16 @@
       && [headers, sections].every(a => Array.isArray(a) && a.length && new Set(a).size === a.length
         && a.every(s => typeof s === "string" && s.trim() && s === s.trim()))
       && headers.length <= 12 && sections.length <= 8);
-    const writing = writes !== undefined;
+    const writing = writes !== undefined || payload.select !== undefined;
     const target = locate(title, heading, writing);
     if (target.link) return target;
     const { label, table } = target;
+    if (table.tagName !== "TABLE") {
+      require(table.matches('[role="grid"],[role="table"]'), "CANVAS");
+      require(!writes, "UNWRITABLE");
+      return grid(label, table);
+    }
+    require(payload.select === undefined, "CHANGED");
     const { result, fields } = snapshot(label, table);
     if (!writing) return result;
     require(expected === result.stamp && (dryRun === undefined || typeof dryRun === "boolean"), "CHANGED");
@@ -212,7 +326,7 @@
   try {
     return JSON.stringify(run());
   } catch (code) {
-    const errors = ["CANVAS", "CHANGED", "NOT_FOUND", "AMBIGUOUS", "UNWRITABLE", "OPTION"];
+    const errors = ["TEXT", "CANVAS", "CHANGED", "NOT_FOUND", "AMBIGUOUS", "UNWRITABLE", "OPTION"];
     return JSON.stringify({ error: errors.includes(code) ? code : "UNAVAILABLE" });
   }
 }

@@ -19,6 +19,7 @@ mod system;
 mod window_ops;
 pub(crate) use native::clear_window_state;
 pub use native::init;
+pub(crate) use window_ops::grid_paste::GridWindow;
 
 fn fingerprint(bytes: &[u8]) -> String {
     bytes.iter().take(12).map(|b| format!("{b:02x}")).collect()

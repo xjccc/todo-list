@@ -1,0 +1,4 @@
+{
+  "extends": "../../tsconfig.json",
+  "include": ["./WeekAgenda.vue", "./week-agenda-entry.ts", "./week-agenda-fixture.ts", "./week-agenda.ts"]
+}

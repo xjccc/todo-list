@@ -1078,7 +1078,7 @@ async function testSmartRecognition() {
   assert.equal(await page.getByLabel("截止时间",{exact:true}).first().inputValue(),"10:00");
   await page.getByLabel("步骤 1").fill("核对版本");
   await button("确认写入 2 项").click();
-  await page.getByText("已确认写入 AI 建议").waitFor();
+  await page.getByText("已确认写入 AI 建议 · 到期提醒已关闭",{exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks.map(t=>t.title)),["上线","另一个项目","测试 BMS","核对版本"]);
   assert.equal(await draft.inputValue(),"");
   for(const label of ["更多设置","应用设置","AI 助手"])await button(label).click();
@@ -1293,7 +1293,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"确认写入 1 项"}).click();
   await page.getByRole("button",{name:"重试保存"}).waitFor();
   await page.getByRole("button",{name:"重试保存"}).click();
-  await page.getByText("已确认写入 AI 建议").waitFor();
+  await page.getByText("已确认写入 AI 建议 · 到期提醒已关闭",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").dueTime),"15:45");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").priority),"low");

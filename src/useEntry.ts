@@ -42,6 +42,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
   const generated = shallowRef<Entry>();
   const edited = shallowRef<Entry>();
   const stopped = ref(false);
+  const boundaryAccepted = ref(false);
   const local = computed(() => keep.value || composing.value ? null : localEntry(draft.value,clock()));
   const entry = computed(() => {
     if (keep.value || composing.value) return null;
@@ -49,6 +50,12 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     if (!generated.value || !local.value || !/(分钟|小时|天)后/.test(draft.value)) return generated.value ?? local.value;
     return {...generated.value, dueDate:local.value.dueDate, dueTime:local.value.dueTime};
   });
+  const needsBoundaryReview = computed(() => !!local.value?.needsBoundaryReview && !edited.value && !boundaryAccepted.value);
+  function confirmBoundary() {
+    if (!needsBoundaryReview.value) return;
+    suspend();
+    boundaryAccepted.value = true;
+  }
   const available = computed(() => !!prefs.value?.ready && prefs.value.mode !== "local" && !keep.value && !composing.value);
   const canRequest = computed(() => available.value && canSend());
   let generation = 0, readVersion = 0, timer: number | undefined;
@@ -64,7 +71,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     warning.value = "";
     reviewing.value = undefined;
     edited.value = generated.value = undefined;
-    stopped.value = false;
+    stopped.value = boundaryAccepted.value = false;
   }
   async function refresh() {
     const version = ++readVersion;
@@ -73,6 +80,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     if (value?.revision !== prefs.value?.revision || value?.profileRevision !== prefs.value?.profileRevision || !value?.ready) {
       cancel();
       cache = undefined;
+      if (generated.value) boundaryAccepted.value = false;
       generated.value = undefined;
     }
     prefs.value = value;
@@ -92,6 +100,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     if (!config || !available.value || !text || !canSend() || reviewing.value || busy.value || (!manual && !config.autoSend)) return;
     cancel();
     const id = generation;
+    boundaryAccepted.value = false;
     busy.value = true;
     warning.value = "";
     stopped.value = false;
@@ -152,6 +161,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
   }, {flush:"sync"});
   watch(() => localDay(clock()), () => {
     cache = undefined;
+    boundaryAccepted.value = false;
     if (!generated.value || edited.value) return;
     cancel();
     generated.value = undefined;
@@ -170,7 +180,7 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     window.removeEventListener("focus",refresh);
     window.removeEventListener("blur",cancel);
   });
-  return reactive({prefs, canRequest, entry, reviewing, busy, warning, generated, edited, refresh, skip, inspect, edit, recognize, suspend, suggest});
+  return reactive({prefs, canRequest, entry, reviewing, busy, warning, generated, edited, needsBoundaryReview, confirmBoundary, refresh, skip, inspect, edit, recognize, suspend, suggest});
 }
 
 export type EntryState = ReturnType<typeof useEntry>;

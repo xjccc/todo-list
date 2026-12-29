@@ -48,11 +48,18 @@ function dayOffset(word: string | undefined, now: Date): number {
 // Never strip a time from the middle, an ambiguous range or a partially matched number.
 function titleOutside(source: string, start: number, end: number): string | null {
   const before = source.slice(0, start);
-  const after = source.slice(end).trimStart();
+  const suffix = source.slice(end);
+  const after = suffix.trimStart();
+  const separated = /^\s/u.test(suffix);
+  // Explicit whitespace can separate a title beginning with a clock unit,
+  // but a bare unit sequence or a unit followed by a partial range is still
+  // not a task title.
+  const incompleteClock = /^[点分秒半刻][点分秒半刻整钟\s]*(?:(?:[到至~～—-]\s*)?[\d零〇一二两三四五六七八九十]+[点分秒半刻整钟\s]*)?$/u.test(after);
   if (/每$/.test(before) || /大\s*后天|(?:上|下下|每|隔)\s*[一二两三四五六七八九十\d]*个?\s*(?:周|星期|礼拜)/.test(source)) return null;
   if (before && after && !/^(之前|前)$/.test(after)) return null;
   if (/[\d.:：/+~～—\-零〇一二两三四五六七八九十]$/.test(before)
-    || /^[\d.:：/+~～—\-零〇一二两三四五六七八九十点分秒半刻]/.test(after)) return null;
+    || /^[\d.:：/+~～—\-零〇一二两三四五六七八九十]/.test(after)
+    || (/^[点分秒半刻]/.test(after) && (!separated || incompleteClock))) return null;
   const title = (before || after.replace(/^(?:之前|前(?!(?:往|台|线|端|景|期|辈|言|门|天)))/, ""))
     .replace(/^[\s，,]+|[\s，,]+$/gu, "");
   // An unsupported date left in the title must not turn a trailing clock
@@ -69,6 +76,7 @@ interface CalendarEntry {
   title: string;
   dueTime: string | null;
   daysAhead: number;
+  needsBoundaryReview?: true;
 }
 
 function calendarEntry(source: string, now: Date): CalendarEntry | null {
@@ -95,13 +103,16 @@ function calendarEntry(source: string, now: Date): CalendarEntry | null {
     : tail?.endsWith("分") ? numberValue(tail.slice(0, -1).trim()) : 0;
   if (!(hour >= 0 && hour < 24 && minute >= 0 && minute < 60)) return null;
   const dueTime = String(hour).padStart(2, "0") + ":" + String(minute).padStart(2, "0");
-  return { title, dueTime, daysAhead };
+  // Optional Chinese clock suffixes can also begin a task name. A glued
+  // suffix is a valid suggestion, but must never silently discard title text.
+  const gluedSuffix = first.index === 0 && !!tail && /^[^\s，,]/u.test(source.slice(time.index + time[0].length));
+  return { title, dueTime, daysAhead, ...(gluedSuffix ? { needsBoundaryReview: true as const } : {}) };
 }
 
 // Compatibility for callers that only accept clock expressions, never a date alone.
 export function parseQuickDeadline(text: string) {
   const result = calendarEntry(text.trim(), new Date());
-  return result?.dueTime ? { ...result, dueTime: result.dueTime } : null;
+  return result?.dueTime ? { title: result.title, dueTime: result.dueTime, daysAhead: result.daysAhead } : null;
 }
 
 export interface ParsedEntry {
@@ -109,6 +120,7 @@ export interface ParsedEntry {
   dueDate: string;
   dueTime: string | null;
   remindBefore?: number;
+  needsBoundaryReview?: true;
 }
 
 export function parseEntry(text: string, now: Date): ParsedEntry | null {
@@ -120,6 +132,7 @@ export function parseEntry(text: string, now: Date): ParsedEntry | null {
   const source = lead ? raw.slice(0, lead.index).replace(/[\s，,]+$/u, "") : raw;
   const offsets = Array.from(source.matchAll(relative));
   let title: string, dueTime: string | null;
+  let needsBoundaryReview: true | undefined;
   const date = new Date(now);
   if (offsets.length) {
     if (offsets.length !== 1 || source.match(clock) || source.match(dayWord)) return null;
@@ -134,11 +147,13 @@ export function parseEntry(text: string, now: Date): ParsedEntry | null {
     if (!result) return null;
     title = result.title;
     dueTime = result.dueTime;
+    needsBoundaryReview = result.needsBoundaryReview;
     date.setDate(date.getDate() + result.daysAhead);
   }
   const dueDate = localDay(date);
   if (!validCalendarDate(dueDate) || (lead && !dueTime)) return null;
-  return { title, dueDate, dueTime, ...(remindBefore === null ? {} : { remindBefore }) };
+  return { title, dueDate, dueTime, ...(remindBefore === null ? {} : { remindBefore }),
+    ...(needsBoundaryReview ? { needsBoundaryReview } : {}) };
 }
 
 // Browsers silently concatenate lines pasted into a one-line input.

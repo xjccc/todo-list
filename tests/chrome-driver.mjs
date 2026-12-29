@@ -18,6 +18,23 @@ const write = { ...read, op: "write" };
 function browser(options = {}) {
   const { pid = 770, count = 1, windows = [[url]] } = options;
   const events = [];
+  const connections = [];
+  function runningApp({
+    processIdentifier = pid, terminated = false, activationPolicy = 0,
+    bundleIdentifier = "com.google.Chrome", instance = processIdentifier,
+  } = {}) {
+    return {
+      processIdentifier, activationPolicy, bundleIdentifier, instance,
+      valueForKey(key) {
+        assert.equal(key, "terminated");
+        return terminated;
+      },
+      isEqual: app => app.instance === instance,
+    };
+  }
+  const defaults = Array.from({ length: count }, (_, i) => ({ processIdentifier: pid + i }));
+  const records = (options.records ?? defaults).map(runningApp);
+  const apps = { count: options.boxCount ? Object(records.length) : records.length, objectAtIndex: i => records[i] };
   function makeTab(id, address) {
     return {
       id: () => id,
@@ -49,11 +66,12 @@ function browser(options = {}) {
     const stdin = typeof request === "string" ? request : JSON.stringify(request);
     const output = driver.runInNewContext({
       Application: id => {
+        connections.push(id);
         assert.equal(id, pid);
         return { windows: () => chromeWindows, Tab: properties => properties };
       },
       delay: () => events.push("delay"),
-      ObjC: { import() {}, unwrap: value => value },
+      ObjC: { import() {}, unwrap: value => value instanceof Number ? value.valueOf() : value },
       $: {
         NSUTF8StringEncoding: 4,
         NSWorkspace: { sharedWorkspace: { frontmostApplication: { processIdentifier: options.front ?? pid } } },
@@ -62,7 +80,12 @@ function browser(options = {}) {
         NSRunningApplication: {
           runningApplicationsWithBundleIdentifier(bundle) {
             assert.equal(bundle, "com.google.Chrome");
-            return { count, objectAtIndex: () => ({ processIdentifier: pid }) };
+            if (options.discoveryError) throw new Error("private data");
+            return apps;
+          },
+          runningApplicationWithProcessIdentifier(id) {
+            assert.equal(id, pid);
+            return runningApp(options.current);
           },
         },
       },
@@ -70,7 +93,7 @@ function browser(options = {}) {
     assert.doesNotMatch(output, /private data/);
     return JSON.parse(output);
   }
-  return { send, events };
+  return { send, events, connections };
 }
 
 function rejected(request, options, expected = []) {
@@ -108,6 +131,63 @@ test("missing, ambiguous and private browser contexts never open or execute", ()
       { windows: [[url], [other]], incognito: 1 }, { windows: [[other], [other]] },
       { windows: [[url, url]] }, { windows: [[url], [url]] },
     ]) rejected(request, options);
+  }
+});
+
+test("only a unique live Chrome GUI process is used despite duplicate or inactive AppKit records", () => {
+  const bug = "https://devops.aliyun.com/projex/project/my-p_1/bug/issue-1";
+  const { send, events, connections } = browser({
+    windows: [[bug]],
+    records: [
+      { processIdentifier: 111, terminated: true },
+      { processIdentifier: -1 },
+      { processIdentifier: 112, activationPolicy: 1 },
+      { processIdentifier: 113, activationPolicy: 2 },
+      {}, {},
+    ],
+  });
+  assert.deepEqual(send({ ...open, site: "yunxiao", url: bug }), { tab, opened: false });
+  assert.equal(send({ ...read, site: "yunxiao", url: bug }).tab, tab);
+  assert.deepEqual(connections, [770, 770]);
+  assert.deepEqual(events, ["execute 101", "page 101"]);
+});
+
+test("boxed AppKit values are read as numbers before validating the process and tab binding", () => {
+  const { send, connections } = browser({
+    boxCount: true,
+    records: [{ processIdentifier: Object(770), instance: 770, activationPolicy: Object(0), terminated: Object(0) }],
+  });
+  assert.equal(send(open).tab, tab);
+  assert.match(send({ ...read, tab: "999/100/101" }).error, /变化/);
+  assert.deepEqual(connections, [770]);
+});
+
+test("discovery distinguishes absent, ambiguous and unverified processes before contacting Chrome", () => {
+  for (const [options, reason] of [
+    [{ count: 0 }, /未找到/],
+    [{ records: [{ terminated: true }] }, /未找到/],
+    [{ count: 2 }, /多个/],
+    [{ records: [{}, { instance: "another launch" }] }, /多个|无法核实/],
+    [{ records: [{}, { processIdentifier: 0 }] }, /无法核实/],
+    [{ records: [{ processIdentifier: "770" }] }, /无法核实/],
+    [{ records: [{ processIdentifier: null }] }, /无法核实/],
+    [{ records: [{ terminated: null }] }, /无法核实/],
+    [{ records: [{ activationPolicy: null }] }, /无法核实/],
+    [{ records: [{ bundleIdentifier: "com.google.Chrome.beta" }] }, /无法核实/],
+    [{ current: { instance: "pid reused" } }, /无法核实/],
+    [{ current: { terminated: true } }, /无法核实/],
+    [{ current: { bundleIdentifier: "com.google.Chrome.beta" } }, /无法核实/],
+    [{ current: { activationPolicy: 1 } }, /无法核实/],
+    [{ discoveryError: true }, /无法核实/],
+  ]) {
+    const { send, events, connections } = browser(options);
+    for (const request of [open, read, write]) {
+      const reply = send(request);
+      assert.match(reply.error, reason);
+      assert.doesNotMatch(reply.error, /登录|JavaScript/);
+    }
+    assert.deepEqual(connections, []);
+    assert.deepEqual(events, []);
   }
 });
 
@@ -166,6 +246,8 @@ test("grid approval needs the selected tab and pasting needs foreground Chrome",
   rejected(select, { front: 1000 });
   rejected({ ...select, tab: "770/200/201" }, { windows: [[other], [url]] });
   assert.equal(browser().send(select).tab, tab);
+  assert.equal(browser({ front: Object(770) }).send(select).tab, tab);
+  rejected(select, { front: Object(771) });
 });
 
 test("defect tabs are isolated from the wiki adapter and bind every operation to the same URL and window", () => {

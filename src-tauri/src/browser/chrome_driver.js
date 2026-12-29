@@ -24,10 +24,66 @@ function request() {
   return null;
 }
 
+// AppKit scalars may cross the JXA bridge as numbers or boxed NSNumbers.
+function nativeInteger(value) {
+  const n = typeof value === "number" ? value : ObjC.unwrap(value);
+  if (!Number.isSafeInteger(n)) throw new Error("Invalid AppKit integer");
+  return n;
+}
+
+function hasTerminated(app) {
+  const value = ObjC.unwrap(app.valueForKey("terminated"));
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  throw new Error("Invalid AppKit termination status");
+}
+
+const chromeBundle = "com.google.Chrome";
+
+function chromePID(app) {
+  if (hasTerminated(app)) return null;
+  const policy = nativeInteger(app.activationPolicy);
+  if (policy === 1 || policy === 2) return null; // Accessory or prohibited, not a regular GUI app.
+  if (policy !== 0 || ObjC.unwrap(app.bundleIdentifier) !== chromeBundle) throw new Error("Invalid Chrome identity");
+  const pid = nativeInteger(app.processIdentifier);
+  if (pid === -1) return null; // AppKit record without a corresponding process.
+  if (pid <= 0) throw new Error("Invalid Chrome PID");
+  return pid;
+}
+
+function chromeProcess() {
+  const failed = { error: "系统无法核实 Google Chrome 进程，请待浏览器启动完成后重新核对" };
+  try {
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(chromeBundle);
+    const count = nativeInteger(apps.count);
+    if (count < 0) return failed;
+    let selected;
+    for (let i = 0; i < count; i++) {
+      const app = apps.objectAtIndex(i);
+      const pid = chromePID(app);
+      if (pid === null) continue;
+      if (selected && (selected.pid !== pid || !selected.app.isEqual(app))) {
+        return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
+      }
+      selected = { app, pid };
+    }
+    if (!selected) return { error: "未找到运行中的 Google Chrome 主进程，请打开正式版 Chrome 普通窗口" };
+
+    // Confirm the same application instance still owns this PID before sending Apple events.
+    const { app, pid } = selected;
+    const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+    if (!current || !app.isEqual(current) || chromePID(current) !== pid) return failed;
+    return { pid };
+  } catch (_) {
+    return failed;
+  }
+}
+
 function dispatch(r) {
-  const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("com.google.Chrome");
-  if (apps.count !== 1) return { error: "请先打开一个已登录目标网站的 Google Chrome" };
-  const pid = apps.objectAtIndex(0).processIdentifier;
+  const target = chromeProcess();
+  if (target.error) return target;
+  const pid = target.pid;
+  if (r.tab && !r.tab.startsWith(pid + "/")) return changed;
   const chrome = Application(pid);
   const windows = chrome.windows();
   if (!windows.length || windows.some(w => w.mode() !== "normal")) {
@@ -70,7 +126,7 @@ function dispatch(r) {
   if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
     return { error: "请先在 Chrome 窗口选中目标表格标签，再核对填写内容" };
   }
-  if (r.op === "select" && ($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
+  if (r.op === "select" && (nativeInteger($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) !== pid
       || windows[0].id() !== match.win.id())) return changed;
 
   // Also check the committed URL inside the renderer, after Apple event delivery.

@@ -67,3 +67,41 @@ pub(crate) fn send(driver: Driver, input: Value) -> Result<Reply> {
     }
     Ok(reply)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn jxa_reads_native_process_records_without_contacting_a_browser() {
+    // Exercise the bridge on osascript itself. Do not include browser discovery
+    // or dispatch, and never ask for automation permission on the CI host.
+    let (helpers, _) = include_str!("chrome_driver.js")
+        .split_once("function chromeProcess()")
+        .unwrap();
+    let check = r#"
+function run() {
+  const app = $.NSRunningApplication.currentApplication;
+  const apps = $.NSArray.arrayWithObject(app);
+  if (nativeInteger(apps.count) !== 1 || nativeInteger($.NSNumber.numberWithInt(1)) !== 1)
+    throw new Error("AppKit count mismatch");
+  const record = apps.objectAtIndex(0);
+  const pid = nativeInteger(record.processIdentifier);
+  if (pid <= 0 || pid !== nativeInteger($.NSProcessInfo.processInfo.processIdentifier)
+      || !app.isEqual(record) || hasTerminated(record))
+    throw new Error("AppKit identity mismatch");
+  const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+  if (!app.isEqual(current) || nativeInteger(current.processIdentifier) !== pid)
+    throw new Error("AppKit process lookup mismatch");
+  nativeInteger(record.activationPolicy);
+  return "ok";
+}
+"#;
+    let result = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &format!("{helpers}{check}")])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
+}

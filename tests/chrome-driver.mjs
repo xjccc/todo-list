@@ -24,17 +24,19 @@ function browser(options = {}) {
     bundleIdentifier = "com.google.Chrome", instance = processIdentifier,
   } = {}) {
     return {
-      processIdentifier, activationPolicy, bundleIdentifier, instance,
+      bundleIdentifier, instance,
       valueForKey(key) {
-        assert.equal(key, "terminated");
-        return terminated;
+        const value = { processIdentifier, activationPolicy, terminated }[key];
+        if (key === "terminated" && typeof value === "boolean") return { stringValue: value ? "1" : "0" };
+        if (typeof value === "number" || value instanceof Number) return { stringValue: String(value) };
+        return value;
       },
       isEqual: app => app.instance === instance,
     };
   }
   const defaults = Array.from({ length: count }, (_, i) => ({ processIdentifier: pid + i }));
   const records = (options.records ?? defaults).map(runningApp);
-  const apps = { count: options.boxCount ? Object(records.length) : records.length, objectAtIndex: i => records[i] };
+  const apps = { count: String(records.length), records };
   function makeTab(id, address) {
     return {
       id: () => id,
@@ -71,10 +73,10 @@ function browser(options = {}) {
         return { windows: () => chromeWindows, Tab: properties => properties };
       },
       delay: () => events.push("delay"),
-      ObjC: { import() {}, unwrap: value => value instanceof Number ? value.valueOf() : value },
+      ObjC: { import() {}, unwrap: value => value === apps ? apps.records : value },
       $: {
         NSUTF8StringEncoding: 4,
-        NSWorkspace: { sharedWorkspace: { frontmostApplication: { processIdentifier: options.front ?? pid } } },
+        NSWorkspace: { sharedWorkspace: { frontmostApplication: runningApp({ processIdentifier: options.front ?? pid }) } },
         NSFileHandle: { fileHandleWithStandardInput: { readDataToEndOfFile: stdin } },
         NSString: { alloc: { initWithDataEncoding: (data, encoding) => encoding === 4 ? data : "" } },
         NSRunningApplication: {
@@ -152,9 +154,8 @@ test("only a unique live Chrome GUI process is used despite duplicate or inactiv
   assert.deepEqual(events, ["execute 101", "page 101"]);
 });
 
-test("boxed AppKit values are read as numbers before validating the process and tab binding", () => {
+test("the driver reads the array and boxed process fields independently of native scalar types", () => {
   const { send, connections } = browser({
-    boxCount: true,
     records: [{ processIdentifier: Object(770), instance: 770, activationPolicy: Object(0), terminated: Object(0) }],
   });
   assert.equal(send(open).tab, tab);
@@ -170,6 +171,11 @@ test("discovery distinguishes absent, ambiguous and unverified processes before 
     [{ records: [{}, { instance: "another launch" }] }, /多个|无法核实/],
     [{ records: [{}, { processIdentifier: 0 }] }, /无法核实/],
     [{ records: [{ processIdentifier: "770" }] }, /无法核实/],
+    [{ records: [{ processIdentifier: 1.5 }] }, /无法核实/],
+    [{ records: [{ processIdentifier: Number.MAX_SAFE_INTEGER + 1 }] }, /无法核实/],
+    [{ records: [{ processIdentifier: { stringValue: "0770" } }] }, /无法核实/],
+    [{ records: [{ processIdentifier: { stringValue: "770 " } }] }, /无法核实/],
+    [{ records: [{ terminated: 2 }] }, /无法核实/],
     [{ records: [{ processIdentifier: null }] }, /无法核实/],
     [{ records: [{ terminated: null }] }, /无法核实/],
     [{ records: [{ activationPolicy: null }] }, /无法核实/],

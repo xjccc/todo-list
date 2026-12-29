@@ -79,18 +79,20 @@ fn jxa_reads_native_process_records_without_contacting_a_browser() {
     let check = r#"
 function run() {
   const app = $.NSRunningApplication.currentApplication;
-  const apps = $.NSArray.arrayWithObject(app);
-  if (nativeInteger(apps.count) !== 1 || nativeInteger($.NSNumber.numberWithInt(1)) !== 1)
+  const apps = applicationRecords($.NSArray.arrayWithObject(app));
+  if (apps.length !== 1 || applicationRecords($.NSArray.array).length !== 0)
     throw new Error("AppKit count mismatch");
-  const record = apps.objectAtIndex(0);
-  const pid = nativeInteger(record.processIdentifier);
-  if (pid <= 0 || pid !== nativeInteger($.NSProcessInfo.processInfo.processIdentifier)
-      || !app.isEqual(record) || hasTerminated(record))
+  const record = apps[0];
+  const pid = processInteger(record, "processIdentifier");
+  if (pid <= 0 || pid !== processInteger($.NSProcessInfo.processInfo, "processIdentifier"))
+    throw new Error("AppKit PID mismatch");
+  if (!app.isEqual(record) || hasTerminated(record))
     throw new Error("AppKit identity mismatch");
   const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-  if (!app.isEqual(current) || nativeInteger(current.processIdentifier) !== pid)
+  if (!app.isEqual(current) || processInteger(current, "processIdentifier") !== pid)
     throw new Error("AppKit process lookup mismatch");
-  nativeInteger(record.activationPolicy);
+  if (![0, 1, 2].includes(processInteger(record, "activationPolicy")))
+    throw new Error("AppKit policy mismatch");
   return "ok";
 }
 "#;

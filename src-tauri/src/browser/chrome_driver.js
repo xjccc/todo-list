@@ -24,17 +24,29 @@ function request() {
   return null;
 }
 
-// AppKit scalars may cross the JXA bridge as numbers or boxed NSNumbers.
-function nativeInteger(value) {
-  const n = typeof value === "number" ? value : ObjC.unwrap(value);
-  if (!Number.isSafeInteger(n)) throw new Error("Invalid AppKit integer");
-  return n;
+// Shallow unwrap keeps the NSRunningApplication handles. Use the JS array
+// length instead of comparing a bridged NSUInteger with a JS number.
+function applicationRecords(array) {
+  const records = ObjC.unwrap(array);
+  if (!Array.isArray(records)) throw new Error("Invalid AppKit application list");
+  return records;
+}
+
+// KVC boxes these scalar properties as NSNumber. Read its decimal string so
+// pid_t and NSInteger don't depend on the bridge's native integer width.
+function processInteger(app, key) {
+  const text = ObjC.unwrap(app.valueForKey(key).stringValue);
+  const value = Number(text);
+  if (typeof text !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(text) || !Number.isSafeInteger(value)) {
+    throw new Error("Invalid AppKit " + key);
+  }
+  return value;
 }
 
 function hasTerminated(app) {
-  const value = ObjC.unwrap(app.valueForKey("terminated"));
-  if (value === true || value === 1) return true;
-  if (value === false || value === 0) return false;
+  const value = processInteger(app, "terminated");
+  if (value === 1) return true;
+  if (value === 0) return false;
   throw new Error("Invalid AppKit termination status");
 }
 
@@ -42,10 +54,10 @@ const chromeBundle = "com.google.Chrome";
 
 function chromePID(app) {
   if (hasTerminated(app)) return null;
-  const policy = nativeInteger(app.activationPolicy);
+  const policy = processInteger(app, "activationPolicy");
   if (policy === 1 || policy === 2) return null; // Accessory or prohibited, not a regular GUI app.
   if (policy !== 0 || ObjC.unwrap(app.bundleIdentifier) !== chromeBundle) throw new Error("Invalid Chrome identity");
-  const pid = nativeInteger(app.processIdentifier);
+  const pid = processInteger(app, "processIdentifier");
   if (pid === -1) return null; // AppKit record without a corresponding process.
   if (pid <= 0) throw new Error("Invalid Chrome PID");
   return pid;
@@ -54,12 +66,9 @@ function chromePID(app) {
 function chromeProcess() {
   const failed = { error: "系统无法核实 Google Chrome 进程，请待浏览器启动完成后重新核对" };
   try {
-    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(chromeBundle);
-    const count = nativeInteger(apps.count);
-    if (count < 0) return failed;
+    const apps = applicationRecords($.NSRunningApplication.runningApplicationsWithBundleIdentifier(chromeBundle));
     let selected;
-    for (let i = 0; i < count; i++) {
-      const app = apps.objectAtIndex(i);
+    for (const app of apps) {
       const pid = chromePID(app);
       if (pid === null) continue;
       if (selected && (selected.pid !== pid || !selected.app.isEqual(app))) {
@@ -126,7 +135,7 @@ function dispatch(r) {
   if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
     return { error: "请先在 Chrome 窗口选中目标表格标签，再核对填写内容" };
   }
-  if (r.op === "select" && (nativeInteger($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) !== pid
+  if (r.op === "select" && (processInteger($.NSWorkspace.sharedWorkspace.frontmostApplication, "processIdentifier") !== pid
       || windows[0].id() !== match.win.id())) return changed;
 
   // Also check the committed URL inside the renderer, after Apple event delivery.

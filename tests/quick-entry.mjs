@@ -90,7 +90,7 @@ function contrastRatio(a,b) {
 }
 function fixture(){
   window.isTauri=true;
-  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],searchCalls:[],editCalls:[],expands:[],searchDelays:{},failAfterCommit:false,rejectNextEditDate:false,delay:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
+  const state=window.quickFixture={calls:[],tasks:[],receipts:new Map(),callbacks:new Map(),events:new Map(),next:0,hidden:0,hideCalls:[],searchCalls:[],editCalls:[],expands:[],searchDelays:{},failAfterCommit:false,rejectNextEditDate:false,failHide:false,appearance:{material:"liquidGlass",theme:"system",surface:"system"},appearanceFail:false,appearanceDelay:0};
   window.__TAURI_INTERNALS__={
     metadata:{currentWindow:{label:"quick-entry"},currentWebview:{label:"quick-entry"}},
     transformCallback:(handler)=>{const id=++state.next;state.callbacks.set(id,handler);return id;},
@@ -160,7 +160,10 @@ function fixture(){
       }
       if(command==="quick_entry_submit"){
         state.calls.push(structuredClone(args));
-        if(state.delay)await new Promise(resolve=>setTimeout(resolve,300));
+        if(state.holdNextSubmit){
+          state.holdNextSubmit=false;
+          await new Promise(resolve=>{state.releaseSubmit=resolve;});
+        }
         if(state.rejectBatch && args.items) {
           state.rejectBatch=false;
           throw "BATCH_REJECTED: 本次没有保存";
@@ -458,11 +461,14 @@ async function checkBugLink(browser,width){
   await page.evaluate(()=>window.quickFixture.bugs.malformed=false);
   await read.click({trial:true});
   await input.press("Enter");
-  await confirm.waitFor();
+  // Check and click in one task, while the activation guard is still active.
+  assert.equal(await confirm.evaluate(node=>{
+    const locked=node.disabled;
+    node.click();
+    return locked;
+  }),true);
   await page.getByText(/计划开始时间.*未设置/).waitFor();
   assert.equal(await page.getByText(/被覆盖/).count(),0);
-  assert.equal(await confirm.isDisabled(),true);
-  await confirm.evaluate(node=>node.click());
   await input.press("Enter");
   assert.deepEqual(await starts(),[]);
   await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
@@ -595,8 +601,12 @@ try{
     await input.fill("复盘用户输入");
     await page.getByRole("button",{name:"新建待办"}).waitFor();
     await page.waitForFunction(()=>!document.querySelector(".submit").disabled);
-    await page.evaluate(()=>{window.quickFixture.failAfterCommit=true;window.quickFixture.delay=true;});
-    await input.press("Enter");await input.press("Enter");
+    // Keep the first submission pending until both key presses have arrived.
+    await page.evaluate(()=>{window.quickFixture.failAfterCommit=true;window.quickFixture.holdNextSubmit=true;});
+    await input.press("Enter");
+    await page.waitForFunction(()=>!!window.quickFixture.releaseSubmit);
+    await input.press("Enter");
+    await page.evaluate(()=>window.quickFixture.releaseSubmit());
     await page.getByRole("alert").waitFor();
     const alert=page.getByRole("alert");
     assert.equal(await alert.evaluate(el=>{
@@ -940,7 +950,6 @@ try{
     await editTime.fill("21:20");
     await create(["整理","2026-12-25","21:20"]);
     await page.evaluate(()=>{
-      window.quickFixture.delay=false;
       window.quickFixture.appearance.remindersEnabled=false;
       window.quickFixture.emit("quick-entry-focus");
     });

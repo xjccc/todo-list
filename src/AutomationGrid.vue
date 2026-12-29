@@ -9,16 +9,17 @@ const visible = ref(false);
 const source = ref("");
 const plan = computed(() => source.value && gridRanges(source.value, props.layout, props.groups));
 
-function toggle(event: Event) {
-  visible.value = (event.currentTarget as HTMLDetailsElement).open;
+// Native toggle events can coalesce across a quick close and reopen.
+function toggle() {
+  visible.value = !visible.value;
   if (!visible.value) source.value = "";
 }
 </script>
 
 <template>
   <div class="grid-assist">
-    <details @toggle="toggle">
-      <summary>核对原表空行</summary>
+    <details :open="visible">
+      <summary @click.prevent="toggle">核对原表空行</summary>
       <p>从目标姓名下复制完整表格，含表头、分区列和末尾空行。仅在本机检查，收起即清除。</p>
       <textarea aria-label="原表内容" v-model="source" placeholder="在此粘贴原表，保留空白行" spellcheck="false" autocomplete="off"/>
       <template v-if="plan">

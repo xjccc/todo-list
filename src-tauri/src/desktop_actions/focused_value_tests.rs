@@ -5,7 +5,9 @@ const TEXT: &str = "TL-080";
 struct WebField {
     app: Fixture,
     change: &'static str,
+    from_todo: bool,
     focused: Cell<bool>,
+    focused_snapshots: Cell<u8>,
     confirmed_focus: Cell<bool>,
     verified_original: Cell<bool>,
     sent: Cell<bool>,
@@ -31,11 +33,17 @@ impl WebField {
         Self {
             app,
             change,
+            from_todo: false,
             focused: Cell::new(false),
+            focused_snapshots: Cell::new(0),
             confirmed_focus: Cell::new(false),
             verified_original: Cell::new(false),
             sent: Cell::new(false),
         }
+    }
+
+    fn activated(&self) -> bool {
+        self.focused.get() && (!self.change.starts_with("slow") || self.focused_snapshots.get() > 0)
     }
 
     fn receipt(&self, action: &str, label: &str) -> Value {
@@ -53,17 +61,52 @@ impl Driver for WebField {
         }
         let value = match args[0] {
             "list-windows" if args.len() == 1 => {
-                let stolen = focused && matches!(self.change, "front" | "front-layout")
+                let activated = self.activated() && self.change != "slow-bounce";
+                let moved = self.change == "already-active"
+                    || activated
+                        && (self.from_todo || matches!(self.change, "front" | "front-layout"))
                     || self.change == "layout-late-front" && self.verified_original.get();
-                let mut result = json!([{"id":"w-56","pid":12,"process_instance":"current","is_focused":!stolen}]);
+                let returned = self.change == "returned" && self.confirmed_focus.get()
+                    || self.change == "after-write" && self.sent.get();
+                let pid = if self.from_todo {
+                    std::process::id()
+                } else {
+                    12
+                };
+                let current = json!({"id":"w-56","pid":pid,"process_instance":"current","is_focused":!moved || returned});
+                let mut result = vec![current];
                 if self.change != "missing" {
                     let mut window = self.app.windows[0].clone();
-                    window["is_focused"] = json!(stolen);
-                    result.as_array_mut().unwrap().push(window);
+                    window["is_focused"] = json!(moved && !returned);
+                    if moved {
+                        match self.change {
+                            "sibling" => {
+                                let mut sibling = window.clone();
+                                sibling["id"] = json!("w-60");
+                                result.push(sibling);
+                                window["is_focused"] = json!(false);
+                            }
+                            "reused" => window["process_instance"] = json!("restarted"),
+                            "wrong-pid" => window["pid"] = json!(7),
+                            "ambiguous" => result[0]["is_focused"] = json!(true),
+                            "collision" => result.push(window.clone()),
+                            _ => {}
+                        }
+                    }
+                    result.push(window);
                 }
-                result
+                Value::Array(result)
+            }
+            "list-windows" if self.from_todo && focused => {
+                let mut windows = self.app.windows.clone();
+                windows[0]["is_focused"] = json!(self.activated() && self.change != "disagrees");
+                if self.activated() && self.change == "slow-title" {
+                    windows[0]["title"] = json!("不同窗口标题");
+                }
+                windows
             }
             "snapshot" if focused => {
+                self.focused_snapshots.set(self.focused_snapshots.get() + 1);
                 let mut view = self.app.snapshot.clone();
                 view["snapshot_id"] = json!("new");
                 let page = &mut view["tree"]["children"][0];
@@ -72,6 +115,9 @@ impl Driver for WebField {
                 page["children"][0]["states"] = json!(["focused"]);
                 match self.change {
                     "duplicate" => page["children"][1]["states"] = json!(["focused"]),
+                    "slow-page" if self.focused_snapshots.get() > 1 => {
+                        page["name"] = json!("新文档")
+                    }
                     "page" => page["name"] = json!("另一个文档"),
                     "lost-value" => {
                         page["children"][0]["available_actions"] = json!(["TypeText", "SetFocus"])
@@ -203,7 +249,7 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
         assert!(preview.foreground_available && !d.focused.get() && !d.sent.get());
         let result = focused_value::write(&d, &step, TEXT, &preview.detail);
         match change {
-            "none" | "delayed" => result.unwrap(),
+            "none" | "delayed" => assert!(matches!(result, Ok(Outcome::Done(_)))),
             "partial" | "wrong-value" => assert!(
                 matches!(result, Err(DispatchError::Uncertain(_))),
                 "{change}"
@@ -292,4 +338,111 @@ fn the_same_toolbar_layout_change_before_our_focus_request_still_blocks() {
     };
     assert!(message.contains("发送指令前") && message.contains("OUTER_CONTEXT_CHANGED"));
     assert!(!d.focused.get() && !d.sent.get());
+}
+
+#[test]
+fn headless_focus_can_raise_only_the_confirmed_target_and_never_authorizes_typing() {
+    for change in [
+        "none",
+        "layout",
+        "delayed",
+        "wrong-focus",
+        "sibling",
+        "reused",
+        "wrong-pid",
+        "ambiguous",
+        "collision",
+        "disagrees",
+        "returned",
+        "page",
+        "duplicate",
+        "autofill",
+        "late",
+        "layout-account",
+        "layout-recipient",
+        "layout-tab",
+        "layout-lost",
+        "layout-stale-new",
+        "partial",
+        "after-write",
+    ] {
+        let mut d = WebField::new(change);
+        d.from_todo = true;
+        let step = d.app.step(Kind::AppFill, "#entry");
+        let preview = prepare_preview(&d, &step, TEXT).unwrap();
+        let result = execute(&d, &step, TEXT, &preview, false);
+        match change {
+            "none" | "layout" | "delayed" => {
+                assert!(
+                    matches!(result, Ok(Outcome::TargetActive(msg)) if msg.contains("未模拟按键")),
+                    "{change}"
+                );
+            }
+            "partial" | "after-write" => assert!(
+                matches!(result, Err(DispatchError::Uncertain(_))),
+                "{change}"
+            ),
+            _ => assert!(matches!(result, Err(DispatchError::Blocked(_))), "{change}"),
+        }
+        let wrote = matches!(
+            change,
+            "none" | "layout" | "delayed" | "partial" | "after-write"
+        );
+        assert_eq!(d.sent.get(), wrote, "{change}");
+        if wrote {
+            assert!(
+                d.verified_original.get() && d.confirmed_focus.get(),
+                "{change}"
+            );
+        }
+    }
+}
+
+#[test]
+fn initially_active_target_also_defers_the_next_desktop_approval() {
+    for already_focused in [false, true] {
+        let mut d = WebField::new("already-active");
+        d.app.windows[0]["is_focused"] = json!(true);
+        d.focused.set(already_focused);
+        let step = d.app.step(Kind::AppFill, "#entry");
+        let preview = prepare_preview(&d, &step, TEXT).unwrap();
+        let result = execute(&d, &step, TEXT, &preview, false);
+        assert!(matches!(result, Ok(Outcome::TargetActive(_))));
+        assert!(d.sent.get() && d.confirmed_focus.get());
+    }
+}
+
+#[test]
+fn late_activation_requires_a_second_read_of_the_same_document() {
+    for change in ["slow", "slow-page", "slow-bounce", "slow-title"] {
+        let mut d = WebField::new(change);
+        d.from_todo = true;
+        let step = d.app.step(Kind::AppFill, "#entry");
+        let preview = prepare_preview(&d, &step, TEXT).unwrap();
+        let result = execute(&d, &step, TEXT, &preview, false);
+        let reads = if matches!(change, "slow" | "slow-page") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(d.focused_snapshots.get(), reads, "{change}");
+        if change == "slow" {
+            assert!(matches!(result, Ok(Outcome::TargetActive(_))));
+            assert!(d.sent.get() && d.verified_original.get() && d.confirmed_focus.get());
+        } else {
+            assert!(matches!(result, Err(DispatchError::Blocked(_))));
+            assert!(!d.sent.get());
+        }
+    }
+}
+
+#[test]
+fn unrelated_captures_still_reject_a_focus_edge_with_identical_window_details() {
+    let mut d = WebField::new("slow");
+    d.from_todo = true;
+    d.focused.set(true);
+    let step = d.app.step(Kind::AppClick, "#check");
+    assert!(matches!(inspect(&d, &step.app, step.kind), Err(reason) if reason == CHANGED));
+    assert_eq!(d.focused_snapshots.get(), 1);
+    assert!(!d.sent.get());
 }

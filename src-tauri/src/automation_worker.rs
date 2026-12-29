@@ -122,7 +122,7 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     match desktop_preview.as_ref().and_then(|p| p.fill) {
         Some(desktop_actions::FillMethod::FocusedValue) => {
             detail.push_str(
-                "后台定位填写，先在应用内聚焦，再向空文本框写入一次。应用可能切换窗口或自动保存\n",
+                "后台定位填写，仅向原空文本框写入一次。若目标窗口自行前置，仍按原控件写入，不模拟按键，应用可能自动保存\n",
             );
             detail.push_str(&text);
         }
@@ -177,6 +177,7 @@ enum Response {
     Blocked(String),
     Stop(String),
     Done(String),
+    TargetActive(String),
     Watching(u64),
     Finish,
 }
@@ -199,6 +200,9 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             .map_err(|_| "桌面操作中断，请核对应用内结果")?;
             match delivery {
                 Ok(desktop_actions::Outcome::Done(result)) => result,
+                Ok(desktop_actions::Outcome::TargetActive(result)) => {
+                    return Ok(Response::TargetActive(result));
+                }
                 Ok(desktop_actions::Outcome::Stop(reason)) => return Ok(Response::Stop(reason)),
                 Err(desktop_actions::DispatchError::Blocked(reason)) => {
                     return Ok(Response::Blocked(reason));
@@ -316,6 +320,7 @@ pub async fn process_with_focus(
         Ok(Response::Blocked(reason)) => store.end_action(id, "failed", &reason, ""),
         Ok(Response::Finish) => store.complete_linked(&work),
         Ok(Response::Done(output)) => store.succeed(&work, &output),
+        Ok(Response::TargetActive(output)) => store.succeed_with_target_active(&work, &output),
         Ok(Response::Watching(number)) => store.watch_pipeline(id, number),
         Err(error) => {
             let status = if work.step().kind.connection().is_some()

@@ -243,12 +243,30 @@ pub(super) fn resolve_window(
     Ok(Owner { app, window })
 }
 
-pub(super) fn verify(driver: &impl Driver, query: &str, owner: &Owner) -> Result<()> {
+#[derive(PartialEq)]
+pub(super) enum WindowCheck {
+    Stable,
+    GainedFocus,
+}
+
+// Distinguish one positive focus edge from any identity, visibility, title,
+// accessibility, or other change. No caller may write through a moving snapshot.
+pub(super) fn verify(driver: &impl Driver, query: &str, owner: &Owner) -> Result<WindowCheck> {
     let windows = scoped(driver, query)?;
-    if windows.as_slice() != std::slice::from_ref(&owner.window) {
+    let [current] = windows.as_slice() else {
         return Err(CHANGED.into());
+    };
+    if *current == owner.window {
+        return Ok(WindowCheck::Stable);
     }
-    Ok(())
+    if owner.window.is_focused == Some(false) && current.is_focused == Some(true) {
+        let mut activated = owner.window.clone();
+        activated.is_focused = Some(true);
+        if *current == activated {
+            return Ok(WindowCheck::GainedFocus);
+        }
+    }
+    Err(CHANGED.into())
 }
 
 // The launch command can report a localized display name instead of the

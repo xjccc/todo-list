@@ -571,6 +571,19 @@ impl Store {
     }
 
     pub fn succeed(&mut self, work: &Work, output: &str) -> Result<()> {
+        self.record_success(
+            work,
+            output,
+            work.foreground || work.step().kind.activates_window(),
+        )
+    }
+
+    // A headless action can leave the target in front without keyboard consent.
+    pub fn succeed_with_target_active(&mut self, work: &Work, output: &str) -> Result<()> {
+        self.record_success(work, output, true)
+    }
+
+    fn record_success(&mut self, work: &Work, output: &str, await_return: bool) -> Result<()> {
         let tx = db(self.connection.transaction())?;
         let id = work.run.id;
         let updated=db(tx.execute("UPDATE automation_runs SET status='succeeded',output=?1 WHERE id=?2 AND status IN ('running','watching')",
@@ -591,11 +604,8 @@ impl Store {
         if updated == 1
             && let Some(next) = work.rule.steps.get(work.run.step_index + 1)
         {
-            // A foreground fill leaves the target active. Capture the next
-            // desktop approval only once the user has returned to Todo.
-            let wake = ((work.foreground || work.step().kind.activates_window())
-                && next.kind.is_desktop())
-            .then_some(ON_MAIN_FOCUS);
+            // Capture the next desktop approval only once the user has returned to Todo.
+            let wake = (await_return && next.kind.is_desktop()).then_some(ON_MAIN_FOCUS);
             db(tx.execute(
                 "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,next_poll)
                  SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm,?2

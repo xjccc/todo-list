@@ -843,6 +843,30 @@ fn returning_to_todo_only_makes_a_fresh_desktop_preview_possible() -> Result<()>
 }
 
 #[test]
+fn raised_target_defers_the_click_without_granting_keyboard_access() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.steps = vec![input_step(), click()];
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_manual("rule")?;
+    let id = offer_input(&mut store, true);
+    store.decide_checked(id, true, INPUT_DETAIL)?;
+    let fill = work(&store);
+    assert!(!fill.foreground);
+    assert!(store.authorize_with_input(&fill, INPUT_DETAIL, START, true)?);
+    store.succeed_with_target_active(&fill, "已核对输入内容")?;
+    assert!(store.next_work_with_focus(false)?.is_none());
+    let next = store.next_work_with_focus(true)?.unwrap();
+    assert_eq!(next.run.step_index, 1);
+    assert!(!next.foreground && next.run.waiting_for_focus);
+    assert!(!store.authorize(&next, "点击原按钮", START)?);
+    let runs = store.automations()?.runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].status, "pending");
+    assert_eq!(runs[1].status, "succeeded");
+    Ok(())
+}
+
+#[test]
 fn default_fill_and_nondesktop_followups_never_wait_for_window_focus() {
     let (mut store, rule) = fresh();
     finish_fill(&mut store, rule, false, click());

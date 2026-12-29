@@ -427,6 +427,7 @@ async function exerciseAiPreflight(page, modal, button, fits) {
   assert.equal(await rows.filter({hasText:"已就绪"}).count(),2);
   assert.equal(await rows.filter({hasText:"需确认"}).count(),2);
   assert.match(await rows.first().innerText(),/#entry[\s\S]*TL-080/);
+  assert.match(await rows.first().innerText(),/不主动切窗、不模拟按键。目标窗口自行前置时仍写入原控件，切到其他窗口或目标变化时停止/);
   assert.match(await rows.last().innerText(),/#check/);
   await modal.locator("footer button.primary:enabled").waitFor();
   await fits("ai-preflight-ready");
@@ -908,6 +909,72 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
 
 const approvalStamp="窗口与控件校验码 0123456789abcdef01234567 0123456789abcdef01234567.v2.012345.123456.234567.345678.456789 0123456789abcdef01234567\n";
 
+async function exerciseBackgroundFillAndClick(page, modal, button, fits) {
+  const fill="BMS 联调 · 第 1/2 步\n「Safari」中的「#entry」 · textfield\n"+approvalStamp+
+    "后台定位填写，仅向原空文本框写入一次。若目标窗口自行前置，仍按原控件写入，不模拟按键，应用可能自动保存\nTL-080";
+  const click="BMS 联调 · 第 2/2 步\n「Safari」中的「#check」 · button\n"+approvalStamp+
+    "点击控件，可能立即触发应用内操作";
+  const fillResult="已核对输入内容，原目标窗口在前台，未模拟按键";
+  const clickResult="已发出点击，请核对应用内结果";
+  await page.evaluate(({steps,fill})=>{
+    const f=window.automationFixture;
+    f.acceptDecision=true;
+    f.rules=[{id:"form",taskId:"local",name:"TL-080",steps}];
+    f.runs=[{id:1,ruleId:"form",taskId:"local",name:"TL-080",scheduledAt:"2026-12-29 09:31",
+      status:"pending",stepIndex:0,detail:fill,output:"",foregroundAvailable:true}];
+  },{steps:safariSteps,fill});
+  await button("更多设置").click();
+  await button("执行中心").click();
+  const confirm=button("确认执行");
+  const cards=modal.getByRole("article");
+  await confirm.click({trial:true});
+  assert.equal(await cards.locator(".output").textContent(),fill.replace(approvalStamp,""));
+  assert.equal(await cards.getByRole("checkbox",{name:"仅本次前台输入"}).isChecked(),false);
+  await fits("background-confirm");
+  await confirm.click();
+  await cards.getByText("已确认",{exact:true}).waitFor();
+
+  // The target app surfaced itself. Returning must neither replay the fill
+  // nor implicitly authorize the pending click, even when both are listed.
+  await page.evaluate(fillResult=>{
+    window.dispatchEvent(new Event("blur"));
+    const f=window.automationFixture;
+    f.runs.push({...f.runs[0],id:2,stepIndex:1,status:"queued",waitingForFocus:true,detail:"",foregroundAvailable:false});
+    Object.assign(f.runs[0],{status:"succeeded",output:fillResult});
+  },fillResult);
+  await page.clock.fastForward(5500);
+  await cards.getByText(fillResult,{exact:true}).waitFor();
+  await cards.getByText("请切回待办清单核对下一步").waitFor();
+  assert.equal(await confirm.count(),0);
+  await fits("background-return");
+  await page.evaluate(click=>{
+    Object.assign(window.automationFixture.runs[1],{status:"pending",waitingForFocus:false,detail:click});
+    window.dispatchEvent(new Event("focus"));
+  },click);
+  await confirm.click({trial:true});
+  assert.equal(await cards.getByRole("checkbox").count(),0);
+  assert.equal(await cards.first().locator(".output").textContent(),click.replace(approvalStamp,""));
+  const approvedFill={id:1,approve:true,expectedDetail:fill};
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions),[approvedFill]);
+  await fits("background-confirm-click");
+  await confirm.click();
+  await cards.getByText("已确认",{exact:true}).waitFor();
+  await page.evaluate(output=>Object.assign(window.automationFixture.runs[1],{status:"succeeded",output}),clickResult);
+  await page.clock.fastForward(5500);
+  await cards.getByText(clickResult,{exact:true}).waitFor();
+  assert.equal(await cards.getByText("已执行",{exact:true}).count(),2);
+  assert.deepEqual(await cards.locator(".output").allTextContents(),[
+    click.replace(approvalStamp,""),clickResult,fill.replace(approvalStamp,""),fillResult,
+  ]);
+  const {rechecks,decisions}=await page.evaluate(()=>window.automationFixture);
+  assert.deepEqual(rechecks,[{id:1,expectedDetail:fill},{id:2,expectedDetail:click}]);
+  assert.deepEqual(decisions,[approvedFill,{id:2,approve:true,expectedDetail:click}]);
+  await fits("background-history");
+  await cards.getByText(fillResult,{exact:true}).scrollIntoViewIfNeeded();
+  await fits("background-history-fill");
+  await button("关闭执行中心").click();
+}
+
 async function exerciseApprovalHistory(page, modal, button, fits) {
   const target="BMS 联调 · 第 1/1 步\n「网页应用」中的「#entry」 · textfield\n";
   const content="后台定位填写，先在应用内聚焦，再向空文本框写入一次。应用可能切换窗口或自动保存\nTL-080";
@@ -1337,6 +1404,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseControlStates(page,modal,button,addStep,fits);
     await page.reload();
     await exerciseCenterRecovery(page,modal,button,fits);
+    await page.reload();
+    await exerciseBackgroundFillAndClick(page,modal,button,fits);
     await page.reload();
     await exerciseApprovalHistory(page,modal,button,fits);
     await page.reload();

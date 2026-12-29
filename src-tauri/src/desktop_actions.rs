@@ -46,6 +46,8 @@ pub(crate) use approval::{change_reason, recheck_reason};
 mod focused_value;
 #[path = "desktop_actions/foreground.rs"]
 mod foreground;
+#[path = "desktop_actions/front_window.rs"]
+mod front_window;
 #[path = "desktop_actions/input.rs"]
 mod input;
 
@@ -303,6 +305,16 @@ struct Capture {
 }
 
 fn capture(driver: &impl Driver, app: &str) -> std::result::Result<Capture, Problem> {
+    match capture_once(driver, app)? {
+        (view, discovery::WindowCheck::Stable) => Ok(view),
+        (_, discovery::WindowCheck::GainedFocus) => Err(CHANGED.to_string().into()),
+    }
+}
+
+fn capture_once(
+    driver: &impl Driver,
+    app: &str,
+) -> std::result::Result<(Capture, discovery::WindowCheck), Problem> {
     let owner = discovery::resolve(driver, app)?;
     // Some renderers report complete:true at a logical depth boundary.
     // Discard those refs and take one deeper snapshot of the same window.
@@ -332,9 +344,12 @@ fn capture(driver: &impl Driver, app: &str) -> std::result::Result<Capture, Prob
         {
             return Err(CHANGED.to_string().into());
         }
-        discovery::verify(driver, app, &owner)?;
+        let check = discovery::verify(driver, app, &owner)?;
         if !snapshot.tree.cut_short() {
-            return Ok(Capture { owner, snapshot });
+            return Ok((Capture { owner, snapshot }, check));
+        }
+        if check != discovery::WindowCheck::Stable {
+            return Err(CHANGED.to_string().into());
         }
     }
     Err(Problem::from(
@@ -583,6 +598,7 @@ pub(crate) fn validate_parameters(step: &Step) -> Result<()> {
 
 pub(crate) enum Outcome {
     Done(String),
+    TargetActive(String),
     Stop(String),
 }
 
@@ -638,7 +654,7 @@ fn execute(
     } else {
         match preview.fill {
             Some(FillMethod::FocusedValue) => {
-                focused_value::write(driver, step, text, &preview.detail)
+                return focused_value::write(driver, step, text, &preview.detail);
             }
             Some(FillMethod::Insert) => input::insert(driver, step, text, &preview.detail),
             _ => dispatch(driver, step, text, &preview.detail),

@@ -39,6 +39,8 @@ fn main() {
             "automation_decide",
             "automation_unlink_bug",
             "automation_propose",
+            "automation_plugins",
+            "automation_set_plugins",
             "automation_parse",
             "desktop_permission",
             "request_desktop_permission",

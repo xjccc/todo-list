@@ -4,6 +4,7 @@ use super::*;
 #[path = "flow_grants.rs"]
 mod flow_grants;
 use crate::automation_plan::{Kind, Rule, Step, Trigger};
+use crate::plugins::{Plugins, SETTING};
 
 // Keep v6 queued rows cancellable by all existing triggers. Ordinary queued
 // work has no next_poll. This wake condition is never a pipeline timestamp.
@@ -179,6 +180,51 @@ impl Store {
         Ok(())
     }
 
+    // The database mutex serializes this CAS with claims. A running request
+    // can finish, but it can no longer enqueue its successor after revocation.
+    pub fn update_plugins(&mut self, expected: Plugins, plugins: Plugins) -> Result<Plugins> {
+        if Plugins::read(self)? != expected {
+            return Err("插件已在其他窗口更改，请刷新后重试".into());
+        }
+        if plugins == expected {
+            return Ok(plugins);
+        }
+        // The dispatcher might be busy during a whole disable/re-enable
+        // cycle. Enqueue elapsed dates under the OLD settings before
+        // cancelling work that crosses either side of a disabled interval.
+        self.queue_due(&self.local_minute()?)?;
+        let tx = db(self.connection.transaction())?;
+        db(tx.execute(
+            "INSERT INTO settings(name,value) VALUES(?1,?2)
+             ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            params![SETTING, json(serde_json::to_string(&plugins))?],
+        ))?;
+        {
+            let mut active = db(tx.prepare(
+                "SELECT DISTINCT r.id,r.config FROM automation_rules r
+                 JOIN automation_runs a ON r.id=a.rule_id WHERE a.stopped=0
+                 AND a.status IN ('queued','pending','approved','running','watching')",
+            ))?;
+            let rules = db(active.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }))?;
+            let rules = db(rules.collect::<rusqlite::Result<Vec<_>>>())?;
+            for (id, config) in rules {
+                let Ok(rule) = serde_json::from_str::<Rule>(&config) else {
+                    continue;
+                };
+                if plugins.check(&rule.steps).is_err() || expected.check(&rule.steps).is_err() {
+                    db(tx.execute("UPDATE automation_runs SET stopped=1,
+                        status=CASE status WHEN 'running' THEN 'running' WHEN 'watching' THEN 'unknown' ELSE 'skipped' END,
+                        detail=detail||char(10)||'插件已停用，已发出的请求无法撤回，不再继续'
+                        WHERE rule_id=?1 AND stopped=0 AND status IN ('queued','pending','approved','running','watching')",[id]))?;
+                }
+            }
+        }
+        db(tx.commit())?;
+        Ok(plugins)
+    }
+
     pub fn change_rule(
         &mut self,
         expected: Option<&Rule>,
@@ -187,6 +233,9 @@ impl Store {
     ) -> Result<()> {
         let target = expected.or(replacement).ok_or("缺少操作信息")?;
         validate_id(&target.id)?;
+        if let Some(rule) = replacement.filter(|r| r.enabled) {
+            Plugins::read(self)?.check(&rule.steps)?;
+        }
         let tx = db(self.connection.transaction())?;
         if load_rule(&tx, &target.id)?.as_ref() != expected {
             return Err("操作已在其他位置更改，请刷新后重试".into());
@@ -628,19 +677,45 @@ impl Store {
             work,
             output,
             work.foreground || work.step().kind.activates_window(),
+            "",
         )
+    }
+
+    pub(crate) fn succeed_session(
+        &mut self,
+        work: &Work,
+        output: &str,
+        thread: &str,
+    ) -> Result<()> {
+        self.record_success(work, output, false, &format!("\nCodex 会话 · {thread}"))
     }
 
     // A headless action can leave the target in front without keyboard consent.
     pub fn succeed_with_target_active(&mut self, work: &Work, output: &str) -> Result<()> {
-        self.record_success(work, output, true)
+        self.record_success(work, output, true, "")
     }
 
-    fn record_success(&mut self, work: &Work, output: &str, await_return: bool) -> Result<()> {
+    fn record_success(
+        &mut self,
+        work: &Work,
+        output: &str,
+        await_return: bool,
+        receipt: &str,
+    ) -> Result<()> {
+        // Keep the original column order with this receipt. Editing a rule
+        // must not relabel a previous session's tab-separated output.
+        let mut receipt = receipt.to_owned();
+        if work.step().kind == Kind::Session
+            && let Some(table) = work.rule.steps.get(work.run.step_index + 1)
+            && table.kind == Kind::FeishuTable
+        {
+            receipt.push_str("\n表格列与分区\n");
+            receipt.push_str(&table.field);
+        }
         let tx = db(self.connection.transaction())?;
         let id = work.run.id;
-        let updated=db(tx.execute("UPDATE automation_runs SET status='succeeded',output=?1 WHERE id=?2 AND status IN ('running','watching')",
-            params![output,id]))?;
+        let updated=db(tx.execute("UPDATE automation_runs SET status='succeeded',output=?1,detail=detail||?3 WHERE id=?2 AND status IN ('running','watching')",
+            params![output,id,receipt]))?;
         // Link the new ID to this rule only if it has no existing source.
         // A stopped rule may have changed while the remote call was in flight.
         if updated == 1

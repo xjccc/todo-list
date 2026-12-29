@@ -126,6 +126,10 @@
       "icons/icon.ico"
     ],
     "createUpdaterArtifacts": false,
+    "macOS": {
+      "infoPlist": "Info.plist",
+      "entitlements": "Entitlements.plist"
+    },
     "windows": {
       "wix": {
         "language": "zh-CN"

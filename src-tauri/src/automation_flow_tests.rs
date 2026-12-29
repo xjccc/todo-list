@@ -161,3 +161,74 @@ fn wait_fill_compare_and_click_keeps_the_app_and_native_ids() {
     }
     rule(plan.steps).validate().unwrap();
 }
+
+#[test]
+fn sessions_compose_with_desktop_and_custom_sheet_layouts() {
+    let prompt = "在「笔记」中读取「正文」，然后新建 Codex 会话「提取下列材料中的改动、问题：{{上一步.结果}}」筛选「周例会」日期「2026-12-27」，填写飞书表格「https://team.feishu.cn/wiki/sample」页面「{{周日}}-回顾」标题「工程」列「事项|进展」分区「已处理|跟进中」";
+    let chrome = prompt.replace("填写飞书表格", "用 Chrome 填写飞书表格");
+    let web = parse(&chrome).unwrap();
+    assert_eq!(
+        web.steps[2].via,
+        Some(crate::automation_plan::TableChannel::Chrome)
+    );
+    let json = serde_json::to_string(&web).unwrap();
+    assert_eq!(crate::automation_ai::parse(&json).unwrap().steps, web.steps);
+    assert!(crate::automation_ai::parse(&json.replace("chrome", "other")).is_err());
+    rule(web.steps).validate().unwrap();
+    assert!(parse(&chrome.replace("/wiki/", "/sheets/")).is_err());
+    let draft = parse(prompt).unwrap();
+    assert!(draft.steps[2].via.is_none());
+    assert_eq!(draft.steps[1].field, "周例会");
+    assert_eq!(draft.steps[1].target, "2026-12-27");
+    assert_eq!(draft.steps[2].field, "事项|进展\n已处理|跟进中");
+    let ai = crate::automation_ai::parse(&serde_json::to_string(&draft).unwrap()).unwrap();
+    assert_eq!(draft.steps, ai.steps);
+    let mut flow = rule(draft.steps);
+    flow.validate().unwrap();
+    for index in 0..3 {
+        flow.steps[index].confirm = false;
+        assert!(flow.validate().is_err());
+        flow.steps[index].confirm = true;
+    }
+    flow.steps.remove(1);
+    assert!(flow.validate().is_err());
+    for invalid in [
+        prompt.replace("12-27", "02-29"),
+        prompt.replace("team.feishu.cn", "other.invalid"),
+        prompt.replace("筛选", "筛选「另一范围」筛选"),
+        prompt.replace("日期", "提交日期"),
+        format!("{prompt}并提交"),
+    ] {
+        assert!(parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn model_cannot_invoke_disabled_plugins_or_pick_a_program() {
+    use crate::plugins::Plugins;
+    let mut plugins = Plugins {
+        desktop: false,
+        ..Default::default()
+    };
+    let mut session = parse("新建 AI 会话「摘要」").unwrap().steps;
+    assert_eq!(session[0].app, "provider");
+    let prompt = crate::automation_ai::prompt(plugins);
+    for kind in ["appRead", "appClick", "feishuTable", "session"] {
+        assert!(!prompt.contains(kind));
+    }
+    assert!(plugins.check(&session).is_err());
+    plugins.session = true;
+    assert!(plugins.check(&session).is_ok());
+    assert!(!crate::automation_ai::prompt(plugins).contains("feishuTable"));
+    plugins.feishu = true;
+    assert!(crate::automation_ai::prompt(plugins).contains("feishuTable"));
+    let mut post = new_step(Kind::Webhook);
+    post.text = "{{上一步.结果}}".into();
+    post.confirm = false;
+    session.push(post);
+    assert!(rule(session.clone()).validate().is_err());
+    session[1].confirm = true;
+    rule(session.clone()).validate().unwrap();
+    session[0].app = "/tmp/not-a-provider".into();
+    assert!(rule(session).validate().is_err());
+}

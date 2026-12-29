@@ -1,20 +1,17 @@
 //! agent-desktop 1.4.1 CLI boundary. Never return raw output, stderr or platform
 //! error details, all of which may contain text from other applications.
 use super::{DispatchError, Disposition};
-use crate::storage::Result;
+use crate::{
+    local_tool::{self, Failure, Scratch},
+    storage::Result,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
-    env, fs,
-    io::{Read, Write},
+    env,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
-    thread,
-    time::{Duration, Instant},
+    sync::OnceLock,
+    time::Duration,
 };
 
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
@@ -306,43 +303,19 @@ pub(super) trait Driver {
 /// without reading or overwriting a user's own agent-desktop sessions.
 pub(super) struct Session {
     executable: &'static PathBuf,
-    scratch: PathBuf,
+    scratch: Scratch,
 }
 
 impl Session {
     pub(super) fn new() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let executable = EXECUTABLE
             .get()
             .filter(|p| p.is_file())
             .ok_or(UNAVAILABLE)?;
-        let scratch = env::temp_dir().join(format!(
-            "todo-desktop-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        #[cfg(unix)]
-        let created = {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&scratch)
-        };
-        #[cfg(not(unix))]
-        let created = fs::create_dir(&scratch);
-        created.map_err(|_| "无法创建桌面操作临时目录")?;
         Ok(Self {
             executable,
-            scratch,
+            scratch: Scratch::new("desktop")?,
         })
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.scratch);
     }
 }
 
@@ -383,9 +356,10 @@ impl Driver for Session {
                 .as_ref()
                 .ok_or_else(|| DispatchError::Blocked(INVALID.into()))?
                 .scratch
+                .path()
                 .join("frames")
         } else {
-            self.scratch.join("state")
+            self.scratch.path().join("state")
         };
         cmd.env("AGENT_DESKTOP_HOME", root)
             .args(args)
@@ -404,7 +378,12 @@ impl Driver for Session {
         let mut child = cmd
             .spawn()
             .map_err(|_| DispatchError::Blocked(UNAVAILABLE.into()))?;
-        let result = exchange(&mut child, input, DEADLINE);
+        let result =
+            local_tool::exchange(&mut child, input, DEADLINE, OUTPUT_LIMIT).map_err(|e| match e {
+                Failure::Invalid => INVALID.to_owned(),
+                Failure::Timeout => TIMEOUT.to_owned(),
+                Failure::TooLarge => "应用界面过大，请缩小操作范围后重试".to_owned(),
+            });
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -412,51 +391,6 @@ impl Driver for Session {
         let (success, bytes) = result.map_err(|reason| uncertain(args[0], reason))?;
         decode_reply(args[0], args.contains(&"--headed"), success, &bytes)
     }
-}
-
-// The deadline covers blocked stdin, stdout and a child that closes its
-// pipes early but never exits. Never put the user's text in process arguments.
-fn exchange(
-    child: &mut std::process::Child,
-    input: Option<&str>,
-    timeout: Duration,
-) -> Result<(bool, Vec<u8>)> {
-    let start = Instant::now();
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take().ok_or(INVALID)?;
-    let text = input.map(str::to_owned);
-    let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
-        .spawn(move || {
-            if let (Some(mut pipe), Some(text)) = (stdin, text)
-                && pipe.write_all(text.as_bytes()).is_err()
-            {
-                return;
-            }
-            let mut output = Vec::new();
-            if stdout
-                .take(OUTPUT_LIMIT + 1)
-                .read_to_end(&mut output)
-                .is_ok()
-            {
-                let _ = tx.send(output);
-            }
-        })
-        .map_err(|_| UNAVAILABLE)?;
-    let bytes = rx.recv_timeout(timeout).map_err(|e| match e {
-        mpsc::RecvTimeoutError::Timeout => TIMEOUT,
-        mpsc::RecvTimeoutError::Disconnected => INVALID,
-    })?;
-    if bytes.len() as u64 > OUTPUT_LIMIT {
-        return Err("应用界面过大，请缩小操作范围后重试".into());
-    }
-    while start.elapsed() < timeout {
-        if let Some(status) = child.try_wait().map_err(|_| INVALID)? {
-            return Ok((status.success(), bytes));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Err(TIMEOUT.into())
 }
 
 #[cfg(test)]

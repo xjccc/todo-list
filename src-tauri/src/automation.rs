@@ -3,6 +3,7 @@ use crate::{
     assistant::Requests,
     automation_plan::{Kind, Rule, Step},
     automation_worker, desktop_actions,
+    plugins::Plugins,
     storage::{Result, Store, Task, automation::Listing},
 };
 use std::time::Duration;
@@ -16,6 +17,20 @@ pub fn automation_list(database: State<Database>) -> Result<Listing> {
 #[tauri::command]
 pub fn automation_pending(database: State<Database>) -> Result<i64> {
     database.with(|s| s.pending_actions())
+}
+
+#[tauri::command]
+pub fn automation_plugins(database: State<Database>) -> Result<Plugins> {
+    database.with(|s| Plugins::read(s))
+}
+
+#[tauri::command]
+pub fn automation_set_plugins(
+    database: State<Database>,
+    expected: Plugins,
+    plugins: Plugins,
+) -> Result<Plugins> {
+    database.with(|s| s.update_plugins(expected, plugins))
 }
 
 #[tauri::command]
@@ -42,7 +57,10 @@ pub fn automation_delete(database: State<Database>, expected: Rule) -> Result<()
 
 #[tauri::command]
 pub fn automation_start(database: State<Database>, rule_id: String, expected: Rule) -> Result<()> {
-    database.with(|s| s.queue_checked(&rule_id, &expected))
+    database.with(|s| {
+        Plugins::read(s)?.check(&expected.steps)?;
+        s.queue_checked(&rule_id, &expected)
+    })
 }
 
 #[tauri::command]
@@ -95,26 +113,36 @@ pub fn automation_unlink_bug(
 }
 
 #[tauri::command]
-pub fn automation_parse(prompt: String) -> Result<crate::automation_ai::Draft> {
-    crate::automation_language::parse(&prompt)
+pub fn automation_parse(
+    database: State<Database>,
+    prompt: String,
+) -> Result<crate::automation_ai::Draft> {
+    let draft = crate::automation_language::parse(&prompt)?;
+    automation_plugins(database)?.check(&draft.steps)?;
+    Ok(draft)
 }
 
 #[tauri::command]
-pub async fn desktop_permission() -> Result<desktop_actions::DesktopPermission> {
+pub async fn desktop_permission(
+    database: State<'_, Database>,
+) -> Result<desktop_actions::DesktopPermission> {
+    automation_plugins(database)?.require_desktop()?;
     tokio::task::spawn_blocking(desktop_actions::permission)
         .await
         .map_err(|_| "无法检测桌面操作权限".into())
 }
 
 #[tauri::command]
-pub async fn request_desktop_permission() -> Result<()> {
+pub async fn request_desktop_permission(database: State<'_, Database>) -> Result<()> {
+    automation_plugins(database)?.require_desktop()?;
     tokio::task::spawn_blocking(desktop_actions::request_permission)
         .await
         .map_err(|_| "无法打开系统权限设置")?
 }
 
 #[tauri::command]
-pub async fn desktop_info() -> Result<desktop_actions::DesktopInfo> {
+pub async fn desktop_info(database: State<'_, Database>) -> Result<desktop_actions::DesktopInfo> {
+    automation_plugins(database)?.require_desktop()?;
     tokio::task::spawn_blocking(desktop_actions::info)
         .await
         .map_err(|_| "读取桌面应用失败")?
@@ -122,15 +150,22 @@ pub async fn desktop_info() -> Result<desktop_actions::DesktopInfo> {
 
 #[tauri::command]
 pub async fn desktop_preflight(
+    database: State<'_, Database>,
     steps: Vec<desktop_actions::Probe>,
 ) -> Result<Vec<desktop_actions::Report>> {
+    automation_plugins(database)?.require_desktop()?;
     tokio::task::spawn_blocking(move || desktop_actions::preflight(steps))
         .await
         .map_err(|_| "桌面预检中断，请重新检查")?
 }
 
 #[tauri::command]
-pub async fn desktop_targets(app: String, kind: Kind) -> Result<Vec<String>> {
+pub async fn desktop_targets(
+    database: State<'_, Database>,
+    app: String,
+    kind: Kind,
+) -> Result<Vec<String>> {
+    automation_plugins(database)?.require_desktop()?;
     Step::validate_app(&app)?;
     if !kind.is_desktop() {
         return Err("请选择桌面操作".into());

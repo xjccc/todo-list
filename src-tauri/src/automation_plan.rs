@@ -71,14 +71,24 @@ pub enum Kind {
     Wecom,
     Webhook,
     Ai,
+    Session,
+    FeishuTable,
     CreateWorkitem,
     Pipeline,
     Finish,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TableChannel {
+    Chrome,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<TableChannel>,
     pub kind: Kind,
     #[serde(default = "require_confirmation")]
     pub confirm: bool,
@@ -292,7 +302,10 @@ impl Kind {
                     | Self::AppNotificationAction
             );
         }
-        !matches!(self, Self::OpenUrl | Self::Pipeline | Self::Finish)
+        !matches!(
+            self,
+            Self::OpenUrl | Self::Pipeline | Self::Finish | Self::FeishuTable
+        )
     }
 
     pub fn connection(self) -> Option<&'static str> {
@@ -308,7 +321,12 @@ impl Kind {
         self.is_desktop()
             || matches!(
                 self,
-                Self::CreateWorkitem | Self::Pipeline | Self::Fill | Self::Ai
+                Self::CreateWorkitem
+                    | Self::Pipeline
+                    | Self::Fill
+                    | Self::Ai
+                    | Self::Session
+                    | Self::FeishuTable
             )
     }
 }
@@ -344,6 +362,10 @@ impl Rule {
         }
         let mut can_read_item = !self.workitem_id.is_empty();
         for (i, step) in self.steps.iter().enumerate() {
+            if step.kind == Kind::FeishuTable && (i == 0 || self.steps[i - 1].kind != Kind::Session)
+            {
+                return Err("填写飞书表格的前一步必须是新建会话".into());
+            }
             if step.kind == Kind::Finish
                 && (i + 1 != self.steps.len()
                     || self.require_status.trim().is_empty()
@@ -358,9 +380,15 @@ impl Rule {
                 "云效.状态" | "云效.编号" | "云效.标题" if can_read_item => Ok(""),
                 "上一步.结果" if i > 0 => {
                     if self.steps[i - 1].kind == Kind::AppRead
-                        && !matches!(step.kind, Kind::AppFill | Kind::AppRequire)
+                        && !matches!(step.kind, Kind::AppFill | Kind::AppRequire | Kind::Session)
                     {
-                        return Err("读取的应用原文只可用于下一步本机填写或条件核对".into());
+                        return Err(
+                            "读取的应用原文只可用于下一步本机填写、条件核对或单独确认的新会话"
+                                .into(),
+                        );
+                    }
+                    if self.steps[i - 1].kind == Kind::Session && !step.confirm {
+                        return Err("使用会话结果的步骤必须单独确认".into());
                     }
                     Ok("")
                 }
@@ -414,10 +442,16 @@ impl Step {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.via.is_some() && self.kind != Kind::FeishuTable {
+            return Err("仅飞书表格可指定填写渠道".into());
+        }
         if self.kind.required_confirmation() && !self.confirm {
             return Err("此操作必须逐次确认".into());
         }
-        if !self.kind.is_desktop() && (!self.app.is_empty() || !self.target.is_empty()) {
+        if !self.kind.is_desktop()
+            && !matches!(self.kind, Kind::Session | Kind::FeishuTable)
+            && (!self.app.is_empty() || !self.target.is_empty())
+        {
             return Err("仅应用操作可设置应用和控件".into());
         }
         let extra_fields = [
@@ -436,6 +470,30 @@ impl Step {
             return Err("参数长度超限".into());
         }
         match self.kind {
+            Kind::Session | Kind::FeishuTable => {
+                if !self.repo.is_empty() || extra_fields[1..].iter().any(|v| !v.is_empty()) {
+                    return Err("会话或表格步骤包含无关参数".into());
+                }
+                if self.kind == Kind::Session {
+                    if !matches!(self.app.as_str(), "codex" | "provider") || !self.url.is_empty() {
+                        return Err("请选择本机 Codex 或已配置的 AI 服务商".into());
+                    }
+                    if !self.field.is_empty() && !valid_label(&self.field, 64) {
+                        return Err("待办筛选词需为明确的单行文字，最多 64 字".into());
+                    }
+                    if !self.target.is_empty() {
+                        crate::session::week(&self.target)?;
+                    }
+                    return check_text(&self.text);
+                }
+                if !self.text.is_empty() {
+                    return Err("表格只接收上一步会话的结构化结果".into());
+                }
+                if self.via == Some(TableChannel::Chrome) {
+                    crate::feishu::validate_chrome(&self.url)?;
+                }
+                crate::feishu::validate(&self.url, &self.target, &self.app, &self.field)
+            }
             kind if kind.is_desktop() => {
                 Self::validate_destination(kind, &self.app, &self.target)?;
                 if !matches!(kind, Kind::AppCheck | Kind::AppFill | Kind::AppClick)
@@ -575,6 +633,8 @@ impl Step {
             Kind::Wecom => format!("发送至已配置的企微群\n{text}"),
             Kind::Webhook => format!("POST 至已配置的 Webhook\n{text}"),
             Kind::Ai => format!("发送到 AI，可能收费\n{text}"),
+            Kind::Session => format!("新建独立会话，可能收费，以下内容将发给模型\n{text}"),
+            Kind::FeishuTable => "核对后填写飞书表格空行".into(),
             Kind::CreateWorkitem => format!(
                 "创建云效工作项 · 项目 {} · 类型 {} · 负责人 {}\n{text}",
                 self.project_id, self.type_id, self.assignee

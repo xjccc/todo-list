@@ -948,3 +948,108 @@ async fn losing_focus_during_inspection_does_not_publish_a_stale_result() {
     })
     .unwrap();
 }
+
+#[test]
+fn plugin_switches_revoke_outstanding_consent_without_replaying_on_reenable() {
+    let (mut store, mut rule) = fresh();
+    let initial = Plugins::read(&store).unwrap();
+    assert!(initial.desktop && !initial.session && !initial.feishu);
+    rule.steps = crate::automation_language::parse("新建 AI 会话「整理计划」")
+        .unwrap()
+        .steps;
+    assert!(store.change_rule(None, Some(&rule), "").is_err());
+    let enabled = Plugins {
+        session: true,
+        ..initial
+    };
+    store.update_plugins(initial, enabled).unwrap();
+    assert!(store.update_plugins(initial, enabled).is_err());
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let queued = work(&store);
+    assert!(!store.authorize(&queued, "预览", START).unwrap());
+    store.decide(queued.run.id, true).unwrap();
+    let approved = work(&store);
+    store.update_plugins(enabled, initial).unwrap();
+    store.update_plugins(initial, enabled).unwrap();
+    assert!(!store.authorize(&approved, "预览", START).unwrap());
+    assert!(store.next_work().unwrap().is_none());
+    assert_eq!(store.automations().unwrap().runs[0].status, "skipped");
+}
+
+#[test]
+fn completed_session_receipt_keeps_the_thread_id_out_of_downstream_data() {
+    let (mut store, mut rule) = fresh();
+    let initial = Plugins::read(&store).unwrap();
+    store
+        .update_plugins(
+            initial,
+            Plugins {
+                session: true,
+                feishu: true,
+                ..initial
+            },
+        )
+        .unwrap();
+    rule.steps=crate::automation_language::parse("新建 Codex 会话「整理」日期「2026-12-28」，填写飞书表格「https://example.feishu.cn/wiki/parent」页面「{{周日}}-周报」标题「成员」").unwrap().steps;
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let queued = work(&store);
+    assert!(!store.authorize(&queued, "独立新会话", START).unwrap());
+    store.decide(queued.run.id, true).unwrap();
+    let approved = work(&store);
+    assert!(store.authorize(&approved, "独立新会话", START).unwrap());
+    let reply = r#"[["本周工作","示例","测试中","复核",""]]"#;
+    store
+        .succeed_session(&approved, reply, "session-test-001")
+        .unwrap();
+    let next = work(&store);
+    assert_eq!(next.previous, reply);
+    assert_eq!(crate::session::title(&next).unwrap(), "20270103-周报");
+    assert!(!store.authorize(&next, "差异", START).unwrap());
+    store.decide(next.run.id, true).unwrap();
+    let approved = work(&store);
+    assert!(!store.authorize(&approved, "表格变化", START).unwrap());
+    let runs = store.automations().unwrap().runs;
+    assert!(runs.iter().any(|r| {
+        r.status == "succeeded"
+            && r.detail.contains("session-test-001")
+            && r.detail
+                .ends_with(&format!("\n表格列与分区\n{}", rule.steps[1].field))
+    }));
+    assert!(
+        runs.iter()
+            .any(|r| r.status == "failed" && r.step_index == 1)
+    );
+}
+
+#[test]
+fn enabling_does_not_replay_events_from_a_disabled_interval() {
+    let (mut store, mut rule) = fresh();
+    let initial = Plugins::default();
+    let enabled = Plugins {
+        session: true,
+        ..initial
+    };
+    store.update_plugins(initial, enabled).unwrap();
+    rule.trigger = Trigger::Complete;
+    rule.offset_minutes = 0;
+    rule.steps.push(
+        crate::automation_language::parse("新建 AI 会话「摘要」")
+            .unwrap()
+            .steps
+            .remove(0),
+    );
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.update_plugins(enabled, initial).unwrap();
+    let complete = Mutation::Complete {
+        id: "local".into(),
+        completed: true,
+        expected: Some(store.tasks().unwrap().remove(0)),
+    };
+    store.apply("done", &DUE[..10], &complete).unwrap();
+    assert_eq!(store.automations().unwrap().runs[0].status, "queued");
+    store.update_plugins(initial, enabled).unwrap();
+    assert!(store.next_work().unwrap().is_none());
+    assert_eq!(store.automations().unwrap().runs[0].status, "skipped");
+}

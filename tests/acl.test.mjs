@@ -52,3 +52,12 @@ test('each secondary window has only its own commands and event subscriptions', 
     assert.equal(quickCapability.permissions.includes(allow(command)), quick.includes(command) || sharedEntry.includes(command), command)
   }
 })
+
+test('automation plugins can only be configured from the main window', () => {
+  for (const command of ['automation_plugins', 'automation_set_plugins']) {
+    assert.ok(registered.includes(command))
+    assert.ok(mainCapability.permissions.includes(allow(command)))
+    for (const secondary of [quickCapability, reminderCapability, effectCapability])
+      assert.ok(!secondary.permissions.includes(allow(command)))
+  }
+})

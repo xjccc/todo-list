@@ -12,11 +12,15 @@ mod browser;
 mod database;
 mod desktop_actions;
 mod effect;
+mod feishu;
 mod geometry;
 mod integrations;
+mod local_tool;
+mod plugins;
 mod preferences;
 mod quick_entry_gate;
 mod reminders;
+mod session;
 mod shortcut;
 mod shortcut_policy;
 mod storage;
@@ -378,6 +382,8 @@ fn main() {
             automation::automation_decide,
             automation::automation_unlink_bug,
             assistant::automation_propose,
+            automation::automation_plugins,
+            automation::automation_set_plugins,
             automation::automation_parse,
             automation::desktop_permission,
             automation::request_desktop_permission,

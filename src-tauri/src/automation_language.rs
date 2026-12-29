@@ -122,6 +122,7 @@ fn content(raw: &str) -> Result<String> {
 
 fn new_step(kind: Kind) -> Step {
     Step {
+        via: None,
         kind,
         confirm: true,
         app: String::new(),
@@ -331,6 +332,82 @@ fn desktop<'a>(input: &'a str, current: &mut &'a str) -> Result<Step> {
     Err(UNRECOGNIZED.into())
 }
 
+// Keep quoted text intact even when it includes verbs, dates or punctuation.
+fn quoted(input: &str) -> Result<(&str, &str)> {
+    let input = input.trim_start();
+    let first = input.chars().next().ok_or(UNRECOGNIZED)?;
+    let end = closing(first).ok_or(UNRECOGNIZED)?;
+    let (literal, rest) = input[first.len_utf8()..]
+        .split_once(end)
+        .ok_or(UNRECOGNIZED)?;
+    if literal.trim().is_empty() {
+        return Err(UNRECOGNIZED.into());
+    }
+    Ok((literal, rest.trim_start()))
+}
+
+fn session_action(input: &str) -> Result<Option<Step>> {
+    for (prefix, app) in [
+        ("新建 Codex 会话", "codex"),
+        ("新建Codex会话", "codex"),
+        ("新建 AI 会话", "provider"),
+        ("新建AI会话", "provider"),
+        ("新建会话", "provider"),
+    ] {
+        if let Some(params) = input.strip_prefix(prefix) {
+            let (instruction, mut rest) = quoted(params)?;
+            let mut step = new_step(Kind::Session);
+            step.text = instruction.into();
+            step.app = app.into();
+            while !rest.is_empty() {
+                if let Some(keyword) = rest.strip_prefix("筛选").filter(|_| step.field.is_empty())
+                {
+                    let (field, tail) = quoted(keyword)?;
+                    step.field = field.into();
+                    rest = tail;
+                } else if let Some(date) =
+                    rest.strip_prefix("日期").filter(|_| step.target.is_empty())
+                {
+                    let (target, tail) = quoted(date)?;
+                    step.target = target.into();
+                    rest = tail;
+                } else {
+                    return Err(UNRECOGNIZED.into());
+                }
+            }
+            step.validate()?;
+            return Ok(Some(step));
+        }
+    }
+    let chrome = input.strip_prefix("用 Chrome 填写飞书表格");
+    if let Some(params) = chrome.or_else(|| input.strip_prefix("填写飞书表格")) {
+        let (url, mut rest) = quoted(params)?;
+        let mut step = new_step(Kind::FeishuTable);
+        step.via = chrome.map(|_| crate::automation_plan::TableChannel::Chrome);
+        step.url = url.into();
+        if let Some(page) = rest.strip_prefix("页面") {
+            let (title, tail) = quoted(page)?;
+            step.target = title.into();
+            rest = tail;
+        }
+        let (heading, tail) = quoted(rest.strip_prefix("标题").ok_or(UNRECOGNIZED)?)?;
+        step.app = heading.into();
+        step.field = if tail.is_empty() {
+            "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划".into()
+        } else {
+            let (headers, tail) = quoted(tail.strip_prefix("列").ok_or(UNRECOGNIZED)?)?;
+            let (sections, tail) = quoted(tail.strip_prefix("分区").ok_or(UNRECOGNIZED)?)?;
+            if !tail.is_empty() {
+                return Err(UNRECOGNIZED.into());
+            }
+            format!("{headers}\n{sections}")
+        };
+        step.validate()?;
+        return Ok(Some(step));
+    }
+    Ok(None)
+}
+
 pub fn parse(prompt: &str) -> Result<Draft> {
     let input = prompt.trim();
     if input.is_empty() || input.chars().count() > 2000 || input.contains('\0') {
@@ -345,7 +422,21 @@ pub fn parse(prompt: &str) -> Result<Draft> {
             .or_else(|| clause.strip_prefix('再'))
             .unwrap_or(clause)
             .trim();
-        if let Some(system) = device(clause)? {
+        if let Some(step) = session_action(clause)? {
+            if step.kind == Kind::FeishuTable
+                && !matches!(
+                    steps.last(),
+                    Some(Step {
+                        kind: Kind::Session,
+                        ..
+                    })
+                )
+            {
+                return Err("填写飞书表格的前一步必须是新建会话".into());
+            }
+            steps.push(step);
+            current = "";
+        } else if let Some(system) = device(clause)? {
             steps.push(system);
             current = "";
         } else if let Some(urls) = clause.strip_prefix("打开").or_else(|| {
@@ -371,6 +462,11 @@ pub fn parse(prompt: &str) -> Result<Draft> {
     }
     let first = steps.first().ok_or(UNRECOGNIZED)?;
     let name = match first.kind {
+        Kind::Session if steps.iter().any(|s| s.kind == Kind::FeishuTable) => {
+            "整理并填写飞书表格".into()
+        }
+        Kind::Session if first.app == "codex" => "新建 Codex 会话".into(),
+        Kind::Session => "新建 AI 会话".into(),
         Kind::OpenUrl => "打开网页".into(),
         Kind::AppClipboardSet => "写入剪贴板".into(),
         Kind::AppClipboardClear => "清空剪贴板".into(),

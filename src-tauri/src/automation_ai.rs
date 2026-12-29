@@ -5,11 +5,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PROMPT: &str = concat!(
+const BASE: &str = concat!(
     "将用户的自动化意图整理成单个 JSON 草案。只输出 JSON，不执行操作。不要猜测链接、ID、人员、标签或凭据。缺少参数留空。",
     r#"格式 {"name":"催办","trigger":"due","offsetMinutes":-30,"steps":[{"kind":"draft","text":"{{待办.标题}}进度如何？","confirm":true}]}。"#,
     "trigger 仅 due 截止、followUp 跟进、complete 完成、manual 手动。offsetMinutes 负值提前，正值延后，绝对值不超过10080，后两种触发固定为0。",
     "步骤1到8个，每步 confirm 必须 true。draft 个人微信草稿、wecom 企微群通知、webhook 已配置回调、ai 生成文字，用 text。",
+);
+const DESKTOP: &str = concat!(
     "已打开的应用支持 appCheck（仅检查控件是否存在）、appClick（点击）、appFill（填写）。",
     "用户明确要求改变控件状态时，用 appCheckOn（勾选）、appCheckOff（取消勾选）、appExpand（展开）、appCollapse（收起）。",
     "达到目标状态就不再触发。禁止用点击代替状态操作，也不要把检查指令改成写入。意图不明时不要猜测目标状态。",
@@ -22,11 +24,29 @@ pub const PROMPT: &str = concat!(
     "另需 text 参数：appMoveWindow 位置、appResizeWindow 尺寸、appMouseClick 坐标点击、appMouseMove 移鼠标均用整数对如 120,80。appMouseWheel 用 x,y,行数。禁止猜坐标。appPress 后台按键、appForegroundPress 前台按键仅允许常用导航和快捷键，如 tab、cmd+f、ctrl+s。",
     "本机步骤不用 app 和 target：appClipboardRead 仅检查长度、appClipboardSet 写剪贴板(text)、appClipboardClear、appDisplays、appDiagnostics、appNotificationCenter 打开通知中心、appNotifications 数量。",
     "appDismissAll 只用 app(指定来源的全部通知)，appDismiss 还要 target 通知标题，appNotificationAction 还要 text 按钮名称。不得自行添加截图、清除、读取、剪贴板、通知、退出或前台动作。",
-    "桌面仅 appFill、appRequire、appClipboardSet 的 text 可含变量。appRead 读到的上一步结果只可用于 appFill 或 appRequire。无法安全表达的请求返回空 steps，不能省略条件。",
+    "桌面仅 appFill、appRequire、appClipboardSet 的 text 可含变量。appRead 原文只可用于 appFill、appRequire，或用户明确授权在新会话整理时传给 session。无法安全表达的请求返回空 steps，不能省略条件。",
     r#"例如在应用中填入待办标题再保存可用 [{"kind":"appFill","app":"笔记","target":"正文","text":"{{待办.标题}}","confirm":true},{"kind":"appClick","app":"笔记","target":"保存","confirm":true}]。"#,
+);
+const VARIABLES: &str = concat!(
     "openUrl 用 url，fill 用 url、field 和 text。createWorkitem 用 projectId、typeId、assignee 和 text 标题。pipeline 用 pipelineId、repo、tag。",
     "text 可用 {{待办.标题}} {{待办.截止时间}} {{云效.状态}} {{云效.编号}} {{云效.标题}}，非首步还可用 {{上一步.结果}}。不输出凭据、脚本。"
 );
+
+pub(crate) fn prompt(plugins: crate::plugins::Plugins) -> String {
+    let mut instructions = String::from(BASE);
+    instructions.push_str("以下是这台设备已启用的能力。仅使用列出的 kind，做不到时返回空 steps，禁止自行替换执行方式。");
+    if plugins.desktop {
+        instructions.push_str(DESKTOP);
+    }
+    if plugins.session {
+        instructions.push_str("session 新建独立文字会话。app 必须是 provider 当前 AI 或用户指定的 codex 本机 Codex CLI，text 是整理要求。仅在用户明确指定待办关键词时用 field 填写标题关键词，否则留空。target 可为用户给定的 YYYY-MM-DD 报告日期，默认取待办截止日或本次执行日。若明确要求处理上一步结果，在 text 中使用 {{上一步.结果}}。");
+        if plugins.feishu {
+            instructions.push_str(r#"feishuTable 仅紧跟 session。url 取用户给出的飞书 wiki 或 sheets 链接，app 填写定位标题或工作表名，target 是精确页面名，可用 {{周日}} 表示当周周日 YYYYMMDD。field 为两行，每行用 | 分隔，第一行列名，第二行分区名。周报可用 "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划"。表格内容由新会话生成，无需 text。明确要求通过 Chrome 填写时在 feishuTable 增加 "via":"chrome"，仅支持飞书 wiki。否则省略 via。模型只生成行，不要增加浏览器或桌面点击步骤。"#);
+        }
+    }
+    instructions.push_str(VARIABLES);
+    instructions
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,14 +99,17 @@ pub fn parse(raw: &str) -> Result<Draft> {
             if !step.target.is_empty() {
                 Step::validate_target(&step.target)?;
             }
-        } else {
+        } else if !matches!(step.kind, Kind::Session | Kind::FeishuTable) {
             step.app.clear();
             step.target.clear();
         }
-        if step.kind != Kind::Fill {
+        if step.via.is_some() && step.kind != Kind::FeishuTable {
+            return Err("仅飞书表格可指定填写渠道".into());
+        }
+        if !matches!(step.kind, Kind::Fill | Kind::Session | Kind::FeishuTable) {
             step.field.clear();
         }
-        if !matches!(step.kind, Kind::OpenUrl | Kind::Fill) {
+        if !matches!(step.kind, Kind::OpenUrl | Kind::Fill | Kind::FeishuTable) {
             step.url.clear();
         }
         if step.text.chars().count() > 2000 || step.text.contains('\0') {
@@ -99,10 +122,25 @@ pub fn parse(raw: &str) -> Result<Draft> {
         step.pipeline_id.clear();
         step.repo.clear();
         step.tag.clear();
+        if matches!(step.kind, Kind::Session | Kind::FeishuTable) {
+            if step.app.len() > 512
+                || step.field.len() > 512
+                || step.target.len() > 512
+                || step.url.len() > 4096
+            {
+                return Err("会话或表格参数过长".into());
+            }
+            if step.kind == Kind::Session
+                && !step.app.is_empty()
+                && !matches!(step.app.as_str(), "provider" | "codex")
+            {
+                return Err("不支持这个会话服务".into());
+            }
+        }
         if !step.url.is_empty() {
             crate::browser::validate_url(&step.url)?;
         }
-        if !step.field.is_empty() {
+        if step.kind == Kind::Fill && !step.field.is_empty() {
             crate::browser::validate_field(&step.field)?;
         }
     }

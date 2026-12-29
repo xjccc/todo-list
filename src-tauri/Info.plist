@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>在你选择 Chrome 填写时，待办清单需要通过 Google Chrome 核对指定飞书页面和表格，确认后填写空行并回读。</string>
+</dict>
+</plist>

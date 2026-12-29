@@ -5,8 +5,11 @@ use crate::{
     assistant::{self, Requests},
     assistant_contract::{Config, read_profiles},
     automation_plan::{Kind, Rule},
-    browser, desktop_actions,
+    browser, desktop_actions, feishu,
     integrations::{self, Connections, PipelineState},
+    local_tool,
+    plugins::Plugins,
+    session,
     storage::{Result, automation::Work},
 };
 
@@ -45,9 +48,12 @@ struct Prepared {
     ai: Option<Config>,
     connection: Option<Connections>,
     desktop_preview: Option<desktop_actions::Preview>,
+    session: Option<session::Request>,
+    table: Option<feishu::Delivery>,
 }
 
 async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
+    db.with(|store| Plugins::read(store)?.check(&work.rule.steps))?;
     let client = connections(&work.rule, &work.binding)?;
     let item = if work.rule.workitem_id.is_empty() {
         None
@@ -85,7 +91,26 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     }
     let step = work.step();
     let text = step.render(&work.task, item.as_ref(), &work.previous)?;
-    let ai = if step.kind == Kind::Ai {
+    let session = if step.kind == Kind::Session {
+        detail.push_str(&session::locate_destination(work).await?);
+        let request = session::request(db, work, &text)?;
+        if let Some(executable) = &request.executable {
+            detail.push_str(&format!(
+                "本机 Codex CLI · 独立只读会话 · 本机会保留会话记录\n{}\n",
+                executable.display()
+            ));
+        }
+        if work.run.step_index > 0
+            && work.rule.steps[work.run.step_index - 1].kind == Kind::AppRead
+            && step.text.contains("{{上一步.结果}}")
+        {
+            detail.push_str("注意：将向模型发送上一步读取的应用原文，请核对下方内容\n");
+        }
+        Some(request)
+    } else {
+        None
+    };
+    let ai = if step.kind == Kind::Ai || (step.kind == Kind::Session && step.app == "provider") {
         let config = db.with(|store| read_profiles(store)?.active())?;
         if !config.enabled {
             return Err("请先在设置中启用 AI".into());
@@ -98,6 +123,22 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
             config.revision
         ));
         Some(config)
+    } else {
+        None
+    };
+    let table = if step.kind == Kind::FeishuTable {
+        let target = step.clone();
+        let title = session::title(work)?;
+        let rows = work.previous.clone();
+        let allow_open = work.run.status == "queued";
+        let plan = tokio::task::spawn_blocking(move || {
+            feishu::preview(&target, &title, &rows, allow_open)
+        })
+        .await
+        .map_err(|_| "飞书预览中断，未填写")??;
+        detail.push_str(plan.detail());
+        detail.push('\n');
+        Some(plan)
     } else {
         None
     };
@@ -138,7 +179,13 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
             detail.push_str("默认后台插入，仅向空文本框写入，应用可能自动保存\n");
             detail.push_str(&text);
         }
-        _ => detail.push_str(&step.describe(&text)),
+        _ => detail.push_str(
+            &step.describe(
+                session
+                    .as_ref()
+                    .map_or(text.as_str(), |s| s.prompt.as_str()),
+            ),
+        ),
     }
     Ok(Preparation::Ready(Box::new(Prepared {
         detail,
@@ -146,6 +193,8 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         ai,
         connection: client,
         desktop_preview,
+        session,
+        table,
     })))
 }
 
@@ -185,6 +234,7 @@ enum Response {
     Blocked(String),
     Stop(String),
     Done(String),
+    Conversation(String, String),
     TargetActive(String),
     Watching(u64),
     Finish,
@@ -238,6 +288,33 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
         Kind::Ai => {
             assistant::automation_text(db, requests, p.ai.as_ref().ok_or("缺少 AI 配置")?, &text)
                 .await?
+        }
+        Kind::Session => {
+            let request = p.session.ok_or("缺少已确认的会话资料")?;
+            if let Some(program) = request.executable {
+                let stream = tokio::task::spawn_blocking(move || {
+                    local_tool::codex(&program, &request.prompt)
+                })
+                .await
+                .map_err(|_| "Codex 响应中断，请核对本机记录")??;
+                let (thread, answer) = session::codex_reply(&stream)?;
+                let result = session::result(&answer, request.table)?;
+                return Ok(Response::Conversation(thread, result));
+            }
+            let answer = assistant::automation_text(
+                db,
+                requests,
+                p.ai.as_ref().ok_or("缺少 AI 设置")?,
+                &request.prompt,
+            )
+            .await?;
+            session::result(&answer, request.table)?
+        }
+        Kind::FeishuTable => {
+            let plan = p.table.ok_or("缺少已确认的写入预览")?;
+            tokio::task::spawn_blocking(move || feishu::apply(plan))
+                .await
+                .map_err(|_| "飞书填写中断，请核对实际表格")??
         }
         Kind::CreateWorkitem => {
             client()?
@@ -299,7 +376,7 @@ pub async fn process_with_focus(
     if work.run.status == "watching" {
         return poll(db, &work).await;
     }
-    // Preparation performs reads only. If focus left during these reads,
+    // Preparation never edits data. A Chrome preview can open the requested page. If focus left during these reads,
     // discard the snapshot before creating any approvable card.
     let needs_return = work.run.waiting_for_focus;
     if needs_return && !still_focused() {
@@ -338,13 +415,18 @@ pub async fn process_with_focus(
         Ok(Response::Blocked(reason)) => store.end_action(id, "failed", &reason, ""),
         Ok(Response::Finish) => store.complete_linked(&work),
         Ok(Response::Done(output)) => store.succeed(&work, &output),
+        Ok(Response::Conversation(thread, output)) => {
+            store.succeed_session(&work, &output, &thread)
+        }
         Ok(Response::TargetActive(output)) => store.succeed_with_target_active(&work, &output),
         Ok(Response::Watching(number)) => store.watch_pipeline(id, number),
         Err(error) => {
             let status = if work.step().kind.connection().is_some()
                 || (work.step().kind.is_desktop() && !work.step().kind.only_observes())
-                || work.step().kind == Kind::Ai
-            {
+                || matches!(
+                    work.step().kind,
+                    Kind::Ai | Kind::Session | Kind::FeishuTable
+                ) {
                 "unknown"
             } else {
                 "failed"

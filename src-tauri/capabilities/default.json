@@ -44,6 +44,8 @@
     "allow-automation-decide",
     "allow-automation-unlink-bug",
     "allow-automation-propose",
+    "allow-automation-plugins",
+    "allow-automation-set-plugins",
     "allow-automation-parse",
     "allow-desktop-permission",
     "allow-request-desktop-permission",

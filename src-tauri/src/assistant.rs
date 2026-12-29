@@ -524,9 +524,13 @@ pub async fn automation_propose(
         return Err("请先启用 AI，描述需为 1 至 2000 字".into());
     }
     let _guard = requests.begin(&request_id, approved)?;
-    let payload = chat_payload(&config, crate::automation_ai::PROMPT, &prompt);
+    let plugins = database.with(|s| crate::plugins::Plugins::read(s))?;
+    let payload = chat_payload(&config, &crate::automation_ai::prompt(plugins), &prompt);
     let raw = send_request(&database, &config, &[], payload, None).await?;
-    crate::automation_ai::parse(&raw)
+    let draft = crate::automation_ai::parse(&raw)?;
+    plugins.check(&draft.steps)?;
+    database.with(|s| crate::plugins::Plugins::read(s)?.check(&draft.steps))?;
+    Ok(draft)
 }
 
 pub(crate) async fn automation_text(

@@ -20,6 +20,8 @@ mod planning_tests;
 mod repeat;
 #[path = "storage/schedule.rs"]
 mod schedule;
+#[path = "storage/session_sources.rs"]
+mod session_sources;
 #[cfg(test)]
 #[path = "storage/smart_tests.rs"]
 mod smart_tests;
@@ -458,6 +460,7 @@ impl Store {
         if version < 6 {
             db(tx.execute_batch(include_str!("storage/v6.sql")))?;
         }
+        session_sources::init(&tx)?;
         db(tx.commit())
     }
 
@@ -537,6 +540,7 @@ impl Store {
                 "reminder_dismissals",
                 "automation_rules",
                 "automation_runs",
+                "task_activity",
             ] {
                 let query = format!("SELECT COUNT(*) FROM {table}");
                 let count = |c: &Connection| db(c.query_row(&query, [], |r| r.get::<_, i64>(0)));
@@ -824,7 +828,7 @@ fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
             schedule::encode_checklist(&task.schedule.checklist)?,
         ],
     ))?;
-    Ok(())
+    session_sources::recover_activity(tx, task)
 }
 
 fn insert_new_task(
@@ -1064,6 +1068,7 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             backup.validate()?;
             save_snapshot(tx, day, "beforeRestore")?;
             db(tx.execute("DELETE FROM tasks", []))?;
+            db(tx.execute("DELETE FROM undo_activity", []))?;
             for task in &backup.tasks {
                 insert_task(tx, task)?;
             }

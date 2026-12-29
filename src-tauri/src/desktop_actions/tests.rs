@@ -960,3 +960,45 @@ mod focused_value_tests;
 
 #[path = "flow_tests.rs"]
 mod flow_tests;
+
+#[test]
+fn suggestions_never_resolve_implicitly_or_expose_private_duplicate_or_hidden_targets() {
+    let mut d = Fixture::new("测试");
+    let button = |name: &str, id: u32| {
+        json!({"role":"button","name":name,
+        "available_actions":["Click"],"ref_id":format!("@s123:e{id}")})
+    };
+    let mut secure = button("核对密码", 4);
+    secure["states"] = json!(["secure"]);
+    let mut hidden = button("核对隐藏", 5);
+    hidden["states"] = json!(["hidden"]);
+    d.snapshot["tree"]["children"] = json!([button("核对工具栏",6),{"role":"webarea","children":[
+        button("核对验收码",1),button("核对重复",2),button("核对重复",3),secure,hidden,
+        button("核对内容",7),button("查看",8)
+    ]}]);
+    let report = preflight::check(&d, &[probe("测试", Kind::AppClick, "核对按钮")]).remove(0);
+    assert!(!report.ready && !report.deferred);
+    assert_eq!(report.targets, ["核对内容", "核对验收码"]);
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
+fn a_small_untranslated_button_set_is_a_choice_not_an_implicit_execution() {
+    let mut d = Fixture::new("应用");
+    let mut controls = vec![
+        json!({"role":"button","ref_id":"@s123:e1","native_id":{"kind":"ax_dom_identifier","value":"check"},"available_actions":["Click"]}),
+    ];
+    for n in 1..=5 {
+        d.snapshot["tree"]["children"] = json!([{"role":"webarea","children":controls}]);
+        let result = preflight::check(&d, &[probe("应用", Kind::AppClick, "核对")]).remove(0);
+        assert!(!result.ready && !result.deferred && d.writes.borrow().is_empty());
+        if n <= 4 {
+            assert_eq!(result.targets.len(), n);
+            assert!(result.targets.contains(&"#check".to_string()));
+        } else {
+            assert!(result.targets.is_empty());
+        }
+        controls.push(json!({"role":"button","name":format!("Test{n}"),"ref_id":format!("@s123:e{}",n+1),
+            "native_id":{"kind":"ax_dom_identifier","value":format!("btn{n}")},"available_actions":["Click"]}));
+    }
+}

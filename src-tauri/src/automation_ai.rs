@@ -14,6 +14,7 @@ pub const PROMPT: &str = concat!(
     "用户明确要求改变控件状态时，用 appCheckOn（勾选）、appCheckOff（取消勾选）、appExpand（展开）、appCollapse（收起）。",
     "达到目标状态就不再触发。禁止用点击代替状态操作，也不要把检查指令改成写入。意图不明时不要猜测目标状态。",
     "均优先后台。控件操作使用 app 应用名和 target 完整控件名或 #标识，appFill 另用 text。不要以坐标代替名称。",
+    "把口语动作转成对应操作，保留用户给出的应用名、控件名、#标识和正文。只有用户明确给出标识才用 #。不要把动作词和通用后缀当作控件名，不自行扩写按钮名称。本机将按可见控件核对候选。",
     "控件还可用 appFocus 聚焦、appWait 等待出现、appRead 读取普通输入框、appClear 清空、appScrollTo 滚动到、appToggle 明确反转一次。",
     "另需 text 的控件动作：appRequire 值相等才继续，不符跳过余下，appSelect 后台选择选项，appScroll 滚动如 down 3。",
     "仅在用户明确指定前台动作时使用 appForegroundClick、appForegroundDoubleClick 双击、appTripleClick、appRightClick、appHover、appMenuSelect 选菜单项(text)、appDrag 拖到同窗目标名(text)。",

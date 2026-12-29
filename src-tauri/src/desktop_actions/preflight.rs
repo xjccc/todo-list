@@ -21,6 +21,8 @@ pub struct Report {
     pub(super) app: String,
     pub(super) detail: String,
     pub(super) choices: Vec<Choice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) targets: Vec<String>,
 }
 
 fn validate(steps: &[Probe]) -> Result<()> {
@@ -177,6 +179,9 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
                         },
                         Err(issue) => {
                             report.detail = issue.detail;
+                            if issue.missing {
+                                report.targets = suggestions(view, probe);
+                            }
                             report.deferred = issue.missing;
                             concealed[index] = issue.concealed;
                         }
@@ -230,6 +235,66 @@ pub(super) fn check(driver: &impl Driver, steps: &[Probe]) -> Vec<Report> {
         }
     }
     reports
+}
+
+// Suggestions never participate in target resolution. Keep them local and
+// action-specific. Exclude browser chrome when the page itself is visible.
+fn suggestions(view: &super::Capture, probe: &Probe) -> Vec<String> {
+    let controls = view.controls(probe.kind);
+    let wanted = probe.target.trim().trim_start_matches('#');
+    let wanted = ["按钮", "输入框", "文本框", "选项"]
+        .iter()
+        .find_map(|suffix| wanted.strip_suffix(suffix))
+        .unwrap_or(wanted)
+        .trim()
+        .to_lowercase();
+    let allow_shortlist =
+        matches!(probe.kind, Kind::AppFill | Kind::AppClick) && controls.documents == 1;
+    let mut shortlist = std::collections::BTreeMap::new();
+    let mut choices: Vec<_> = controls
+        .entries
+        .into_iter()
+        .filter_map(|(name, control)| {
+            let control = control?;
+            if controls.documents != 0 && (!control.in_document || controls.documents != 1) {
+                return None;
+            }
+            if allow_shortlist && shortlist.len() <= 4 {
+                let display = shortlist
+                    .entry(control.reference)
+                    .or_insert_with(|| name.clone());
+                if display.starts_with('#') && !name.starts_with('#') {
+                    *display = name.clone();
+                }
+            }
+            if wanted.chars().count() < 2 {
+                return None;
+            }
+            let actual = name.trim_start_matches('#').to_lowercase();
+            let match_rank = if actual == wanted {
+                0
+            } else if actual.starts_with(&wanted) {
+                1
+            } else if actual.contains(&wanted) {
+                2
+            } else {
+                return None;
+            };
+            Some((match_rank, name.chars().count(), name))
+        })
+        .collect();
+    // The label may be in a different language, or the provider may
+    // expose only native IDs. Show the whole small choice set, never a
+    // guessed first match. For large inventories use the full picker.
+    if choices.is_empty() && shortlist.len() <= 4 {
+        return shortlist.into_values().collect();
+    }
+    choices.sort_unstable();
+    choices
+        .into_iter()
+        .take(4)
+        .map(|(_, _, name)| name)
+        .collect()
 }
 
 #[derive(Default)]

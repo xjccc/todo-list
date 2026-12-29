@@ -79,6 +79,11 @@ function selectApp(index: number, identifier: string) {
   rule.value.steps[index].app = identifier;
   void checkApps();
 }
+function selectTarget(index: number, target: string, event: MouseEvent) {
+  if (event.detail > 1 || locked.value || checking.value || props.saving || !checks.value[index]?.targets?.includes(target)) return;
+  rule.value.steps[index].target = target;
+  void checkApps();
+}
 onMounted(async () => {
   scroller.value?.focus({ preventScroll: true });
   guard();
@@ -181,6 +186,13 @@ function sample(value: string) {
           <p v-if="results[index].detail">{{ results[index].detail }}</p>
         </div>
         <AutomationChoices v-if="checks[index]?.choices.length" :items="checks[index].choices" @choose="selectApp(index, $event)"/>
+        <template v-if="desktopStep(step.kind)?.target==='control' && checks[index]?.targets?.length">
+          <p>选择本机控件替换并重新预检。候选项不会发送给 AI。</p>
+          <div class="targets" @pointerdown.capture="locked && guard()">
+            <button v-for="name in checks[index]?.targets" :key="name" type="button" :disabled="locked || saving"
+              @click="selectTarget(index, name, $event)">{{ name }}</button>
+          </div>
+        </template>
       </section>
       <template v-if="hasDesktop">
         <AutomationPermission v-if="rule.steps.some(needsDesktopPermission)" @recheck="checkApps"/>
@@ -208,6 +220,8 @@ function sample(value: string) {
 .tools button { padding: 5px 6px; }
 .preview-step .target { font-weight: 600; color: var(--text); }
 .sample { white-space: pre-wrap; user-select: text; }
+.targets { display: flex; flex-wrap: wrap; gap: 4px; }
+.targets button { max-width: 100%; overflow-wrap: anywhere; font-size: 12px; color: var(--brand-ink); }
 .preview .warning, .preview-step .warning { color: var(--warning); }
 .review .preview { background: var(--brand-soft); }
 .review .preview, .review .preview-step { gap: 3px; padding: 7px 10px; }

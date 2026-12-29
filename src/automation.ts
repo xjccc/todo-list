@@ -55,6 +55,7 @@ export interface DesktopCheck {
   app: string;
   detail: string;
   choices: DesktopChoice[];
+  targets?: string[];
   deferred?: boolean;
 }
 export interface DesktopPermission {
@@ -167,6 +168,12 @@ function validChoice(value: unknown): value is DesktopChoice {
     && "identifier" in value && typeof value.identifier === "string" && !!value.identifier.trim();
 }
 
+function validTargets(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 4 && new Set(value).size === value.length
+    && value.every((name: unknown) => typeof name === "string" && !!name && name === name.trim()
+      && Array.from(name).length <= 160 && !/[\p{Cc}\u2028\u2029]/u.test(name));
+}
+
 function validCheck(value: unknown): value is DesktopCheck {
   return !!value && typeof value === "object"
     && "ready" in value && typeof value.ready === "boolean"
@@ -174,6 +181,8 @@ function validCheck(value: unknown): value is DesktopCheck {
     && "detail" in value && typeof value.detail === "string"
     && "choices" in value && Array.isArray(value.choices) && value.choices.every(validChoice)
     && (!value.ready || value.choices.length === 0)
+    && (!("targets" in value) || (validTargets(value.targets)
+      && (!value.targets.length || (!value.ready && !value.choices.length))))
     && (!("deferred" in value) || value.deferred === false
       || (value.deferred === true && !value.ready && value.choices.length === 0));
 }

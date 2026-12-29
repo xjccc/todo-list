@@ -111,7 +111,8 @@ function installAutomation() {
           if (state.permission.state==="denied")
             return {ready:false,app:"",detail:"待办清单缺少桌面操作权限，请检查目标应用的授权",choices:[]};
           if (state.problem?.target===target)
-            return {ready:false,app:"",detail:state.problem.detail,choices:state.problem.choices ?? []};
+            return {ready:false,app:"",detail:state.problem.detail,choices:state.problem.choices ?? [],
+              ...(state.problem.targets ? {targets:state.problem.targets} : {})};
           return {ready:true,app:app==="备忘录" ? "笔记工具" : app,detail:"已定位窗口和控件",choices:[]};
         });
         if (!state.holdPreflight) return report;
@@ -404,6 +405,33 @@ async function proposeDesktopPlan(page, modal, button, mixed=false) {
   return rows;
 }
 
+async function exerciseTargetSuggestions(page, modal, button, fits) {
+  await page.evaluate(()=>window.automationFixture.problem={
+    target:"#entry",detail:"未找到目标控件",targets:["#entry-code","Entry 验收输入框"]});
+  const rows=await proposeDesktopPlan(page,modal,button);
+  await page.waitForFunction(()=>!!window.automationFixture.resume);
+  await page.evaluate(()=>window.automationFixture.resume());
+  const suggestion=rows.first().getByRole("button",{name:"#entry-code"});
+  await suggestion.click({trial:true});
+  await rows.first().getByText("Safari · #entry").waitFor();
+  assert.equal(await button("保存并启用").isDisabled(),true);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights),[{steps:safariSteps}]);
+  await fits("target-suggestions");
+  await suggestion.evaluate(node=>{node.click();node.click();});
+  await rows.first().getByText("Safari · #entry-code").waitFor();
+  await rows.last().getByText("Safari · #check").waitFor();
+  await rows.first().getByText(/已就绪/).waitFor();
+  assert.equal(await suggestion.count(),0);
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const {proposals,preflights,writes,parses}=await page.evaluate(()=>window.automationFixture);
+  assert.equal(proposals.length,1);
+  assert.equal(JSON.stringify(proposals).includes("#entry-code"),false);
+  assert.deepEqual(parses,[]);
+  assert.deepEqual(preflights,[{steps:safariSteps},{steps:[{...safariSteps[0],target:"#entry-code"},safariSteps[1]]}]);
+  assert.deepEqual(writes[0].rule.steps.map(s=>s.target),["#entry-code","#check"]);
+}
+
 async function exerciseAiPreflight(page, modal, button, fits) {
   const rows=await proposeDesktopPlan(page,modal,button);
   const save=button("保存并启用");
@@ -642,6 +670,9 @@ async function exerciseManualPreflight(page, modal, fits) {
     [valid,valid,{...valid,choices:[{name:"笔记",identifier:"org.test.notes"}]}],
     [valid,{...valid,ready:false,deferred:"true"},valid],
     [valid,{...valid,deferred:true},valid],
+    [valid,{...valid,targets:["#wrong"]},valid],
+    [valid,{...valid,ready:false,targets:["a","b","c","d","e"]},valid],
+    [valid,{...valid,ready:false,targets:["#code",null]},valid],
   ]) {
     await page.evaluate(report=>window.automationFixture.report=report,report);
     await run.click();
@@ -1414,6 +1445,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseForegroundChoice(page,modal,button,fits);
     await page.reload();
     await exerciseForegroundReturn(page,modal,button,fits);
+    await page.reload();
+    await exerciseTargetSuggestions(page,modal,button,fits);
     await page.reload();
     await exerciseAiPreflight(page,modal,button,fits);
     await page.reload();

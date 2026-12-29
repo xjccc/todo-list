@@ -129,7 +129,12 @@ async function exercise(material,colorScheme,width) {
   const offNotice = page.getByText("已保存，提醒未开启");
   await offNotice.waitFor();
   await click("查看安排：开会");
+  const dragCount = () => page.evaluate(() => window.todoFixture.dragCount ?? 0);
+  const beforeDrag = await dragCount();
+  await page.getByRole("heading",{name:"安排任务"}).click();
+  assert.equal(await dragCount(),beforeDrag+1);
   await click("开启全部提醒");
+  assert.equal(await dragCount(),beforeDrag+1);
   await page.getByText("应用提醒已关闭").waitFor({state:"detached"});
   await click("取消");
   await page.getByRole("dialog",{name:"安排任务"}).waitFor({state:"detached"});

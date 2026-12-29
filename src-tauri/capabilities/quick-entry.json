@@ -6,6 +6,7 @@
     "quick-entry"
   ],
   "permissions": [
+    "allow-drag-window",
     "allow-hide-quick-entry",
     "allow-quick-entry-submit",
     "allow-quick-yunxiao-preview",

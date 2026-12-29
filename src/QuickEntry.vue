@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { useScrollActivity } from "./useScrollActivity";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { desktop } from "./desktop";
+import { isDialogDragTarget } from "./dialogDrag";
 import { shortcutApi, type QuickEditRequest, type QuickEntryRequest } from "./shortcut";
 import SmartStrip from "./SmartStrip.vue";
 import {useEntry, duplicateOf, scheduleFor} from "./useEntry";
@@ -161,6 +163,13 @@ let matchedQuery="";
 let enterForQuery: number | undefined;
 function cancelEarlyEnter() {
   enterForQuery = undefined;
+}
+function onQuickPointerDown(event: PointerEvent) {
+  cancelEarlyEnter();
+  if (event.button !== 0 || !(event.target instanceof Element)) return;
+  if (!event.target.closest(".window-grip, .entry-icon") && !isDialogDragTarget(event.target, event.clientY)) return;
+  event.preventDefault();
+  void desktop.dragWindow().catch(() => { if (!issue.value) issue.value = "无法移动快速录入窗口"; });
 }
 let resizeChain=Promise.resolve();
 function resize(height: number | null) {
@@ -492,11 +501,12 @@ onBeforeUnmount(()=>{
 </script>
 <template>
   <main class="quick" :class="{ matching: showingResults }" :data-material="appearance.material"
-    :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys" @pointerdown.capture="cancelEarlyEnter">
+    :data-theme="appearance.theme" :data-surface="appearance.surface" @keydown="keys" @pointerdown.capture="onQuickPointerDown">
+    <div class="window-grip" aria-hidden="true" title="拖动快速录入窗口"></div>
     <BatchPreview v-if="batchText" :text="batchText" :pending="!!pending" :busy="busy" :error="issue"
       @cancel="cancelBatch" @confirm="addBatch" />
     <form v-if="!edit" id="quick-create" class="entry" novalidate @submit.prevent="searchIssue?add():activate()">
-      <span class="entry-icon"><UiIcon name="check-square" :size="21" /></span>
+      <span class="entry-icon" title="拖动快速录入窗口"><UiIcon name="check-square" :size="21" /></span>
       <input id="quick-title" ref="input" v-model="draft" class="title-input" role="combobox" aria-label="今天要做什么？"
         :readonly="busy||!!pending" autocomplete="off" :placeholder="stacked ? '添加或搜索待办' : '添加待办，或搜索已有任务'"
         aria-autocomplete="list" :aria-busy="searching" :aria-expanded="showingResults"
@@ -561,7 +571,7 @@ onBeforeUnmount(()=>{
       :duplicate="duplicate" :preview="previewEntry" @apply="editEntry" @merge="add" @focus="focusInput"/>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
       <div class="editor-title">
-        <span class="entry-icon"><UiIcon name="edit" :size="19" /></span>
+        <span class="entry-icon" title="拖动快速录入窗口"><UiIcon name="edit" :size="19" /></span>
         <input ref="editInput" v-model="edit.title" class="title-input" aria-label="标题" placeholder="待办标题"
           :readonly="busy||!!pending||conflict" :aria-invalid="issue===titleError" aria-describedby="quick-info"
           @input="issue===titleError&&(issue='')"
@@ -632,6 +642,7 @@ onBeforeUnmount(()=>{
 </template>
 <style scoped>
 .quick {
+  position:relative;
   display:flex;
   flex-direction:column;
   justify-content:safe center;
@@ -651,6 +662,23 @@ onBeforeUnmount(()=>{
 .quick[data-material="mica"] { border-radius:14px; }
 .quick:not([data-material="opaque"])[data-surface="dense"] { background:color-mix(in srgb,var(--base) 97%,transparent); }
 .quick.matching { justify-content:flex-start; }
+.window-grip,.entry-icon,.quick :deep(dialog > header) { cursor:grab; -webkit-user-select:none; user-select:none; }
+.window-grip {
+  position:absolute;
+  inset:0 16px auto;
+  height:12px;
+  display:grid;
+  place-items:center;
+}
+.window-grip::before {
+  content:"";
+  width:36px;
+  height:3px;
+  border-radius:3px;
+  background:var(--control-border);
+  opacity:.55;
+}
+.window-grip:hover::before { opacity:1; }
 .entry,.editor-title,.editor,.completion,.hint,.directions,.hint button {
   display:flex;
   align-items:center;

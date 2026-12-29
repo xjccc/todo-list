@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useScrollActivity } from "./useScrollActivity";
+import { isDialogDragTarget } from "./dialogDrag";
 import { useWindowIdle } from "./useWindowIdle";
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
@@ -252,6 +253,9 @@ async function switchDisplay(mode:ViewMode,focus:FocusMode=prefs.value.display.f
   try{await savedPreferences(await desktop.switchDisplay({...prefs.value.display,mode,focus}));menu.value=false;}
   catch(error){issue.value=String(error);}
   finally{modeBusy.value=false;}
+}
+function dragDialog(event: PointerEvent) {
+  if (event.target instanceof Element && isDialogDragTarget(event.target, event.clientY)) dragHeader(event);
 }
 function dragHeader(event: PointerEvent) {
   if (event.button !== 0 || !(event.target instanceof Element)) return;
@@ -563,6 +567,7 @@ onMounted(() => {
   if (available && window.innerWidth < 100) void desktop.collapseWindow(false).catch(() => { collapsed.value = true; });
   document.addEventListener("keydown", idle.cancel, true);
   document.addEventListener("pointerdown", idle.cancel, true);
+  document.addEventListener("pointerdown", dragDialog, true);
   document.addEventListener("keydown",previewEscape,true);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
@@ -575,6 +580,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", idle.cancel, true);
   document.removeEventListener("pointerdown", idle.cancel, true);
+  document.removeEventListener("pointerdown", dragDialog, true);
   document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
   window.clearInterval(pendingTimer);
@@ -1202,6 +1208,10 @@ function confirmRestore() {
 }
 .header, .compact-header, .panel-heading, .edge-row {
   -webkit-user-select: none; user-select: none; cursor: default;
+}
+.todo dialog > header, .todo dialog > form > header, .todo dialog > div > header,
+.todo dialog :is(h2, h3, strong)[id] {
+  -webkit-user-select: none; user-select: none; cursor: grab;
 }
 /* Include the blank area above the controls in the draggable header. */
 .todo[data-platform="mac"] .header {

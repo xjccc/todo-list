@@ -97,6 +97,7 @@ function fixture(){
     invoke:async(command,args)=>{
       if(command==="plugin:event|listen"){state.events.set(args.event,args.handler);return args.handler;}
       if(command==="plugin:event|unlisten"){state.events.delete(args.event);return null;}
+      if(command==="drag_window"){state.dragCount=(state.dragCount??0)+1;return null;}
       if(command==="quick_entry_appearance"){
         const value=structuredClone(state.appearance),fail=state.appearanceFail,delay=state.appearanceDelay;
         if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
@@ -262,6 +263,20 @@ async function checkChromeBug(browser, width) {
   assert.equal(await button("Chrome").getAttribute("aria-pressed"),"true");
   assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads),[]);
   await checkLayout("initial");
+  await input.evaluate(el=>el.setSelectionRange(2,8));
+  await page.mouse.move(width/2,7);
+  await page.mouse.down();
+  await page.mouse.move(width/2+12,32,{steps:4});
+  await page.mouse.up();
+  assert.equal(await page.evaluate(()=>window.quickFixture.dragCount),1,"顶部拖动仅发起一次系统拖动");
+  await page.locator(".entry-icon").click();
+  assert.deepEqual(await input.evaluate(el=>[el.value,el===document.activeElement,el.selectionStart,el.selectionEnd]),[url,true,2,8]);
+  await page.mouse.click(width/2,7,{button:"right"});
+  await input.click();
+  await button("Chrome").click();
+  assert.equal(await page.evaluate(()=>window.quickFixture.dragCount),2,"图标可拖动，右键、输入框和按钮不拖动");
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads),[]);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls),[]);
   await input.press("Enter");
   await page.waitForFunction(()=>!!window.quickFixture.bugs.release);
   assert.equal(await button("API").isDisabled(),true);
@@ -460,13 +475,20 @@ async function checkBugLink(browser,width){
   assert.equal(await confirm.count(),0);
   await page.evaluate(()=>window.quickFixture.bugs.malformed=false);
   await read.click({trial:true});
+  // Probe the first render before a slow Playwright round-trip can outlast the guard.
+  await page.evaluate(()=>{
+    const observer=new MutationObserver(()=>{
+      const node=document.querySelector(".bug button.primary");
+      if(node?.textContent.trim()!=="加入并授权本次联动")return;
+      observer.disconnect();
+      window.quickFixture.lockedOnPreview=node.disabled;
+      node.click();
+    });
+    observer.observe(document.querySelector(".bug"),{childList:true,subtree:true});
+  });
   await input.press("Enter");
-  // Check and click in one task, while the activation guard is still active.
-  assert.equal(await confirm.evaluate(node=>{
-    const locked=node.disabled;
-    node.click();
-    return locked;
-  }),true);
+  await confirm.waitFor();
+  assert.equal(await page.evaluate(()=>window.quickFixture.lockedOnPreview),true);
   await page.getByText(/计划开始时间.*未设置/).waitFor();
   assert.equal(await page.getByText(/被覆盖/).count(),0);
   await input.press("Enter");
@@ -734,6 +756,8 @@ try{
     const editorHeight=await fitQuickWindow();
     assert.ok(editorHeight<resultsHeight);
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-edit-"+scheme+"-"+width+".png")});
+    await page.locator(".editor-title .entry-icon").click();
+    assert.equal(await page.evaluate(()=>window.quickFixture.dragCount),1,"编辑图标也可拖动，之前的输入或提交操作不会拖动");
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
     assert.equal(await page.getByRole("textbox",{name:"标题"}).evaluate(node=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",repeat:true,bubbles:true,cancelable:true}))),false);
     assert.equal(await page.evaluate(()=>window.quickFixture.editCalls.length),0);
@@ -1048,6 +1072,13 @@ try{
     assert.ok(await list.evaluate(el=>el.scrollHeight<=el.clientHeight),"三行摘要应无需滚动");
     assert.ok(await preview.evaluate(el=>el.scrollWidth<=el.clientWidth && el.querySelector(".batch-list").scrollWidth<=el.querySelector(".batch-list").clientWidth));
     if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-batch-"+scheme+"-"+width+".png")});
+    const beforeDrag=await page.evaluate(()=>window.quickFixture.dragCount);
+    await preview.getByRole("heading",{name:"批量添加"}).click();
+    await page.mouse.click(width/2,4);
+    assert.equal(await page.evaluate(()=>window.quickFixture.dragCount),beforeDrag+2,"批量弹窗标题和窗口上沿可以拖动");
+    await page.mouse.click(width/2,362);
+    await preview.getByLabel("第 1 项标题").click();
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch);
     await firstSummary.press("Enter");
     assert.equal(await firstSummary.getAttribute("aria-expanded"),"true");
     assert.equal(await preview.getByLabel("第 1 项提前分钟").inputValue(),"15");
@@ -1057,6 +1088,7 @@ try{
     await firstTime.fill("16:30");
     await firstSummary.click();
     assert.equal(await firstSummary.getAttribute("aria-expanded"),"false");
+    assert.equal(await page.evaluate(()=>window.quickFixture.dragCount),beforeDrag+2,"底部遮罩、标题输入和时间按钮不拖动");
     assert.match(await firstSummary.innerText(),/12月25日 16:30/);
     await firstSummary.click();
     assert.equal(await firstTime.inputValue(),"16:30");

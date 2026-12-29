@@ -175,6 +175,10 @@ pub fn drag_window(window: WebviewWindow) -> crate::storage::Result<()> {
 }
 
 fn auto_snap_enabled(window: &WebviewWindow) -> bool {
+    // Quick entry can move independently. Only the main window owns saved geometry.
+    if window.label() != "main" {
+        return false;
+    }
     // Initial platform move events can precede registration of app state.
     window.try_state::<WindowRuntime>().is_some_and(|runtime| {
         runtime.auto_snap.load(Ordering::Acquire)

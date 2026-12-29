@@ -53,6 +53,7 @@ const view = ref<ListView>("all");
 const center = ref(false);
 const automationTask = ref<string | null>(null);
 const automationCenter = ref<InstanceType<typeof AutomationCenter>>();
+const initialConnections = ref(false);
 function openAutomation(taskId = "") {
   if (menu.value) dismissMenu(true);
   // A native close can leave a draft or an in-flight save in the existing dialog.
@@ -69,7 +70,14 @@ async function checkPendingActions() {
     if (generation === pendingCheck) pendingActions.value = count;
   } catch { /* The execution center surfaces read errors when opened. */ }
 }
-watch(automationTask, id => { if (id === null) void checkPendingActions(); });
+watch(automationTask, id => {
+  if (id !== null) return;
+  initialConnections.value = false;
+  void checkPendingActions();
+});
+watch(initialConnections, expanded => {
+  if (compact.value) void desktop.settingsWindow(expanded).catch(error => { issue.value = String(error); });
+});
 const scheduling = shallowRef<Task | null>(null);
 const scheduleConflict = ref("");
 const scheduleVersion = ref(0);
@@ -267,13 +275,21 @@ const waitingTasks = computed(() => unfinished(tasks.value, today.value, "waitin
 let menuPoll = false;
 async function checkMenu() {
   if (!available || menuPoll || locked.value || showSnapshots.value || hasRowEdits.value || aiPanel.value || previewId.value
-    || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]")) return;
+    || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]:not(.actions-center)")) return;
   menuPoll = true;
   try {
-    const action = await desktop.menuIntent();
+    const action = await desktop.menuIntent(!!document.querySelector("dialog.actions-center[open]"));
     if (!action || !await idle.expand()) return;
     menu.value = false;
-    if (action.type === "settings") {
+    if (action.type === "connections") {
+      if (automationCenter.value) {
+        automationCenter.value.resume(automationTask.value ?? "");
+        automationCenter.value.showConnections();
+      } else {
+        initialConnections.value = true;
+        openAutomation();
+      }
+    } else if (action.type === "settings") {
       if (!settingsPanel.value) openSettings();
     } else if (settingsPanel.value) {
       settingsView.value?.requestClose(action.type === "mode" ? action.mode : undefined);
@@ -1101,7 +1117,7 @@ function confirmRestore() {
     </template>
 
     <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
-      :task-id="automationTask" :tasks="tasks" @close="automationTask=null"/>
+      :task-id="automationTask" :tasks="tasks" :initial-connections="initialConnections" @close="automationTask=null"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"

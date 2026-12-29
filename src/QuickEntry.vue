@@ -257,6 +257,19 @@ async function refreshAppearance(){
   }
 }
 function focusEntry(){void smart.refresh();focusInput();void refreshAppearance();resize(expandedHeight.value);}
+async function configureYunxiao() {
+  if (busy.value || pending.value || !showBug.value) return;
+  busy.value = true;
+  issue.value = "";
+  try {
+    // Keep only the user's draft. Returning must not trigger a read or write.
+    await shortcutApi.configureYunxiao();
+  } catch {
+    issue.value = "未能切换窗口。请在主窗口「执行中心 → 连接」配置云效。";
+  } finally {
+    busy.value = false;
+  }
+}
 async function close(){
   smart.suspend();
   cancelEarlyEnter();
@@ -508,7 +521,7 @@ onBeforeUnmount(()=>{
       </div>
     </form>
     <QuickYunxiao v-if="showBug" ref="bugPanel" :key="bugUrl" :url="bugUrl" :day="today"
-      :disabled="busy || retryLocked" @read="issue=''" @plain="add()" @start="linkBug"/>
+      :disabled="busy || retryLocked" @read="issue=''" @plain="add()" @start="linkBug" @connect="configureYunxiao"/>
     <div v-if="creating && ((!manual && detected) || alarm)" class="schedule">
       <template v-if="!manual && detected">
         <button type="button" class="detected" title="调整日期和时间" @click="setDeadline">

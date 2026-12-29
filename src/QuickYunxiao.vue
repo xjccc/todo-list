@@ -5,10 +5,11 @@ import { useActivationGuard } from "./useActivationGuard";
 import { previewBug, type BugPreview } from "./yunxiao";
 
 const props = defineProps<{ url: string; day: string; disabled: boolean }>();
-const emit = defineEmits<{ read: []; plain: []; start: [url: string, token: string, day: string] }>();
+const emit = defineEmits<{ read: []; plain: []; connect: []; start: [url: string, token: string, day: string] }>();
 const preview = shallowRef<BugPreview>();
 const reading = ref(false);
 const error = ref("");
+const needsConnection = computed(() => error.value === "YUNXIAO_NOT_CONFIGURED");
 const { locked, guard } = useActivationGuard();
 let generation = 0;
 
@@ -80,11 +81,16 @@ defineExpose({ read, hasPreview: computed(() => !!preview.value), error });
       </div>
       <p>从加入到勾选完成计算工时，包含夜间，按分钟向上取整，登记在完成日。</p>
     </template>
+    <template v-else-if="needsConnection">
+      <p class="read-error" role="alert">云效尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
+      <p>浏览器登录无法替代云效连接。链接将保留，保存连接后请重新唤起快速录入并读取。</p>
+    </template>
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
     <p v-else role="status">{{ reading ? "正在读取云效缺陷…" : "回车读取云效缺陷，确认后才会更新云效。" }}</p>
     <div class="choices">
       <button type="button" :disabled="disabled || reading || locked" @click="emit('plain')">仅添加普通待办</button>
       <button v-if="preview" type="button" class="primary" :disabled="disabled || locked" @click="confirm">加入并授权本次联动</button>
+      <button v-else-if="needsConnection" type="button" class="primary" :disabled="disabled || locked" @click="emit('connect')">去配置云效连接</button>
       <button v-else type="button" class="primary" :disabled="disabled || reading || locked" @click="read">读取云效缺陷</button>
     </div>
   </section>

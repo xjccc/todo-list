@@ -16,7 +16,7 @@ import UiIcon from "./UiIcon.vue";
 
 const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue"));
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
-const props = defineProps<{ taskId: string; tasks: Task[] }>();
+const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = ref<HTMLDialogElement>();
 const unavailable = ref(false);
@@ -26,7 +26,7 @@ const plugins = shallowRef<Plugins>();
 const readingPlugins = ref(false);
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接", plugins: "插件" };
 type Tab = keyof typeof tabs;
-const tab = ref<Tab>(props.taskId ? "rules" : "runs");
+const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId ? "rules" : "runs");
 const editor = shallowRef<{ initial: Rule; expected: Rule | null; compose: boolean }>();
 const dirty = ref(false);
 const discarding = ref(false);
@@ -352,7 +352,17 @@ function resume(taskId: string) {
   show();
   return true;
 }
-defineExpose({ resume });
+function showConnections() {
+  if (!dialog.value?.open) return false;
+  if (tab.value === "connections") return true;
+  if (editor.value || dirty.value || discarding.value || deleting.value || busy.value) {
+    if (!issue.value) issue.value = "当前操作已保留，请完成后打开「连接」。";
+    return false;
+  }
+  select("connections");
+  return true;
+}
+defineExpose({ resume, showConnections });
 onMounted(() => {
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("focus", onWindowFocus);

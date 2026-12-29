@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
+import { installDesktopFixture } from "./desktop-fixture.mjs";
 import { validCalendarDate, validClockTime } from "../src/tasks.ts";
 import { parseQuickDeadline, parseEntry } from "../src/quickDeadline.ts";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
@@ -109,9 +110,10 @@ function fixture(){
       if(command==="quick_yunxiao_preview"){
         const {bugs}=state;
         bugs.reads.push(structuredClone(args));
+        if(bugs.unconfigured)throw "YUNXIAO_NOT_CONFIGURED";
         if(bugs.hold)await new Promise(resolve=>{bugs.release=resolve;});
         return {token:bugs.malformed?"invalid":"b".repeat(32),number:"BMS-218",title:"登录页提交校验",
-          status:"待处理",startStatus:"处理中",doneStatus:"已完成",
+          status:bugs.status??"待处理",startStatus:"处理中",doneStatus:"已完成",
           ...(bugs.dates ? {plannedStart:"2026-12-27",plannedFinish:"2027-01-05"} : {})};
       }
       if(command==="quick_yunxiao_start"){
@@ -232,6 +234,84 @@ async function checkEarlyEnter(browser) {
   assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
   await page.close();
 }
+async function checkMissingConnection(browser, width) {
+  const page = await browser.newPage({ viewport: { width, height: 266 } });
+  page.setDefaultTimeout(8000);
+  await page.addInitScript({ content: `(${fixture.toString()})(); window.quickFixture.bugs={
+    unconfigured:true, status:"再次打开", reads:[], starts:[], ai:[]
+  };` });
+  await page.goto(base);
+  const url = "https://devops.aliyun.com/projex/project/demo/bug/reopen";
+  const title = page.getByRole("combobox");
+  const read = page.getByRole("button",{name:"读取云效缺陷"});
+  await title.fill(url);
+  await read.click();
+  await page.getByRole("alert").filter({hasText:"YUNXIAO_NOT_CONFIGURED"}).waitFor();
+  await page.getByText(/浏览器登录无法替代/).waitFor();
+  assert.ok(await page.locator(".quick").evaluate(el => el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
+  const connect = page.getByRole("button", { name: "去配置云效连接" });
+  await connect.click({trial:true});
+  await connect.evaluate(el=>{el.click();el.click();});
+  await page.waitForFunction(()=>window.quickFixture.hidden===1);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.hideCalls),[{pendingReceipt:false,openConnections:true}]);
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event("blur"));
+    window.quickFixture.bugs.unconfigured=false;
+    window.quickFixture.emit("quick-entry-focus");
+  });
+  assert.equal(await title.inputValue(),url);
+  await read.waitFor();
+  assert.equal(await page.evaluate(()=>window.quickFixture.bugs.reads.length),1);
+  await read.click();
+  await page.getByText(/再次打开.*处理中.*勾选完成后.*已完成/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>{
+    const {bugs,calls}=window.quickFixture;
+    return [bugs.reads.length,bugs.starts.length,bugs.ai.length,calls.length];
+  }),[2,0,0,0]);
+  await page.close();
+}
+async function checkConnectionNavigation(browser) {
+  const page=await browser.newPage({viewport:{width:360,height:460}});
+  page.setDefaultTimeout(8000);
+  page.setDefaultNavigationTimeout(30000);
+  await page.addInitScript({content:`(${installDesktopFixture.toString()})();
+    const f=window.todoFixture, api=window.__TAURI_INTERNALS__, invoke=api.invoke;
+    f.prefs.display.mode="compact";
+    f.menuRequested={type:"connections"};
+    f.expansion=[];
+    f.profiles=0;
+    api.invoke=async(command,args)=>{
+      if(command==="menu_intent" && args?.connectionsOnly && f.menuRequested?.type!=="connections")return null;
+      if(command==="settings_window")f.expansion.push(args.expanded);
+      if(command==="integration_profile"){
+        f.profiles++;
+        return {organizationId:"",hasToken:false,hasWecom:false,hasWebhook:false,revision:"r"};
+      }
+      return invoke(command,args);
+    };
+  `});
+  await page.goto(base);
+  const org=page.getByLabel("云效中心版组织 ID");
+  await org.fill("keep-unsaved");
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.expansion),[true]);
+  for(const nativeClose of [false,true]){
+    if(nativeClose){
+      await page.locator("dialog.actions-center").evaluate(dialog=>dialog.close());
+      await page.getByRole("button",{name:"重新打开执行中心"}).waitFor();
+    }
+    await page.evaluate(()=>{window.todoFixture.menuRequested={type:"connections"};window.dispatchEvent(new Event("focus"));});
+    await page.waitForFunction(()=>window.todoFixture.menuRequested===null);
+    await org.waitFor();
+    assert.equal(await org.inputValue(),"keep-unsaved");
+    assert.equal(await page.evaluate(()=>window.todoFixture.profiles),1);
+  }
+  await org.fill("");
+  await page.getByRole("button",{name:"关闭执行中心"}).click();
+  await page.waitForFunction(()=>window.todoFixture.expansion.at(-1)===false);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.expansion),[true,false]);
+  await page.close();
+  console.log("PASS: Yunxiao connection handoff, retained drafts and no automatic retry");
+}
 async function checkBugLink(browser,width){
   const page=await browser.newPage({viewport:{width,height:width===320?340:310},colorScheme:width===320?"dark":"light",timezoneId:"Asia/Shanghai"});
   page.setDefaultTimeout(8000);
@@ -332,6 +412,8 @@ try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
+  for(const width of [540,320])await checkMissingConnection(browser,width);
+  await checkConnectionNavigation(browser);
   for(const width of [540,320])await checkBugLink(browser,width);
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});

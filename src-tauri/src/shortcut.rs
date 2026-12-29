@@ -395,6 +395,7 @@ pub fn hide_quick_entry(
     app: AppHandle,
     window: WebviewWindow,
     pending_receipt: bool,
+    open_connections: Option<bool>,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     let runtime = app.state::<ShortcutRuntime>();
@@ -402,13 +403,22 @@ pub fn hide_quick_entry(
         .gate
         .begin_hide()
         .ok_or("快速输入窗正在处理，请稍后重试")?;
+    let connect = open_connections == Some(true);
+    if connect {
+        crate::window::show(&app).map_err(|_| "无法打开主窗口，请从执行中心的「连接」配置云效")?;
+    }
     window.hide().map_err(|_| "无法关闭快速输入窗")?;
     // Wry can enqueue the window operation off the UI thread. The visibility
     // read confirms it reached the native window before admitting installation.
     if !matches!(window.is_visible(), Ok(false)) {
         return Err("无法确认快速输入窗已关闭，请重试".into());
     }
-    hiding.hidden(pending_receipt);
+    // A detour to the main window retains the draft in this WebView.
+    hiding.hidden(pending_receipt || connect);
+    if connect {
+        app.state::<preferences::MenuIntent>()
+            .request(preferences::TrayAction::Connections);
+    }
     Ok(())
 }
 fn quick_create(
@@ -486,7 +496,9 @@ pub async fn quick_yunxiao_preview(
     only(&window, WINDOW)?;
     crate::integrations::parse_bug_url(&url)?;
     let client = crate::integrations::load()?;
-    client.ready("workitem")?;
+    client
+        .ready("workitem")
+        .map_err(|_| "YUNXIAO_NOT_CONFIGURED")?;
     let db = app.state::<Database>();
     let now = db.with(|s| s.local_minute())?;
     let preview = client

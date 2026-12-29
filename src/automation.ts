@@ -10,11 +10,12 @@ export const actions = {
   openUrl: "打开网页", fill: "Chrome 预填表单", ...desktopLabels,
   draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
+  session: "新建 AI 会话", feishuTable: "填写飞书表格",
   createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
 } as const;
 export type ActionKind = keyof typeof actions;
 const textLabels: Partial<Record<ActionKind, string>> = {
-  draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词",
+  draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词", session: "会话指令",
   createWorkitem: "工作项标题", fill: "填写内容",
 };
 export function textLabel(kind: ActionKind) {
@@ -23,6 +24,7 @@ export function textLabel(kind: ActionKind) {
 
 export interface Step {
   kind: ActionKind;
+  via?: "chrome";
   confirm: boolean;
   text: string;
   url: string;
@@ -125,9 +127,13 @@ export const automation = {
       result.linkIssue = !Array.isArray(result.links) || links.length !== result.links.length;
       result.links = links;
     }
+    const rules = new Map(result.rules.map(rule => [rule.id, rule]));
     for (const run of result.runs) {
+      const rule = rules.get(run.ruleId);
       if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim()
-        || !validOffer(run.flowOffer, run.stepIndex))
+        || !validOffer(run.flowOffer, run.stepIndex)
+        || !rule || rule.taskId !== run.taskId
+        || !run.flowOffer.steps.every((_, i) => isDesktop(rule.steps[run.stepIndex + i]?.kind)))
         run.flowOffer = null;
     }
     return result;
@@ -193,8 +199,8 @@ export function needsDesktopPermission(step: Step) {
 }
 
 export function acceptsPrevious(kind: ActionKind, previous?: ActionKind) {
-  if (!previous) return false;
-  if (previous === "appRead") return kind === "appFill" || kind === "appRequire";
+  if (!previous || kind === "feishuTable") return false;
+  if (previous === "appRead") return kind === "appFill" || kind === "appRequire" || kind === "session";
   return !isDesktop(kind) || !!desktopStep(kind)?.parameter?.variables;
 }
 
@@ -249,13 +255,16 @@ async function desktopPreflight(plan: readonly (Step | undefined)[]): Promise<(D
 }
 
 export function mustConfirm(kind: ActionKind) {
-  return isDesktop(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill" || kind === "ai";
+  return isDesktop(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill"
+    || kind === "ai" || kind === "session" || kind === "feishuTable";
 }
 
 export function makeStep(kind: ActionKind): Step {
+  const useTitle = kind !== "session" && (textLabels[kind] || kind === "appFill");
   return {
-    kind, confirm: kind !== "draft", text: (textLabels[kind] || kind === "appFill") ? "{{待办.标题}}" : "",
-    url: "", field: "", app: "", target: "", projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
+    kind, confirm: kind !== "draft", text: useTitle ? "{{待办.标题}}" : "",
+    app: kind === "session" ? "codex" : "", target: "", url: "", field: "",
+    projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
   };
 }
 

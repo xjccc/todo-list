@@ -1,20 +1,33 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, defineAsyncComponent } from "vue";
 import { acceptsPrevious, actions, isDesktopState, makeStep, mustConfirm, textLabel, type ActionKind, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
-import AutomationDesktop from "./AutomationDesktop.vue";
+import { pluginFor, type Plugins } from "./automationPlugins";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
-defineProps<{ index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
+const AutomationSession = defineAsyncComponent(() => import("./AutomationSession.vue"));
+const AutomationDesktop = defineAsyncComponent(() => import("./AutomationDesktop.vue"));
+const props = defineProps<{ plugins?: Plugins; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
+const inactive = computed(() => {
+  const key = pluginFor(step.value.kind);
+  return key && !props.plugins?.[key];
+});
 const spec = computed(() => desktopStep(step.value.kind));
 const parameter = computed(() => spec.value?.parameter);
-const options = (Object.keys(actions) as ActionKind[]).map(value => ({
-  value, label: actions[value], group: desktopStep(value)?.group ?? (value === "openUrl" || value === "fill" ? "网页" : "消息与服务"),
+const options = computed(() => (Object.keys(actions) as ActionKind[]).map(value => {
+  const plugin = pluginFor(value);
+  return {
+    value, label: actions[value],
+    group: desktopStep(value)?.group ?? (value === "openUrl" || value === "fill" ? "网页" : "消息与服务"),
+    badge: plugin && !props.plugins?.[plugin] ? "未启用" : undefined,
+  };
 }));
 const notes: Partial<Record<ActionKind, string>> = {
+  session: "确认后将指令与所选资料发给会话服务，可能产生费用。回复保存在本机执行记录。",
+  feishuTable: "只填写核对过的空白行。执行时先预览差异，单独确认后写入并回读。",
   draft: "生成后在执行中心复制，到微信核对联系人并发送。",
   openUrl: "在 Google Chrome 中打开此 HTTPS 地址。",
   fill: "字段填 name 或 id。复制结果到 Chrome 扩展，在同一地址确认后预填空白文本框，不会提交。",
@@ -25,7 +38,9 @@ const notes: Partial<Record<ActionKind, string>> = {
   finish: "仅在触发时核对云效状态，匹配后完成待办。重复待办会按原规则生成下一期。不会持续轮询。",
 };
 function changeKind(kind: ActionKind) {
-  step.value = makeStep(kind);
+  const fresh = makeStep(kind);
+  if (kind === "session") fresh.app = props.defaultService;
+  step.value = fresh;
 }
 function insertVariable(variable: string) {
   const value = "{{" + variable + "}}";
@@ -44,7 +59,9 @@ function insertVariable(variable: string) {
         <button type="button" :aria-label="'移除第 '+(index+1)+' 步'" @click="emit('remove')"><UiIcon name="trash" :size="15"/></button>
       </template>
     </div>
-    <AutomationDesktop v-if="spec" v-model="step" :permission-revision="permissionRevision"/>
+    <p v-if="inactive" class="caution">请从「执行中心 → 插件」启用对应插件，再编辑此步骤。</p>
+    <AutomationDesktop v-else-if="spec" v-model="step" :permission-revision="permissionRevision"/>
+    <AutomationSession v-else-if="step.kind==='session' || step.kind==='feishuTable'" v-model="step" :previous="previous"/>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
       <input type="url" required v-model.trim="step.url" placeholder="https://" maxlength="4096" pattern="[Hh][Tt][Tt][Pp][Ss]://.+">
     </label>
@@ -61,7 +78,7 @@ function insertVariable(variable: string) {
       <label>代码库地址<input type="url" required v-model.trim="step.repo" placeholder="https://" maxlength="2048" pattern="[Hh][Tt][Tt][Pp][Ss]://.+"></label>
       <label>发布标签<input required v-model.trim="step.tag" placeholder="例如 v1.8.0" maxlength="255"></label>
     </template>
-    <template v-else-if="textLabel(step.kind)">
+    <template v-else-if="!inactive && textLabel(step.kind)">
       <label>{{ textLabel(step.kind) }}
         <input v-if="step.kind==='createWorkitem' || (parameter && !parameter.variables)"
           v-model.trim="step.text" :placeholder="parameter?.placeholder" maxlength="2000" required>
@@ -76,6 +93,7 @@ function insertVariable(variable: string) {
         </div>
       </details>
     </template>
+    <p v-if="previous==='session' && step.text.includes('{{上一步.结果}}') && !step.confirm" class="caution">使用会话结果时，请打开执行前确认。</p>
     <p v-if="isDesktopState(step.kind)">确认后核对控件状态。已符合要求时不重复操作，无法核实时停止。</p>
     <p v-else-if="spec?.note || notes[step.kind]">{{ spec?.note || notes[step.kind] }}</p>
     <p v-if="spec?.foreground" class="caution">前台操作，可能切换窗口或移动指针。</p>

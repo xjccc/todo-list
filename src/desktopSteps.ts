@@ -47,7 +47,7 @@ const catalog = {
   appCheck: { ...condition, label: "检查应用控件", note: "找不到指定控件或出现重名时，将停止后续步骤。" },
   appWait: { ...condition, label: "等待控件出现", note: "最多等待 10 秒，超时则停止。" },
   appRead: { ...condition, label: "读取控件内容",
-    note: "普通文本框的内容将保存在本机执行记录中。下一步仅可用于填写或条件判断，请避开敏感内容。" },
+    note: "普通文本框的内容将保存在本机执行记录中。可用于填写、判断或另行确认后发送给新会话。请避开敏感内容。" },
   appRequire: { ...condition, label: "判断控件内容", parameter: { label: "期望内容", variables: true },
     note: "与期望内容完全相同才继续，否则跳过后续步骤。" },
   appLaunch: { ...windowStep, target: "application", label: "启动应用", note: "按应用名称或标识后台启动，应用可能自行切窗。不接受路径或启动参数。" },

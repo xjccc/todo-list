@@ -4,13 +4,15 @@ import { acceptsPrevious, actions, automation, isDesktop, isDesktopState, missin
   needsDesktopPermission, textLabel, triggerLabel,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
+import { pluginIssue, type Plugins } from "./automationPlugins";
+import { pagePreview, sessionIssue, sessionOptions } from "./sessionSteps";
 import type { Task } from "./tasks";
 import { useActivationGuard } from "./useActivationGuard";
 import AutomationChoices from "./AutomationChoices.vue";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
-const props = defineProps<{ task?: Task; reason: string; saving: boolean }>();
+const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean }>();
 const rule = defineModel<Rule>({ required: true });
 const emit = defineEmits<{ modify: []; save: [revision: string | null] }>();
 const { locked, guard } = useActivationGuard();
@@ -21,15 +23,18 @@ const reading = ref(false);
 const checking = ref(false);
 const failure = ref("");
 const checks = shallowRef<(DesktopCheck | undefined)[]>([]);
-const hasDesktop = computed(() => rule.value.steps.some(step => isDesktop(step.kind)));
+const hasDesktop = computed(() => props.plugins?.desktop && rule.value.steps.some(step => isDesktop(step.kind)));
 const outgoing = computed(() => rule.value.steps.filter(step =>
-  ["wecom", "webhook", "ai", "createWorkitem", "pipeline"].includes(step.kind)));
+  ["wecom", "webhook", "ai", "session", "feishuTable", "createWorkitem", "pipeline"].includes(step.kind)));
 let version = 0;
 let closed = false;
 
 // AI suggestions may omit fields that the manual form normally requires.
 function missingField(step: Step, index: number) {
   const kind = step.kind;
+  const previous = rule.value.steps[index - 1]?.kind;
+  const handoff = sessionIssue(step, previous);
+  if (handoff) return handoff;
   const spec = desktopStep(kind);
   if (spec) {
     if (!step.confirm) return "桌面步骤需要执行前确认";
@@ -38,8 +43,8 @@ function missingField(step: Step, index: number) {
     if (spec.target === "notification" && !step.target.trim()) return "请填写通知标题";
     if (!spec.parameter?.variables && step.text.includes("{{")) return "该参数不能使用变量";
   }
-  if (step.text.includes("{{上一步.结果}}") && !acceptsPrevious(kind, rule.value.steps[index - 1]?.kind))
-    return index === 0 ? "第一步没有上一步结果" : "读取的控件内容仅可用于填写或条件判断";
+  if (step.text.includes("{{上一步.结果}}") && !acceptsPrevious(kind, previous))
+    return index === 0 ? "第一步没有上一步结果" : "读取的控件内容仅可用于填写或条件判断，或单独确认后发送给新会话";
   if ((kind === "openUrl" || kind === "fill") && !step.url.trim()) return "请填写网址";
   if (kind === "fill" && !step.field.trim()) return "请填写表单字段";
   if (kind === "createWorkitem" && !(step.projectId && step.typeId && step.assignee)) return "请填写项目、类型和负责人";
@@ -103,8 +108,10 @@ onBeforeUnmount(() => { closed = true; version++; });
 function stepResult(step: Step, index: number) {
   const missing = incomplete.value[index];
   if (missing) return { label: "待补全", detail: missing, warning: true };
+  const inactive = pluginIssue(props.plugins, [step]);
+  if (inactive) return { label: "未启用", detail: inactive, warning: true };
   if (!isDesktop(step.kind)) {
-    if (!rule.value.enabled || step.kind === "ai") return { label: "执行时检查" };
+    if (!rule.value.enabled || step.kind === "ai" || step.kind === "session" || step.kind === "feishuTable") return { label: "执行时检查" };
     const plan = { steps: [step], workitemId: step.kind === "finish" ? rule.value.workitemId : "" };
     if (needsConnection(plan)) {
       if (reading.value) return { label: "预检中…" };
@@ -176,7 +183,22 @@ function sample(value: string) {
         <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
         <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
         <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
-        <p v-if="step.url">{{ step.url }} {{ step.field }}</p>
+        <template v-if="step.kind==='session'">
+          <p class="target">{{ sessionOptions.find(option => option.value === step.app)?.label }} · {{ step.target || task?.dueDate || "执行日" }} 所在周</p>
+          <p>{{ step.field ? "待办标题含「" + step.field + "」" : "不读取其他待办" }}</p>
+          <p v-if="rule.steps[index-1]?.kind==='appRead' && step.text.includes('{{上一步.结果}}')" class="warning">会发送上一步读取的控件原文。请在执行时单独核对。</p>
+          <p>确认后发送给模型，可能产生费用。{{ rule.steps[index+1]?.kind==='feishuTable' ? "会话将按下一步的列名和分区整理内容。" : "" }}</p>
+        </template>
+        <template v-if="step.kind==='feishuTable'">
+          <p class="target">{{ pagePreview(step.target, rule.steps[index-1]?.target || task?.dueDate) }} · {{ step.app }}</p>
+          <p>{{ step.url }}</p>
+          <p>列名 · {{ step.field.split("\n")[0].replaceAll("|", "、") }}</p>
+          <p>分区 · {{ step.field.split("\n")[1]?.replaceAll("|", "、") }}</p>
+          <p v-if="step.via==='chrome'">待办清单直接控制 Mac 上已登录的 Chrome，模型只整理内容。定位不到可编辑表格时停止，可从会话执行记录复制结果。</p>
+          <p v-else>用飞书 CLI 读取目标表格。</p>
+          <p>核对差异并单独确认后，只写空白行。</p>
+        </template>
+        <p v-else-if="step.url">{{ step.url }} {{ step.field }}</p>
         <div class="sample" v-if="step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ sample(step.text) }}</div>
         <div role="status">
           <p class="result" :class="{ warning: results[index].warning }">

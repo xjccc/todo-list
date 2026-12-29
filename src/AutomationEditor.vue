@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
+import { computed, nextTick, onMounted, ref, shallowRef, toRaw, watch } from "vue";
 import { needsDesktopPermission, makeStep, triggerLabel, triggers, type Proposal, type Rule } from "./automation";
 import AutomationReview from "./AutomationReview.vue";
+import { weeklyDraft, type TableChannel } from "./sessionSteps";
+import { desktop } from "./desktop";
+import { pluginIssue, type Plugins } from "./automationPlugins";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
 import AutomationLink from "./AutomationLink.vue";
@@ -10,7 +13,7 @@ import AutomationStep from "./AutomationStep.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
-const props = defineProps<{ initial: Rule; tasks: Task[]; compose: boolean; saving: boolean; canBind: boolean }>();
+const props = defineProps<{ plugins?: Plugins; initial: Rule; tasks: Task[]; compose: boolean; saving: boolean; canBind: boolean }>();
 const emit = defineEmits<{
   save: [rule: Rule, expectedRevision: string | null, expectedTask: Task | null];
   cancel: [];
@@ -31,10 +34,24 @@ const scroller = ref<HTMLElement>();
 const stepsPanel = ref<HTMLElement>();
 const prompt = ref("");
 const permissionRevision = ref(0);
-const needsPermission = computed(() => rule.value.steps.some(needsDesktopPermission));
+const needsPermission = computed(() => props.plugins?.desktop && rule.value.steps.some(needsDesktopPermission));
+const defaultService = ref("codex");
+onMounted(async () => {
+  if (!props.plugins?.session) return;
+  try {
+    const settings = await desktop.aiSettings();
+    if (settings.config.enabled && settings.credentialSaved) defaultService.value = "provider";
+  } catch { /* Keep Codex selectable if the AI profile is unavailable. */ }
+});
 function edit() {
   composing.value = false;
   replacing.value = true;
+}
+function startWeekly(channel: TableChannel) {
+  rule.value = { ...rule.value, ...weeklyDraft(defaultService.value, channel) };
+  direction.value = 0;
+  edit();
+  nextTick(jumpToSteps);
 }
 function acceptDraft(draft: Proposal, local: boolean) {
   const urlsOnly = prompt.value.trim().split(/\r?\n/).every(line => /^https:\/\/\S+$/i.test(line.trim()));
@@ -60,6 +77,8 @@ const reason = computed(() => {
   if (draft.enabled && draft.trigger === "followUp" && !task.value?.schedule?.waitingUntil) return "请先设置跟进时间，或更换触发方式。";
   if (timed.value && direction.value && (!minutes.value || !Number.isInteger(minutes.value) || minutes.value > 10080 || minutes.value < 1)) return "请输入 1 至 10080 的整数分钟。";
   if (draft.requireStatus && !draft.workitemId) return "状态条件需要关联云效工作项。";
+  const inactive = pluginIssue(props.plugins, draft.steps);
+  if (draft.enabled && inactive) return inactive;
   const finish = draft.steps.findIndex(step => step.kind === "finish");
   if (finish >= 0) {
     if (finish !== draft.steps.length - 1) return "请将完成待办放在最后一步。";
@@ -96,11 +115,11 @@ function confirm(revision: string | null) {
 </script>
 
 <template>
-  <AutomationComposer v-if="composing" v-model="prompt" :replacing="replacing" @edit="edit" @draft="acceptDraft">
+  <AutomationComposer v-if="composing" :plugins="plugins" v-model="prompt" :replacing="replacing" @edit="edit" @weekly="startWeekly" @draft="acceptDraft">
     <UiSelect v-if="canBind" v-model="rule.taskId" label="绑定待办" :options="taskOptions"/>
     <div v-else class="subject"><UiIcon name="check-square" :size="15"/> {{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</div>
   </AutomationComposer>
-  <AutomationReview v-else-if="review" v-model="rule" :task="previewTask" :reason="reason" :saving="saving"
+  <AutomationReview v-else-if="review" :plugins="plugins" v-model="rule" :task="previewTask" :reason="reason" :saving="saving"
     @modify="modify" @save="confirm"/>
   <form v-else class="editor" @submit.prevent="!saving && !reason && preview()">
     <div ref="scroller" class="panel-scroll" :inert="saving">
@@ -134,7 +153,7 @@ function confirm(revision: string | null) {
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
         <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
         <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]"
-          :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
+          :plugins="plugins" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />
       </div>

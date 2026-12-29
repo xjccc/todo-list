@@ -4,11 +4,13 @@ import type { AiConfig } from "./assistant";
 import { automation, type Proposal } from "./automation";
 import { useActivationGuard } from "./useActivationGuard";
 import { desktop } from "./desktop";
+import type { TableChannel } from "./sessionSteps";
+import type { Plugins } from "./automationPlugins";
 import UiIcon from "./UiIcon.vue";
 
-defineProps<{ replacing: boolean }>();
+defineProps<{ plugins?: Plugins; replacing: boolean }>();
 const prompt = defineModel<string>({ required: true });
-const emit = defineEmits<{ edit: []; draft: [proposal: Proposal, local: boolean] }>();
+const emit = defineEmits<{ edit: []; weekly: [channel: TableChannel]; draft: [proposal: Proposal, local: boolean] }>();
 const examples = [
   { name: "打开网址", icon: "link", text: "截止时打开 https://example.org" },
   { name: "操作应用", icon: "monitor", text: "截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」" },
@@ -73,7 +75,20 @@ async function generate(source: "local" | "ai") {
           <button v-for="item in examples" type="button" :key="item.name" @click="illustrate(item.text)">
             <UiIcon :name="item.icon" :size="14"/> {{ item.name }}
           </button>
+          <button v-if="plugins?.session" type="button" @click="illustrate(plugins.desktop ? '在「笔记」中读取「正文」，然后新建 Codex 会话「整理以下资料：{{上一步.结果}}」' : '新建 AI 会话「整理以下待办：{{待办.标题}}」')">
+            <UiIcon name="bot" :size="14"/> 新建会话
+          </button>
+          <button v-if="!replacing" type="button" :disabled="!plugins?.session || !plugins.feishu" @click="emit('weekly', 'chrome')">
+            <UiIcon name="monitor" :size="14"/> Chrome 周报
+          </button>
+          <button v-if="!replacing" type="button" :disabled="!plugins?.session || !plugins.feishu" @click="emit('weekly', 'cli')">
+            <UiIcon name="rows" :size="14"/> 飞书周报
+          </button>
         </div>
+        <template v-if="!prompt.trim() && !replacing && plugins">
+          <p v-if="!plugins.session || !plugins.feishu">使用周报前，请在「插件」开启新建会话和飞书表格。</p>
+          <p v-else>AI 只整理内容。待办清单通过 Mac 上的 Chrome 或飞书 CLI 写入，预览后单独确认。</p>
+        </template>
         <p v-if="replacing">生成后会替换名称、触发方式和步骤。保存前可修改。</p>
         <p v-else class="local">在本机解析，预览时不会执行。</p>
       </section>
@@ -81,6 +96,7 @@ async function generate(source: "local" | "ai") {
         <summary><UiIcon name="sparkles" :size="15"/> 用 AI 起草操作</summary>
         <p v-if="ai">仅将上方描述发送给 {{ ai.profileName }} · {{ ai.model }}，可能产生费用。请勿填写密钥等敏感信息。</p>
         <p v-else>{{ aiMessage }}</p>
+        <p v-if="ai">可在「插件」中调整 AI 能使用的操作。生成草稿不会执行步骤。</p>
         <button v-if="ai" class="wide" type="button" :disabled="!prompt.trim() || busy || locked" @pointerdown="locked && guard()" @click="generate('ai')">确认发送并起草</button>
       </details>
     </div>

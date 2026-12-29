@@ -1,24 +1,29 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { actions, automation, isDesktop, makeRule, needsConnection, statuses, triggerLabel, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
+import { sectionCopies, type SectionCopy } from "./sessionSteps";
 import { unlinkBug } from "./yunxiao";
 import AutomationLinks from "./AutomationLinks.vue";
+import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from "./automationPlugins";
 import type { Task } from "./tasks";
 import AutomationEditor from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
+const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const props = defineProps<{ taskId: string; tasks: Task[] }>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = ref<HTMLDialogElement>();
 const unavailable = ref(false);
 const state = shallowRef<AutomationState>();
 const profile = shallowRef<Profile>();
-const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接" };
+const plugins = shallowRef<Plugins>();
+const readingPlugins = ref(false);
+const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接", plugins: "插件" };
 type Tab = keyof typeof tabs;
 const tab = ref<Tab>(props.taskId ? "rules" : "runs");
 const editor = shallowRef<{ initial: Rule; expected: Rule | null; compose: boolean }>();
@@ -36,6 +41,22 @@ const rules = computed(() => state.value?.rules.filter(rule => tab.value === "te
   ? !rule.taskId : rule.taskId && (!props.taskId || rule.taskId === props.taskId)) ?? []);
 const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
+const tableCopies = computed(() => {
+  const copies = new Map<number, SectionCopy[]>();
+  if (!state.value || tab.value !== "runs") return copies;
+  const byId = new Map(state.value.rules.map(rule => [rule.id, rule]));
+  for (const run of state.value.runs) {
+    if (run.status !== "succeeded" || !run.output) continue;
+    const rule = byId.get(run.ruleId);
+    if (!rule || rule.taskId !== run.taskId || rule.steps[run.stepIndex]?.kind !== "session") continue;
+    const table = rule.steps[run.stepIndex + 1];
+    if (table?.kind === "feishuTable") {
+      const sameLayout = run.detail.endsWith("\n表格列与分区\n" + table.field);
+      copies.set(run.id, sameLayout ? sectionCopies(run.output, table.field) : []);
+    }
+  }
+  return copies;
+});
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
 const inputChoice = shallowRef<{ run: Run; mode: InputMode }>();
 const windowFocused = ref(document.hasFocus());
@@ -45,9 +66,13 @@ const checks = useApprovalChecks(state, (run, allowForeground) => {
   if (choice?.run.id === run.id && choice.mode === "foreground" && !allowForeground) inputChoice.value = undefined;
   guard();
 });
+function disabledRule(run: Run) {
+  const rule = state.value?.rules.find(r => r.id === run.ruleId && r.taskId === run.taskId);
+  return rule ? pluginIssue(plugins.value, rule.steps) : "";
+}
 function approvalBlocked(run: Run) {
   const check = checks.current(run);
-  return blocked.value || loadingApprovals.value || check?.pending === true || !!check?.error;
+  return blocked.value || !!disabledRule(run) || loadingApprovals.value || check?.pending === true || !!check?.error;
 }
 let generation = 0;
 let timer: number | undefined;
@@ -92,12 +117,16 @@ async function load(review = false) {
   if (tab.value !== "runs") checks.clear();
   deferredStart.value = undefined;
   const current = ++generation;
+  readingPlugins.value = tab.value === "plugins";
   try {
-    if (tab.value === "connections") {
+    if (tab.value === "plugins") {
+      const status = await readPlugins();
+      if (current === generation) plugins.value = status;
+    } else if (tab.value === "connections") {
       const result = await automation.profile();
       if (current === generation) profile.value = result;
     } else {
-      const result = await automation.list();
+      const [result, status] = await Promise.all([automation.list(), readPlugins()]);
       if (current === generation) {
         // A new approval can appear under the click that brought us back.
         if (tab.value === "runs" && (!state.value || approvalsChanged(state.value.runs, result.runs))) guard();
@@ -108,7 +137,9 @@ async function load(review = false) {
           guard();
         }
         state.value = result;
-        if (loadingApprovals.value && dialog.value?.open) checks.review(result.runs);
+        plugins.value = status;
+        if (!status?.desktop) checks.clear();
+        else if (loadingApprovals.value && dialog.value?.open) checks.review(result.runs.filter(run => !disabledRule(run)));
         else checks.retain(result.runs);
       }
     }
@@ -116,7 +147,10 @@ async function load(review = false) {
   } catch {
     if (current === generation) readFailed.value = true;
   } finally {
-    if (current === generation) loadingApprovals.value = false;
+    if (current === generation) {
+      loadingApprovals.value = false;
+      readingPlugins.value = false;
+    }
   }
 }
 function refresh(review = true) {
@@ -181,6 +215,12 @@ async function write(operation: () => Promise<void>, message = "", target = tab.
     busy.value = false;
   }
 }
+function togglePlugin(key: keyof Plugins) {
+  const expected = plugins.value;
+  if (!expected || tab.value !== "plugins") return;
+  const next = { ...expected, [key]: !expected[key] };
+  void write(() => setPlugins(expected, next), pluginLabels[key] + (next[key] ? "已启用" : "已停用"));
+}
 function saveProfile(input: Credentials) {
   void write(() => automation.saveProfile(input), "连接已保存");
 }
@@ -225,6 +265,8 @@ async function preflight(rule: Rule, approved: number[]) {
 }
 async function start(rule: Rule, event: MouseEvent, allowLater = false) {
   if (blocked.value || event.detail > 1) return;
+  const disabled = pluginIssue(plugins.value, rule.steps);
+  if (disabled) { issue.value = disabled; return; }
   const approved = allowLater ? deferredStart.value : undefined;
   if (allowLater && approved?.rule !== rule) return;
   deferredStart.value = undefined;
@@ -253,6 +295,15 @@ function toggleInput(run: Run, mode: InputMode) {
   inputChoice.value = selectedInput(run) === mode ? undefined : { run, mode };
   guard();
 }
+function confirmationLabel(run: Run) {
+  if (selectedInput(run) === "foreground") return "确认前台输入";
+  const rule = state.value?.rules.find(r => r.id === run.ruleId && r.taskId === run.taskId);
+  switch (rule?.steps[run.stepIndex]?.kind) {
+    case "session": return "确认发送并新建会话";
+    case "feishuTable": return "确认写入飞书";
+    default: return "确认执行";
+  }
+}
 function approve(run: Run, action: ApprovalAction, event: MouseEvent) {
   if (blocked.value || event.detail > 1 || run.status !== "pending" || !state.value?.runs.includes(run)) return;
   if (action !== "skip" && approvalBlocked(run)) return;
@@ -261,10 +312,10 @@ function approve(run: Run, action: ApprovalAction, event: MouseEvent) {
   // The refreshed card owns the decision status, including fast completions.
   void write(() => automation.decide(run, action, input));
 }
-async function copy(run: Run) {
+async function copy(text: string) {
   issue.value = notice.value = "";
   try {
-    await navigator.clipboard.writeText(run.output);
+    await navigator.clipboard.writeText(text);
     notice.value = "已复制，请核对后自行使用";
   } catch { issue.value = "无法访问剪贴板，请选中结果手动复制。"; }
 }
@@ -339,7 +390,7 @@ onBeforeUnmount(() => {
     <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
     <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
     <div class="body" :inert="discarding || (!!editor && locked)">
-      <AutomationEditor v-if="editor" :initial="editor.initial" :tasks="tasks" :compose="editor.compose"
+      <AutomationEditor v-if="editor" :plugins="plugins" :initial="editor.initial" :tasks="tasks" :compose="editor.compose"
         :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
         :saving="busy" @dirty="dirty=true" @modify="issue=''" @save="save" @cancel="cancel" />
       <template v-else>
@@ -347,7 +398,10 @@ onBeforeUnmount(() => {
           <button v-for="(name, id) in tabs" type="button" :key="id" :aria-pressed="tab===id"
             :disabled="busy || dirty || !!deleting" @click="select(id)">{{ name }}</button>
         </nav>
-        <template v-if="tab==='connections'">
+        <p v-if="readingPlugins && !plugins" role="status">正在读取插件状态…</p>
+        <AutomationPlugins v-else-if="tab==='plugins'" :plugins="plugins"
+          :disabled="blocked || readingPlugins" @toggle="togglePlugin"/>
+        <template v-else-if="tab==='connections'">
           <AutomationConnections v-if="profile" :profile="profile" :key="profile.revision" :saving="blocked" @dirty="dirty=$event" @save="saveProfile" />
           <p v-else-if="!readFailed">正在读取连接…</p>
         </template>
@@ -372,9 +426,16 @@ onBeforeUnmount(() => {
             <div v-else-if="checks.current(run)?.error" class="check-error" role="alert">{{ checks.current(run)?.error }}</div>
             <div v-else-if="checks.current(run)?.pending" class="notice" role="status">正在核对当前窗口和控件…</div>
             <div v-if="run.detail && !run.waitingForFocus" class="output">{{ checks.display(run, task(run.taskId)?.title) }}</div>
-            <AutomationPermission v-if="run === permissionFailure" failed-run />
+            <p role="alert" v-if="run.status==='pending' && disabledRule(run)">{{ disabledRule(run) }}</p>
+            <AutomationPermission v-if="plugins?.desktop && run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
-            <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
+            <template v-if="tableCopies.has(run.id)">
+              <p v-if="tableCopies.get(run.id)?.length">按分区复制，不含分区名和表头。请核对列顺序，手动粘贴到对应分区的连续空白行。</p>
+              <p v-else class="warning">行格式不匹配或包含公式等不安全内容，已停用复制。</p>
+              <button v-for="group in tableCopies.get(run.id)" :key="group.section" type="button" class="copy-rows"
+                @click="copy(group.text)">复制{{ group.section }}（{{ group.count }} 行）</button>
+            </template>
+            <button type="button" v-else-if="run.output" @click="copy(run.output)">复制结果</button>
             <template v-if="canUseInput(run, 'backgroundOnly') || canUseInput(run, 'foreground')">
               <div class="input-options">
                 <label v-if="canUseInput(run, 'backgroundOnly')" class="checklabel">
@@ -411,7 +472,7 @@ onBeforeUnmount(() => {
                 </button>
               </template>
               <button v-else type="button" class="primary" :disabled="approvalBlocked(run)" @click="approve(run, 'step', $event)">
-                {{ selectedInput(run)==="foreground" ? "确认前台输入" : "确认执行" }}
+                {{ confirmationLabel(run) }}
               </button>
             </footer>
           </article>
@@ -430,6 +491,7 @@ onBeforeUnmount(() => {
             <p>{{ triggerLabel(rule, task(rule.taskId)) }}</p>
             <p v-if="rule.workitemId">云效 · {{ rule.workitemId }} {{ rule.requireStatus }}</p>
             <p>{{ rule.steps.map(step => actions[step.kind]).join(' → ') }}</p>
+            <p v-if="rule.enabled && pluginIssue(plugins, rule.steps)" class="warning">{{ pluginIssue(plugins, rule.steps) }}</p>
             <p v-if="rule.enabled && (rule.trigger==='due' || rule.trigger==='followUp') && task(rule.taskId)?.completed===false">
               提前手动执行会替代本次定时操作，选择跳过也不会再自动触发。
             </p>
@@ -441,7 +503,7 @@ onBeforeUnmount(() => {
               <button type="button" :disabled="blocked || !!deleting" @click="edit(rule, rule)">编辑</button>
               <button v-if="!rule.taskId" type="button" :disabled="blocked || !!deleting" @click="create(rule)">套用</button>
               <template v-else>
-                <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting" @click="start(rule, $event)">
+                <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting || !!pluginIssue(plugins, rule.steps)" @click="start(rule, $event)">
                   {{ checkingRuleId===rule.id ? "预检中…" : "手动执行" }}
                 </button>
                 <button type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
@@ -486,6 +548,7 @@ nav button:first-child { flex: 1.55; }
 .actions-center :deep(.panel-error) { color: var(--danger); max-height: 16vh; overflow: auto; }
 .actions-center > .panel-error { flex-shrink: 0; max-height: 22vh; }
 .notice { color: var(--brand-ink); }
+article p.warning { color: var(--warning); }
 .line { justify-content: space-between; align-items: start; }
 .line span { flex: none; color: var(--brand-ink); font-size: 12px; }
 .pending { background: var(--brand-soft); border-color: var(--selection-border); }
@@ -496,6 +559,7 @@ nav button:first-child { flex: 1.55; }
 .flow-preview strong { color: var(--brand-ink); }
 .flow-preview ol { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; user-select: text; }
 .check-error { color: var(--danger); font-size: 12px; line-height: 1.48; }
+.copy-rows { overflow-wrap: anywhere; color: var(--brand-ink); }
 .output { white-space: pre-wrap; user-select: text; }
 .buttons { flex-wrap: wrap; }
 .buttons button { font-size: 12px; padding: 5px 8px; }

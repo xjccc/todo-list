@@ -3,6 +3,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
 import { exercisePastedGrid } from "./pasted-grid.mjs";
+import { exerciseWeeklyPreview } from "./weekly-preview.mjs";
 
 const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:15",completed:false,createdOrder:1}];
 const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false}, logLevel:"error" });
@@ -403,7 +404,7 @@ async function exerciseMaterialFallback(page, modal, button, fits) {
   assert.equal(await modal.getByLabel("按周选取待办").isChecked(),false);
   await modal.getByLabel("补充资料").fill("{{待办.标题}}");
   await button("预览操作").click();
-  await modal.getByText(/补充资料限 2000 字/).waitFor();
+  await modal.getByRole("alert").filter({hasText:/补充资料限 2000 字/}).waitFor();
   await assertBlockedAfterGuard(page,save);
   await button("返回修改").click();
   await modal.getByLabel("补充资料").fill("仅整理手动资料");
@@ -1921,6 +1922,8 @@ async function exercise(width, height, material, colorScheme) {
     await exercisePlugins(page,modal,button,fits);
     await page.reload();
     await exerciseChromeWeekly(page,modal,button,pick,fits);
+    await page.reload();
+    await exerciseWeeklyPreview(page,modal,button,fits);
     await page.reload();
     await exerciseMaterialFallback(page,modal,button,fits);
     await page.reload();

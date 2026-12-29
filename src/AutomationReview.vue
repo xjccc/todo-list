@@ -27,6 +27,11 @@ const checks = shallowRef<(DesktopCheck | undefined)[]>([]);
 const hasDesktop = computed(() => props.plugins?.desktop && rule.value.steps.some(step => isDesktop(step.kind)));
 const outgoing = computed(() => rule.value.steps.filter(step =>
   ["wecom", "webhook", "ai", "session", "feishuTable", "createWorkitem", "pipeline"].includes(step.kind)));
+const tableTargets = computed(() => rule.value.steps.map((step, index) => {
+  if (step.kind !== "feishuTable") return "";
+  const date = rule.value.steps[index - 1]?.target || props.task?.dueDate;
+  return pagePreview(step.target, date) + " · " + step.app;
+}));
 let version = 0;
 let closed = false;
 
@@ -56,6 +61,8 @@ function missingField(step: Step, index: number) {
 const incomplete = computed(() => rule.value.steps.map(missingField));
 const issue = computed(() => {
   if (props.reason || profileIssue.value) return props.reason || profileIssue.value;
+  const index = incomplete.value.findIndex(Boolean);
+  if (index >= 0) return `第 ${index + 1} 步 · ${incomplete.value[index]}`;
   const missing = profile.value ? missingConnections(rule.value, profile.value) : [];
   return missing.length ? "请配置" + missing.join("、") + "。可先停用并保存，再到「连接」设置。" : "";
 });
@@ -131,7 +138,7 @@ function stepResult(step: Step, index: number) {
 const results = computed(() => rule.value.steps.map(stepResult));
 const firstProblem = computed(() => results.value.findIndex(result => result.warning));
 const blocked = computed(() => {
-  if (props.saving || locked.value || reading.value || checking.value || issue.value || incomplete.value.some(Boolean)) return true;
+  if (props.saving || locked.value || reading.value || checking.value || issue.value) return true;
   // A scheduled task can target a window that will only be open at trigger time.
   if (!rule.value.enabled) return false;
   return !!failure.value || (rule.value.trigger === "manual" && firstProblem.value >= 0);
@@ -154,6 +161,7 @@ function sample(value: string) {
     <div ref="scroller" class="panel-scroll" tabindex="-1" :inert="saving">
       <div class="row tools">
         <button type="button" @click="emit('modify')"><UiIcon name="chevron-left" :size="14"/>返回修改</button>
+        <span v-if="!hasDesktop" role="status">已预览 · 未执行</span>
         <button v-if="hasDesktop" type="button" :disabled="checking" @click="!checking && checkApps()">
           <UiIcon name="refresh" :size="14"/>重新预检
         </button>
@@ -165,6 +173,7 @@ function sample(value: string) {
           <span v-else>{{ rule.steps.length }} 步</span>
         </div>
         <p>{{ rule.taskId ? task?.title || "原待办已移除" : "仅存为模板" }} · {{ triggerLabel(rule, task) }}{{ rule.taskId && !rule.enabled ? " · 已停用" : "" }}</p>
+        <p v-for="(target, index) in tableTargets.filter(Boolean)" :key="index" class="target">飞书 · {{ target }}</p>
         <p v-if="outgoing.length" class="warning">以下步骤会向外部服务发送数据，请核对目标和内容。{{ outgoing.map(step => actions[step.kind]).join("、") }}</p>
         <p v-if="rule.workitemId">工作项 {{ rule.workitemId }}{{ rule.requireStatus ? " · 仅 " + rule.requireStatus : "" }}</p>
         <p v-if="profile?.organizationId && (rule.workitemId || rule.steps.some(s => s.kind==='pipeline' || s.kind==='createWorkitem'))">云效组织 {{ profile.organizationId }}</p>
@@ -191,7 +200,7 @@ function sample(value: string) {
           <p>确认后发送给模型，可能产生费用。{{ rule.steps[index+1]?.kind==='feishuTable' ? "会话将按下一步的列名和分区整理内容。" : "" }}</p>
         </template>
         <template v-if="step.kind==='feishuTable'">
-          <p class="target">{{ pagePreview(step.target, rule.steps[index-1]?.target || task?.dueDate) }} · {{ step.app }}</p>
+          <p class="target">{{ tableTargets[index] }}</p>
           <p>{{ step.url }}</p>
           <p>列名 · {{ step.field.split("\n")[0].replaceAll("|", "、") }}</p>
           <p>分区 · {{ step.field.split("\n")[1]?.replaceAll("|", "、") }}</p>
@@ -239,6 +248,7 @@ function sample(value: string) {
 
 <style scoped>
 .review { display: flex; flex-direction: column; min-height: 0; gap: 7px; }
+.panel-error { flex: none; padding-block: 5px; }
 .row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }
 .row span, .tools button, .preview-step .result { color: var(--brand-ink); font-size: 12px; }
 .row span { flex: none; }

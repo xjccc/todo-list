@@ -68,7 +68,30 @@ const schedule = computed(() => triggerLabel(rule.value, task.value));
 watch([direction, minutes, timed], () => {
   rule.value.offsetMinutes = timed.value ? direction.value * Number(minutes.value) : 0;
 });
-watch([rule, prompt], () => emit("dirty"), { deep: true });
+const invalidField = ref("");
+watch([rule, prompt], () => {
+  invalidField.value = "";
+  emit("dirty");
+}, { deep: true });
+// Native validation stops submit before preview() runs. Keep the first
+// failure visible even when the webview doesn't display its validation bubble.
+function showInvalid(event: Event) {
+  const field = event.target;
+  if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return;
+  if (!stepsPanel.value?.contains(field)) return;
+  event.preventDefault();
+  if (field.form?.querySelector(":invalid") !== field) return;
+  const group = field.closest("section[aria-label]")?.getAttribute("aria-label");
+  const label = field.getAttribute("aria-label") || field.labels?.[0]?.textContent?.trim() || "当前字段";
+  const detail = field.validity.valueMissing ? "请填写" + label
+    : field.type === "url" ? "请粘贴完整的" + label + "，不含说明文字"
+    : "请检查" + label + "的格式或范围";
+  invalidField.value = group ? group + " · " + detail : detail;
+  nextTick(() => {
+    field.focus({ preventScroll: true });
+    field.scrollIntoView({ block: "center" });
+  });
+}
 const reason = computed(() => {
   const draft = rule.value;
   if (!draft.name.trim()) return "请填写操作名称";
@@ -121,7 +144,7 @@ function confirm(revision: string | null) {
   </AutomationComposer>
   <AutomationReview v-else-if="review" :plugins="plugins" v-model="rule" :task="previewTask" :reason="reason" :saving="saving"
     @modify="modify" @save="confirm"/>
-  <form v-else class="editor" @submit.prevent="!saving && !reason && preview()">
+  <form v-else class="editor" @submit.prevent="!saving && !reason && preview()" @invalid.capture="showInvalid">
     <div ref="scroller" class="panel-scroll" :inert="saving">
       <div class="row">
         <button type="button" class="jump" @click="composing=true"><UiIcon name="edit" :size="14"/> 重新描述</button>
@@ -159,7 +182,7 @@ function confirm(revision: string | null) {
       </div>
       <button v-if="rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
     </div>
-    <p role="alert" v-if="reason" class="panel-error">{{ reason }}</p>
+    <p role="alert" v-if="reason || invalidField" class="panel-error">{{ reason || invalidField }}</p>
     <footer>
       <button type="button" :disabled="saving" @click="emit('cancel')">取消</button>
       <button type="submit" class="primary" :disabled="saving || !!reason">预览操作</button>
@@ -169,6 +192,7 @@ function confirm(revision: string | null) {
 
 <style scoped>
 .editor { display: flex; flex-direction: column; min-height: 0; gap: 7px; }
+.panel-error { flex: none; padding-block: 5px; }
 .trigger, .offset, .row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }
 .trigger .select-trigger { flex: .8; }
 .offset { justify-content: flex-end; }

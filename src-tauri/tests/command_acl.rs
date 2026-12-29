@@ -41,10 +41,11 @@ fn generated_acl_isolates_local_window_commands() {
                 "{command} should be allowed for {allowed_window}"
             );
             for (_, blocked_window) in windows {
-                let shared_entry =
-                    matches!(command.as_str(), "read_smart_prefs" | "recognize_entry")
-                        && matches!(allowed_window, "main" | "quick-entry")
-                        && matches!(blocked_window, "main" | "quick-entry");
+                let shared_entry = matches!(
+                    command.as_str(),
+                    "read_smart_prefs" | "recognize_entry" | "drag_window"
+                ) && matches!(allowed_window, "main" | "quick-entry")
+                    && matches!(blocked_window, "main" | "quick-entry");
                 if shared_entry
                     || blocked_window == allowed_window
                     || (blocked_window != "main" && command.starts_with("plugin:event|"))

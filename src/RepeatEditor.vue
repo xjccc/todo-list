@@ -95,6 +95,8 @@ function setUntil(event: Event) {
 
 <style scoped>
 .repeat-editor select:disabled { opacity: 1; color: var(--muted); }
+/* Reserve the same icon, gap and four-character label as the date rows. */
+.repeat-editor label:first-child { min-width: calc(22px + 4em); }
 .repeat-editor label:not(:first-child) { padding-left: 22px; font-weight: 500; color: var(--muted); }
 p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 p, .week, .repeat-end { grid-column: 1/-1; }

@@ -27,7 +27,7 @@ const sections = computed({
 <template>
   <template v-if="step.kind==='session'">
     <label>会话服务
-      <UiSelect label="会话服务" v-model="step.app" :options="sessionOptions"/>
+      <UiSelect class="session-select" label="会话服务" v-model="step.app" :options="sessionOptions"/>
     </label>
     <p v-if="step.app==='codex'">请先安装并登录 Codex CLI。后台新建独立会话，不打开对话窗口。</p>
     <p v-else>使用「设置 → AI 助手」中启用的服务商和模型。每次重新开始，不带入历史对话。</p>
@@ -35,13 +35,13 @@ const sections = computed({
       <input type="date" v-model="step.target" min="1900-01-01" max="9998-12-31">
     </label>
     <p>留空时按待办截止日期计算所在周。没有截止日期时使用执行日。</p>
-    <AutomationMaterials v-model="step" :task-id="taskId"/>
+    <AutomationMaterials class="session-materials" v-model="step" :task-id="taskId"/>
     <p v-if="previous==='appRead'">在指令中插入「上一步.结果」可引用刚读取的控件原文，发送前需单独确认。</p>
   </template>
   <template v-else-if="step.kind==='feishuTable'">
     <p v-if="previous!=='session'" class="warning">请先添加「新建 AI 会话」并紧接此步，以便按下方列名整理内容。</p>
     <label>写入方式
-      <UiSelect label="写入方式" v-model="channel" :options="tableChannels"/>
+      <UiSelect class="session-select" label="写入方式" v-model="channel" :options="tableChannels"/>
     </label>
     <template v-if="channel==='chrome'">
       <p>待办清单直接操作 Chrome，模型只整理内容。无需飞书 CLI。</p>
@@ -81,4 +81,21 @@ const sections = computed({
 
 <style scoped>
 p.warning { color: var(--warning); }
+.session-select, input, .session-materials :deep(input:not([type=checkbox])) { min-height: 36px; }
+input, .session-materials :deep(input:not([type=checkbox])) { padding-block: 4px; }
+input[type=date] {
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+/* 保留原生日历，消除 WebKit 默认的日期文本缩进。 */
+input[type=date]::-webkit-date-and-time-value { text-align: left; margin: 0; }
+input[type=date]::-webkit-datetime-edit { padding: 0; }
+input[type=date]::-webkit-calendar-picker-indicator {
+  width: 15px;
+  height: 15px;
+  padding: 5px;
+  margin: -5px;
+}
 </style>

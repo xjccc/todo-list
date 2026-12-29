@@ -178,6 +178,9 @@ async function exercise(material,colorScheme,width) {
   await click("任务操作：发送邮件");
   await click("计划与提醒…");
   const date=page.getByLabel("等待跟进",{exact:true});
+  await click("明早 9 点");
+  assert.equal(await date.inputValue(),next+"T09:00");
+  assert.equal(await button("明早 9 点").getAttribute("aria-pressed"),"true");
   await date.fill(day+"T14:20");
   assert.equal(await button("保存安排").isDisabled(),true);
   await date.fill(day+"T14:50");
@@ -239,10 +242,23 @@ async function exercise(material,colorScheme,width) {
   assert.ok(await button("保存安排").isDisabled());
   await lead.fill("15");
   const repeat=page.locator("#repeat-kind");
+  const repeatStart = (await repeat.boundingBox()).x;
   await repeat.selectOption("weekly");
   await click("周一");
   assert.equal(await button("周六").getAttribute("aria-pressed"),"true");
   await page.locator("#repeat-until").fill("2027-01-02");
+  const controls=await page.locator("#plan-date, #follow, #repeat-kind, #repeat-until").evaluateAll(nodes=>nodes.map(node=>{
+    const {left,right,top,height}=node.getBoundingClientRect();
+    const label=node.labels[0].getBoundingClientRect();
+    return {left,right,height,offset:top+height/2-label.top-label.height/2};
+  }));
+  assert.equal(controls.length,4);
+  assert.ok(Math.abs(controls[0].left-repeatStart)<=1,"开启重复不应移动输入列");
+  for (const field of controls) {
+    assert.ok(Math.abs(field.offset)<=1,"日期应与对应标签垂直居中");
+    for (const side of ["left","right","height"])
+      assert.ok(Math.abs(field[side]-controls[0][side])<=1,"计划、跟进和重复控件应对齐 "+side);
+  }
   await fit(page.getByRole("dialog"));
   await shot("repeat");
   await click("保存安排");

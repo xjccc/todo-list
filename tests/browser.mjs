@@ -445,6 +445,11 @@ async function testRealWindowFeedback() {
   await trigger.click();
   let panel=page.getByRole("dialog",{name:"选择日期"});
   await panel.waitFor();
+  const columns = selector => panel.locator(selector).evaluateAll(buttons =>
+    buttons.map(button => [button.offsetLeft, button.offsetWidth]));
+  const shortcuts = await columns(".calendar-shortcuts button");
+  assert.equal(shortcuts.length, 4);
+  assert.deepEqual(await columns(".reschedule button"), shortcuts, "两排快捷日期按钮应按列对齐");
   assert.equal(await row.evaluate(node=>node.getBoundingClientRect().height),height);
   assert.ok(await panel.evaluate(node=>{const r=node.getBoundingClientRect();return getComputedStyle(node).position==="fixed" && r.left>=0 && r.top>=0 && r.right<=innerWidth && r.bottom<=innerHeight;}));
   if(process.env.TODO_SCREENSHOT)await page.screenshot({path:process.env.TODO_SCREENSHOT.replace(".png","-calendar.png")});
@@ -536,7 +541,7 @@ async function testRealWindowFeedback() {
 }
 
 async function testDeadlines() {
-  const page = await browser.newPage({viewport:{width:320,height:460},colorScheme:"dark",timezoneId:"Asia/Shanghai"});
+  const page = await browser.newPage({viewport:{width:320,height:460},colorScheme:"dark",timezoneId:"Asia/Shanghai",reducedMotion:"reduce"});
   const button = name => page.getByRole("button",{name,exact:true});
   const date = page.getByLabel("指定日期",{exact:true});
   const time = page.getByLabel("截止时间",{exact:true});
@@ -562,12 +567,19 @@ async function testDeadlines() {
     const bounds=await calendar.boundingBox();
     assert.ok(bounds.y>=anchor.y+anchor.height && bounds.y+bounds.height<=460,
       "the calendar must leave its trigger visible, including six-week months");
+    const expectedRight = Math.max(8 + bounds.width, Math.min(anchor.x + anchor.width, page.viewportSize().width - 8));
+    assert.ok(Math.abs(bounds.x + bounds.width - expectedRight) <= 1, "日历右缘应对齐触发按钮并保留屏幕边距");
     assert.equal(await calendar.getAttribute("data-arrow"),"top");
     assert.ok(await calendar.locator(".popover-body").evaluate(el=>
       el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
   }
   await button("上个月").click();
   await button("添加时间").click();
+  const fieldSize = field => field.evaluate(input => {
+    const { x, width, height } = input.getBoundingClientRect();
+    return { x, width, height };
+  });
+  assert.deepEqual(await fieldSize(date), await fieldSize(time), "指定日期与截止时间应等宽、等高且左对齐");
   assert.ok((await button("确定").boundingBox()).x < (await button("取消").boundingBox()).x);
   assert.ok(await button("确定").isDisabled());
   assert.equal(await time.inputValue(),"");

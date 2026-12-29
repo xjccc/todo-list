@@ -158,7 +158,7 @@ watch([() => props.value, () => props.time], () => {
       {{ shortDateLabel(value, today, completed, time, now) }}
       <UiIcon v-if="draft" name="chevron-down" :size="14" />
     </button>
-    <AnchoredPopover v-if="open && trigger" :anchor="trigger" label="选择日期" :width="258" @dismiss="close">
+    <AnchoredPopover v-if="open && trigger" :anchor="trigger" label="选择日期" :width="258" align-end @dismiss="close">
       <div v-if="stale" class="custom-date">
         <p role="alert">截止日期或时间已在其他窗口更改，请重新选择。</p>
         <div class="date-options"><button ref="staleClose" class="primary" @click="close(true)">关闭</button></div>
@@ -217,7 +217,7 @@ watch([() => props.value, () => props.time], () => {
 </template>
 
 <style scoped>
-.reschedule { margin-top:6px; }
+.reschedule { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; margin-top: 6px; }
 .date-control { display: grid; justify-items: end; min-width: 0; }
 .date-button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
@@ -237,9 +237,10 @@ watch([() => props.value, () => props.time], () => {
   display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); place-items: center;
   font-size: 14px; font-variant-numeric: tabular-nums;
 }
-.calendar-grid small { font-size: 13px; color: var(--muted); height: 27px; line-height: 25px; }
+.calendar-grid small, .calendar-grid button { display: grid; place-items: center; line-height: 1; }
+.calendar-grid small { font-size: 13px; color: var(--muted); height: 27px; }
 .calendar-grid button {
-  width: 28px; height: 28px; padding: 0; line-height: 1;
+  width: 28px; height: 28px; padding: 0;
   border: 1px solid transparent; border-radius: 50%;
 }
 .calendar-grid button.current { border-color: var(--accent); color: var(--accent); font-weight: 650; }
@@ -250,24 +251,30 @@ watch([() => props.value, () => props.time], () => {
 .date-options button:where(:not(.primary)) { background: var(--subtle); border: 1px solid var(--line); box-shadow: var(--control-shadow); }
 .date-options button.active { background: var(--tint); border-color: var(--tint-line); color: var(--accent); }
 .date-options button:not(.primary):enabled:hover { border-color: var(--tint-line); background-color: var(--hover); }
+/* 两排同为四项时共用列宽，保留右侧时分和左侧「10 分钟后」的空间。 */
+.calendar-shortcuts, .reschedule:has(> :nth-child(4)) {
+  display: grid; grid-template-columns: 1fr .7fr 1fr 1fr; gap: 4px;
+}
 .calendar-shortcuts {
-  display: grid; grid-template-columns: 1fr 1fr 1.4fr auto; gap: 6px;
   padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--line);
 }
 .calendar-shortcuts button { font-size: 13px; min-height: 31px; white-space: nowrap; padding-block: 4px; }
 .calendar-shortcuts .time-entry {
-  display: flex; align-items: center; justify-content: center; gap: 4px;
-  padding-inline: 6px; font-variant-numeric: tabular-nums;
+  display: flex; align-items: center; justify-content: center; gap: 3px;
+  padding-inline: 2px; font-variant-numeric: tabular-nums;
 }
 .custom-date { padding: 2px 6px 6px; }
-.custom-date header { margin: 0 -6px 10px 1px; }
+.custom-date header { margin: 0 0 10px; }
 .custom-date header button { color: var(--muted); border-radius: 50%; }
 .custom-date strong { font-size: 17px; font-weight: 640; }
 .custom-date input:not([type=checkbox]) {
-  width: 100%; min-height: 36px; padding: 7px 10px;
+  width: 100%; min-height: 36px; padding: 4px 10px; text-align: left;
   background: var(--field); border: 1px solid var(--line); border-radius: 10px;
   font-size: 15px; font-variant-numeric: tabular-nums; caret-color: var(--focus);
 }
+.custom-date input::-webkit-date-and-time-value { text-align: left; margin: 0; }
+.custom-date input::-webkit-datetime-edit { padding: 0; }
+.custom-date input::-webkit-calendar-picker-indicator { margin: -4px; padding: 4px; }
 .custom-date input:not([type=checkbox]):focus {
   outline: 2px solid var(--focus); outline-offset: -2px;
 }
@@ -298,7 +305,7 @@ watch([() => props.value, () => props.time], () => {
 }
 @media (max-height: 510px) {
   .calendar-grid button { width: 26px; height: 26px; }
-  .calendar-grid small { height: 23px; line-height: 21px; }
+  .calendar-grid small { height: 23px; }
   .calendar-header { margin-bottom: 3px; }
   .calendar-shortcuts { padding-top: 7px; margin-top: 7px; }
   .calendar-grid.six-weeks button { height: 24px; width: 24px; }
@@ -319,10 +326,11 @@ watch([() => props.value, () => props.time], () => {
     scroll-padding-block: 19px 2px;
   }
   .calendar-grid small {
-    position: sticky; top: 0; z-index: 1; width: 100%; height: 18px; line-height: 18px;
+    position: sticky; top: 0; z-index: 1; width: 100%; height: 18px;
     font-size: 12px; background: var(--surface);
   }
-  .calendar-shortcuts { padding-top: 4px; margin: 4px 1px 0; }
+  .calendar-grid:has(~ .reschedule) { max-height: max(68px, calc(100vh - 164px)); }
+  .calendar-shortcuts, .six-weeks + .calendar-shortcuts { padding-top: 4px; margin: 4px 0 0; }
   .calendar-shortcuts button { min-height: 27px; padding-block: 2px; font-size: 12px; }
   .custom-date { padding: 0; }
   .custom-date header { margin-bottom: 2px; }

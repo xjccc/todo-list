@@ -11,12 +11,28 @@ async function visibleWithoutScrolling(locator) {
   }));
 }
 
+async function checkReferenceDate(modal, date) {
+  const controls = [modal.getByRole("combobox", { name: "会话服务" }), date, modal.getByLabel("待办标题关键词")];
+  const fields = await Promise.all(controls.map(control => control.evaluate(element => {
+    const { left, width, height } = element.getBoundingClientRect();
+    if (element.scrollWidth > element.clientWidth) return null;
+    return { left, width, height };
+  })));
+  assert.ok(fields.every(Boolean), "周报控件不能与容器重叠或裁切");
+  assert.deepEqual(fields[1], fields[0], "参考日期与会话服务应对齐");
+  assert.deepEqual(fields[1], fields[2], "参考日期与待办标题关键词应对齐");
+}
+
 export async function exerciseWeeklyPreview(page, modal, button, fits) {
   await page.evaluate(() => Object.assign(window.automationFixture.plugins, { session: true, feishu: true }));
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
   await button("Chrome 周报").click();
-  await modal.getByLabel("参考日期").fill("2026-12-27");
+  const date = modal.getByLabel("参考日期");
+  await date.waitFor();
+  await checkReferenceDate(modal, date);
+  await date.fill("2026-12-27");
+  await checkReferenceDate(modal, date);
   await modal.getByLabel("按周选取待办").uncheck();
   const supplement = "本周工作，示例甲，接口联调\n下周计划，示例乙，验证修复";
   await modal.getByLabel("补充资料").fill(supplement);

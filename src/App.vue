@@ -28,6 +28,7 @@ import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
+import { hasReminderTime } from "./reminderStatus";
 import { shortcutApi, type ShortcutStatus } from "./shortcut";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
@@ -56,7 +57,7 @@ const batchText = ref("");
 const expandedBacklog = ref(false);
 const snoozes = shallowRef(new Map<string, string>());
 const remindersOn = ref<boolean | null>(null);
-const offerReminders = ref(false);
+const savedReminderIds = shallowRef<string[]>([]);
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
 const compactFinished = ref<HTMLUListElement>();
@@ -120,6 +121,22 @@ const busy = ref(false);
 const pending = shallowRef<Pending | null>(null);
 const issue = ref("");
 const notice = ref("");
+// A successful write can return before the new reminder-setting read. Do not
+// turn a previous false value into a claim about the current saved task.
+const reminderOffNotice = computed(() => remindersOn.value === false &&
+  tasks.value.some(task => savedReminderIds.value.includes(task.id) && hasReminderTime(task)));
+const noticeText = computed(() => {
+  if (!reminderOffNotice.value) return notice.value;
+  return notice.value ? notice.value + " · 到期提醒已关闭" : "已保存，提醒未开启";
+});
+function checkSavedReminders(ids: string[]) {
+  savedReminderIds.value = tasks.value.filter(task => ids.includes(task.id) && hasReminderTime(task)).map(task => task.id);
+}
+// A later snapshot from another window can invalidate a just-saved task.
+// Once invalidated, a future edit to that task is not part of this save.
+watch(tasks, () => {
+  if (savedReminderIds.value.length) checkSavedReminders(savedReminderIds.value);
+}, { flush: "sync" });
 const aiSavedMessage = "已确认写入 AI 建议";
 watch(notice, (message, _, onCleanup) => {
   if (message !== aiSavedMessage) return;
@@ -268,21 +285,22 @@ let mutationGeneration = 0;
 let scheduleRead = 0;
 async function refreshReminders() {
   const serial = ++scheduleRead;
+  remindersOn.value = null;
   const [delays, enabled] = await Promise.allSettled([desktop.snoozes(), readReminders()]);
   if (serial !== scheduleRead) return;
   snoozes.value = new Map(delays.status === "fulfilled" ? Object.entries(delays.value) : []);
   remindersOn.value = enabled.status === "fulfilled" ? enabled.value : null;
-  if (remindersOn.value && offerReminders.value) dismissNotice();
+  if (remindersOn.value !== false) savedReminderIds.value = [];
 }
 async function enableReminders() {
-  if (locked.value || !offerReminders.value) return;
+  if (locked.value || !reminderOffNotice.value) return;
   busy.value = true;
   try {
     await setReminders(true);
     ++scheduleRead;
     remindersOn.value = true;
-    dismissNotice();
-    notice.value = "已开启到期和跟进提醒";
+    savedReminderIds.value = [];
+    notice.value = undo.value && notice.value ? notice.value + " · 已开启到期和跟进提醒" : "已开启到期和跟进提醒";
     void refreshReminders();
   } catch {
     issue.value = "未能开启提醒，请重试";
@@ -346,6 +364,15 @@ function applyAi(expected: Task[], operations: AiAction[], instruction: string) 
       draft.value = "";
     }
     notice.value = aiSavedMessage;
+    checkSavedReminders(operations.flatMap(action => {
+      if (action.type === "create") return [action.id];
+      if (action.type === "split") return action.subtasks.map(task => task.id);
+      if (action.type === "reschedule") {
+        const before = expected.find(task => task.id === action.id);
+        if (before && (before.dueDate !== action.dueDate || (before.dueTime ?? null) !== action.dueTime)) return [action.id];
+      }
+      return [];
+    }));
   });
 }
 function pickAiDate(dueDate: string, dueTime: string | null) {
@@ -498,7 +525,7 @@ function visitReminder(event: KeyboardEvent) {
     || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !available) return;
   event.preventDefault();
   void focusReminder().then(focused => {
-    if (!focused && !notice.value) notice.value = "当前没有到期提醒";
+    if (!focused && !noticeText.value) notice.value = "当前没有到期提醒";
     else if (focused && notice.value === "当前没有到期提醒") notice.value = "";
   }).catch(error => { if (!issue.value) issue.value = String(error); });
 }
@@ -632,10 +659,7 @@ function create(event?: KeyboardEvent, merge?: Task) {
     draft.value = "";
     customDeadline.value = null;
     if (!visible.value.some(item => item.id === task.id)) view.value = "all";
-    if ((lead || schedule?.waitingUntil) && remindersOn.value === false) {
-      offerReminders.value = true;
-      notice.value = "已保存，提醒未开启";
-    }
+    checkSavedReminders([merge?.id ?? task.id]);
     focusInput();
   });
 }
@@ -654,10 +678,7 @@ function addBatch(items: NewTask[]) {
     batchText.value = "";
     view.value = "all";
     notice.value = "已添加 " + items.length + " 项待办";
-    if (remindersOn.value === false && items.some(task => task.schedule?.remindBefore)) {
-      offerReminders.value = true;
-      notice.value += " · 到期提醒已关闭";
-    }
+    checkSavedReminders(items.map(task => task.id));
     focusInput();
   });
 }
@@ -749,6 +770,7 @@ function postpone(task: Task, { dueDate, dueTime }: Deadline) {
     if (!compact.value && !task.completed) {
       notice.value = dueDate === nextDay(today.value) ? "已移至明天" : dueDate ? `已移至 ${dueDate}` : "已移至无日期";
       if (dueTime) notice.value += " " + dueTime;
+      if (dueTime) checkSavedReminders([task.id]);
       undo.value = { type: "reschedule", id: task.id, expected: next, ...previous,
         remindBefore: !next.dueTime && previous.dueTime ? task.schedule?.remindBefore : undefined };
     }
@@ -781,7 +803,7 @@ function confirmClearCompleted() {
 }
 
 function dismissNotice() {
-  offerReminders.value = false;
+  savedReminderIds.value = [];
   notice.value = "";
   undo.value = null;
 }
@@ -1108,9 +1130,9 @@ function confirmRestore() {
         <UiIcon name="alert" /><span>{{ editWarning }}</span>
         <button aria-label="关闭提示" @click="editWarning = ''"><UiIcon name="x" :size="16" /></button>
       </div>
-      <div v-else-if="notice && !(offerReminders && (settingsPanel || scheduling))" class="banner notice" role="status">
-        <UiIcon name="check" /><span>{{ notice }}</span>
-        <button v-if="offerReminders && remindersOn===false" :disabled="locked" @click="enableReminders">开启全部提醒</button>
+      <div v-else-if="noticeText && !(reminderOffNotice && (settingsPanel || scheduling))" class="banner notice" role="status">
+        <UiIcon name="check" /><span>{{ noticeText }}</span>
+        <button v-if="reminderOffNotice" :disabled="locked" @click="enableReminders">开启全部提醒</button>
         <button v-if="undo" ref="undoButton" :disabled="locked" @click="undoLast">撤销</button>
         <button aria-label="关闭提示" @click="dismissNotice"><UiIcon name="x" :size="16" /></button>
       </div>

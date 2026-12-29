@@ -212,10 +212,110 @@ async function checkEarlyEnter(browser) {
   assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
   await page.close();
 }
+async function checkReminderOff(browser,width,scheme) {
+  const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
+  const input=page.getByRole("combobox",{name:"今天要做什么？"});
+  const hint=page.getByText("到期提醒未开启",{exact:true});
+  const setAppearance = (enabled,fail=false) => page.evaluate(({enabled,fail})=>{
+    window.quickFixture.appearance.remindersEnabled=enabled;
+    window.quickFixture.appearanceFail=fail;
+    window.quickFixture.emit("quick-entry-appearance-changed");
+  },{enabled,fail});
+  const fit = async () => {
+    await page.waitForFunction(()=>Number(window.quickFixture.expands.at(-1)?.contentHeight)>100);
+    const height=await page.evaluate(()=>window.quickFixture.expands.at(-1).contentHeight);
+    await page.setViewportSize({width,height});
+    assert.equal(await hint.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return rect.top>=0 && rect.bottom<=innerHeight && rect.left>=0 && rect.right<=innerWidth;
+    }),true);
+    assert.equal(await page.locator(".quick").evaluate(el=>el.scrollHeight<=el.clientHeight&&el.scrollWidth<=el.clientWidth),true);
+  };
+  try {
+    await page.clock.setFixedTime(new Date("2026-12-29T04:00:00Z"));
+    await page.addInitScript(fixture);
+    await page.goto(base);
+    await input.waitFor();
+    await page.waitForFunction(()=>document.querySelector(".quick")?.dataset.material==="liquidGlass");
+    await setAppearance(false);
+    await input.fill("明天15点核对材料");
+    await hint.waitFor();
+    await fit();
+    await page.waitForFunction(()=>!document.querySelector(".quick .submit")?.disabled);
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-off-"+scheme+"-"+width+".png")});
+    assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),0);
+
+    // A failed appearance read and a stale prior false must not recreate a
+    // disabled-status claim after a newer confirmed true read.
+    await setAppearance(false,true);
+    await page.waitForFunction(()=>document.querySelector(".quick")?.dataset.material==="opaque");
+    await hint.waitFor({state:"detached"});
+    await page.evaluate(()=>{
+      const state=window.quickFixture;
+      state.appearanceFail=false;
+      state.appearanceDelay=180;
+      state.appearance.remindersEnabled=false;
+      state.emit("quick-entry-appearance-changed");
+      state.appearanceDelay=0;
+      state.appearance.remindersEnabled=true;
+      state.emit("quick-entry-focus");
+    });
+    await page.waitForFunction(()=>document.querySelector(".quick")?.dataset.material==="liquidGlass");
+    await sleep(220);
+    assert.equal(await hint.count(),0);
+    await setAppearance(false);
+    await hint.waitFor();
+    await input.dispatchEvent("compositionstart");
+    await input.dispatchEvent("keydown",{key:"Enter",isComposing:true});
+    assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),0);
+    await input.dispatchEvent("compositionend");
+    await page.getByRole("button",{name:"新建待办",exact:true}).click();
+    await page.waitForFunction(()=>window.quickFixture.hidden===1);
+    assert.equal(await page.evaluate(()=>window.quickFixture.tasks[0].dueTime),"15:00");
+    assert.equal(await hint.count(),0);
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+
+    await input.fill("手动设置任务");
+    await page.getByRole("button",{name:"设置时间",exact:true}).click();
+    await page.getByLabel("截止时间",{exact:true}).fill("16:30");
+    await hint.waitFor();
+    await fit();
+    await page.getByRole("button",{name:"清除截止时间"}).click();
+    await hint.waitFor({state:"detached"});
+    await page.getByLabel("截止时间",{exact:true}).fill("16:30");
+    await hint.waitFor();
+    await page.evaluate(()=>window.quickFixture.failAfterCommit=true);
+    await page.getByRole("button",{name:"新建待办",exact:true}).click();
+    await page.getByRole("alert").waitFor();
+    assert.equal(await hint.count(),0,"不确定写入不应显示正常提示");
+    await page.getByRole("button",{name:"重试原待办"}).click();
+    await page.waitForFunction(()=>window.quickFixture.hidden===2);
+    const state=await page.evaluate(()=>({tasks:window.quickFixture.tasks,calls:window.quickFixture.calls}));
+    assert.equal(state.tasks.length,2);
+    assert.equal(state.tasks[1].dueTime,"16:30");
+    assert.deepEqual(state.calls.at(-1),state.calls.at(-2));
+    await page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+
+    await input.fill("手动设置任务");
+    await page.getByRole("option",{name:/手动设置任务/}).click();
+    await hint.waitFor();
+    await page.getByRole("checkbox",{name:"已完成"}).check();
+    await hint.waitFor({state:"detached"});
+    await page.getByRole("checkbox",{name:"已完成"}).uncheck();
+    await hint.waitFor();
+    await page.getByRole("button",{name:"返回搜索"}).click();
+    await input.fill("明天交文件");
+    await page.locator(".schedule .detected").waitFor();
+    assert.equal(await hint.count(),0);
+    await page.getByRole("button",{name:"关闭快速输入"}).click();
+    console.log("PASS reminder-off quick entry",width,scheme);
+  } finally {await page.close();}
+}
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
+  for(const scheme of ["light","dark"])for(const width of [540,320])await checkReminderOff(browser,width,scheme);
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
     await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));

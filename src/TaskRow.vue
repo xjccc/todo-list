@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue
 import type { Deadline, Priority, Task } from "./tasks";
 import { advanceTime, countdown, isCompositionKey, priorityLabels, repeatLabel, shortDateLabel, waiting } from "./tasks";
 import { taskIcon } from "./intent";
+import { hasReminderTime, hasTimedDeadline } from "./reminderStatus";
 import DateControl from "./DateControl.vue";
 import FocusTitle from "./FocusTitle.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
@@ -54,7 +55,7 @@ const summaryIcon = computed(() => {
   const { waitingUntil, remindBefore, repeat } = props.task.schedule ?? {};
   if (waitingUntil) return "follow";
   if (props.upcoming && countdown(props.task, props.today, props.now)) return "timer";
-  if (props.snooze || remindBefore) return "bell";
+  if (props.snooze || remindBefore || (props.remindersOn === false && hasTimedDeadline(props.task))) return "bell";
   if (repeat) return "repeat";
   return "calendar-check";
 });
@@ -81,7 +82,7 @@ const summary = computed(() => {
     if (at && at >= today + " " + now && (!waitingUntil || waitingUntil < at)) details.push(at.replace(today + " ", "") + " 提醒");
   }
   if (repeat && !compact) details.push(repeatLabel(repeat));
-  if (props.remindersOn === false && (waitingUntil || remindBefore || snooze)) details.push("提醒已关闭");
+  if (props.remindersOn === false && (hasReminderTime(task) || snooze)) details.push("提醒已关闭");
   return details.join(" · ");
 });
 
@@ -220,6 +221,7 @@ function keydown(event: KeyboardEvent) {
         :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="20" /></button>
     </div>
     <button v-if="summary" class="schedule-summary" :title="summary" :disabled="locked" :aria-label="'查看安排：'+task.title"
+      :aria-description="summary"
       @click="emit('schedule')"><UiIcon :name="summaryIcon" :size="13"/>{{ summary }}</button>
     <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="deleting ? 246 : 222" @dismiss="closeMenu">
       <div v-if="!deleting" class="task-menu" @keydown="navigateMenu">

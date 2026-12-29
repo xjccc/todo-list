@@ -12,6 +12,7 @@ import { getBatchPaste } from "./quickDeadline";
 import { alarmLabel, sceneIcon, taskIcon } from "./intent";
 import BatchPreview from "./BatchPreview.vue";
 import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type NewTask, type Task } from "./tasks";
+import { hasTimedDeadline } from "./reminderStatus";
 import QuickTimes from "./QuickTimes.vue";
 import UiIcon from "./UiIcon.vue";
 
@@ -114,18 +115,32 @@ watch(creating, (visible, _, onCleanup) => {
 });
 const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
+type QuickAppearance = {
+  material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
+  theme: "system" | "light" | "dark";
+  surface: "system" | "dense" | "opaque";
+  remindersEnabled?: boolean;
+};
+const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
+const appearance=ref<QuickAppearance>(fallbackAppearance);
+const reminderOff = computed(() => {
+  if (appearance.value.remindersEnabled !== false || pending.value || composing.value || batchText.value) return false;
+  if (edit.value) return !edit.value.completed && hasTimedDeadline(edit.value);
+  // An existing advance-reminder label already includes the disabled state.
+  return creating.value && !alarm.value && hasTimedDeadline(newDeadline.value);
+});
 const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing) return 366;
   if (edit.value) {
     const editorHeight = stacked.value ? 224 : 238;
-    return issue.value ? editorHeight + 90 : editorHeight;
+    return issue.value ? editorHeight + 90 : editorHeight + (reminderOff.value ? 40 : 0);
   }
   if (!creating.value) return null;
   // Plain input stays in the native bar. Only previews, fields and results add height.
   const results = showingResults.value ? 51 * (matches.value.length + 1) : 0;
   const timing = manual.value ? 89 : detected.value ? 42 : 0;
   const reminder = (remindBefore.value || offeredLead.value) && (stacked.value || manual.value) ? 32 : 0;
-  const message = issue.value || searchIssue.value ? 72 : notice.value ? 40 : 0;
+  const message = issue.value || searchIssue.value ? 72 : (notice.value || reminderOff.value) ? 40 : 0;
   const recognition = smart.canRequest || smart.warning || duplicate.value || smart.edited || detected.value?.schedule?.checklist ||
     detected.value?.schedule?.repeat || detected.value?.schedule?.waitingUntil;
   const extra = timing + results + reminder + message + (recognition ? (duplicate.value ? 86 : 46) : 0)
@@ -208,14 +223,6 @@ function activate(){
   if(task)beginEdit(task);else void add();
 }
 
-type QuickAppearance = {
-  material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
-  theme: "system" | "light" | "dark";
-  surface: "system" | "dense" | "opaque";
-  remindersEnabled?: boolean;
-};
-const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
-const appearance=ref<QuickAppearance>(fallbackAppearance);
 let appearanceRequest=0;
 let closed=false;
 const unlisteners:UnlistenFn[]=[];
@@ -228,6 +235,7 @@ function focusInput() {
 }
 async function refreshAppearance(){
   const sequence=++appearanceRequest;
+  appearance.value={...appearance.value,remindersEnabled:undefined};
   try{
     const value=await invoke<QuickAppearance>("quick_entry_appearance");
     if(closed||sequence!==appearanceRequest)return;
@@ -565,6 +573,9 @@ onBeforeUnmount(()=>{
       <UiIcon name="circle-alert" :size="18" /><span>{{issue||searchIssue}}</span>
     </p>
     <p v-else-if="notice" id="quick-info" role="status">{{notice}}</p>
+    <p v-else-if="reminderOff" id="quick-info" class="reminder-off" role="status">
+      <UiIcon name="bell" :size="16" />到期提醒未开启
+    </p>
     <p v-else id="quick-info" class="sr-only" role="status">
       {{searching?"搜索中…":edit?"仅保存后生效":showingResults?"上下键选择，Enter 打开所选项":"新建默认今天"}}
     </p>
@@ -742,6 +753,7 @@ onBeforeUnmount(()=>{
 .quick p { margin:0; overflow-wrap:anywhere; font-size:13px; line-height:1.5; }
 .error { display:flex; gap:7px; min-height:32px; overflow:auto; border-radius:10px; padding:6px 8px; color:var(--danger); background:var(--error-surface); }
 .error.warning { color:var(--warning); background:var(--warning-surface); }
+.reminder-off { display:flex; align-items:center; gap:6px; color:var(--warning); }
 .error span { min-width:0; }
 
 @media(max-width:480px) {

@@ -3,6 +3,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
 import { exercisePastedGrid } from "./pasted-grid.mjs";
+import { checkPortableTemplates, exerciseTemplateTransfer } from "./template-transfer.mjs";
 import { exerciseWeeklyPreview } from "./weekly-preview.mjs";
 
 const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:15",completed:false,createdOrder:1}];
@@ -1925,6 +1926,8 @@ async function exercise(width, height, material, colorScheme) {
     await page.reload();
     await exerciseWeeklyPreview(page,modal,button,fits);
     await page.reload();
+    await exerciseTemplateTransfer(page,modal,button,fits);
+    await page.reload();
     await exerciseMaterialFallback(page,modal,button,fits);
     await page.reload();
     await exerciseSessions(page,modal,button,pick,fits);
@@ -2231,6 +2234,7 @@ async function exercise(width, height, material, colorScheme) {
 }
 try {
   await server.listen();
+  await checkPortableTemplates(server);
   browser = await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE ? {executablePath:process.env.BROWSER_EXECUTABLE} : {})});
   await exercise(360,460,"liquidGlass","light");
   await exercise(320,340,"mica","dark");

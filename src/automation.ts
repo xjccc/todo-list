@@ -282,7 +282,7 @@ export function makeRule(task: Task | null, template?: Rule): Rule {
   };
 }
 
-export function triggerLabel(rule: Rule, task?: Task): string {
+export function triggerLabel(rule: Pick<Rule, "trigger" | "offsetMinutes">, task?: Task): string {
   const { trigger, offsetMinutes } = rule;
   const label = triggers[trigger];
   if (trigger === "complete" || trigger === "manual") return label;

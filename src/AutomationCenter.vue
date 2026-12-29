@@ -34,15 +34,25 @@ const editor = shallowRef<Edit>();
 const form = ref<InstanceType<typeof AutomationEditor>>();
 const parked = shallowRef<{ tab: Tab; edit: Edit }>();
 const transfer = shallowRef<{ source?: Rule }>();
-const title = computed(() => {
-  if (transfer.value) return transfer.value.source ? "复制模板" : "导入模板";
-  if (editor.value && !editor.value.initial.taskId) return "操作模板";
-  return editor.value || (props.taskId && !parked.value) ? "自定义操作" : "执行中心";
-});
 const dirty = ref(false);
 const unsaved = computed(() => dirty.value || !!parked.value);
 const leavingDraft = computed(() => !!parked.value && !editor.value && !transfer.value && !dirty.value);
 const discarding = ref(false);
+const discardNote = computed(() => {
+  if (leavingDraft.value) return "关闭会丢弃暂存草稿。";
+  if (parked.value) return "只放弃当前修改，暂存草稿会保留。";
+  return "离开会丢弃未保存的修改。";
+});
+const title = computed(() => {
+  if (discarding.value) return leavingDraft.value ? "放弃暂存草稿？" : "放弃修改？";
+  if (transfer.value) return transfer.value.source ? "复制模板" : "导入模板";
+  if (editor.value && !editor.value.initial.taskId) return "操作模板";
+  return editor.value || (props.taskId && !parked.value) ? "自定义操作" : "执行中心";
+});
+const keepEditing = ref<HTMLButtonElement>();
+const back = ref<HTMLButtonElement>();
+const { locked: discardLocked, guard: guardDiscard } = useActivationGuard();
+let previousFocus: HTMLElement | null = null;
 const deleting = shallowRef<Rule>();
 const busy = ref(false);
 const checkingRuleId = ref("");
@@ -105,7 +115,20 @@ function nativeClose() {
   // Keep the editor and pending IPC alive. Only an explicit user action can reopen it.
   unavailable.value = true;
 }
+function continueEditing() {
+  // A second click can land on a decision button when the list reappears.
+  if (!editor.value && !transfer.value) guard();
+  discarding.value = false;
+  const control = previousFocus;
+  previousFocus = null;
+  nextTick(() => {
+    const target = control?.isConnected && dialog.value?.contains(control) ? control : back.value;
+    target?.focus({ preventScroll: true });
+  });
+}
 function discard() {
+  guard();
+  previousFocus = null;
   discarding.value = false;
   if (!editor.value && !transfer.value) {
     if (!dirty.value || !parked.value) return close();
@@ -127,10 +150,16 @@ function cancel() {
     guard();
     return;
   }
-  if (discarding.value) discarding.value = false;
-  else if (deleting.value) deleting.value = undefined;
-  else if (dirty.value || leavingDraft.value) discarding.value = true;
-  else discard();
+  if (discarding.value) return continueEditing();
+  if (deleting.value) {
+    deleting.value = undefined;
+    return;
+  }
+  if (!dirty.value && !leavingDraft.value) return discard();
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  discarding.value = true;
+  guardDiscard();
+  nextTick(() => keepEditing.value?.focus());
 }
 function sameApproval(a: Run, b: Run) {
   return a.id === b.id && a.ruleId === b.ruleId && a.taskId === b.taskId && a.stepIndex === b.stepIndex
@@ -483,39 +512,46 @@ onBeforeUnmount(() => {
     <button type="button" @click="show">重新打开执行中心</button>
     <button v-if="!unsaved && !busy" type="button" @click="close">关闭</button>
   </div>
-  <dialog ref="dialog" class="actions-center" aria-labelledby="automation-title" @cancel.prevent="cancel" @close="nativeClose"
+  <dialog ref="dialog" class="actions-center" :class="{ confirming: discarding }" aria-labelledby="automation-title"
+    :aria-describedby="discarding ? 'automation-discard-note' : undefined" @cancel.prevent="cancel" @close="nativeClose"
     @pointerdown.capture="locked && guard()" @keydown.stop="preventRepeatedActivation">
     <header>
-      <UiIcon name="route" :size="19"/>
+      <UiIcon :name="discarding ? 'alert' : 'route'" :size="19"/>
       <h2 id="automation-title">{{ title }}</h2>
-      <button type="button" class="draft" :disabled="quickBlocked"
-        title="打开独立的快速录入窗口，保留当前编辑" @click="openQuickEntry">快速录入</button>
-      <button v-if="editor && !parked && !transfer" type="button" class="draft" :disabled="parkBlocked"
-        title="仅在本次执行中心保留，恢复后需重新预览" @click="parkDraft">暂存草稿</button>
-      <button v-if="parked && !editor && !transfer" type="button" class="draft" :disabled="restoreBlocked"
-        @click="restoreDraft">恢复草稿</button>
-      <button v-if="!editor && !transfer" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh()"><UiIcon name="refresh" :size="16"/></button>
-      <button type="button" autofocus :disabled="busy" :aria-label="editor && transfer ? '返回模板草稿' : editor || transfer ? '返回操作列表' : '关闭执行中心'" @click="cancel">
-        <UiIcon :name="editor || transfer ? 'chevron-left' : 'x'"/>
-      </button>
+      <template v-if="!discarding">
+        <button type="button" class="draft" :disabled="quickBlocked"
+          title="打开独立的快速录入窗口，保留当前编辑" @click="openQuickEntry">快速录入</button>
+        <button v-if="editor && !parked && !transfer" type="button" class="draft" :disabled="parkBlocked"
+          title="仅在本次执行中心保留，恢复后需重新预览" @click="parkDraft">暂存草稿</button>
+        <button v-if="parked && !editor && !transfer" type="button" class="draft" :disabled="restoreBlocked"
+          @click="restoreDraft">恢复草稿</button>
+        <button v-if="!editor && !transfer" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh()"><UiIcon name="refresh" :size="16"/></button>
+        <button ref="back" type="button" autofocus :disabled="busy" :aria-label="editor && transfer ? '返回模板草稿' : editor || transfer ? '返回操作列表' : '关闭执行中心'" @click="cancel">
+          <UiIcon :name="editor || transfer ? 'chevron-left' : 'x'"/>
+        </button>
+      </template>
     </header>
-    <div v-if="discarding" class="message" role="alert">
-      <p v-if="leavingDraft">关闭会丢弃暂存草稿。</p>
-      <p v-else-if="parked">只放弃当前修改，暂存草稿会保留。</p>
-      <p v-else>离开会丢弃未保存的修改。</p>
-      <footer><button type="button" @click="discarding=false">继续编辑</button><button class="danger" type="button" @click="discard">放弃修改</button></footer>
+    <div v-if="discarding" class="message">
+      <p id="automation-discard-note" role="alert">{{ discardNote }}</p>
+      <footer>
+        <button ref="keepEditing" type="button" class="primary" @click="continueEditing">继续编辑</button>
+        <button class="danger" type="button" :disabled="discardLocked" @click="discard">放弃修改</button>
+      </footer>
     </div>
-    <p v-if="quickError" class="panel-error" role="alert">{{ quickError }}</p>
-    <p v-if="readFailed" class="panel-error" role="alert">读取失败，请刷新后再操作。</p>
-    <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
-    <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
-    <div class="body" :inert="discarding || (!!editor && locked)">
+    <template v-else>
+      <p v-if="quickError" class="panel-error" role="alert">{{ quickError }}</p>
+      <p v-if="readFailed" class="panel-error" role="alert">读取失败，请刷新后再操作。</p>
+      <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
+      <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
+    </template>
+    <!-- Keep the draft mounted, including the original fields and scroll position. -->
+    <div v-show="!discarding" class="body" :inert="discarding || (!!editor && locked)">
       <AutomationTransfer v-if="transfer" :source="transfer.source" :plugins="plugins" :busy="blocked"
-        @describe="describeTemplate" @edit="editImported" @copy="copyTemplate" @dirty="dirty=$event" @cancel="cancel"/>
+        @describe="describeTemplate" @edit="editImported" @copy="copyTemplate" @dirty="dirty=$event"/>
       <div v-if="editor" v-show="!transfer" class="editor-frame">
         <AutomationEditor ref="form" :plugins="plugins" :initial="editor.initial" :tasks="tasks" :compose="editor.compose" :draft="editor.draft"
           :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
-          :saving="busy" @dirty="dirty=true" @modify="issue=''" @share="openTransfer" @save="save" @cancel="cancel" />
+          :saving="busy" @dirty="dirty=true" @modify="issue=''" @share="openTransfer" @save="save" />
       </div>
       <template v-else-if="!transfer">
         <nav class="segments" aria-label="执行中心分类">
@@ -657,7 +693,11 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow); font-size: 13px; overflow-wrap: anywhere;
 }
 .actions-center[open] { display: flex; flex-direction: column; gap: 7px; max-height: calc(100% - 26px); }
-.actions-center::backdrop { background: rgb(9 23 43 / .32); }
+.actions-center::backdrop { background: rgb(9 23 43 / .32); backdrop-filter: blur(3px); }
+.actions-center.confirming { max-width: calc(100% - 28px); width: 326px; padding: 16px; gap: 10px; }
+.confirming > header { color: var(--warning); }
+.confirming .message { gap: 16px; }
+.confirming .message p { font-size: 13px; }
 header, .line, .buttons { display: flex; align-items: center; gap: 6px; }
 header { color: var(--brand-ink); }
 header button { width: 30px; height: 30px; }
@@ -704,7 +744,7 @@ article p.warning { color: var(--warning); }
 .actions-center :deep(footer button:not(.primary)) { background: var(--soft); }
 .actions-center footer.flow button { flex: auto; padding: 6px 4px; font-size: 12px; }
 .actions-center footer.flow button.primary { flex-grow: 2; }
-.message { display: grid; gap: 6px; }
+.message { display: grid; }
 .empty { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
 .empty svg { color: var(--brand-ink); }
 </style>

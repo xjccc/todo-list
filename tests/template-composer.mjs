@@ -54,7 +54,7 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   assert.deepEqual([proposals[0].prompt, proposals[0].approved, proposals[0].template], [description, true, true]);
   await fits("template-preview");
   await advance("复制模板");
-  await advance("取消");
+  await advance("返回模板草稿");
   await button("保存模板").waitFor();
   await advance("复制模板");
   await modal.getByLabel("附带可复用文字").check();

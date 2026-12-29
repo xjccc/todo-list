@@ -6,7 +6,7 @@ import { isTemplateDescription, newTemplate, parseTemplate, prepareTemplate, sum
 
 const props = defineProps<{ source?: Rule; plugins?: Plugins; busy: boolean }>();
 const emit = defineEmits<{
-  cancel: []; copy: [content: string]; edit: [rule: Rule]; describe: [text: string]; dirty: [value: boolean];
+  copy: [content: string]; edit: [rule: Rule]; describe: [text: string]; dirty: [value: boolean];
 }>();
 const includeText = ref(false);
 const raw = ref<HTMLDetailsElement>();
@@ -99,7 +99,6 @@ function proceed(event: MouseEvent) {
   </div>
   <p v-if="result.issue || missing" class="panel-error" role="alert">{{ result.issue || missing }}</p>
   <footer>
-    <button type="button" :disabled="busy" @click="emit('cancel')">取消</button>
     <button type="button" class="primary" :disabled="!ready" @click="proceed">
       {{ source ? "复制到剪贴板" : result.description ? "用描述创建" : "继续编辑" }}
     </button>

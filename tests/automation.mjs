@@ -1977,7 +1977,7 @@ async function exercise(width, height, material, colorScheme) {
     await button("手动编排").click();
     await modal.getByLabel("操作名称").waitFor();
     await fits("editor");
-    await button("编辑步骤（1）").click();
+    await button("跳至步骤（1）").click();
     await pick("第 1 步操作","个人微信草稿");
     await modal.getByLabel("微信草稿",{exact:true}).waitFor();
     await fits("steps");

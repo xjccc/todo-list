@@ -27,7 +27,6 @@ const props = defineProps<{ plugins?: Plugins; initial: Rule; tasks: Task[]; com
 const emit = defineEmits<{
   save: [rule: Rule, expectedRevision: string | null, expectedTask: Task | null];
   share: [rule: Rule];
-  cancel: [];
   dirty: [];
   modify: [];
 }>();
@@ -182,7 +181,7 @@ function confirm(revision: string | null) {
     <div ref="scroller" class="panel-scroll" :inert="saving">
       <div class="row">
         <button type="button" class="jump" @click="composing=true"><UiIcon name="edit" :size="14"/> 重新描述</button>
-        <button class="jump" type="button" @click="jumpToSteps">编辑步骤（{{ rule.steps.length }}）<UiIcon name="arrow-down" :size="14"/></button>
+        <button class="jump" type="button" @click="jumpToSteps">跳至步骤（{{ rule.steps.length }}）<UiIcon name="arrow-down" :size="14"/></button>
       </div>
       <section>
         <label v-if="canBind">绑定待办
@@ -218,7 +217,6 @@ function confirm(revision: string | null) {
     </div>
     <p role="alert" v-if="reason || invalidField" class="panel-error">{{ reason || invalidField }}</p>
     <footer>
-      <button type="button" :disabled="saving" @click="emit('cancel')">取消</button>
       <button type="button" v-if="!rule.taskId" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
       <button type="submit" class="primary" :disabled="saving || !!reason">预览操作</button>
     </footer>

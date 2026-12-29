@@ -39,6 +39,41 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await button("自定义操作…").click();
   await button("编辑").click();
   await modal.getByLabel("操作名称").fill("未保存操作");
+  const name = modal.getByLabel("操作名称");
+  const dragCount = () => page.evaluate(() => window.todoFixture.dragCount ?? 0);
+  const drag = async (x, y) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 20, y + 10, { steps: 3 });
+    await page.mouse.up();
+  };
+  const heading = modal.getByRole("heading", { name: "自定义操作" });
+  const { x, y } = await heading.boundingBox();
+  const count = await dragCount();
+  await drag(x + 8, y + 8);
+  await drag(page.viewportSize().width / 2, 5);
+  assert.equal(await dragCount(), count + 2, "title and top edge both move the main window");
+  await heading.click({ button: "right" });
+  await name.click();
+  assert.equal(await button("取消").count(), 0);
+  await button("返回操作列表").click();
+  const keep = button("继续编辑");
+  await keep.waitFor();
+  assert.equal(await dragCount(), count + 2);
+  assert.deepEqual(await modal.getByRole("button").allTextContents(), ["继续编辑", "放弃修改"]);
+  assert.equal(await keep.evaluate(el => el === document.activeElement), true);
+  assert.equal(await name.isVisible(), false);
+  await fits("leave-draft");
+  await keep.click();
+  assert.equal(await name.inputValue(), "未保存操作");
+  await name.focus();
+  await page.keyboard.press("Escape");
+  await keep.waitFor();
+  await page.keyboard.press("Escape");
+  await name.waitFor();
+  assert.equal(await name.evaluate(el => el === document.activeElement), true);
+  assert.equal(await name.inputValue(), "未保存操作");
+  assert.deepEqual((await data()).writes, []);
   await button("重新描述").click();
   await modal.getByLabel("描述自动化需求").fill(prompt);
   const park = button("暂存草稿"), restore = button("恢复草稿");
@@ -54,7 +89,25 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await page.clock.fastForward(700);
   assert.deepEqual((await data()).quickShows, [[], []]);
   assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), prompt);
-  await park.click();
+  await advance(park);
+  await page.evaluate(() => {
+    window.automationFixture.runs = [{
+      id: 1, ruleId: "original", taskId: "local", name: "待核对", scheduledAt: "2026-12-29",
+      status: "pending", stepIndex: 0, detail: "点击 #check", output: "",
+    }];
+  });
+  await button("执行记录").click();
+  const skip = button("跳过"), approve = button("确认执行");
+  await skip.click({ trial: true });
+  await advance(button("关闭执行中心"));
+  await keep.click();
+  assert.equal(await skip.isDisabled(), true);
+  assert.equal(await approve.isDisabled(), true);
+  await skip.evaluate(el => el.click());
+  assert.deepEqual((await data()).decisions, []);
+  await page.clock.fastForward(700);
+  assert.equal(await skip.isEnabled(), true);
+  await page.evaluate(() => { window.automationFixture.runs = []; });
   await advance(button("模板"));
   await fits("parked-draft");
   const title = modal.getByRole("heading", { name: "执行中心", exact: true });
@@ -88,7 +141,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await button("关闭执行中心").click();
   await modal.getByText(/关闭会丢弃暂存草稿/).waitFor();
   await fits("close-parked-draft");
-  assert.equal(await quick.isDisabled(), true);
+  assert.equal(await quick.isVisible(), false);
   await advance(button("继续编辑"));
   await advance(restore);
   assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), prompt);

@@ -71,28 +71,44 @@ pub(crate) fn send(driver: Driver, input: Value) -> Result<Reply> {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn jxa_reads_native_process_records_without_contacting_a_browser() {
-    // Exercise the bridge on osascript itself. Do not include browser discovery
-    // or dispatch, and never ask for automation permission on the CI host.
+    // Only load the converters. Neither browser discovery nor Apple events
+    // belong in a bridge test.
     let (helpers, _) = include_str!("chrome_driver.js")
         .split_once("function chromeProcess()")
         .unwrap();
     let check = r#"
 function run() {
-  const app = $.NSRunningApplication.currentApplication;
-  const apps = applicationRecords($.NSArray.arrayWithObject(app));
+  // osascript has a process ID but need not be a registered GUI application.
+  const apps = applicationRecords($.NSArray.arrayWithObject($.NSProcessInfo.processInfo));
   if (apps.length !== 1 || applicationRecords($.NSArray.array).length !== 0)
     throw new Error("AppKit count mismatch");
-  const record = apps[0];
-  const pid = processInteger(record, "processIdentifier");
-  if (pid <= 0 || pid !== processInteger($.NSProcessInfo.processInfo, "processIdentifier"))
-    throw new Error("AppKit PID mismatch");
-  if (!app.isEqual(record) || hasTerminated(record))
-    throw new Error("AppKit identity mismatch");
-  const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-  if (!app.isEqual(current) || processInteger(current, "processIdentifier") !== pid)
-    throw new Error("AppKit process lookup mismatch");
-  if (![0, 1, 2].includes(processInteger(record, "activationPolicy")))
-    throw new Error("AppKit policy mismatch");
+  const pid = processInteger(apps[0], "processIdentifier");
+  if (pid <= 0) throw new Error("Missing process ID");
+  const fields = { processIdentifier: pid, activationPolicy: 0, terminated: 0 };
+  const record = {
+    bundleIdentifier: $(chromeBundle),
+    valueForKey: key => $.NSNumber.numberWithInt(fields[key]),
+  };
+  if (chromePID(record) !== pid) throw new Error("Boxed process ID mismatch");
+  fields.terminated = 1;
+  if (chromePID(record) !== null) throw new Error("Accepted terminated process");
+  fields.terminated = 0;
+  fields.activationPolicy = 1;
+  if (chromePID(record) !== null) throw new Error("Accepted accessory process");
+
+  // Check actual AppKit identity for any running Finder instance. A headless
+  // session may legitimately return the empty array. This never starts Finder.
+  const running = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("com.apple.finder");
+  for (const app of applicationRecords(running)) {
+    if (hasTerminated(app)) continue;
+    const id = processInteger(app, "processIdentifier");
+    if (id === -1) continue;
+    const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(id);
+    if (id <= 0 || !app.isEqual(current) || processInteger(current, "processIdentifier") !== id)
+      throw new Error("AppKit process lookup mismatch");
+    if (![0, 1, 2].includes(processInteger(app, "activationPolicy")))
+      throw new Error("AppKit policy mismatch");
+  }
   return "ok";
 }
 "#;

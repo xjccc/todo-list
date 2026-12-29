@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Script, runInNewContext } from "node:vm";
 
-const source = readFileSync(new URL("../src-tauri/src/feishu/chrome_driver.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../src-tauri/src/browser/chrome_driver.js", import.meta.url), "utf8");
 const driver = new Script(source + "\nrun()");
 const url = "https://test-tenant.feishu.cn/wiki/Example_42";
 const other = "https://other.invalid/";
@@ -52,6 +52,7 @@ function browser(options = {}) {
         assert.equal(id, pid);
         return { windows: () => chromeWindows, Tab: properties => properties };
       },
+      delay: () => events.push("delay"),
       ObjC: { import() {}, unwrap: value => value },
       $: {
         NSUTF8StringEncoding: 4,
@@ -165,4 +166,27 @@ test("grid approval needs the selected tab and pasting needs foreground Chrome",
   rejected(select, { front: 1000 });
   rejected({ ...select, tab: "770/200/201" }, { windows: [[other], [url]] });
   assert.equal(browser().send(select).tab, tab);
+});
+
+test("defect tabs are isolated from the wiki adapter and bind every operation to the same URL and window", () => {
+  const bug = "https://devops.aliyun.com/projex/project/my-p_1/bug/issue-1";
+  const request = { ...read, url: bug, site: "yunxiao" };
+  const opts = { windows: [[bug]] };
+  const { send, events } = browser(opts);
+  assert.equal(send({ ...open, url: bug, site: "yunxiao" }).tab, tab);
+  assert.equal(send(request).tab, tab);
+  assert.deepEqual(events, ["execute 101", "page 101"]);
+  for (const address of [url, bug + "?x", bug + "#a", bug + "/..", bug + "/",
+    bug.replace("aliyun.com", "aliyun.com.invalid"), bug.replace("issue-1", "x%2Fy")]) {
+    rejected({ ...request, url: address }, { windows: [[address]] });
+  }
+  assert.deepEqual(browser({ ...opts, rendererURL: "about:blank" }).send(request),
+    { tab, result: JSON.stringify({ wait: true }) });
+  rejected(request, { ...opts, rendererURL: other }, ["execute 101"]);
+  rejected({ ...request, site: undefined }, opts);
+  rejected({ ...request, op: "grid" }, opts);
+  rejected({ ...request, op: "write" }, { windows: [[bug], [bug]] });
+  rejected({ ...request, op: "write" }, { windows: [[other, bug]] });
+  rejected({ ...request, op: "write" }, { ...opts, rendererURL: other }, ["execute 101"]);
+  rejected({ ...request, op: "write" }, { ...opts, loseReceipt: true }, ["execute 101", "page 101"]);
 });

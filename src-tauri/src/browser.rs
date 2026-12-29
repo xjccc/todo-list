@@ -1,5 +1,8 @@
 //! Only explicit HTTPS links reach Chrome. Draft contents stay out of URLs
 //! and process arguments, and reach the extension via a user-initiated paste.
+#[path = "browser/chrome.rs"]
+pub(crate) mod chrome;
+
 use crate::storage::Result;
 use url::Url;
 

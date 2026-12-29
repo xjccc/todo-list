@@ -18,47 +18,9 @@ const CHANGED: &str = "Chrome 页面、标签或表格已变化，未继续填�
 const INVALID: &str = "无法核实 Chrome 返回的表格，请检查页面和浏览器授权";
 const UNKNOWN: &str = "Chrome 写入后的页面回读未通过。可能已部分填写，请核对原表，勿重复执行";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    #[serde(default)]
-    tab: String,
-    #[serde(default)]
-    opened: bool,
-    result: Option<String>,
-    error: Option<String>,
-}
-
-#[cfg(target_os = "macos")]
-fn invoke(input: Value) -> Result<Reply> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", include_str!("chrome_driver.js")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "无法启动系统自动化工具")?;
-    let data = crate::local_tool::exchange(
-        &mut child,
-        Some(&input.to_string()),
-        Duration::from_secs(25),
-        2_000_000,
-    );
-    let Ok((true, out)) = data else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Chrome 未正常响应，请检查系统自动化授权及页面状态".into());
-    };
-    serde_json::from_slice(&out).map_err(|_| INVALID.into())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn invoke(_: Value) -> Result<Reply> {
-    Err("通过 Chrome 填写目前仅支持 macOS，请改用飞书 CLI".into())
-}
-
-type Driver<'a> = &'a dyn Fn(Value) -> Result<Reply>;
+#[cfg(test)]
+use crate::browser::chrome::Reply;
+use crate::browser::chrome::{Driver, invoke, send};
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -114,22 +76,6 @@ impl Page {
 struct Tab {
     url: String,
     id: String,
-}
-
-fn send(driver: Driver, input: Value) -> Result<Reply> {
-    let reply = driver(input)?;
-    if let Some(error) = reply.error {
-        return Err(error);
-    }
-    if reply.tab.split('/').count() != 3
-        || !reply
-            .tab
-            .split('/')
-            .all(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
-    {
-        return Err(INVALID.into());
-    }
-    Ok(reply)
 }
 
 impl Tab {
@@ -383,7 +329,7 @@ mod tests {
         let reply = invoke(json!({"op":"invalid","url":"invalid"})).unwrap();
         assert_eq!(
             reply.error.as_deref(),
-            Some("飞书页面请求无效，请检查链接与操作")
+            Some("浏览器请求无效，请检查链接与操作")
         );
         assert!(reply.tab.is_empty() && !reply.opened && reply.result.is_none());
     }

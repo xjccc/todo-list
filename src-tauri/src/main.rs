@@ -418,6 +418,7 @@ fn main() {
             updater::install_update,
             shortcut::shortcut_status,
             shortcut::save_shortcut,
+            shortcut::show_quick_entry,
             shortcut::hide_quick_entry,
             shortcut::quick_entry_submit,
             shortcut::quick_yunxiao_preview,

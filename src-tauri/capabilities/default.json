@@ -73,6 +73,7 @@
     "allow-install-update",
     "allow-shortcut-status",
     "allow-save-shortcut",
+    "allow-show-quick-entry",
     "allow-quick-entry-revision"
   ]
 }

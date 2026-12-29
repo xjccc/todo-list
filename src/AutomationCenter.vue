@@ -5,6 +5,7 @@ import { actions, automation, isDesktop, makeRule, needsConnection, statuses, tr
 import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
 import { sectionCopies, type SectionCopy } from "./sessionSteps";
+import { shortcutApi } from "./shortcut";
 import { unlinkBug } from "./yunxiao";
 import AutomationLinks from "./AutomationLinks.vue";
 import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from "./automationPlugins";
@@ -53,7 +54,10 @@ const rules = computed(() => state.value?.rules.filter(rule => tab.value === "te
   ? !rule.taskId : rule.taskId && (!props.taskId || rule.taskId === props.taskId)) ?? []);
 const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
+const openingQuick = ref(false);
+const quickError = ref("");
 const parkBlocked = computed(() => busy.value || locked.value || form.value?.generating);
+const quickBlocked = computed(() => parkBlocked.value || openingQuick.value || !!deleting.value || discarding.value);
 const restoreBlocked = computed(() => busy.value || locked.value || dirty.value || !!deleting.value || discarding.value);
 const tableCopies = computed(() => {
   const copies = new Map<number, { groups: SectionCopy[]; layout: string }>();
@@ -201,6 +205,19 @@ function edit(expected: Rule | null, initial: Rule, compose = false, draft?: Dra
   deferredStart.value = undefined;
   issue.value = notice.value = "";
   editor.value = { initial, expected, compose, draft };
+}
+async function openQuickEntry(event: MouseEvent) {
+  if (quickBlocked.value || event.detail > 1) return;
+  openingQuick.value = true;
+  quickError.value = "";
+  try {
+    await shortcutApi.show();
+  } catch (reason) {
+    quickError.value = typeof reason === "string" ? reason : "无法打开快速录入，请稍后重试。";
+  } finally {
+    openingQuick.value = false;
+    guard();
+  }
 }
 function parkDraft() {
   if (!editor.value || !form.value || parked.value || parkBlocked.value) return;
@@ -457,6 +474,8 @@ onBeforeUnmount(() => {
     <header>
       <UiIcon name="route" :size="19"/>
       <h2 id="automation-title">{{ title }}</h2>
+      <button type="button" class="draft" :disabled="quickBlocked"
+        title="打开独立的快速录入窗口，保留当前编辑" @click="openQuickEntry">快速录入</button>
       <button v-if="editor && !parked" type="button" class="draft" :disabled="parkBlocked"
         title="仅在本次执行中心保留，恢复后需重新预览" @click="parkDraft">暂存草稿</button>
       <button v-if="parked && !editor && !transfer" type="button" class="draft" :disabled="restoreBlocked"
@@ -472,6 +491,7 @@ onBeforeUnmount(() => {
       <p v-else>离开会丢弃未保存的修改。</p>
       <footer><button type="button" @click="discarding=false">继续编辑</button><button class="danger" type="button" @click="discard">放弃修改</button></footer>
     </div>
+    <p v-if="quickError" class="panel-error" role="alert">{{ quickError }}</p>
     <p v-if="readFailed" class="panel-error" role="alert">读取失败，请刷新后再操作。</p>
     <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
     <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
@@ -625,7 +645,12 @@ onBeforeUnmount(() => {
 header, .line, .buttons { display: flex; align-items: center; gap: 6px; }
 header { color: var(--brand-ink); }
 header button { width: 30px; height: 30px; }
-header button.draft { width: auto; font-size: 12px; white-space: nowrap; }
+header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 12px; white-space: nowrap; }
+@media (max-width: 355px) {
+  header { gap: 4px; }
+  header > svg.ui-icon { display: none; }
+  header button.draft { padding-inline: 3px; }
+}
 h2 { flex: 1; font-size: 17px; font-weight: 620; color: var(--text); margin: 0; }
 .body { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 nav button:first-child { flex: 1.55; }

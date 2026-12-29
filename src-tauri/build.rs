@@ -75,6 +75,7 @@ fn main() {
             "install_update",
             "shortcut_status",
             "save_shortcut",
+            "show_quick_entry",
             "hide_quick_entry",
             "quick_entry_submit",
             "quick_yunxiao_preview",

@@ -1,6 +1,8 @@
 # 全局快捷输入
 
-默认不启用。macOS 建议 ⌘+Shift+Space，Windows 建议 Ctrl+Shift+Space；保留 Spotlight、Win+Space、任务管理器等系统组合。配置页允许修改最后一个触发键，限定 Space、A–Z（不含 Q）、F6–F12，不能提交任意系统组合。选择自定义键仍可能与系统或其他应用冲突，系统登记结果不是实际按键送达证明。只在应用仍运行时有效；退出释放快捷键，不自动开机启动。
+在「执行中心」顶部点「快速录入」即可打开独立输入窗，保留正在编辑的操作。这个入口不需要启用快捷键，也不会更改快捷键偏好。
+
+全局快捷键默认不启用。macOS 建议 ⌘+Shift+Space，Windows 建议 Ctrl+Shift+Space；保留 Spotlight、Win+Space、任务管理器等系统组合。配置页允许修改最后一个触发键，限定 Space、A–Z（不含 Q）、F6–F12，不能提交任意系统组合。选择自定义键仍可能与系统或其他应用冲突，系统登记结果不是实际按键送达证明。只在应用仍运行时有效；退出释放快捷键，不自动开机启动。
 
 使用官方固定版本 `tauri-plugin-global-shortcut 2.4.1` 的 Rust API，未给 WebView 开放插件登记/注销权限。初始化失败不阻塞现有离线待办。注册发生于用户保存启用后，或本次启动恢复已保存的启用偏好。重绑先尝试新键，系统拒绝时不覆盖旧偏好；系统及 SQLite 设置写入均成功后才切换活跃绑定。若回滚不完整会明确提示，不把未确认的注册包装为可用。相关接口见 [官方逐版本源码](https://github.com/tauri-apps/plugins-workspace/blob/global-shortcut-v2.4.1/plugins/global-shortcut/src/lib.rs) 与 [Tauri 插件文档](https://v2.tauri.app/plugin/global-shortcut/)。
 

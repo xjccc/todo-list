@@ -35,6 +35,7 @@ export const shortcutApi = {
   revision: () => invoke<number>("quick_entry_revision"),
   status: () => invoke<ShortcutStatus>("shortcut_status"),
   save: (enabled: boolean, key: string) => invoke<ShortcutStatus>("save_shortcut", { enabled, key }),
+  show: () => invoke<void>("show_quick_entry"),
   submit: (request: QuickEntryRequest) => invoke<void>("quick_entry_submit", { ...request }),
   search: (query: string) => invoke<Task[]>("quick_entry_search", { query }),
   edit: (request: QuickEditRequest) => invoke<"saved"|"conflict"|"invalidDate"|"invalidTime"|"invalidTitle">("quick_entry_edit", { ...request }),

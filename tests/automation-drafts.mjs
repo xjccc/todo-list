@@ -16,9 +16,18 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await page.evaluate(rule => {
     const f = window.automationFixture;
     f.rules = [rule];
+    f.quickShows = [];
+    f.unexpected = [];
     f.permission = { state: "granted", detail: "" };
     const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
     api.invoke = async (cmd, args) => {
+      if (cmd === "show_quick_entry") {
+        f.quickShows.push(Object.keys(args ?? {}));
+        if (f.quickShows.length === 1) throw "快速录入窗口不可用，请稍后重试。";
+        window.dispatchEvent(new Event("blur"));
+        return;
+      }
+      if (cmd.startsWith("quick_yunxiao_") || ["quick_entry_submit", "save_shortcut"].includes(cmd)) f.unexpected.push(cmd);
       if (cmd === "automation_save" && args.rule.id === rule.id) {
         f.attempt = structuredClone(args);
         if (args.expected?.name !== f.rules[0].name) throw "操作已更改，请重新核对";
@@ -35,9 +44,25 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   const park = button("暂存草稿"), restore = button("恢复草稿");
   assert.equal(await park.count(), 1);
   await fits("editing-draft");
+  const quick = button("快速录入");
+  await quick.click();
+  await modal.getByText("快速录入窗口不可用，请稍后重试。").waitFor();
+  assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), prompt);
+  await page.clock.fastForward(700);
+  await quick.evaluate(node => { node.click(); node.click(); });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.clock.fastForward(700);
+  assert.deepEqual((await data()).quickShows, [[], []]);
+  assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), prompt);
   await park.click();
   await advance(button("模板"));
   await fits("parked-draft");
+  const title = modal.getByRole("heading", { name: "执行中心", exact: true });
+  assert.ok((await title.boundingBox()).height <= (await quick.boundingBox()).height, "title fits on one line");
+  await advance(quick);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.deepEqual((await data()).quickShows, [[], [], []]);
+  assert.equal(await restore.isVisible(), true);
   assert.equal(await modal.getByLabel("描述自动化需求").count(), 0);
   assert.equal(await page.evaluate(value => JSON.stringify([localStorage, sessionStorage]).includes(value), prompt), false);
   await advance(button("导入模板"));
@@ -63,6 +88,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await button("关闭执行中心").click();
   await modal.getByText(/关闭会丢弃暂存草稿/).waitFor();
   await fits("close-parked-draft");
+  assert.equal(await quick.isDisabled(), true);
   await advance(button("继续编辑"));
   await advance(restore);
   assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), prompt);
@@ -81,6 +107,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   const f = await data();
   assert.equal(f.preflights.length, 2);
   assert.deepEqual(f.attempt.expected, original);
+  assert.deepEqual(f.unexpected, []);
   assert.deepEqual(f.writes.map(write => [write.rule.name, write.rule.enabled]), [["另一个模板", false]]);
   assert.deepEqual([f.saves, f.proposals, f.starts, f.decisions], [[], [], [], []]);
 }

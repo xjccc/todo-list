@@ -296,37 +296,48 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             if !runtime.quick.first_press(shortcut.id(), down) {
                 return;
             }
-            let Some(quick) = app.get_webview_window(WINDOW) else {
-                return;
-            };
-            // The installer and quick-entry lifecycle reserve the same gate.
-            // Even an empty visible editor can receive new input immediately.
-            let Some(showing) = runtime.gate.begin_show() else {
-                return;
-            };
-            let shown = quick.show();
-            let visible = shown.is_ok() || !matches!(quick.is_visible(), Ok(false));
-            let result = shown.and_then(|_| quick.set_focus());
-            if visible {
-                showing.shown();
+            if let Err(reason) = present_quick_entry(app) {
+                eprintln!("快速录入显示失败：{reason}");
             }
-            // A definite failed show restores the original reservation (which
-            // may represent a hidden uncertain receipt), not an unconditional idle.
-            if let Ok(mut warning) = runtime.window_warning.lock() {
-                *warning = result
-                    .as_ref()
-                    .err()
-                    .map(|_| "系统未能显示或聚焦快速输入窗，请检查系统窗口权限。".into());
-            }
-            if let Err(error) = result {
-                eprintln!("快速输入窗口显示失败：{error}");
-                return;
-            }
-            // Window focus listener also covers first paint; this event refocuses
-            // the input if the quick-entry window was already visible.
-            let _ = quick.emit_to(WINDOW, "quick-entry-focus", ());
         })
         .build()
+}
+
+// Opening is independent of the user's hotkey settings. Both entry points
+// refocus the existing WebView, including any pending input or write receipt.
+#[tauri::command]
+pub fn show_quick_entry(app: AppHandle, window: WebviewWindow) -> Result<()> {
+    only(&window, MAIN)?;
+    present_quick_entry(&app)
+}
+
+fn present_quick_entry(app: &AppHandle) -> Result<()> {
+    let runtime = app.state::<ShortcutRuntime>();
+    let quick = app
+        .get_webview_window(WINDOW)
+        .ok_or("快速录入窗口不可用，请稍后重试。")?;
+    // Share one reservation with submit, hide and installation.
+    let showing = runtime
+        .gate
+        .begin_show()
+        .ok_or("快速录入或安装正在进行，请稍后重试。")?;
+    let shown = quick.show();
+    let visible = shown.is_ok() || !matches!(quick.is_visible(), Ok(false));
+    let result = shown
+        .and_then(|_| quick.set_focus())
+        .map_err(|_| String::from("系统未能显示或聚焦快速录入，请检查系统窗口权限。"));
+    // A failed show restores the prior reservation, which can include a
+    // hidden uncertain receipt. If visibility is unknown, block installation.
+    if visible {
+        showing.shown();
+    }
+    if let Ok(mut warning) = runtime.window_warning.lock() {
+        *warning = result.as_ref().err().cloned();
+    }
+    result?;
+    // Native focus covers first paint. Refocus the existing editor as well.
+    let _ = quick.emit_to(WINDOW, "quick-entry-focus", ());
+    Ok(())
 }
 
 pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {

@@ -223,6 +223,11 @@ impl Bug {
         let Some(value) = values.first() else {
             return Ok(None);
         };
+        // An unset field can be returned as one explicitly empty display/ID pair.
+        // A missing or opaque value alone does not prove the date is empty.
+        if value.display_value.as_deref() == Some("") && value.identifier.as_deref() == Some("") {
+            return Ok(None);
+        }
         // Date values may have an opaque identifier alongside their display text.
         let day = value
             .display_value
@@ -338,11 +343,18 @@ impl BugPreview {
     fn verify(&self, updated: Bug) -> Result<()> {
         updated.check(&self.project_id, &self.item.id)?;
         let (status, field) = self.target();
+        // A workflow transition can change the other date as a side effect.
+        // Never register effort if the confirmed interval was not preserved.
+        let (other_field, unchanged) = match self.action {
+            BugAction::Start => (&self.finish_field, &self.planned_finish),
+            BugAction::Finish => (&self.start_field, &self.planned_start),
+        };
         if updated.workitem_type.id != self.type_id
             || updated.workitem.subject != self.item.title
             || updated.workitem.serial_number != self.item.number
             || updated.workitem.status.checked_id()? != status
             || updated.date(field)?.as_deref() != Some(self.date.as_str())
+            || &updated.date(other_field)? != unchanged
             || updated.workitem.checked()?.status != self.target_status
         {
             return Err("云效回读的状态或计划日期与预期不符".into());
@@ -372,8 +384,10 @@ impl Connections {
         dispatch: &impl AsyncFn(RequestBuilder) -> Result<Vec<u8>>,
     ) -> Result<BugPreview> {
         if !valid_date(date)
-            || minutes == Some(0)
-            || (action == BugAction::Start && minutes.is_some())
+            || !matches!(
+                (action, minutes),
+                (BugAction::Start, None) | (BugAction::Finish, Some(1..))
+            )
         {
             return Err("计划日期或实际工时无效，请核对后手动处理".into());
         }
@@ -462,6 +476,7 @@ impl Connections {
                     "gmtEnd":fresh.date
                 });
                 self.request("projex", &format!("{path}/effortRecords"), Some(payload))
+                    .map(|request| (request, minutes))
             })
             .transpose()?;
         current()?;
@@ -487,7 +502,7 @@ impl Connections {
                 fresh.item.number, fresh.target_status, fresh.date
             ),
         };
-        if let Some(request) = effort {
+        if let Some((request, minutes)) = effort {
             let result = async {
                 current()?;
                 let record: Identifier = decode(&dispatch(request).await?)?;
@@ -499,7 +514,7 @@ impl Connections {
                 Ok(id) => {
                     receipt
                         .message
-                        .push_str(&format!("，已登记实际工时，记录 ID {id}"));
+                        .push_str(&format!("，已登记实际工时 {minutes} 分钟，记录 ID {id}"));
                     receipt.effort_id = Some(id);
                 }
                 Err(reason) => receipt.message.push_str(&format!(
@@ -551,7 +566,10 @@ mod tests {
         item(
             "done",
             "已完成",
-            json!([{"fieldId":"plan-b","values":[{"identifier":DAY}]}]),
+            json!([
+                {"fieldId":"plan-a","values":[{"displayValue":"2026-12-28"}]},
+                {"fieldId":"plan-b","values":[{"identifier":DAY}]}
+            ]),
         )
     }
 
@@ -658,6 +676,7 @@ mod tests {
             (BugAction::Finish, "2026-02-29", Some(60)),
             (BugAction::Start, DAY, Some(10)),
             (BugAction::Finish, DAY, Some(0)),
+            (BugAction::Finish, DAY, None),
         ] {
             let reply = connection()
                 .read_bug_preview(URL, action, day, minutes, &async |_| {
@@ -665,6 +684,28 @@ mod tests {
                 })
                 .await;
             assert!(reply.is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_empty_date_pairs_are_unset_but_unknown_values_still_stop_approval() {
+        let mut bug = item(
+            "open",
+            "待处理",
+            json!([
+                {"fieldId":"plan-a","values":[{"displayValue":"","identifier":""}]},
+                {"fieldId":"plan-b","values":[{"displayValue":"","identifier":""}]}
+            ]),
+        );
+        let plan = preview(bug.clone(), workflow(), fields(), BugAction::Start).unwrap();
+        assert_eq!((plan.planned_start, plan.planned_finish), (None, None));
+        for invalid in [
+            json!({}),
+            json!({"displayValue":"","identifier":"unreadable"}),
+            json!({"displayValue":"2026-12-27","identifier":"2026-12-28"}),
+        ] {
+            bug["customFieldValues"][0]["values"][0] = invalid;
+            assert!(preview(bug.clone(), workflow(), fields(), BugAction::Start).is_err());
         }
     }
 
@@ -778,6 +819,7 @@ mod tests {
         let receipt = reply.unwrap();
         assert!(receipt.updated);
         assert_eq!(receipt.effort_id.as_deref(), Some("record-42"));
+        assert!(receipt.message.contains("90 分钟"));
         assert_eq!(calls.len(), 6);
         assert_eq!(calls[3].2, Some(json!({"status":"done","plan-b":DAY})));
         assert_eq!(calls[4], calls[0]);
@@ -789,6 +831,32 @@ mod tests {
                 Some(json!({"actualTime":1.5,"gmtStart":DAY,"gmtEnd":DAY}))
             )
         );
+    }
+
+    #[tokio::test]
+    async fn transition_that_changes_the_other_date_stops_before_effort() {
+        let mut started = active();
+        started["customFieldValues"] = json!([
+            {"fieldId":"plan-a","values":[{"displayValue":DAY}]},
+            {"fieldId":"plan-b","values":[{"displayValue":"2026-12-31"}]}
+        ]);
+        let mut finished = done();
+        finished["customFieldValues"] = json!([{"fieldId":"plan-b","values":[{"identifier":DAY}]}]);
+        for (action, before, after) in [
+            (BugAction::Start, item("open", "待处理", json!([])), started),
+            (BugAction::Finish, active(), finished),
+        ] {
+            let plan = preview(before.clone(), workflow(), fields(), action).unwrap();
+            let (reply, calls) = exercise(
+                &plan,
+                before,
+                vec![Ok(vec![]), Ok(after.to_string().into_bytes())],
+            )
+            .await;
+            let receipt = reply.unwrap();
+            assert!(!receipt.updated && receipt.effort_id.is_none());
+            assert!(calls.iter().all(|c| c.0 != Method::POST));
+        }
     }
 
     #[tokio::test]

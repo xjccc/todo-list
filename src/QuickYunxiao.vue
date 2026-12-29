@@ -2,15 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { localDay } from "./tasks";
 import { useActivationGuard } from "./useActivationGuard";
-import { previewBug, type BugPreview } from "./yunxiao";
+import { previewBug, type BugPreview, type BugVia } from "./yunxiao";
 
-const props = defineProps<{ url: string; day: string; disabled: boolean }>();
+const props = defineProps<{ url: string; day: string; disabled: boolean; canUseChrome: boolean }>();
+const via = defineModel<BugVia>("via", { required: true });
 const emit = defineEmits<{ read: []; plain: []; connect: []; start: [url: string, token: string, day: string] }>();
 const preview = shallowRef<BugPreview>();
 const reading = ref(false);
 const error = ref("");
-const needsConnection = computed(() => error.value === "YUNXIAO_NOT_CONFIGURED");
+const needsConnection = computed(() => via.value === "api" && error.value === "YUNXIAO_NOT_CONFIGURED");
 const { locked, guard } = useActivationGuard();
+const unavailable = computed(() => props.disabled || reading.value || locked.value);
 let generation = 0;
 
 function discard() {
@@ -22,21 +24,35 @@ function discard() {
 function visible() {
   return document.visibilityState !== "hidden" && document.hasFocus();
 }
+function switchVia(next: BugVia) {
+  if (next === via.value || unavailable.value) return;
+  discard();
+  via.value = next;
+}
+function blur() {
+  // Chrome may open the requested tab. The parent keys this component by URL.
+  if (via.value !== "chrome") discard();
+}
+function focus() {
+  if (preview.value && via.value === "chrome") guard();
+}
 function visibilityChanged() {
-  if (!visible()) discard();
+  if (visible()) focus();
+  else blur();
 }
 async function read() {
   // Enter in the URL field can read but never authorize a write.
-  if (props.disabled || locked.value || reading.value || preview.value || !visible()) return;
+  if (unavailable.value || preview.value?.token || !visible()) return;
   emit("read");
   const current = ++generation;
+  preview.value = undefined;
   reading.value = true;
   error.value = "";
   try {
-    const value = await previewBug(props.url);
-    if (current === generation && visible()) preview.value = value;
+    const value = await previewBug(props.url, via.value);
+    if (current === generation && (via.value === "chrome" || visible())) preview.value = value;
   } catch (reason) {
-    if (current === generation) error.value = typeof reason === "string" ? reason : "读取失败，请检查云效连接。";
+    if (current === generation) error.value = typeof reason === "string" ? reason : "读取失败，请检查访问权限。";
   } finally {
     if (current === generation) {
       reading.value = false;
@@ -45,7 +61,7 @@ async function read() {
   }
 }
 function confirm(event: MouseEvent) {
-  if (event.detail > 1 || locked.value || props.disabled || !preview.value || !visible()) return;
+  if (event.detail > 1 || unavailable.value || !preview.value?.token || preview.value.blocked || !visible()) return;
   if (props.day !== localDay()) {
     discard();
     error.value = "日期已变化，请重新读取。";
@@ -58,12 +74,14 @@ function confirm(event: MouseEvent) {
 }
 watch(() => props.day, discard);
 onMounted(() => {
-  window.addEventListener("blur", discard);
+  window.addEventListener("blur", blur);
+  window.addEventListener("focus", focus);
   document.addEventListener("visibilitychange", visibilityChanged);
 });
 onBeforeUnmount(() => {
   discard();
-  window.removeEventListener("blur", discard);
+  window.removeEventListener("blur", blur);
+  window.removeEventListener("focus", focus);
   document.removeEventListener("visibilitychange", visibilityChanged);
 });
 defineExpose({ read, hasPreview: computed(() => !!preview.value), error });
@@ -71,39 +89,63 @@ defineExpose({ read, hasPreview: computed(() => !!preview.value), error });
 
 <template>
   <section aria-label="云效缺陷" class="bug" @pointerdown.capture="locked && guard()">
-    <template v-if="preview">
-      <h3><span>{{ preview.number }}</span> {{ preview.title }}</h3>
+    <header v-if="canUseChrome">
+      <strong>{{ preview?.account ? '云效账号 · ' + preview.account : '云效缺陷' }}</strong>
+      <div class="segments" role="group" aria-label="云效访问方式">
+        <button type="button" :aria-pressed="via==='chrome'" :disabled="unavailable" @click="switchVia('chrome')">Chrome</button>
+        <button type="button" :aria-pressed="via==='api'" :disabled="unavailable" @click="switchVia('api')">API</button>
+      </div>
+    </header>
+    <h3 v-if="preview"><span>{{ preview.number }}</span> {{ preview.title }}</h3>
+    <template v-if="preview?.blocked">
+      <p>当前状态「{{ preview.status }}」<template v-if="preview.effortMinutes != null">，实际工时 {{ preview.effortMinutes }} 分钟</template>。</p>
+      <div class="dates">
+        <p>计划开始时间　{{ preview.plannedStart || "以云效页面为准" }}</p>
+        <p>计划完成时间　{{ preview.plannedFinish || "以云效页面为准" }}</p>
+      </div>
+      <p role="alert" class="read-error">仅可预览。{{ preview.blocked }}</p>
+    </template>
+    <template v-else-if="preview">
       <p>加入后从「{{ preview.status }}」改为「{{ preview.startStatus }}」，勾选完成后改为「{{ preview.doneStatus }}」。</p>
       <div class="dates">
-        <p>计划开始时间　{{ preview.plannedStart || "未设置" }} → 今天（{{ day }}）</p>
+        <p>计划开始时间　{{ preview.plannedStart || "未设置" }} → 今天 {{ day }}</p>
         <p>计划完成时间　{{ preview.plannedFinish || "未设置" }} → 勾选完成日</p>
         <p v-if="preview.plannedStart || preview.plannedFinish" class="overwrite">已有计划日期会在对应步骤被覆盖。</p>
       </div>
-      <p>从加入到勾选完成计算工时，包含夜间，按分钟向上取整，登记在完成日。</p>
+      <p>
+        <template v-if="preview.effortMinutes != null">实际工时 {{ preview.effortMinutes }} 分钟。</template>
+        从加入到勾选完成的工时包含夜间，按分钟向上取整。
+        <span v-if="via==='chrome' && preview.effortMinutes == null" class="overwrite">若完成时仍无工时合计，只更新日期和状态，不登记工时。</span>
+        <template v-else>工时登记在完成日。</template>
+      </p>
     </template>
     <template v-else-if="needsConnection">
-      <p class="read-error" role="alert">云效尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
-      <p>浏览器登录无法替代云效连接。链接将保留，保存连接后请重新唤起快速录入并读取。</p>
+      <p class="read-error" role="alert">云效 API 尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
+      <p>链接将保留，保存连接后请重新唤起快速录入并读取。</p>
     </template>
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
-    <p v-else role="status">{{ reading ? "正在读取云效缺陷…" : "回车读取云效缺陷，确认后才会更新云效。" }}</p>
+    <p v-else-if="reading" role="status">正在读取云效缺陷…</p>
+    <p v-else-if="via==='chrome'" role="status">回车用已登录的 Chrome 读取，可能打开新标签页。授权后才更新云效。</p>
+    <p v-else role="status">回车读取云效缺陷，确认后才会更新云效。</p>
     <div class="choices">
-      <button type="button" :disabled="disabled || reading || locked" @click="emit('plain')">仅添加普通待办</button>
-      <button v-if="preview" type="button" class="primary" :disabled="disabled || locked" @click="confirm">加入并授权本次联动</button>
-      <button v-else-if="needsConnection" type="button" class="primary" :disabled="disabled || locked" @click="emit('connect')">去配置云效连接</button>
-      <button v-else type="button" class="primary" :disabled="disabled || reading || locked" @click="read">读取云效缺陷</button>
+      <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
+      <button v-if="preview?.token" type="button" class="primary" :disabled="unavailable" @click="confirm">加入并授权本次联动</button>
+      <button v-else-if="needsConnection" type="button" class="primary" :disabled="unavailable" @click="emit('connect')">去配置云效连接</button>
+      <button v-else type="button" class="primary" :disabled="unavailable" @click="read">读取云效缺陷</button>
     </div>
   </section>
 </template>
 
 <style scoped>
-.bug { display:grid; flex:none; gap:8px; padding:12px; font-size:13px; border-radius:14px; background:var(--field); overflow-wrap:anywhere; }
+.bug { display:grid; grid-template-columns:minmax(0,1fr); flex:none; gap:6px; padding:12px; font-size:13px; border-radius:14px; background:var(--field); overflow-wrap:anywhere; }
+.bug header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.segments { width:122px; }
 .bug h3, .bug p { margin:0; line-height:1.5; }
 .bug h3 { font-size:15px; }
 .bug h3 span { color:var(--brand-ink); }
 .bug p { color:var(--muted); }
 .dates p { color:var(--text); }
-.dates .overwrite { color:var(--warning); }
+.bug .overwrite { color:var(--warning); }
 .bug .read-error { color:var(--danger); }
 .choices { display:flex; justify-content:flex-end; gap:8px; }
 .choices button { padding:7px; min-height:34px; }

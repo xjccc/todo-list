@@ -14,7 +14,7 @@ import BatchPreview from "./BatchPreview.vue";
 import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type NewTask, type Task } from "./tasks";
 import QuickTimes from "./QuickTimes.vue";
 import QuickYunxiao from "./QuickYunxiao.vue";
-import { isBugUrl, startBug, type BugStart } from "./yunxiao";
+import { isBugUrl, startBug, type BugStart, type BugVia } from "./yunxiao";
 import { useActivationGuard } from "./useActivationGuard";
 import UiIcon from "./UiIcon.vue";
 
@@ -27,6 +27,10 @@ const pending=shallowRef<EntryReceipt|null>(null);
 const { locked:retryLocked, guard:guardRetry } = useActivationGuard();
 const bugPanel = ref<InstanceType<typeof QuickYunxiao>>();
 const bugUrl = computed(() => isBugUrl(draft.value.trim()) ? draft.value.trim() : "");
+const canUseChrome = navigator.platform.startsWith("Mac");
+const defaultVia = canUseChrome ? "chrome" : "api";
+const bugVia = ref<BugVia>(defaultVia);
+watch(bugUrl, () => { bugVia.value = defaultVia; });
 const conflict=ref(false);
 const matches=ref<Task[]>([]), selected=ref(0), searching=ref(false), searchIssue=ref("");
 const edit=ref<{expected:Task;title:string;dueDate:string;dueTime:string;completed:boolean;query:string}|null>(null);
@@ -126,6 +130,10 @@ const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing) return 366;
   if (pending.value?.kind === "bug" && issue.value) return 186;
   if (showBug.value) {
+    if (canUseChrome) {
+      if (bugPanel.value?.hasPreview) return stacked.value ? 366 : 340;
+      return issue.value || bugPanel.value?.error ? 280 : 220;
+    }
     if (bugPanel.value?.hasPreview) return stacked.value ? 340 : 310;
     return issue.value || bugPanel.value?.error ? 266 : 184;
   }
@@ -521,6 +529,7 @@ onBeforeUnmount(()=>{
       </div>
     </form>
     <QuickYunxiao v-if="showBug" ref="bugPanel" :key="bugUrl" :url="bugUrl" :day="today"
+      :via="bugVia" @update:via="bugVia=$event;issue=''" :can-use-chrome="canUseChrome"
       :disabled="busy || retryLocked" @read="issue=''" @plain="add()" @start="linkBug" @connect="configureYunxiao"/>
     <div v-if="creating && ((!manual && detected) || alarm)" class="schedule">
       <template v-if="!manual && detected">

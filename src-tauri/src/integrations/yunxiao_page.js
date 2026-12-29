@@ -1,0 +1,333 @@
+function yunxiaoPage(r) {
+  // Synchronous expression for a single, already bound Chrome tab. The host
+  // supplies the previous snapshot and checks the local approval at each step.
+  const check = (ok, code = "BLOCKED") => { if (!ok) throw code; };
+  const visible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]')
+    && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  const all = (root, css) => [...root.querySelectorAll(css)].filter(visible);
+  const only = (list, code = "NOT_FOUND") => {
+    check(list.length === 1, list.length ? "AMBIGUOUS" : code);
+    return list[0];
+  };
+  const caption = el => (el.innerText || "").replace(/\s+/g, " ").trim();
+  const compact = text => text.replace(/[\s*＊：:]/g, "");
+  const plain = el => el.matches('input[type=text],input:not([type]),textarea') ? el.value.trim() : caption(el);
+  const panels = '[role=dialog],dialog[open],.ant-modal,.next-dialog,[aria-modal=true]';
+  const menus = '[role=menu],[role=listbox],.ant-select-dropdown,.ant-dropdown,.next-menu,.next-overlay-inner,.dropdown-menu';
+  const calendars = '.ant-picker-dropdown,.ant-calendar-picker-container,.next-calendar,.date-picker-panel,[role=grid][aria-label*=日期],[role=grid][aria-label*=日历]';
+  const action = 'button,[role=button],[role=combobox],[aria-haspopup],.ant-select,.ant-picker,.next-select,.ant-dropdown-trigger,.next-date-picker';
+  const outer = nodes => nodes.filter(el => !nodes.some(p => p !== el && p.contains(el)));
+  const enabled = el => !el.matches(":disabled") && !el.closest('[aria-disabled=true],[aria-readonly=true],.disabled,.ant-picker-cell-disabled,.ant-select-item-option-disabled,.is-disabled');
+  const ready = el => check(el && el.isConnected && visible(el) && enabled(el) && !el.closest('a[href]'));
+  const labels = 'label,dt,th,td,div,span,p,strong,b,[role=rowheader]';
+  const ignored = 'nav,[contenteditable=true],.comment,.description,[role=log]';
+  function sibling(el) {
+    let next = el.nextElementSibling;
+    while (next && (!visible(next) || next.matches('svg,i,[role=img]') || /^[*＊:：]$/.test(caption(next)))) next = next.nextElementSibling;
+    return next;
+  }
+
+  // Only consume the value paired with a visible field name. Do not match
+  // unrelated text elsewhere in the description or activity feed.
+  function field(root, names, exclude = []) {
+    const eligible = el => !exclude.some(p => p.contains(el)) && !el.closest(ignored);
+    // Most detail nodes belong to activity or comments. Avoid repeated style
+    // and layout queries on them when resolving the handful of field labels.
+    const matches = [...root.querySelectorAll(labels)].filter(el => el.childElementCount <= 2
+      && el.textContent.length < 30 && [...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim())
+      && names.includes(compact(el.textContent)) && eligible(el) && visible(el)
+      && !el.closest('[role=heading],.ant-modal-title,.next-dialog-header') && names.includes(compact(caption(el))));
+    const values = [];
+    for (let el of matches) {
+      if (el.matches("label[for]") && el.control && root.contains(el.control) && eligible(el.control) && visible(el.control)) {
+        values.push(el.control);
+        continue;
+      }
+      while (el.parentElement && el.parentElement !== root && !sibling(el)
+        && names.includes(compact(caption(el.parentElement)))) el = el.parentElement;
+      const sib = sibling(el);
+      if (sib && eligible(sib) && !sib.matches("label,dt,th") && !names.includes(compact(caption(sib)))) values.push(sib);
+    }
+    const named = all(root, "input[aria-label],select[aria-label],[role=combobox][aria-label]")
+      .filter(el => eligible(el) && names.includes(compact(el.getAttribute("aria-label"))));
+    const result = outer([...new Set([...values, ...named])]);
+    check(result.length < 2, "AMBIGUOUS");
+    return result[0];
+  }
+
+  function account() {
+    const names = new Set();
+    // A generic avatar in the issue header may belong to the assignee or
+    // project. Only use an explicit current-account label or topbar profile.
+    const explicit = '[aria-label^="当前用户"],[aria-label^="当前账号"],[title^="当前账号"],[title^="当前用户"],[aria-label^="登录账号"]';
+    const bar = ':is(header,[role=banner],nav,[class*=topbar i],[class*=top-bar i],[class*=global-header i])';
+    const profile = ':is([class*=user-avatar i],[class*=userAvatar i],[class*=account-avatar i],[class*=profile-avatar i],[class*=user-profile i],[class*=user-menu i])';
+    const selector = [explicit, bar + ' :is([class*=user-name i],[class*=userName i],[class*=account-name i])',
+      bar + ' ' + profile + ':is([title],[aria-label],img[alt])', bar + ' ' + profile + ' img[alt]'].join(",");
+    for (const el of all(document, selector)) {
+      if (el.closest('.comment,.description,[contenteditable=true],[class*=assignee i],[class*=owner i]')) continue;
+      if (!el.matches(explicit) && el.closest('article,main,[role=dialog],[data-workitem-id]')) continue;
+      const label = el.getAttribute("aria-label");
+      const text = [label,el.title].find(s => /^(?:当前用户|当前账号|登录账号)/.test(s))
+        || (el.matches("img") ? el.alt : el.title || label || caption(el));
+      const name = text.replace(/^(?:当前用户|当前账号|登录账号)[\s:：]*/, "").trim();
+      if (name && name.length <= 128 && !/^(?:用户|头像|avatar|user|登录|个人中心|个人设置|账号设置|用户中心|用户头像|默认头像|未登录|登录账号|[A-Za-z])$/i.test(name)) names.add(name);
+    }
+    return names.size === 1 ? [...names][0] : "";
+  }
+
+  function iso(text) {
+    const match = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/.exec(text.trim());
+    if (!match) return;
+    const date = [match[1],match[2].padStart(2, "0"),match[3].padStart(2, "0")].join("-");
+    if (Number.isFinite(Date.parse(date)) && new Date(date).toISOString().startsWith(date + "T")) return date;
+  }
+  function dateValue(box) {
+    if (!box) return;
+    const values = box.matches("input") ? [box] : all(box, "input");
+    if (values.length && (values.length !== 1 || !["text", "date"].includes(values[0].type))) return;
+    const text = values.length ? values[0].value.trim() : caption(box);
+    if (text === "" && !values.length && !/^(?:请选择日期|选择日期)$/.test(box.title)) return;
+    return /^(?:|[-—]+|未设置|暂无|请选择日期|选择日期|请选择)$/.test(text) ? null : iso(text);
+  }
+  function totalMinutes(box, root, exclude) {
+    const totals = new Set();
+    const sources = box ? [caption(box), box.title, box.getAttribute("aria-label")] : [];
+    for (const el of all(root, 'span,div,p,[title^="实际工时"],[aria-label^="实际工时"]')) {
+      if (el.closest(ignored) || exclude.some(panel => panel.contains(el))) continue;
+      if (el.childElementCount < 3 && el.textContent.length < 32 && /^\s*实际(?:工时)?\s*[:：]?\s*\d/.test(el.textContent)) sources.push(caption(el));
+      if (/^实际工时/.test(el.title)) sources.push(el.title);
+      if (/^实际工时/.test(el.getAttribute("aria-label"))) sources.push(el.getAttribute("aria-label"));
+    }
+    for (const source of sources) {
+      const match = /^(?:实际(?:工时)?)?(\d+(?:\.\d+)?)(小时|h|分钟|min)(?:[+＋]?登记)?$/i.exec(compact(source || ""));
+      if (!match) continue;
+      const value = Math.round(Number(match[1]) * (/^(h|小时)$/i.test(match[2]) ? 60 : 1));
+      if (Number.isSafeInteger(value)) totals.add(value);
+    }
+    if (totals.size === 1) return [...totals][0];
+    return null;
+  }
+
+  function inspect() {
+    const dialogs = all(document, panels);
+    const types = ["工作项类型", "事项类型"];
+    const type = field(document.body, types);
+    check(type && caption(type) === "缺陷", "NOT_FOUND");
+    const detail = type.closest('[role=dialog],dialog,.ant-modal,.next-dialog,[data-workitem-id],article,main') || document.body;
+    const others = outer(dialogs.filter(p => !p.contains(type)));
+    const inDetail = el => !others.some(p => p.contains(el));
+    const [project, , item] = r.url.split("/").slice(-3);
+    const id = type.closest("[data-workitem-id]")?.getAttribute("data-workitem-id");
+    const projectId = type.closest("[data-project-id]")?.getAttribute("data-project-id");
+    check((!id || id === item) && (!projectId || projectId === project), "CHANGED");
+    const locate = names => field(detail, names, others);
+    const status = locate(["状态","工作项状态"]);
+    check(status, "NOT_FOUND");
+    const selected = status.matches("select") ? status : onlyOrNone(all(status, "select"));
+    const state = selected ? selected.selectedOptions[0]?.label.trim() : plain(status);
+    check(state && state.length <= 128, "NOT_FOUND");
+    const titles = outer(all(detail, '[aria-label="缺陷标题"],[aria-label="工作项标题"],[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]').filter(inDetail));
+    const heading = only(titles.length ? titles : all(detail, 'h1,[role=heading][aria-level="1"]').filter(inDetail));
+    const numbers = outer(all(detail, '[aria-label="工作项编号"],[aria-label="缺陷编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]').filter(inDetail));
+    const raw = plain(onlyOrNone(all(heading, 'input[type=text],input:not([type]),textarea,[contenteditable=true]')) || heading);
+    const prefix = /^(#\d+|[A-Za-z0-9_-]+-\d+)\s+(.+)$/.exec(raw);
+    const number = numbers.length ? caption(only(numbers)) : prefix?.[1] || "";
+    const title = prefix && prefix[1] === number ? prefix[2] : raw;
+    check(title && title.length <= 2000 && number.length <= 128, "NOT_FOUND");
+    const plannedStart = locate(["计划开始时间","计划开始日期","计划开始"]);
+    const plannedFinish = locate(["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
+    const start = dateValue(plannedStart), finish = dateValue(plannedFinish);
+    const effort = locate(["实际工时"]);
+    const current = {
+      title, number, status: state, plannedStart: start ?? null, plannedFinish: finish ?? null,
+      account: account(), effortMinutes: totalMinutes(effort, detail, others), stamp: String(performance.timeOrigin),
+    };
+    if (!current.account) current.blocked = "ACCOUNT";
+    else if (start === undefined || finish === undefined) current.blocked = "DATES";
+    else if ([status, selected, plannedStart, plannedFinish].some(el => el && !enabled(el))) current.blocked = "READ_ONLY";
+    return { current, status, selected, plannedStart, plannedFinish, effort, others };
+  }
+  function onlyOrNone(nodes) {
+    return nodes.length ? only(nodes) : null;
+  }
+
+  function ensureHit(el) {
+    ready(el);
+    const rect = el.getBoundingClientRect();
+    if (rect.y < 0 || rect.bottom > innerHeight || rect.x < 0 || rect.right > innerWidth) {
+      el.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
+    }
+    const live = el.getBoundingClientRect();
+    check(live.width && live.height && el.contains(document.elementFromPoint(live.x + live.width / 2, live.y + live.height / 2)));
+    check(location.href === r.url && el.isConnected, "CHANGED");
+  }
+  function click(el, submit = false) {
+    ensureHit(el);
+    const button = el.closest('button:not([type=button]),input[type=submit]');
+    check(!button?.form || (submit && button.form.contains(button) && !button.hasAttribute("formaction")));
+    el.click();
+  }
+  function set(el, value) {
+    ensureHit(el);
+    check(!el.readOnly && !el.hasAttribute("list") && !el.isContentEditable);
+    const test = el.cloneNode(true);
+    test.value = value;
+    check(test.value === value && test.validity.valid);
+    const proto = el.matches("select") ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    if (el.isConnected && el.value === value && location.href === r.url) el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function open(box, phase) {
+    const controls = action + ',input[type=text],input:not([type])';
+    const mouse = el => getComputedStyle(el).cursor === "pointer";
+    const target = box.matches(controls) ? box : onlyOrNone(outer(all(box, controls)));
+    const el = target || only(outer([box, ...all(box, 'div,span')].filter(node =>
+      mouse(node) && caption(node) === caption(box))), "BLOCKED");
+    check(!popup(box, phase === "dateOption" ? calendars : menus));
+    click(el);
+    return { next: phase };
+  }
+  function popup(box, selector) {
+    const owner = box.matches("[aria-controls]") ? box : onlyOrNone(all(box, "[aria-controls]"));
+    if (owner) {
+      const id = owner.getAttribute("aria-controls");
+      check(id && !/\s/.test(id));
+      const linked = onlyOrNone(all(document, "#" + CSS.escape(id)));
+      if (!linked) return null;
+      check(!linked.closest(ignored) && !linked.contains(box) && (linked.matches(selector)
+        || (selector === calendars && linked.matches("[role=grid]")) || all(linked, selector).length === 1));
+      return linked;
+    }
+    return onlyOrNone(outer(popups(selector)));
+  }
+  function popups(selector) {
+    return all(document, selector).filter(el => !el.closest(ignored + ',aside,[role=navigation]'));
+  }
+  function statusChange(ctx) {
+    check(["处理中", "已完成"].includes(r.status) && ctx.current.status !== r.status
+      && ctx.current.status !== "已完成" && (r.status !== "已完成" || ctx.current.status === "处理中"), "INVALID");
+    if (ctx.selected) {
+      const el = ctx.selected;
+      check(!r.phase && !el.multiple && el.size <= 1, "STATUS_UNSUPPORTED");
+      const option = only([...el.options].filter(o => o.label.trim() === r.status), "STATUS_UNSUPPORTED");
+      check(enabled(option) && !option.hidden && option.value && [...el.options].filter(o => o.value === option.value).length === 1);
+      set(el, option.value);
+    } else {
+      if (!r.phase) return open(ctx.status, "statusOption");
+      check(r.phase === "statusOption", "INVALID");
+      const menu = popup(ctx.status, menus);
+      if (!menu) return { wait: true };
+      const options = all(menu, '[role=option],[role=menuitem],.ant-select-item-option,.next-menu-item,li,button,[class*=option],[class*=menu-item]')
+        .filter(el => caption(el) === r.status);
+      click(only(outer(options), "STATUS_UNSUPPORTED"));
+    }
+    return { sent: true };
+  }
+
+  function dateChange(ctx) {
+    check(["plannedStart","plannedFinish"].includes(r.field) && typeof r.date === "string"
+      && iso(r.date) === r.date && ctx.current[r.field] !== r.date, "INVALID");
+    const box = ctx[r.field];
+    if (!r.phase) {
+      const native = box.matches('input[type=date]') ? box : onlyOrNone(all(box, 'input[type=date]'));
+      if (!native) return open(box, "dateOption");
+      set(native, r.date);
+    } else {
+      check(r.phase === "dateOption", "INVALID");
+      const picker = popup(box, calendars);
+      if (!picker) return { wait: true };
+      const [year, month, day] = r.date.split("-").map(Number);
+      const headers = all(picker, '[role=heading],.ant-picker-header-view,.ant-calendar-header,.next-calendar-header,[class*=month-title]');
+      const monthLabel = headers.length === 1 && compact(caption(headers[0])) === year + "年" + month + "月";
+      const cells = outer(all(picker, 'td,[role=gridcell],button,[data-date],.ant-calendar-date,.next-calendar-cell'));
+      const cell = only(cells.filter(el => {
+        // A numbered day can appear in adjacent months. A full date on
+        // either the cell or its button takes precedence over the heading.
+        const nodes = [el, ...all(el, '[title],[aria-label],[data-date]')];
+        const dates = nodes.flatMap(n => [n.title,n.getAttribute("aria-label"),n.getAttribute("data-date")])
+          .filter(Boolean).map(iso).filter(Boolean);
+        if (dates.length) return dates.every(d => d === r.date);
+        return monthLabel && Number(caption(el)) === day && !/prev|next-month|outside|other-month/.test(el.className);
+      }), "DATE_UNSUPPORTED");
+      check(enabled(cell));
+      click(onlyOrNone(all(cell, 'button,[role=button]')) || cell);
+    }
+    return { sent: true };
+  }
+
+  function effortChange(ctx) {
+    const minutes = r.minutes;
+    check(ctx.effort && ctx.current.effortMinutes !== null && ctx.current.status === "已完成"
+      && Number.isSafeInteger(minutes) && minutes > 0 && typeof r.date === "string"
+      && iso(r.date) === r.date && ctx.current.plannedFinish === r.date, "EFFORT_UNSUPPORTED");
+    if (!r.phase) {
+      const buttons = [ctx.effort, ...all(ctx.effort, action + ",a,span,div")];
+      const register = only(outer(buttons.filter(el => /^[+＋]?登记(?:工时)?$/.test(compact(caption(el)))
+        && (el.matches(action) || getComputedStyle(el).cursor === "pointer"))), "EFFORT_UNSUPPORTED");
+      click(register);
+      return { next: "effortForm" };
+    }
+    check(["effortForm","effortSubmit"].includes(r.phase), "INVALID");
+    if (!ctx.others.length) return { wait: true };
+    const dialog = only(ctx.others);
+    const named = dialog.getAttribute("aria-label") || all(dialog, 'h1,h2,h3,h4,[role=heading],.ant-modal-title,.next-dialog-header').map(caption).join("");
+    check(/^(?:登记(?:实际)?工时|实际工时登记|工时登记)$/.test(named), "EFFORT_UNSUPPORTED");
+    const date = field(dialog, ["日期","登记日期","工作日期","工时日期"]);
+    check(dateValue(date) === r.date, "EFFORT_UNSUPPORTED");
+    const member = field(dialog, ["登记人","成员","工时归属","登记成员","工时登记人"]);
+    check(!member || plain(member) === ctx.current.account, "EFFORT_UNSUPPORTED");
+    const amount = field(dialog, ["工时","实际工时","登记工时","工时(小时)","工时（小时）","工时(分钟)","工时（分钟）"]);
+    check(amount, "EFFORT_UNSUPPORTED");
+    const input = amount.matches("input") ? amount : only(all(amount, "input"), "EFFORT_UNSUPPORTED");
+    check(["text","number"].includes(input.type) && !input.readOnly, "EFFORT_UNSUPPORTED");
+    const unit = compact([caption(input.parentElement), caption(amount), input.placeholder, input.getAttribute("aria-label"),
+      ...[...input.labels].filter(visible).map(caption)].join(" "));
+    const hours = /小时|h\b/i.test(unit), mins = /分钟|min\b/i.test(unit);
+    check(hours !== mins, "EFFORT_UNSUPPORTED");
+    const value = hours ? Number((minutes / 60).toFixed(2)) : minutes;
+    check(Math.round(value * (hours ? 60 : 1)) === minutes, "EFFORT_UNSUPPORTED");
+    const submit = only(all(dialog, 'button,[role=button]').filter(el => /^(确定|保存|登记|确认|登记工时)$/.test(compact(caption(el)))), "EFFORT_UNSUPPORTED");
+    check(!all(dialog, "textarea,[contenteditable=true]").some(el => plain(el)));
+    check(all(dialog, "input,select,[role=combobox]").every(el => el === input || el.contains(input)
+      || el.contains(date) || date.contains(el) || member?.contains(el)), "EFFORT_UNSUPPORTED");
+    if (r.phase === "effortForm") {
+      check(input.value.trim() === "" || input.value === "0", "BLOCKED");
+      set(input, String(value));
+      return { next: "effortSubmit" };
+    }
+    check(Number(input.value) === value && input.validity.valid, "CHANGED");
+    check(enabled(input));
+    click(submit, true);
+    return { sent: true };
+  }
+
+  function run() {
+    check(window === window.top && location.href === r.url
+      && /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/bug\/[\w-]{1,128}$/.test(r.url), "CHANGED");
+    if (document.readyState === "loading" || !document.body) return { wait: true };
+    check(!all(document, 'input[type=password],form[action*="login"]').length, "LOGIN_REQUIRED");
+    const ctx = inspect();
+    if (r.op === "read") {
+      if (ctx.others.length) ctx.current.blocked = "BLOCKED";
+      return ctx.current;
+    }
+    check(r.expected && !r.expected.blocked && !ctx.current.blocked
+      && Object.keys(ctx.current).every(k => ctx.current[k] === r.expected[k]), "CHANGED");
+    if (r.op !== "effort" || !r.phase) check(!ctx.others.length);
+    if (!r.phase) check(!popups(menus + "," + calendars).length);
+    if (r.op === "status") return statusChange(ctx);
+    if (r.op === "date") return dateChange(ctx);
+    if (r.op === "effort") return effortChange(ctx);
+    throw "INVALID";
+  }
+
+  try {
+    return JSON.stringify(run());
+  } catch (code) {
+    const safe = ["AMBIGUOUS","LOGIN_REQUIRED","NOT_FOUND","CHANGED","BLOCKED","INVALID",
+      "STATUS_UNSUPPORTED","DATE_UNSUPPORTED","EFFORT_UNSUPPORTED"];
+    return JSON.stringify({ error: safe.includes(code) ? code : "UNAVAILABLE" });
+  }
+}

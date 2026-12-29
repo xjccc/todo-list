@@ -1,6 +1,7 @@
 //! Register only a user-approved fixed modifier combination on macOS/Windows.
 use crate::{
     Database, appearance,
+    integrations::yunxiao_chrome as chrome,
     preferences::{self, DisplayPreferences, Surface, Theme},
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutKind, ShortcutPolicy},
@@ -474,9 +475,20 @@ pub(crate) fn notify_task_change(app: &AppHandle) {
         .fetch_add(1, Ordering::AcqRel);
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BugChannel {
+    Chrome,
+    Api,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickBug {
+    via: BugChannel,
+    account: Option<String>,
+    blocked: Option<&'static str>,
+    effort_minutes: Option<u32>,
     token: String,
     title: String,
     number: String,
@@ -492,15 +504,46 @@ pub async fn quick_yunxiao_preview(
     app: AppHandle,
     window: WebviewWindow,
     url: String,
+    via: BugChannel,
 ) -> Result<QuickBug> {
     only(&window, WINDOW)?;
     crate::integrations::parse_bug_url(&url)?;
+    let db = app.state::<Database>();
+    let now = db.with(|s| s.local_minute())?;
+    if matches!(via, BugChannel::Chrome) {
+        let target = url.clone();
+        let preview = tokio::task::spawn_blocking(move || chrome::preview(&target, &now[..10]))
+            .await
+            .map_err(|_| "无法读取 Chrome 中的云效缺陷")??;
+        let token = if preview.blocked.is_none() {
+            db.with(|s| s.issue_browser_bug(&url, &preview))?
+        } else {
+            String::new()
+        };
+        let plan = preview.plan;
+        return Ok(QuickBug {
+            token,
+            via,
+            account: Some(preview.account),
+            blocked: preview.blocked,
+            effort_minutes: plan.effort_minutes,
+            title: plan.item.title,
+            number: if plan.item.number.is_empty() {
+                plan.item.id
+            } else {
+                plan.item.number
+            },
+            status: plan.item.status,
+            start_status: chrome::START.into(),
+            done_status: chrome::DONE.into(),
+            planned_start: plan.planned_start,
+            planned_finish: plan.planned_finish,
+        });
+    }
     let client = crate::integrations::load()?;
     client
         .ready("workitem")
         .map_err(|_| "YUNXIAO_NOT_CONFIGURED")?;
-    let db = app.state::<Database>();
-    let now = db.with(|s| s.local_minute())?;
     let preview = client
         .preview_bug(
             &url,
@@ -514,6 +557,10 @@ pub async fn quick_yunxiao_preview(
     }
     let token = db.with(|s| s.issue_bug(&url, client.revision(), &preview))?;
     Ok(QuickBug {
+        via,
+        account: None,
+        blocked: None,
+        effort_minutes: None,
         token,
         title: preview.item.title,
         number: preview.item.number,
@@ -546,10 +593,19 @@ pub fn quick_yunxiao_start(
     {
         return Ok(());
     }
-    let client =
-        crate::integrations::load().map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
-    app.state::<Database>()
-        .with(|store| store.start_bug(&token, &operation_id, &id, &day, client.revision()))
+    let db = app.state::<Database>();
+    let browser = db
+        .with(|s| s.browser_bug_token(&token))
+        .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+    let revision = if browser {
+        chrome::REVISION.to_owned()
+    } else {
+        crate::integrations::load()
+            .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?
+            .revision()
+            .to_owned()
+    };
+    db.with(|store| store.start_bug(&token, &operation_id, &id, &day, &revision))
         .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
     notify_task_change(&app);
     Ok(())

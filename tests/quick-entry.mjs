@@ -110,11 +110,13 @@ function fixture(){
       if(command==="quick_yunxiao_preview"){
         const {bugs}=state;
         bugs.reads.push(structuredClone(args));
-        if(bugs.unconfigured)throw "YUNXIAO_NOT_CONFIGURED";
+        if(args.via==="api" && bugs.unconfigured)throw "YUNXIAO_NOT_CONFIGURED";
+        if(bugs.readError)throw bugs.readError;
         if(bugs.hold)await new Promise(resolve=>{bugs.release=resolve;});
-        return {token:bugs.malformed?"invalid":"b".repeat(32),number:"BMS-218",title:"登录页提交校验",
+        return {via:args.via,token:bugs.malformed?"invalid":"b".repeat(32),number:"BMS-218",title:"登录页提交校验",
           status:bugs.status??"待处理",startStatus:"处理中",doneStatus:"已完成",
-          ...(bugs.dates ? {plannedStart:"2026-12-27",plannedFinish:"2027-01-05"} : {})};
+          ...(bugs.dates ? {plannedStart:"2026-12-27",plannedFinish:"2027-01-05"} : {}),
+          ...(args.via==="chrome" ? {account:"示例用户",effortMinutes:0} : {}), ...bugs.override};
       }
       if(command==="quick_yunxiao_start"){
         const {bugs}=state;
@@ -234,10 +236,114 @@ async function checkEarlyEnter(browser) {
   assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
   await page.close();
 }
+async function checkChromeBug(browser, width) {
+  const page = await browser.newPage({viewport:{width,height:112},colorScheme:width===320?"dark":"light",timezoneId:"Asia/Shanghai"});
+  page.setDefaultTimeout(8000);
+  await page.clock.setFixedTime(new Date("2026-12-29T03:00:00Z"));
+  await page.addInitScript({content:`(${fixture.toString()})(); Object.defineProperty(navigator,'platform',{value:'MacIntel'});
+    window.quickFixture.bugs={reads:[],starts:[],ai:[],unconfigured:true,dates:true,status:'再次打开',hold:true};`});
+  await page.goto(base);
+  const input=page.getByRole("combobox");
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const read=button("读取云效缺陷"),confirm=button("加入并授权本次联动");
+  const url="https://devops.aliyun.com/projex/project/acme_1/bug/BMS-218";
+  const checkLayout=async name=>{
+    const height=await page.evaluate(()=>window.quickFixture.expands.at(-1)?.contentHeight);
+    assert.ok(height>112 && height<=366);
+    await page.setViewportSize({width,height});
+    if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-chrome-"+name+"-"+width+".png")});
+    assert.ok(await page.locator(".quick").evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight),name);
+  };
+  await input.fill(url);
+  await read.waitFor();
+  assert.equal(await button("Chrome").getAttribute("aria-pressed"),"true");
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads),[]);
+  await checkLayout("initial");
+  await input.press("Enter");
+  await page.waitForFunction(()=>!!window.quickFixture.bugs.release);
+  assert.equal(await button("API").isDisabled(),true);
+  await input.press("Enter");
+  await page.evaluate(()=>{
+    Object.defineProperty(document,"hasFocus",{value:()=>false,configurable:true});
+    window.dispatchEvent(new Event("blur"));
+    const bugs=window.quickFixture.bugs;
+    bugs.hold=false;
+    bugs.release();
+  });
+  await confirm.waitFor();
+  await page.getByText(/云效账号.*示例用户/).waitFor();
+  await page.getByText(/实际工时 0 分钟/).waitFor();
+  await confirm.click({trial:true});
+  await checkLayout("preview");
+  await confirm.evaluate(el=>el.click());
+  await page.evaluate(()=>{
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  assert.equal(await confirm.isDisabled(),true);
+  await input.press("Enter");
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads),[{url,via:"chrome"}]);
+
+  await button("API").click();
+  assert.equal(await confirm.count(),0);
+  await read.click();
+  await button("去配置云效连接").waitFor();
+  await checkLayout("api");
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads.at(-1)),{url,via:"api"});
+  await page.evaluate(()=>window.quickFixture.failHide=true);
+  await button("去配置云效连接").click();
+  await page.getByText(/未能切换窗口/).waitFor();
+  await page.evaluate(()=>window.quickFixture.failHide=false);
+  await button("Chrome").click();
+  assert.equal(await page.getByText(/未能切换窗口|个人访问令牌/).count(),0);
+  await page.evaluate(()=>{const b=window.quickFixture.bugs;b.hold=true;delete b.release;});
+  await read.click();
+  await page.waitForFunction(()=>!!window.quickFixture.bugs.release);
+  await input.fill(url+"A");
+  await page.evaluate(()=>{const b=window.quickFixture.bugs;b.hold=false;b.release();});
+  await read.waitFor();
+  assert.equal(await confirm.count(),0);
+  await input.fill(url);
+  await page.evaluate(()=>window.quickFixture.bugs.readError="请在 Chrome 登录云效");
+  await read.click();
+  await page.getByRole("alert").filter({hasText:"Chrome 登录"}).waitFor();
+  assert.equal(await button("去配置云效连接").count(),0);
+  await page.evaluate(()=>window.quickFixture.bugs.readError=null);
+  const invalid=[{account:null},{via:"api"},{effortMinutes:-1},{blocked:"缺少权限"}];
+  for(const override of invalid){
+    await page.evaluate(value=>window.quickFixture.bugs.override=value,override);
+    await read.click();
+    await page.getByText(/信息不完整/).waitFor();
+    assert.equal(await confirm.count(),0);
+  }
+  await page.evaluate(()=>window.quickFixture.bugs.override={token:"",blocked:"无法核对当前账号",account:"",plannedStart:null});
+  await read.click();
+  await page.getByRole("alert").filter({hasText:"无法核对当前账号"}).waitFor();
+  await checkLayout("blocked");
+  assert.equal(await page.getByText(/未设置/).count(),0);
+  assert.equal(await confirm.count(),0);
+  await page.evaluate(()=>window.quickFixture.bugs.override={effortMinutes:null});
+  await read.click();
+  await page.getByText("若完成时仍无工时合计，只更新日期和状态，不登记工时。").waitFor();
+  assert.equal(await page.getByText(/工时登记在完成日/).count(),0);
+  await confirm.click({trial:true});
+  await checkLayout("unknown");
+  await input.press("Enter");
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.starts),[]);
+  const reads=await page.evaluate(()=>window.quickFixture.bugs.reads);
+  assert.equal(reads.length,6+invalid.length);
+  assert.deepEqual(reads.filter(it=>it.via!=="chrome"),[{url,via:"api"}]);
+  await confirm.evaluate(node=>{node.click();node.click();});
+  await page.waitForFunction(()=>window.quickFixture.hidden===2);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.starts.map(it=>it.token)),["b".repeat(32)]);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.ai),[]);
+  await page.close();
+  console.log("PASS: Chrome default, explicit API, focus, read-only results and authorization",width);
+}
 async function checkMissingConnection(browser, width) {
   const page = await browser.newPage({ viewport: { width, height: 266 } });
   page.setDefaultTimeout(8000);
-  await page.addInitScript({ content: `(${fixture.toString()})(); window.quickFixture.bugs={
+  await page.addInitScript({ content: `(${fixture.toString()})(); Object.defineProperty(navigator,'platform',{value:'Win32'}); window.quickFixture.bugs={
     unconfigured:true, status:"再次打开", reads:[], starts:[], ai:[]
   };` });
   await page.goto(base);
@@ -247,7 +353,9 @@ async function checkMissingConnection(browser, width) {
   await title.fill(url);
   await read.click();
   await page.getByRole("alert").filter({hasText:"YUNXIAO_NOT_CONFIGURED"}).waitFor();
-  await page.getByText(/浏览器登录无法替代/).waitFor();
+  await page.getByText(/链接将保留/).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Chrome"}).count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads),[{url,via:"api"}]);
   assert.ok(await page.locator(".quick").evaluate(el => el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
   const connect = page.getByRole("button", { name: "去配置云效连接" });
   await connect.click({trial:true});
@@ -316,7 +424,7 @@ async function checkBugLink(browser,width){
   const page=await browser.newPage({viewport:{width,height:width===320?340:310},colorScheme:width===320?"dark":"light",timezoneId:"Asia/Shanghai"});
   page.setDefaultTimeout(8000);
   await page.clock.setFixedTime(new Date("2026-12-29T03:00:00Z"));
-  await page.addInitScript({content:"("+fixture.toString()+")(); window.quickFixture.bugs={reads:[],starts:[],ai:[]};"});
+  await page.addInitScript({content:"("+fixture.toString()+")(); Object.defineProperty(navigator,'platform',{value:'Win32'}); window.quickFixture.bugs={reads:[],starts:[],ai:[]};"});
   await page.goto(base);
   const input=page.getByRole("combobox");
   const button=name=>page.getByRole("button",{name,exact:true});
@@ -412,6 +520,7 @@ try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
+  for(const width of [540,320])await checkChromeBug(browser,width);
   for(const width of [540,320])await checkMissingConnection(browser,width);
   await checkConnectionNavigation(browser);
   for(const width of [540,320])await checkBugLink(browser,width);

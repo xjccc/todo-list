@@ -1,0 +1,253 @@
+use super::*;
+use crate::browser::chrome::Reply;
+use std::cell::{Cell, RefCell};
+
+const URL: &str = "https://devops.aliyun.com/projex/project/project/bug/defect";
+const DAY: &str = "2026-12-29";
+
+struct Browser {
+    state: RefCell<Value>,
+    phases: RefCell<Vec<String>>,
+    lose_submit_receipt: Cell<bool>,
+    date_ignored: Cell<bool>,
+}
+
+impl Browser {
+    fn new() -> Self {
+        Self {
+            state: RefCell::new(json!({
+                "title":"示例缺陷","number":"BUG-1","status":"再次打开","account":"测试用户",
+                "plannedStart":null,"plannedFinish":null,"effortMinutes":60,"stamp":"1798390623.5"
+            })),
+            phases: RefCell::default(),
+            lose_submit_receipt: Cell::new(false),
+            date_ignored: Cell::new(false),
+        }
+    }
+
+    fn send(&self, request: Value) -> Result<Reply> {
+        assert_eq!(request["url"], URL);
+        assert_eq!(request["site"], "yunxiao");
+        let mut reply = Reply {
+            tab: "1/2/3".into(),
+            opened: false,
+            result: None,
+            error: None,
+        };
+        if request["op"] == "open" {
+            return Ok(reply);
+        }
+        assert_eq!(request["tab"], reply.tab);
+        let code = request["code"].as_str().unwrap();
+        let args: Value = serde_json::from_str(
+            code.strip_prefix(&format!("({PAGE}\n)("))
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["url"], URL);
+        let mut state = self.state.borrow_mut();
+        if request["op"] == "read" {
+            assert_eq!(args["op"], "read");
+            reply.result = Some(state.to_string());
+            return Ok(reply);
+        }
+        assert_eq!(request["op"], "write");
+        assert_eq!(args["expected"], *state);
+        let phase = args["phase"]
+            .as_str()
+            .unwrap_or_else(|| args["op"].as_str().unwrap());
+        self.phases.borrow_mut().push(phase.to_owned());
+        let response = match phase {
+            "date" => json!({"next":"dateOption"}),
+            "dateOption" => {
+                if !self.date_ignored.get() {
+                    state[args["field"].as_str().unwrap()] = args["date"].clone();
+                }
+                json!({"sent":true})
+            }
+            "status" => {
+                state["status"] = args["status"].clone();
+                json!({"sent":true})
+            }
+            "effort" => json!({"next":"effortForm"}),
+            "effortForm" => json!({"next":"effortSubmit"}),
+            "effortSubmit" => {
+                assert_eq!(args["date"], state["plannedFinish"]);
+                state["effortMinutes"] = json!(
+                    state["effortMinutes"].as_u64().unwrap() + args["minutes"].as_u64().unwrap()
+                );
+                if self.lose_submit_receipt.get() {
+                    return Err("回执丢失".into());
+                }
+                json!({"sent":true})
+            }
+            _ => panic!("unexpected phase"),
+        };
+        reply.result = Some(response.to_string());
+        Ok(reply)
+    }
+
+    fn preview(&self) -> Result<Preview> {
+        preview_with(&|r| self.send(r), URL, DAY)
+    }
+
+    fn run(&self, plan: &Approval, finish: Option<(&str, u32)>) -> Result<BugReceipt> {
+        apply_with(&|r| self.send(r), URL, plan, finish, || Ok(()))
+    }
+}
+
+#[test]
+fn exact_tab_and_account_then_reopen_with_fresh_effort_baseline() -> Result<()> {
+    let b = Browser::new();
+    let preview = b.preview()?;
+    assert!(preview.blocked.is_none());
+    let plan = preview.plan;
+    assert!(!serde_json::to_string(&plan).unwrap().contains("测试用户"));
+    assert!(b.phases.borrow().is_empty());
+    assert!(b.run(&plan, None)?.updated);
+    b.state.borrow_mut()["stamp"] = json!("1798399999");
+    b.state.borrow_mut()["effortMinutes"] = json!(75);
+    assert!(b.run(&plan, Some(("2026-12-30", 90)))?.updated);
+    assert_eq!(
+        *b.phases.borrow(),
+        [
+            "date",
+            "dateOption",
+            "status",
+            "date",
+            "dateOption",
+            "status",
+            "effort",
+            "effortForm",
+            "effortSubmit"
+        ]
+    );
+    assert_eq!(b.state.borrow()["status"], DONE);
+    assert_eq!(b.state.borrow()["effortMinutes"], 165);
+    assert!(b.run(&plan, Some(("2026-12-30", 90))).is_err());
+    Ok(())
+}
+
+#[test]
+fn changed_identity_or_document_stops_before_edit() -> Result<()> {
+    for (key, value) in [
+        ("account", "其他用户"),
+        ("title", "其他标题"),
+        ("stamp", "13"),
+        ("status", "已关闭"),
+        ("number", "BUG-2"),
+        ("plannedFinish", DAY),
+    ] {
+        let b = Browser::new();
+        let plan = b.preview()?.plan;
+        b.state.borrow_mut()[key] = json!(value);
+        assert!(b.run(&plan, None).is_err());
+        assert!(b.phases.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn unverified_identity_and_missing_fields_are_never_authorized() -> Result<()> {
+    let b = Browser::new();
+    b.state.borrow_mut()["account"] = json!("");
+    assert!(b.preview()?.blocked.is_some());
+    b.state
+        .borrow_mut()
+        .as_object_mut()
+        .unwrap()
+        .remove("plannedStart");
+    assert!(b.preview().is_err());
+    assert!(
+        preview_with(
+            &|_| panic!("invalid URL reached driver"),
+            &format!("{URL}?bad"),
+            DAY
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn cancelled_between_phases_and_unchanged_dates_do_not_advance() -> Result<()> {
+    let b = Browser::new();
+    let plan = b.preview()?.plan;
+    let result = apply_with(&|r| b.send(r), URL, &plan, None, || {
+        if b.phases.borrow().is_empty() {
+            Ok(())
+        } else {
+            Err("已撤销".into())
+        }
+    })?;
+    assert!(!result.updated);
+    assert_eq!(*b.phases.borrow(), ["date"]);
+    b.phases.borrow_mut().clear();
+    b.date_ignored.set(true);
+    assert!(!b.run(&plan, None)?.updated);
+    assert_eq!(*b.phases.borrow(), ["date", "dateOption"]);
+    Ok(())
+}
+
+#[test]
+fn no_effort_resend_on_lost_receipt_and_no_assumed_zero() -> Result<()> {
+    for unknown in [true, false] {
+        let b = Browser::new();
+        b.state.borrow_mut()["plannedStart"] = json!(DAY);
+        b.state.borrow_mut()["status"] = json!(START);
+        if unknown {
+            b.state.borrow_mut()["effortMinutes"] = Value::Null;
+        }
+        let plan = b.preview()?.plan;
+        assert!(b.run(&plan, None)?.updated);
+        assert!(b.phases.borrow().is_empty());
+        b.lose_submit_receipt.set(true);
+        let result = b.run(&plan, Some((DAY, 1)))?;
+        assert!(!result.updated);
+        assert!(result.message.contains("勿重复"));
+        assert_eq!(
+            b.phases
+                .borrow()
+                .iter()
+                .filter(|p| *p == "effortSubmit")
+                .count(),
+            usize::from(!unknown)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wait_for_loading_widgets_but_stop_if_a_known_total_disappears() -> Result<()> {
+    let b = Browser::new();
+    let reads = Cell::new(0);
+    let preview = preview_with(
+        &|request| {
+            if request["op"] == "read" {
+                reads.set(reads.get() + 1);
+                if reads.get() < 3 {
+                    b.state.borrow_mut()["blocked"] = json!("DATES");
+                } else {
+                    b.state
+                        .borrow_mut()
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("blocked");
+                }
+            }
+            b.send(request)
+        },
+        URL,
+        DAY,
+    )?;
+    assert_eq!(reads.get(), 3);
+    assert!(preview.blocked.is_none());
+    assert!(b.run(&preview.plan, None)?.updated);
+    b.phases.borrow_mut().clear();
+    b.state.borrow_mut()["effortMinutes"] = Value::Null;
+    assert!(b.run(&preview.plan, Some((DAY, 30))).is_err());
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
+}

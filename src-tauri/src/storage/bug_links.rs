@@ -1,5 +1,5 @@
 //! One explicit approval associates one task with one Yunxiao defect.
-//! The first completion is recorded by SQLite, including during the start PUT.
+//! The first completion is recorded by SQLite, including during the initial update.
 //! In-flight writes are never re-issued after a crash or an ambiguous receipt.
 use super::{
     Mutation, Result, Store, apply_mutation, db, record_daily_snapshot, serialized_hash,
@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{
     Database,
-    integrations::{self, BugAction, BugPreview, BugReceipt, parse_bug_url},
+    integrations::{
+        self, BugAction, BugPreview, BugReceipt, parse_bug_url, yunxiao_chrome as chrome,
+    },
 };
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
@@ -92,7 +94,7 @@ impl Store {
 
     pub fn bug_links(&self) -> Result<Vec<Link>> {
         let mut statement = db(self.connection.prepare(
-            "SELECT task_id, preview->>'$.item.number',preview->>'$.item.title',url,status,detail
+            "SELECT task_id, coalesce(nullif(preview->>'$.item.number',''),preview->>'$.item.id'),preview->>'$.item.title',url,status,detail
              FROM bug_links ORDER BY started DESC,task_id",
         ))?;
         let links = db(statement.query_map([], |row| {
@@ -121,14 +123,41 @@ impl Store {
 
     pub fn issue_bug(&mut self, url: &str, revision: &str, preview: &BugPreview) -> Result<String> {
         check_start(url, revision, preview)?;
-        if preview.date != self.local_minute()?[..10] {
+        self.issue_preview(url, revision, &preview.date, preview)
+    }
+
+    pub fn issue_browser_bug(&mut self, url: &str, preview: &chrome::Preview) -> Result<String> {
+        if let Some(reason) = preview.blocked {
+            return Err(reason.into());
+        }
+        preview.plan.validate(url)?;
+        self.issue_preview(url, chrome::REVISION, &preview.plan.date, &preview.plan)
+    }
+
+    // Resolve the channel from the short-lived native approval. The renderer
+    // cannot redirect an approved action to a different connection.
+    pub fn browser_bug_token(&self, token: &str) -> Result<bool> {
+        db(self.connection.query_row(
+            "SELECT revision=?2 FROM bug_previews WHERE token=?1 AND unixepoch()-issued BETWEEN 0 AND 299",
+            params![token,chrome::REVISION], |row| row.get(0)
+        ).optional())?.ok_or_else(|| EXPIRED.into())
+    }
+
+    fn issue_preview(
+        &mut self,
+        url: &str,
+        revision: &str,
+        date: &str,
+        preview: &impl Serialize,
+    ) -> Result<String> {
+        if date != &self.local_minute()?[..10] {
             return Err(EXPIRED.into());
         }
         let value = serde_json::to_string(preview).map_err(|_| EXPIRED)?;
         let tx = db(self.connection.transaction())?;
         db(tx.execute(
-            "DELETE FROM bug_previews WHERE issued<=unixepoch()-300 OR url=?1",
-            [url],
+            "DELETE FROM bug_previews WHERE issued<=unixepoch()-300 OR (url=?1 AND revision=?2)",
+            params![url, revision],
         ))?;
         let token = db(tx.query_row(
             "INSERT INTO bug_previews VALUES(lower(hex(randomblob(16))),?1,?2,?3,unixepoch()) RETURNING token",
@@ -170,14 +199,21 @@ impl Store {
             )
             .optional())?
         .ok_or(EXPIRED)?;
-        let preview: BugPreview = serde_json::from_str(&value).map_err(|_| EXPIRED)?;
-        check_start(&url, revision, &preview)?;
-        if preview.date != day {
+        let (item, date) = if revision == chrome::REVISION {
+            let plan: chrome::Approval = serde_json::from_str(&value).map_err(|_| EXPIRED)?;
+            plan.validate(&url)?;
+            (plan.item, plan.date)
+        } else {
+            let preview: BugPreview = serde_json::from_str(&value).map_err(|_| EXPIRED)?;
+            check_start(&url, revision, &preview)?;
+            (preview.item, preview.date)
+        };
+        if date != day {
             return Err(EXPIRED.into());
         }
         let create = Mutation::Create {
             id: id.into(),
-            title: preview.item.title,
+            title: item.title,
             due_date: None,
             due_time: None,
         };
@@ -191,6 +227,7 @@ impl Store {
         {
             return Err("此云效缺陷已关联待办，请查看原关联".into());
         }
+        db(tx.execute("DELETE FROM bug_previews WHERE url=?1", [&url]))?;
         db(tx.execute(
             "INSERT INTO receipts(id,operation_hash) VALUES(?1,?2)",
             params![operation_id, hash],
@@ -243,6 +280,9 @@ impl Store {
             Ok(receipt) => {
                 let status = match (job.status.as_str(), receipt.updated, &receipt.effort_id) {
                     ("正在开始", true, None) => "处理中",
+                    // Chrome verifies the exact change in the displayed total.
+                    // Only the API returns a worklog ID.
+                    ("正在完成", true, None) if job.revision == chrome::REVISION => "已完成",
                     ("正在完成", true, Some(id)) if integrations::check_id(id).is_ok() => {
                         "已完成"
                     }
@@ -266,6 +306,7 @@ fn check_start(url: &str, revision: &str, start: &BugPreview) -> Result<()> {
     let (project, id) = parse_bug_url(url)?;
     validate_title(&start.item.title)?;
     if revision.is_empty()
+        || revision == chrome::REVISION
         || start.revision() != revision
         || start.project_id != project
         || start.item.id != id
@@ -295,6 +336,7 @@ fn check_finish(start: &BugPreview, finish: &BugPreview, day: &str, minutes: u32
     Ok(())
 }
 
+#[derive(Clone)]
 struct Job {
     operation: String,
     status: String,
@@ -324,6 +366,21 @@ impl Job {
     }
 
     async fn dispatch(&self, database: &Database) -> Result<BugReceipt> {
+        if self.revision == chrome::REVISION {
+            let job = self.clone();
+            let db = database.clone();
+            return tokio::task::spawn_blocking(move || {
+                let plan = serde_json::from_str(&job.preview).map_err(|_| CHANGED)?;
+                let finish = match job.status.as_str() {
+                    "正在开始" => None,
+                    "正在完成" => Some(job.completion()?),
+                    _ => return Err(CHANGED.into()),
+                };
+                chrome::apply(&job.url, &plan, finish, || db.with(|s| s.confirm_job(&job)))
+            })
+            .await
+            .map_err(|_| "Chrome 同步中断，请核对云效，勿重复操作")?;
+        }
         let start: BugPreview = serde_json::from_str(&self.preview).map_err(|_| CHANGED)?;
         check_start(&self.url, &self.revision, &start)?;
         let connection = integrations::load()?;
@@ -402,6 +459,51 @@ mod tests {
             effort_id: id.map(String::from),
             message: "已核对".into(),
         }
+    }
+
+    #[test]
+    fn browser_approval_is_bound_to_preview_and_records_verified_total_without_api_id() -> Result<()>
+    {
+        let (mut store, api) = setup()?;
+        let day = &api.date;
+        let api_token = store.issue_bug(URL, "v1", &api)?;
+        assert!(!store.browser_bug_token(&api_token)?);
+        let plan = serde_json::from_value(serde_json::json!({
+            "item":{"id":"defect","number":"","title":"测试","status":"再次打开"},
+            "projectId":"project","date":day,"plannedStart":null,"plannedFinish":null,
+            "effortMinutes":0,"accountHash":"a".repeat(64),"tab":"1/2/3","stamp":"123"
+        }))
+        .unwrap();
+        let mut preview = chrome::Preview {
+            plan,
+            account: "测试用户".into(),
+            blocked: Some("只读"),
+        };
+        assert!(store.issue_browser_bug(URL, &preview).is_err());
+        preview.blocked = None;
+        let token = store.issue_browser_bug(URL, &preview)?;
+        // An out-of-order API preview must not evict a newer Chrome approval.
+        assert!(!store.browser_bug_token(&api_token)?);
+        let _late_api = store.issue_bug(URL, "v1", &api)?;
+        assert!(store.browser_bug_token(&api_token).is_err());
+        assert!(store.browser_bug_token(&token)?);
+        assert!(store.start_bug(&token, "op", "task", day, "v1").is_err());
+        store.start_bug(&token, "op", "task", day, chrome::REVISION)?;
+        assert!(store.browser_bug_token(&token).is_err());
+        assert!(store.bug_started("op", &token, "task", day)?);
+        let start = store.claim_bug()?.unwrap();
+        assert_eq!(start.revision, chrome::REVISION);
+        assert_eq!(store.bug_links()?[0].number, "defect");
+        store.record_bug(&start, Ok(receipt(None)))?;
+        complete(&mut store, "done", day, true)?;
+        let finish = store.claim_bug()?.unwrap();
+        assert_eq!(finish.status, "正在完成");
+        store.record_bug(&finish, Ok(receipt(None)))?;
+        assert_eq!(store.bug_links()?[0].status, "已完成");
+        complete(&mut store, "undo", day, false)?;
+        complete(&mut store, "again", day, true)?;
+        assert!(store.claim_bug()?.is_none());
+        Ok(())
     }
 
     #[test]

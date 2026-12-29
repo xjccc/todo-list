@@ -9,7 +9,12 @@ export interface BugLink {
   status: string;
   detail: string;
 }
+export type BugVia = "chrome" | "api";
 export interface BugPreview {
+  via: BugVia;
+  account?: string | null;
+  blocked?: string | null;
+  effortMinutes?: number | null;
   token: string;
   title: string;
   number: string;
@@ -46,20 +51,29 @@ export function isBugLink(value: unknown): value is BugLink {
     && "status" in value && text(value.status) && "detail" in value && typeof value.detail === "string";
 }
 
-function isPreview(value: unknown): value is BugPreview {
-  return !!value && typeof value === "object"
-    && "token" in value && text(value.token) && /^[0-9a-f]{32}$/.test(value.token)
-    && "title" in value && text(value.title) && "number" in value && text(value.number)
+function isPreview(value: unknown, via: BugVia): value is BugPreview {
+  if (!value || typeof value !== "object" || !("via" in value) || value.via !== via || !("token" in value)) return false;
+  const blocked = "blocked" in value ? value.blocked : null;
+  const account = "account" in value ? value.account : null;
+  const effort = "effortMinutes" in value ? value.effortMinutes : null;
+  if (account != null && typeof account !== "string") return false;
+  if (effort != null && (typeof effort !== "number" || !Number.isSafeInteger(effort) || effort < 0)) return false;
+  if (blocked != null) {
+    if (via !== "chrome" || !text(blocked) || value.token !== "") return false;
+  } else if (!text(value.token) || !/^[0-9a-f]{32}$/.test(value.token) || (via === "chrome" && !text(account))) {
+    return false;
+  }
+  return "title" in value && text(value.title) && "number" in value && text(value.number)
     && "status" in value && text(value.status) && "startStatus" in value && text(value.startStatus)
     && "doneStatus" in value && text(value.doneStatus)
     && (!("plannedStart" in value) || optionalDate(value.plannedStart))
     && (!("plannedFinish" in value) || optionalDate(value.plannedFinish));
 }
 
-export async function previewBug(url: string) {
+export async function previewBug(url: string, via: BugVia) {
   if (!isBugUrl(url)) throw "请粘贴完整的云效缺陷地址。";
-  const result = await invoke<unknown>("quick_yunxiao_preview", { url });
-  if (!isPreview(result)) throw "云效缺陷信息不完整，请重新读取。";
+  const result = await invoke<unknown>("quick_yunxiao_preview", { url, via });
+  if (!isPreview(result, via)) throw "云效缺陷信息不完整，请重新读取。";
   return result;
 }
 

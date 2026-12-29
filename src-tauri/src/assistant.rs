@@ -519,15 +519,25 @@ pub async fn automation_propose(
     config: Config,
     prompt: String,
     approved: bool,
+    template: Option<bool>,
 ) -> Result<crate::automation_ai::Draft> {
     if !config.enabled || prompt.trim().is_empty() || prompt.chars().count() > 2000 {
         return Err("请先启用 AI，描述需为 1 至 2000 字".into());
     }
     let _guard = requests.begin(&request_id, approved)?;
     let plugins = database.with(|s| crate::plugins::Plugins::read(s))?;
-    let payload = chat_payload(&config, &crate::automation_ai::prompt(plugins), &prompt);
+    let template = template.unwrap_or(false);
+    let instructions = if template {
+        crate::automation_ai::template_prompt(plugins)
+    } else {
+        crate::automation_ai::prompt(plugins)
+    };
+    let payload = chat_payload(&config, &instructions, &prompt);
     let raw = send_request(&database, &config, &[], payload, None).await?;
     let draft = crate::automation_ai::parse(&raw)?;
+    if template {
+        draft.check_template(&prompt)?;
+    }
     plugins.check(&draft.steps)?;
     database.with(|s| crate::plugins::Plugins::read(s)?.check(&draft.steps))?;
     Ok(draft)

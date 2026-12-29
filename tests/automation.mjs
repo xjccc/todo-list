@@ -6,6 +6,7 @@ import { exercisePastedGrid } from "./pasted-grid.mjs";
 import { checkPortableTemplates, exerciseTemplateTransfer } from "./template-transfer.mjs";
 import { exerciseWeeklyPreview } from "./weekly-preview.mjs";
 import { exerciseParkedDraft } from "./automation-drafts.mjs";
+import { exerciseNaturalTemplate } from "./template-composer.mjs";
 
 const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:15",completed:false,createdOrder:1}];
 const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false}, logLevel:"error" });
@@ -1942,6 +1943,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseCenterRecovery(page,modal,button,fits);
     await page.reload();
     if (width === 320) {
+      await exerciseNaturalTemplate(page,modal,button,fits);
+      await page.reload();
       await exerciseParkedDraft(page,modal,button,fits);
       await page.reload();
     }

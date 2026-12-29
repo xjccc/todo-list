@@ -15,7 +15,7 @@ import UiIcon from "./UiIcon.vue";
 const AutomationMaterials = defineAsyncComponent(() => import("./AutomationMaterials.vue"));
 const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean }>();
 const rule = defineModel<Rule>({ required: true });
-const emit = defineEmits<{ modify: []; save: [revision: string | null] }>();
+const emit = defineEmits<{ share: [rule: Rule]; modify: []; save: [revision: string | null] }>();
 const { locked, guard } = useActivationGuard();
 const scroller = ref<HTMLElement>();
 const profile = shallowRef<Profile>();
@@ -239,6 +239,8 @@ function sample(value: string) {
     </div>
     <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
     <footer @pointerdown.capture="locked && guard()">
+      <button v-if="!rule.taskId" type="button" :disabled="locked || saving || checking || reading"
+        @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
       <button type="button" class="primary" :disabled="blocked" @click="save">
         {{ !rule.taskId ? "保存模板" : rule.enabled ? "保存并启用" : "保存为停用" }}
       </button>

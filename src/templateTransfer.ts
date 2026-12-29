@@ -47,7 +47,7 @@ function portable(step: Step, withText: boolean): PortableStep {
   return out;
 }
 
-export function exportTemplate(rule: Rule, withText: boolean) {
+export function prepareTemplate(rule: Rule, withText: boolean) {
   const content = JSON.stringify({
     format, version: 1,
     name: withText ? rule.name : rule.steps.map(step => actions[step.kind]).join(" → ").slice(0, 80).trim(),
@@ -55,8 +55,11 @@ export function exportTemplate(rule: Rule, withText: boolean) {
     link: rule.requireStatus ? "status" : rule.workitemId ? "item" : undefined,
     steps: rule.steps.map(step => portable(step, withText)),
   }, null, 2);
-  parseTemplate(content);
-  return content;
+  return { content, plan: parseTemplate(content) };
+}
+
+export function exportTemplate(rule: Rule, withText: boolean) {
+  return prepareTemplate(rule, withText).content;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -112,7 +115,7 @@ export function parseTemplate(content: string): Transfer {
   if (content.length > maxLength) throw Error("模板内容过长，请检查是否粘贴了多个模板。");
   let value: unknown;
   try { value = JSON.parse(content); }
-  catch { throw Error("请粘贴完整的待办操作模板。"); }
+  catch { throw Error("请粘贴完整的待办操作模板，或输入 2000 字以内的操作描述。"); }
   if (!record(value) || value.format !== format || value.version !== 1) throw Error("模板格式或版本不支持。");
   checkKeys(value, ["format", "version", "name", "trigger", "offsetMinutes", "link", "steps"]);
   const { trigger, offsetMinutes, link } = value;
@@ -136,4 +139,54 @@ export function newTemplate(data: Transfer, item: string, status: string): Rule 
     ...makeRule(null), name, trigger, offsetMinutes, steps,
     workitemId: link ? item : "", requireStatus: link === "status" ? status : "",
   };
+}
+
+// Keep damaged templates on the strict import path, even when JSON parsing fails.
+export function isTemplateDescription(content: string) {
+  if (content.length > 2000 || !content.trim()) return false;
+  const text = content.normalize("NFKC")
+    .replace(/\[([^\[\]\n]+)\]\((https:\/\/[^\s()]+)\)/gi, "$1 $2")
+    .replace(/\{\{[^{}]*\}\}/g,
+      token => variable.test(token) || token === "{{周日}}" ? "变量" : token);
+  return /\p{L}/u.test(text)
+    && !/[\p{Cc}\p{Cs}\u2028-\u202e\u2066-\u2069]/u.test(text.replace(/[\r\n]/g, ""))
+    && !/[{}\[\]]|```|^\s*["'`<]|todo-list-template/i.test(text)
+    && !/^\s*(?:null|true|false)\s*$/i.test(text)
+    && !/["']\s*:|\b(?:format|version|name|steps|kind|trigger|offsetMinutes)\s*[:=]/i.test(text);
+}
+
+// Use only the checked, portable step so omissions match the actual clipboard data.
+export function summarizeStep(step: Step) {
+  const { kind } = step;
+  let title: string = actions[kind];
+  const details: string[] = [];
+  const missing: string[] = [];
+  function field(name: string, value: string) {
+    if (value) details.push(name + " · " + value);
+    else missing.push(name);
+  }
+  const spec = desktopStep(kind);
+  if (spec && spec.target !== "system") field("应用", step.app);
+  if (spec?.target === "control") field("控件名称", step.target);
+  if (spec?.target === "notification") missing.push("通知标题");
+  if (kind === "openUrl" || kind === "fill") missing.push("网页地址");
+  if (kind === "fill") field("表单字段", step.field);
+  if (kind === "createWorkitem") missing.push("项目 ID", "工作项类型 ID", "负责人用户 ID");
+  if (kind === "pipeline") missing.push("流水线 ID", "代码库地址", "发布标签");
+  if (kind === "session") {
+    title = step.app === "codex" ? "用 Codex CLI 新建会话" : "用当前 AI 服务商新建会话";
+    details.push(step.source === "week" ? "按周选取本机待办" : "不自动选取待办，可自行补充资料");
+  }
+  if (kind === "feishuTable") {
+    const chrome = step.via === "chrome";
+    title = chrome ? "通过 Chrome 填写飞书表格" : "通过飞书 CLI 填写表格";
+    missing.push("飞书链接", chrome ? "文档内标题" : "文档内标题或工作表名");
+    if (step.target) field("页面名称", step.target);
+    const [columns, sections] = step.field.split("\n");
+    field("列名", columns);
+    field("分区名称", sections ?? "");
+  }
+  const label = textLabel(kind);
+  if (label) field(label, step.text);
+  return { title, details, missing };
 }

@@ -36,6 +36,7 @@ const parked = shallowRef<{ tab: Tab; edit: Edit }>();
 const transfer = shallowRef<{ source?: Rule }>();
 const title = computed(() => {
   if (transfer.value) return transfer.value.source ? "复制模板" : "导入模板";
+  if (editor.value && !editor.value.initial.taskId) return "操作模板";
   return editor.value || (props.taskId && !parked.value) ? "自定义操作" : "执行中心";
 });
 const dirty = ref(false);
@@ -120,6 +121,12 @@ function discard() {
 }
 function cancel() {
   if (busy.value) return;
+  if (editor.value && transfer.value?.source) {
+    transfer.value = undefined;
+    issue.value = notice.value = "";
+    guard();
+    return;
+  }
   if (discarding.value) discarding.value = false;
   else if (deleting.value) deleting.value = undefined;
   else if (dirty.value || leavingDraft.value) discarding.value = true;
@@ -245,6 +252,13 @@ function openTransfer(source?: Rule) {
   transfer.value = { source };
   guard();
 }
+function describeTemplate(text: string) {
+  if (blocked.value || !transfer.value || transfer.value.source || !text.trim() || text.length > 2000) return;
+  transfer.value = undefined;
+  edit(null, makeRule(null), true, { prompt: text, replacing: false, direction: 0, minutes: 30 });
+  dirty.value = true;
+  guard();
+}
 function editImported(rule: Rule) {
   if (blocked.value || !transfer.value || transfer.value.source) return;
   transfer.value = undefined;
@@ -261,7 +275,7 @@ async function copyTemplate(content: string) {
     transfer.value = undefined;
     notice.value = "模板已复制。对方可在「模板」中选择「导入模板」。";
   } catch {
-    issue.value = "无法写入剪贴板，请手动复制下方全文。";
+    issue.value = "无法写入剪贴板，请在「查看模板原文」中手动复制全文。";
   } finally {
     busy.value = false;
     guard();
@@ -476,12 +490,12 @@ onBeforeUnmount(() => {
       <h2 id="automation-title">{{ title }}</h2>
       <button type="button" class="draft" :disabled="quickBlocked"
         title="打开独立的快速录入窗口，保留当前编辑" @click="openQuickEntry">快速录入</button>
-      <button v-if="editor && !parked" type="button" class="draft" :disabled="parkBlocked"
+      <button v-if="editor && !parked && !transfer" type="button" class="draft" :disabled="parkBlocked"
         title="仅在本次执行中心保留，恢复后需重新预览" @click="parkDraft">暂存草稿</button>
       <button v-if="parked && !editor && !transfer" type="button" class="draft" :disabled="restoreBlocked"
         @click="restoreDraft">恢复草稿</button>
       <button v-if="!editor && !transfer" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh()"><UiIcon name="refresh" :size="16"/></button>
-      <button type="button" autofocus :disabled="busy" :aria-label="editor || transfer ? '返回操作列表' : '关闭执行中心'" @click="cancel">
+      <button type="button" autofocus :disabled="busy" :aria-label="editor && transfer ? '返回模板草稿' : editor || transfer ? '返回操作列表' : '关闭执行中心'" @click="cancel">
         <UiIcon :name="editor || transfer ? 'chevron-left' : 'x'"/>
       </button>
     </header>
@@ -497,11 +511,13 @@ onBeforeUnmount(() => {
     <p v-else-if="notice" role="status" class="notice">{{ notice }}</p>
     <div class="body" :inert="discarding || (!!editor && locked)">
       <AutomationTransfer v-if="transfer" :source="transfer.source" :plugins="plugins" :busy="blocked"
-        @edit="editImported" @copy="copyTemplate" @dirty="dirty=$event" @cancel="cancel"/>
-      <AutomationEditor v-else-if="editor" ref="form" :plugins="plugins" :initial="editor.initial" :tasks="tasks" :compose="editor.compose" :draft="editor.draft"
-        :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
-        :saving="busy" @dirty="dirty=true" @modify="issue=''" @save="save" @cancel="cancel" />
-      <template v-else>
+        @describe="describeTemplate" @edit="editImported" @copy="copyTemplate" @dirty="dirty=$event" @cancel="cancel"/>
+      <div v-if="editor" v-show="!transfer" class="editor-frame">
+        <AutomationEditor ref="form" :plugins="plugins" :initial="editor.initial" :tasks="tasks" :compose="editor.compose" :draft="editor.draft"
+          :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
+          :saving="busy" @dirty="dirty=true" @modify="issue=''" @share="openTransfer" @save="save" @cancel="cancel" />
+      </div>
+      <template v-else-if="!transfer">
         <nav class="segments" aria-label="执行中心分类">
           <button v-for="(name, id) in tabs" type="button" :key="id" :aria-pressed="tab===id"
             :disabled="busy || dirty || !!deleting" @click="select(id)">{{ name }}</button>
@@ -592,7 +608,7 @@ onBeforeUnmount(() => {
             </button>
             <button v-if="tab==='templates'" type="button" :disabled="blocked || !!deleting" @click="openTransfer()">导入模板</button>
           </footer>
-          <p v-if="!rules.length">{{ tab==='templates' ? '模板保存步骤和触发条件，套用到任务后才执行。' : '还没有设置操作，可以新增或套用模板。' }}</p>
+          <p v-if="!rules.length">{{ tab==='templates' ? '添加模板时可用自己的话描述流程。导入的模板可先修改，套用到待办后才执行。' : '还没有设置操作，可以新增或套用模板。' }}</p>
           <article v-for="rule in rules" :key="rule.id">
             <div class="line">
               <strong>{{ rule.name }}</strong><span>{{ !rule.taskId ? '模板' : rule.enabled ? '已启用' : '已停用' }}</span>
@@ -652,6 +668,7 @@ header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 1
   header button.draft { padding-inline: 3px; }
 }
 h2 { flex: 1; font-size: 17px; font-weight: 620; color: var(--text); margin: 0; }
+.editor-frame { display: contents; }
 .body { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 nav button:first-child { flex: 1.55; }
 .actions-center :deep(.panel-scroll) { display: block; overflow-y: auto; padding: 3px; }

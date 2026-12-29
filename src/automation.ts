@@ -169,9 +169,9 @@ export const automation = {
   desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
   desktopPreflight,
   parse: (prompt: string) => invoke<Proposal>("automation_parse", { prompt }),
-  propose: (prompt: string, config: AiConfig) =>
+  propose: (prompt: string, config: AiConfig, template = false) =>
     invoke<Proposal>("automation_propose", {
-      prompt, config, requestId: operationId(), approved: true,
+      prompt, config, requestId: operationId(), approved: true, ...(template ? { template } : {}),
     }),
 };
 

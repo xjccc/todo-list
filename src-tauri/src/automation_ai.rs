@@ -48,6 +48,17 @@ pub(crate) fn prompt(plugins: crate::plugins::Plugins) -> String {
     instructions
 }
 
+pub(crate) fn template_prompt(plugins: crate::plugins::Plugins) -> String {
+    let mut instructions = prompt(plugins);
+    instructions.push_str(concat!(
+        "本次起草可复用的操作模板，使用简短的通用名称。未指定触发时机用 manual。",
+        "用 {{待办.标题}}、{{待办.截止时间}} 表达随待办变化的内容，保留用户明确给出的固定文字。",
+        "不绑定具体待办、人员或账号。不补写示例链接、日期、控件、工作项或个人资料。缺少的参数留空供使用者补充。",
+        "禁止添加自动保存、启用、执行或授权字段。"
+    ));
+    instructions
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Draft {
@@ -56,6 +67,54 @@ pub struct Draft {
     #[serde(default)]
     pub offset_minutes: i32,
     pub steps: Vec<Step>,
+}
+
+impl Draft {
+    // Unbound templates may need personal details later. Check the structure
+    // before preview without demanding a real link, account or work item.
+    pub(crate) fn check_template(&self, description: &str) -> Result<()> {
+        for (i, step) in self.steps.iter().enumerate() {
+            if step.kind == Kind::Finish {
+                return Err("按云效状态完成待办需要手动绑定工作项和状态，请使用手动编排".into());
+            }
+            if step.kind == Kind::FeishuTable && (i == 0 || self.steps[i - 1].kind != Kind::Session)
+            {
+                return Err("模板中填写飞书表格前需先新建会话，请调整描述".into());
+            }
+            if i == 0 && step.text.contains("{{上一步.结果}}") {
+                return Err("模板第一步不能使用上一步的结果，请调整描述".into());
+            }
+            if !step.url.is_empty() && !mentions_link(description, &step.url) {
+                return Err("模板包含描述中未提供的链接，请核对描述后再生成".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+// Compare whole destinations, including the path and query. A shorter prefix
+// or a link nested in a redirect must not become the template's target.
+fn mentions_link(description: &str, link: &str) -> bool {
+    let Ok(destination) = url::Url::parse(link) else {
+        return false;
+    };
+    description
+        .split(|c: char| c.is_whitespace() || "，。；：！？、（）「」《》“”<>`\"".contains(c))
+        .filter_map(|word| {
+            // A Markdown label can itself be a different URL. Only its destination counts.
+            if let Some((_, target)) = word.split_once("](") {
+                return url::Url::parse(target.strip_suffix(')')?).ok();
+            }
+            let start = word.to_ascii_lowercase().find("https://")?;
+            let candidate = &word[start..];
+            let raw = if word[..start].ends_with('(') {
+                candidate.strip_suffix(')').unwrap_or(candidate)
+            } else {
+                candidate
+            };
+            url::Url::parse(raw).ok()
+        })
+        .any(|provided| provided == destination)
 }
 
 pub fn parse(raw: &str) -> Result<Draft> {
@@ -210,5 +269,68 @@ fn state_drafts_only_keep_an_explicit_goal_and_its_target() {
         assert!(step.confirm && step.text.is_empty() && step.validate().is_ok());
         assert!(parse(&raw.replace(name, "appToggle")).is_err());
         assert!(parse(&raw.replace(name, "appPress")).is_err());
+    }
+}
+
+#[test]
+fn ai_templates_stay_unbound_and_use_only_the_requested_destination() {
+    let plugins = crate::plugins::Plugins {
+        desktop: false,
+        session: true,
+        feishu: true,
+    };
+    let instructions = template_prompt(plugins);
+    assert!(instructions.contains("可复用") && instructions.contains("feishuTable"));
+    assert!(!instructions.contains("appFill"));
+    let raw = r#"{"name":"周报","trigger":"manual","steps":[{"kind":"session","app":"codex","text":"整理本周工作","source":"week","confirm":false},{"kind":"feishuTable","via":"chrome","target":"{{周日}}-周报"}]}"#;
+    let draft = parse(raw).unwrap();
+    assert!(draft.check_template("每周整理好周报后填表").is_ok());
+    assert!(draft.steps[0].confirm && draft.steps[1].url.is_empty());
+    assert!(
+        crate::plugins::Plugins::default()
+            .check(&draft.steps)
+            .is_err()
+    );
+    let link = parse(r#"{"name":"查看","trigger":"manual","steps":[{"kind":"openUrl","url":"https://example.org/task"}]}"#).unwrap();
+    assert!(
+        link.check_template("完成时打开 https://example.org/task。")
+            .is_ok()
+    );
+    assert!(
+        link.check_template("打开 https://example.org/tasks")
+            .is_err()
+    );
+    assert!(
+        link.check_template("打开 [项目](HTTPS://example.org/task)")
+            .is_ok()
+    );
+    assert!(
+        link.check_template("打开 https://example.org/task?type=1")
+            .is_err()
+    );
+    assert!(
+        link.check_template("打开 https://other.org/?go=https://example.org/task")
+            .is_err()
+    );
+    assert!(link.check_template("打开网页").is_err());
+    assert!(
+        link.check_template("打开[https://example.org/task](https://example.org/task)")
+            .is_ok()
+    );
+    assert!(
+        link.check_template("打开[https://example.org/task](https://other.org/task)")
+            .is_err()
+    );
+}
+
+#[test]
+fn ai_template_rejects_steps_with_missing_dependencies() {
+    for step in [
+        r#"{"kind":"feishuTable"}"#,
+        r#"{"kind":"finish"}"#,
+        r#"{"kind":"draft","text":"{{上一步.结果}}"}"#,
+    ] {
+        let raw = format!(r#"{{"name":"整理","trigger":"manual","steps":[{step}]}}"#);
+        assert!(parse(&raw).unwrap().check_template("整理").is_err());
     }
 }

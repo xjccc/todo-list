@@ -4,6 +4,8 @@ import { actions, automation, isDesktop, makeRule, needsConnection, statuses, tr
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
+import { unlinkBug } from "./yunxiao";
+import AutomationLinks from "./AutomationLinks.vue";
 import type { Task } from "./tasks";
 import AutomationEditor from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
@@ -339,7 +341,10 @@ onBeforeUnmount(() => {
         </template>
         <p v-else-if="!state && !readFailed" role="status">正在读取操作和执行记录…</p>
         <div v-else-if="state && tab==='runs'" class="panel-scroll">
-          <div v-if="!state.runs.length" class="empty">
+          <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
+          <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
+            :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
+          <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty">
             <UiIcon name="clock" :size="26"/>
             <strong>还没有执行记录</strong>
             <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>

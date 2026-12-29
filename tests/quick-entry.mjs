@@ -104,6 +104,26 @@ function fixture(){
       }
       if(command==="hide_quick_entry"){state.hideCalls.push(structuredClone(args));state.hidden++;if(state.failHide)throw "模拟窗口关闭失败";return null;}
       if(command==="quick_entry_expand"){state.expands.push(structuredClone(args));return null;}
+      if(command==="read_smart_prefs" && state.bugs)return {ready:true,mode:"ai",autoSend:true,revision:1,profileRevision:1};
+      if(command==="recognize_entry" && state.bugs){state.bugs.ai.push(args.text);throw "模拟识别失败";}
+      if(command==="quick_yunxiao_preview"){
+        const {bugs}=state;
+        bugs.reads.push(structuredClone(args));
+        if(bugs.hold)await new Promise(resolve=>{bugs.release=resolve;});
+        return {token:bugs.malformed?"invalid":"b".repeat(32),number:"BMS-218",title:"登录页提交校验",
+          status:"待处理",startStatus:"处理中",doneStatus:"已完成",
+          ...(bugs.dates ? {plannedStart:"2026-12-27",plannedFinish:"2027-01-05"} : {})};
+      }
+      if(command==="quick_yunxiao_start"){
+        const {bugs}=state;
+        bugs.starts.push(structuredClone(args));
+        if(bugs.reject){bugs.reject=false;throw "YUNXIAO_REJECTED: 预览已失效，请重新读取。";}
+        const prior=state.receipts.get(args.operationId);
+        if(prior && prior!==JSON.stringify(args))throw "重复请求不同";
+        state.receipts.set(args.operationId,JSON.stringify(args));
+        if(bugs.loseReply){bugs.loseReply=false;throw "模拟启动回执丢失";}
+        return null;
+      }
       if(command==="quick_entry_search"){
         state.searchCalls.push(args.query);
         const normalized=v=>v.toLowerCase().replace(/\s/g,"");
@@ -212,10 +232,107 @@ async function checkEarlyEnter(browser) {
   assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
   await page.close();
 }
+async function checkBugLink(browser,width){
+  const page=await browser.newPage({viewport:{width,height:width===320?340:310},colorScheme:width===320?"dark":"light",timezoneId:"Asia/Shanghai"});
+  page.setDefaultTimeout(8000);
+  await page.clock.setFixedTime(new Date("2026-12-29T03:00:00Z"));
+  await page.addInitScript({content:"("+fixture.toString()+")(); window.quickFixture.bugs={reads:[],starts:[],ai:[]};"});
+  await page.goto(base);
+  const input=page.getByRole("combobox");
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const read=button("读取云效缺陷"),confirm=button("加入并授权本次联动"),plain=button("仅添加普通待办");
+  const url="https://devops.aliyun.com/projex/project/acme_1/bug/BMS-218";
+  const starts=()=>page.evaluate(()=>window.quickFixture.bugs.starts);
+  const reopen=()=>page.evaluate(()=>window.quickFixture.emit("quick-entry-focus"));
+  await input.waitFor();
+  for(const invalid of [url+"/",url+"#fragment",url.replace("https:","http:"),url.replace(".com/",".com.evil/"),
+    url.replace("acme_1","a".repeat(129)),url.replace("bug","task"),"跟进 "+url+"?query=private"]){
+    await input.fill(invalid);
+    assert.equal(await read.count(),0);
+  }
+  await page.waitForTimeout(950);
+  await input.fill(url);
+  await read.waitFor();
+  await page.waitForTimeout(950);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs),{reads:[],starts:[],ai:[]});
+  await page.evaluate(()=>window.quickFixture.bugs.hold=true);
+  await input.press("Enter");
+  await page.waitForFunction(()=>!!window.quickFixture.bugs.release);
+  await input.fill(url+"A");
+  await page.evaluate(()=>{const b=window.quickFixture.bugs;b.hold=false;b.release();});
+  await input.fill(url);
+  await read.waitFor();
+  assert.equal(await confirm.count(),0);
+  await page.evaluate(()=>window.quickFixture.bugs.malformed=true);
+  await read.click();
+  await page.getByText(/信息不完整/).waitFor();
+  assert.equal(await confirm.count(),0);
+  await page.evaluate(()=>window.quickFixture.bugs.malformed=false);
+  await read.click({trial:true});
+  await input.press("Enter");
+  await confirm.waitFor();
+  await page.getByText(/计划开始时间.*未设置/).waitFor();
+  assert.equal(await page.getByText(/被覆盖/).count(),0);
+  assert.equal(await confirm.isDisabled(),true);
+  await confirm.evaluate(node=>node.click());
+  await input.press("Enter");
+  assert.deepEqual(await starts(),[]);
+  await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
+  await read.waitFor();
+  assert.equal(await confirm.count(),0);
+  await plain.click();
+  await page.waitForFunction(()=>window.quickFixture.hidden===1);
+  assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls.map(c=>c.title)),[url]);
+  assert.deepEqual(await starts(),[]);
+
+  await reopen();
+  await page.evaluate(()=>window.quickFixture.bugs.dates=true);
+  await input.fill(url);
+  await read.click();
+  await confirm.click({trial:true});
+  await page.getByText(/BMS-218.*登录页提交校验/).waitFor();
+  await page.getByText(/待处理.*处理中.*勾选完成后.*已完成/).waitFor();
+  await page.getByText(/计划开始时间.*2026-12-27.*今天.*2026-12-29/).waitFor();
+  await page.getByText(/计划完成时间.*2027-01-05.*勾选完成日/).waitFor();
+  await page.getByText(/计划日期.*被覆盖/).waitFor();
+  await page.getByText(/工时.*包含夜间.*向上取整/).waitFor();
+  assert.ok(await page.locator(".quick").evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
+  if(process.env.TODO_QUICK_SCREENSHOT)await page.screenshot({path:process.env.TODO_QUICK_SCREENSHOT.replace(".png","-bug-"+width+".png")});
+  await page.evaluate(()=>window.quickFixture.bugs.reject=true);
+  await confirm.click();
+  await page.getByText(/预览已失效/).waitFor();
+  assert.equal(await confirm.count(),0);
+  await read.click();
+  await confirm.click({trial:true});
+  assert.equal(await page.getByText(/预览已失效/).count(),0);
+  await page.evaluate(()=>window.quickFixture.bugs.loseReply=true);
+  await confirm.evaluate(node=>{node.click();node.click();});
+  await button("重试原待办").waitFor();
+  assert.equal((await starts()).length,2);
+  await input.press("Escape");
+  await page.waitForFunction(()=>window.quickFixture.hidden===2);
+  await reopen();
+  assert.equal(await read.count(),0);
+  await button("重试原待办").click();
+  await page.waitForFunction(()=>window.quickFixture.hidden===3);
+  const [expired,original,retry]=await starts();
+  assert.deepEqual(Object.keys(original).sort(),["day","id","operationId","token"]);
+  assert.equal(original.day,"2026-12-29");
+  assert.equal(original.token,"b".repeat(32));
+  assert.notEqual(original.operationId,expired.operationId);
+  assert.notEqual(original.operationId,original.id);
+  assert.deepEqual(retry,original);
+  assert.equal(await page.evaluate(()=>window.quickFixture.bugs.ai.length),0);
+  assert.equal(await page.evaluate(()=>window.quickFixture.calls.length),1);
+  assert.ok(await page.evaluate(url=>window.quickFixture.bugs.reads.every(r=>r.url===url),url));
+  await page.close();
+  console.log("PASS: explicit Yunxiao preview, authorization and receipt replay",width);
+}
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
+  for(const width of [540,320])await checkBugLink(browser,width);
   for(const scheme of ["light","dark"])for(const width of [540,320]){
     const page=await browser.newPage({viewport:{width,height:width===540?112:108},colorScheme:scheme,timezoneId:"Asia/Shanghai"});
     await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));

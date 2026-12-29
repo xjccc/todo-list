@@ -42,6 +42,7 @@
     "allow-automation-start",
     "allow-automation-recheck",
     "allow-automation-decide",
+    "allow-automation-unlink-bug",
     "allow-automation-propose",
     "allow-automation-parse",
     "allow-desktop-permission",

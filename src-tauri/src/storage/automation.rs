@@ -35,6 +35,7 @@ pub struct Run {
 pub struct Listing {
     pub rules: Vec<Rule>,
     pub runs: Vec<Run>,
+    pub links: Vec<bug_links::Link>,
 }
 
 pub struct Work {
@@ -134,7 +135,11 @@ impl Store {
             ORDER BY (status='pending') DESC, id DESC",
         ))?;
         let runs: Vec<Run> = db(db(recent.query_map([], read_run))?.collect())?;
-        Ok(Listing { rules, runs })
+        Ok(Listing {
+            rules,
+            runs,
+            links: self.bug_links()?,
+        })
     }
 
     pub fn pending_actions(&self) -> Result<i64> {

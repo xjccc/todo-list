@@ -13,6 +13,7 @@ use url::Url;
 
 #[path = "integrations/yunxiao.rs"]
 mod yunxiao;
+pub use yunxiao::{BugAction, BugPreview, BugReceipt, parse_bug_url};
 pub use yunxiao::{Item, PipelineState, check_id, check_pipeline};
 
 #[cfg(test)]

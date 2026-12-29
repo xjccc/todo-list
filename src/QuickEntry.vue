@@ -13,13 +13,20 @@ import { alarmLabel, sceneIcon, taskIcon } from "./intent";
 import BatchPreview from "./BatchPreview.vue";
 import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type NewTask, type Task } from "./tasks";
 import QuickTimes from "./QuickTimes.vue";
+import QuickYunxiao from "./QuickYunxiao.vue";
+import { isBugUrl, startBug, type BugStart } from "./yunxiao";
+import { useActivationGuard } from "./useActivationGuard";
 import UiIcon from "./UiIcon.vue";
 
 const { scrolling, onScroll } = useScrollActivity();
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
-type EntryReceipt = { kind:"create"; request:QuickEntryRequest; keepDraft: boolean } | { kind:"edit"; request:QuickEditRequest };
+type EntryReceipt = { kind:"create"; request:QuickEntryRequest; keepDraft: boolean }
+  | { kind:"edit"; request:QuickEditRequest } | { kind:"bug"; request:BugStart };
 const pending=shallowRef<EntryReceipt|null>(null);
+const { locked:retryLocked, guard:guardRetry } = useActivationGuard();
+const bugPanel = ref<InstanceType<typeof QuickYunxiao>>();
+const bugUrl = computed(() => isBugUrl(draft.value.trim()) ? draft.value.trim() : "");
 const conflict=ref(false);
 const matches=ref<Task[]>([]), selected=ref(0), searching=ref(false), searchIssue=ref("");
 const edit=ref<{expected:Task;title:string;dueDate:string;dueTime:string;completed:boolean;query:string}|null>(null);
@@ -41,10 +48,11 @@ const clock = shallowRef(new Date());
 const today = computed(() => localDay(clock.value));
 const now = computed(() => localTime(clock.value));
 const creating = computed(() => !edit.value && !pending.value && !!draft.value.trim());
+const showBug = computed(() => !!bugUrl.value && creating.value && !composing.value && !batchText.value);
 const keepOriginal = ref(false);
 const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
-  ()=>creating.value && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
-const detected = computed(()=>smart.entry);
+  ()=>creating.value && !bugUrl.value && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
+const detected = computed(()=>bugUrl.value ? null : smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
@@ -116,6 +124,11 @@ const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
 const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing) return 366;
+  if (pending.value?.kind === "bug" && issue.value) return 186;
+  if (showBug.value) {
+    if (bugPanel.value?.hasPreview) return stacked.value ? 340 : 310;
+    return issue.value || bugPanel.value?.error ? 266 : 184;
+  }
   if (edit.value) {
     const editorHeight = stacked.value ? 224 : 238;
     return issue.value ? editorHeight + 90 : editorHeight;
@@ -154,7 +167,7 @@ function resetSearch(){
 async function search(){
   resetSearch();
   const query=newTitle.value, sequence=querySequence;
-  if(!query||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
+  if(!query||bugUrl.value||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
     await new Promise(resolve=>setTimeout(resolve,100));
@@ -172,10 +185,12 @@ async function search(){
     if(!closed&&sequence===querySequence)searching.value=false;
   }
 }
-watch(draft, value => {
+watch(draft, (value, previous) => {
   chosenLead.value = undefined;
   keepOriginal.value = false;
   notice.value = "";
+  if (!pending.value && isBugUrl(previous.trim())) issue.value = "";
+  if (bugUrl.value) manual.value = null;
   if (!value.trim()) {
     manual.value = null;
     if (issue.value === dateError || issue.value === timeError) issue.value = "";
@@ -202,7 +217,8 @@ function backToSearch(){
 }
 function activate(){
   if(busy.value)return;
-  if(pending.value){void write();return;}
+  if(pending.value){if (!retryLocked.value) void write();return;}
+  if (showBug.value) { void bugPanel.value?.read(); return; }
   if(searching.value||searchIssue.value||composing.value||smart.busy)return;
   const task=selectedTask.value;
   if(task)beginEdit(task);else void add();
@@ -281,6 +297,11 @@ async function submitNew(request: QuickEntryRequest) {
   resetSearch();
   await write();
 }
+function linkBug(url: string, token: string, day: string) {
+  if (busy.value || pending.value || !showBug.value || url !== bugUrl.value || day !== localDay()) return;
+  pending.value = {kind:"bug", request:{token,operationId:operationId(),id:operationId(),day}};
+  void write();
+}
 function addBatch(items: NewTask[]) {
   return submitNew({ operationId: operationId(), day: localDay(), items });
 }
@@ -354,6 +375,7 @@ async function write(){
   const receipt=pending.value;
   try{
     if(receipt.kind==="create")await shortcutApi.submit(receipt.request);
+    else if(receipt.kind==="bug")await startBug(receipt.request);
     else {
       const result=await shortcutApi.edit(receipt.request);
       if(result==="conflict"){
@@ -382,10 +404,15 @@ async function write(){
       return;
     }
     edit.value=null;draft.value="";
-    notice.value=receipt.kind==="create"?"已加入待办":"已保存待办";
+    notice.value=receipt.kind==="edit"?"已保存待办":"已加入待办";
   }catch(error){
     const message = String(error);
-    if (receipt.kind === "create" && "merge" in receipt.request && message.startsWith("TASK_CONFLICT:")) {
+    if (receipt.kind === "bug" && message.startsWith("YUNXIAO_REJECTED:")) {
+      pending.value = null;
+      guardRetry();
+      issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || "联动未生效，请重新读取云效缺陷。";
+      focusInput();
+    } else if (receipt.kind === "create" && "merge" in receipt.request && message.startsWith("TASK_CONFLICT:")) {
       pending.value = null;
       issue.value = message.slice("TASK_CONFLICT:".length).trim();
       void nextTick(()=>{void search();focusInput();});
@@ -394,7 +421,10 @@ async function write(){
       issue.value = message.slice("BATCH_REJECTED:".length).trim();
     } else {
       // The immutable pending request is now the only valid retry, even after hiding this window.
-      issue.value = "保存状态未确认；请重试原操作，不会重复保存。" + message;
+      if (receipt.kind === "bug") {
+        guardRetry();
+        issue.value = "云效联动状态未确认。请重试原待办，不会重复创建。";
+      } else issue.value = "保存状态未确认；请重试原操作，不会重复保存。" + message;
     }
     return;
   }
@@ -453,7 +483,7 @@ onBeforeUnmount(()=>{
         :aria-activedescendant="showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
         @paste="paste" @blur="cancelEarlyEnter" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
       <div class="hint">
-        <button v-if="creating && !manual && !detected && !composing" type="button" class="time-toggle"
+        <button v-if="creating && !manual && !detected && !composing && !showBug" type="button" class="time-toggle"
           aria-label="设置时间" title="设置新待办的时间，默认为今天" @click="setDeadline">
           <UiIcon name="calendar" :size="17" /><span v-if="!stacked">今天</span>
         </button>
@@ -463,8 +493,8 @@ onBeforeUnmount(()=>{
         <span v-if="showingResults && !stacked" class="directions" aria-hidden="true" title="上下键选择">
           <UiIcon name="arrow-up" :size="14" /><UiIcon name="arrow-down" :size="14" />
         </span>
-        <button ref="submitButton" type="submit" class="submit" :class="{ retry: pending }"
-          :disabled="busy||composing||(!pending&&(!draft.trim()||searching||smart.busy))"
+        <button v-if="!showBug" ref="submitButton" type="submit" class="submit" :class="{ retry: pending }"
+          :disabled="busy||composing||retryLocked||(!pending&&(!draft.trim()||searching||smart.busy))"
           :aria-label="busy?'保存中…':pending?'重试原待办':selectedTask?'编辑待办':'新建待办'"
           :title="selectedTask ? '回车编辑所选待办' : pending ? '重试原待办' : searchIssue ? '添加待办' : '回车添加待办'">
           <template v-if="busy||pending">{{busy?"保存中…":"重试原待办"}}</template>
@@ -477,6 +507,8 @@ onBeforeUnmount(()=>{
         </button>
       </div>
     </form>
+    <QuickYunxiao v-if="showBug" ref="bugPanel" :key="bugUrl" :url="bugUrl" :day="today"
+      :disabled="busy || retryLocked" @read="issue=''" @plain="add()" @start="linkBug"/>
     <div v-if="creating && ((!manual && detected) || alarm)" class="schedule">
       <template v-if="!manual && detected">
         <button type="button" class="detected" title="调整日期和时间" @click="setDeadline">
@@ -503,7 +535,7 @@ onBeforeUnmount(()=>{
       </span>
       <button v-if="!manual" type="button" class="cancel" @click="cancelDetection">保留原文</button>
     </div>
-    <SmartStrip v-if="creating && !composing && !batchText" :smart="smart" :today="today" :disabled="busy"
+    <SmartStrip v-if="creating && !composing && !batchText && !showBug" :smart="smart" :today="today" :disabled="busy"
       :duplicate="duplicate" :preview="previewEntry" @apply="editEntry" @merge="add" @focus="focusInput"/>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
       <div class="editor-title">

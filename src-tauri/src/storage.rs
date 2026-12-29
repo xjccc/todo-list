@@ -11,6 +11,8 @@ use std::{
 mod alarms;
 #[path = "storage/automation.rs"]
 pub(crate) mod automation;
+#[path = "storage/bug_links.rs"]
+pub(crate) mod bug_links;
 #[cfg(test)]
 #[path = "storage/planning_tests.rs"]
 mod planning_tests;
@@ -402,6 +404,7 @@ impl Store {
         };
         store.initialize()?;
         store.init_input_approvals()?;
+        store.init_bug_links()?;
         Ok(store)
     }
 

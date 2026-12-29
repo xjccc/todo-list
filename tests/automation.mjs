@@ -28,7 +28,14 @@ function installAutomation() {
         // one item can move another item's button to the same screen position.
         const runs = [...state.runs].sort((a,b)=>
           Number(b.status==="pending")-Number(a.status==="pending") || b.id-a.id);
-        return structuredClone({rules:state.rules,runs});
+        return structuredClone({rules:state.rules,runs,links:state.links});
+      }
+      case "automation_unlink_bug": {
+        const link=state.links.find(link=>link.taskId===args.taskId&&link.url===args.url);
+        if (!link) throw "联动已变化";
+        (state.unlinks??=[]).push(structuredClone(args));
+        state.links=state.links.filter(item=>item!==link);
+        return;
       }
       case "automation_pending": return state.runs.filter(run => run.status==="pending").length;
       case "integration_profile": return structuredClone(state.profile);
@@ -940,6 +947,36 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
 
 const approvalStamp="窗口与控件校验码 0123456789abcdef01234567 0123456789abcdef01234567.v2.012345.123456.234567.345678.456789 0123456789abcdef01234567\n";
 
+async function exerciseBugLinks(page, modal, button, fits) {
+  const url="https://devops.aliyun.com/projex/project/test/bug/1";
+  await page.evaluate(url=>{
+    const active={taskId:"local",url,number:"BMS-218",title:"检查表单校验",status:"处理中",detail:"已同步开始日期"};
+    window.automationFixture.links=[active,
+      {...active,taskId:"other",url:url+"2",number:"BMS-219",status:"同步失败",detail:"网络异常，请先核对云效中的工时记录"}];
+  },url);
+  await button("更多设置").click();
+  await button("执行中心").click();
+  await modal.getByText("处理中",{exact:true}).waitFor();
+  await modal.getByText(/网络异常/).waitFor();
+  assert.equal(await button("停止联动").count(),1);
+  await fits("yunxiao-links");
+  await button("停止联动").click();
+  const confirm=button("确认停止联动");
+  assert.equal(await confirm.isDisabled(),true);
+  await confirm.evaluate(node=>node.click());
+  assert.equal(await page.evaluate(()=>window.automationFixture.unlinks),undefined);
+  await button("取消").click();
+  await button("停止联动").click();
+  await confirm.click({trial:true});
+  await fits("yunxiao-unlink");
+  await confirm.evaluate(node=>{node.click();node.click();});
+  await modal.getByText("已停止后续联动",{exact:true}).waitFor();
+  assert.equal(await modal.getByText("BMS-218",{exact:true}).count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.unlinks),[{taskId:"local",url}]);
+  assert.equal(await button("停止联动").count(),0);
+  await button("关闭执行中心").click();
+}
+
 async function exerciseBackgroundFillAndClick(page, modal, button, fits) {
   const fill="BMS 联调 · 第 1/2 步\n「Safari」中的「#entry」 · textfield\n"+approvalStamp+
     "后台定位填写，仅向原空文本框写入一次。若目标窗口自行前置，仍按原控件写入，不模拟按键，应用可能自动保存\nTL-080";
@@ -1435,6 +1472,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseControlStates(page,modal,button,addStep,fits);
     await page.reload();
     await exerciseCenterRecovery(page,modal,button,fits);
+    await page.reload();
+    await exerciseBugLinks(page,modal,button,fits);
     await page.reload();
     await exerciseBackgroundFillAndClick(page,modal,button,fits);
     await page.reload();

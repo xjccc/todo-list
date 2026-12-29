@@ -8,6 +8,8 @@
   "permissions": [
     "allow-hide-quick-entry",
     "allow-quick-entry-submit",
+    "allow-quick-yunxiao-preview",
+    "allow-quick-yunxiao-start",
     "allow-quick-entry-search",
     "allow-quick-entry-edit",
     "allow-quick-entry-expand",

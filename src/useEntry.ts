@@ -136,6 +136,9 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     window.clearTimeout(timer);
     const text = draft.value.trim(), config = prefs.value;
     if (!text || !config?.autoSend || !available.value || !canSend()) return;
+    // A pasted work item can contain private project identifiers, even in
+    // a link we cannot import or when surrounded by ordinary task text.
+    if (/devops\.aliyun\.com/i.test(text)) return;
     // Simple local parses never consume a request in hybrid mode.
     if (config.mode === "hybrid" && (local.value || Array.from(text).length < 3)) return;
     timer = window.setTimeout(() => {

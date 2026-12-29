@@ -2,13 +2,17 @@
 //! host, including when a pipeline references a repository on another server.
 use super::{Connections, client, decode, https, send};
 use crate::storage::Result;
-use reqwest::{RequestBuilder, header::HeaderValue};
+use reqwest::{Method, RequestBuilder, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const BASE: &str = "https://openapi-rdc.aliyuncs.com/oapi/v1";
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[path = "yunxiao_lifecycle.rs"]
+mod lifecycle;
+pub use lifecycle::{BugAction, BugPreview, BugReceipt, parse_bug_url};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
     pub number: String,
@@ -82,19 +86,24 @@ struct Identifier {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Status {
+    id: Option<String>,
     display_name: Option<String>,
     name: Option<String>,
+}
+
+impl Status {
+    fn label(&self) -> Option<&str> {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(self.name.as_deref())
+    }
 }
 
 impl Workitem {
     fn checked(self) -> Result<Item> {
         check_id(&self.id)?;
-        let status = self
-            .status
-            .display_name
-            .filter(|s| !s.trim().is_empty())
-            .or(self.status.name)
-            .ok_or("工作项缺少状态")?;
+        let status = self.status.label().ok_or("工作项缺少状态")?.to_owned();
         for (field, limit) in [
             (&self.serial_number, 128),
             (&self.subject, 2000),
@@ -189,17 +198,21 @@ fn pipeline_result(bytes: &[u8], id: u64, run: u64) -> Result<PipelineState> {
 }
 
 impl Connections {
+    fn request(&self, product: &str, path: &str, body: Option<Value>) -> Result<RequestBuilder> {
+        match body {
+            Some(data) => Ok(self.api_request(Method::POST, product, path)?.json(&data)),
+            None => self.api_request(Method::GET, product, path),
+        }
+    }
+
     // Only private, fixed API paths reach this function. Dynamic path
     // components must be validated before formatting.
-    fn request(&self, product: &str, path: &str, body: Option<Value>) -> Result<RequestBuilder> {
+    fn api_request(&self, method: Method, product: &str, path: &str) -> Result<RequestBuilder> {
         self.ready("workitem")?;
         let org = &self.0.organization_id;
+        check_id(org)?;
         let endpoint = format!("{BASE}/{product}/organizations/{org}/{path}");
-        let client = client()?;
-        let request = match body {
-            Some(data) => client.post(endpoint).json(&data),
-            None => client.get(endpoint),
-        };
+        let request = client()?.request(method, endpoint);
         let mut header = HeaderValue::from_str(&self.0.token).map_err(|_| "云效访问令牌无效")?;
         header.set_sensitive(true);
         Ok(request.header("x-yunxiao-token", header))

@@ -3,6 +3,7 @@ import type { AiConfig } from "./assistant";
 import { operationId, wallMinutes, type Task } from "./tasks";
 
 import { desktopLabels, desktopStep, isDesktop, type DesktopKind } from "./desktopSteps";
+import { isBugLink, type BugLink } from "./yunxiao";
 export { isDesktop, type DesktopKind };
 
 export const actions = {
@@ -81,7 +82,7 @@ export interface Run {
   waitingForFocus?: boolean;
   output: string;
 }
-export interface AutomationState { rules: Rule[]; runs: Run[] }
+export interface AutomationState { rules: Rule[]; runs: Run[]; links?: BugLink[]; linkIssue?: boolean }
 export interface Profile {
   organizationId: string;
   hasToken: boolean;
@@ -99,7 +100,15 @@ export interface Credentials {
 }
 
 export const automation = {
-  list: () => invoke<AutomationState>("automation_list"),
+  async list() {
+    const result = await invoke<AutomationState>("automation_list");
+    if (result.links != null) {
+      const links = Array.isArray(result.links) ? result.links.filter(isBugLink) : [];
+      result.linkIssue = !Array.isArray(result.links) || links.length !== result.links.length;
+      result.links = links;
+    }
+    return result;
+  },
   pending: () => invoke<number>("automation_pending"),
   save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null) =>
     invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask }),

@@ -464,6 +464,85 @@ pub(crate) fn notify_task_change(app: &AppHandle) {
         .fetch_add(1, Ordering::AcqRel);
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickBug {
+    token: String,
+    title: String,
+    number: String,
+    status: String,
+    start_status: String,
+    done_status: String,
+    planned_start: Option<String>,
+    planned_finish: Option<String>,
+}
+
+#[tauri::command]
+pub async fn quick_yunxiao_preview(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+) -> Result<QuickBug> {
+    only(&window, WINDOW)?;
+    crate::integrations::parse_bug_url(&url)?;
+    let client = crate::integrations::load()?;
+    client.ready("workitem")?;
+    let db = app.state::<Database>();
+    let now = db.with(|s| s.local_minute())?;
+    let preview = client
+        .preview_bug(
+            &url,
+            crate::integrations::BugAction::Start,
+            &now[..10],
+            None,
+        )
+        .await?;
+    if crate::integrations::load()?.revision() != client.revision() {
+        return Err("云效连接已更改，请重新读取".into());
+    }
+    let token = db.with(|s| s.issue_bug(&url, client.revision(), &preview))?;
+    Ok(QuickBug {
+        token,
+        title: preview.item.title,
+        number: preview.item.number,
+        status: preview.item.status,
+        start_status: preview.start_status,
+        done_status: preview.done_status,
+        planned_start: preview.planned_start,
+        planned_finish: preview.planned_finish,
+    })
+}
+
+#[tauri::command]
+pub fn quick_yunxiao_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    operation_id: String,
+    id: String,
+    day: String,
+    token: String,
+) -> Result<()> {
+    only(&window, WINDOW)?;
+    let runtime = app.state::<ShortcutRuntime>();
+    let _submitting = runtime
+        .gate
+        .begin_submit()
+        .ok_or("快速输入窗正在处理，请重试原请求")?;
+    if app
+        .state::<Database>()
+        .with(|s| s.bug_started(&operation_id, &token, &id, &day))?
+    {
+        return Ok(());
+    }
+    let client =
+        crate::integrations::load().map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+    app.state::<Database>()
+        .with(|store| store.start_bug(&token, &operation_id, &id, &day, client.revision()))
+        .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+    notify_task_change(&app);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn quick_entry_submit(
     app: AppHandle,

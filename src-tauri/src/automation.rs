@@ -72,6 +72,15 @@ pub fn automation_decide(
 }
 
 #[tauri::command]
+pub fn automation_unlink_bug(
+    database: State<Database>,
+    task_id: String,
+    url: String,
+) -> Result<()> {
+    database.with(|s| s.unlink_bug(&task_id, &url))
+}
+
+#[tauri::command]
 pub fn automation_parse(prompt: String) -> Result<crate::automation_ai::Draft> {
     crate::automation_language::parse(&prompt)
 }
@@ -168,6 +177,14 @@ pub fn start(app: &AppHandle) {
                     initialized = false;
                 }
                 Ok(None) => {
+                    // The same dispatcher owns all writes. Never hold a SQLite
+                    // transaction during a cloud request or delay a granted step.
+                    if matches!(
+                        crate::storage::bug_links::process(&database).await,
+                        Ok(true)
+                    ) {
+                        continue;
+                    }
                     if let Ok(count) = database.with(|s| attention_count(s)) {
                         if count > alert_count
                             && let Some(main) = app.get_webview_window("main")

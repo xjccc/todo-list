@@ -101,7 +101,49 @@ impl Node {
         nodes
     }
 
-    fn bind(&self, kind: Kind, hash: &mut Sha256, mut outer: Option<&mut Outer>, toolbar: bool) {
+    // Only normalize explicitly identified, passive live output in the
+    // document between steps. Other static text can identify a recipient.
+    fn feedback(&self, inherited: bool) -> bool {
+        if !matches!(
+            self.role.as_str(),
+            "group"
+                | "status"
+                | "statictext"
+                | "text"
+                | "output"
+                | "description"
+                | "generic"
+                | "definition"
+        ) || self
+            .states
+            .iter()
+            .any(|s| !matches!(s.as_str(), "focused" | "busy"))
+            || self
+                .available_actions
+                .iter()
+                .any(|a| !matches!(a.as_str(), "ScrollTo" | "RightClick" | "SetFocus"))
+        {
+            return false;
+        }
+        if let Some(id) = &self.native_id {
+            let name = id.value.to_ascii_lowercase();
+            return id.kind == "ax_dom_identifier"
+                && (matches!(name.as_str(), "status" | "counter" | "inputs" | "clicks")
+                    || ["-status", "_status", "-counter", "_counter", "focus"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix)));
+        }
+        inherited || matches!(self.role.as_str(), "status" | "output")
+    }
+
+    fn bind(
+        &self,
+        kind: Kind,
+        hash: &mut Sha256,
+        mut outer: Option<&mut Outer>,
+        toolbar: bool,
+        live: Option<bool>,
+    ) {
         if self.excluded(kind) {
             return;
         }
@@ -110,18 +152,20 @@ impl Node {
                 hash.update(b"<document>");
                 scope.structure.update(b"<document>");
                 // Bind every visible node inside, including nested documents.
-                self.bind(kind, &mut scope.page, None, false);
+                let live = (scope.layout == Layout::Flow).then_some(false);
+                self.bind(kind, &mut scope.page, None, false, live);
                 return;
             }
             if self.presentation_only() {
                 // Unwrap, never discard children. Global resolution and duplicate
                 // checks have already inspected the original tree.
                 if let Some(child) = self.children.first() {
-                    child.bind(kind, hash, outer, toolbar);
+                    child.bind(kind, hash, outer, toolbar, live);
                 }
                 return;
             }
         }
+        let live = live.map(|parent| self.feedback(parent));
         let outside_button = outer.is_some() && toolbar && self.role == "button";
         let mut states: Vec<_> = self
             .states
@@ -133,7 +177,11 @@ impl Node {
         let token = serde_json::json!([
             self.role,
             self.subrole,
-            self.name,
+            if live == Some(true) {
+                None
+            } else {
+                self.name.as_ref()
+            },
             self.native_id,
             states,
             !outside_button && self.eligible(kind)
@@ -147,14 +195,14 @@ impl Node {
         if toolbar
             && outer
                 .as_ref()
-                .is_some_and(|scope| scope.layout == Layout::AfterFocus)
+                .is_some_and(|scope| scope.layout != Layout::Exact)
         {
             for child in self.toolbar_contents() {
-                child.bind(kind, hash, outer.as_deref_mut(), toolbar);
+                child.bind(kind, hash, outer.as_deref_mut(), toolbar, live);
             }
         } else {
             for child in &self.children {
-                child.bind(kind, hash, outer.as_deref_mut(), toolbar);
+                child.bind(kind, hash, outer.as_deref_mut(), toolbar, live);
             }
         }
         if let Some(scope) = outer {
@@ -241,6 +289,7 @@ fn code(hash: Sha256) -> String {
 enum Layout {
     Exact,
     AfterFocus,
+    Flow,
 }
 
 pub(super) fn stamp(view: &Capture, kind: Kind, scoped: bool) -> Result<String> {
@@ -258,6 +307,10 @@ pub(super) fn check_after_focus(before: &Capture, after: &Capture) -> Result<()>
     Ok(())
 }
 
+pub(super) fn flow_stamp(view: &Capture) -> Result<String> {
+    bind_view(view, Kind::AppCheck, Some(Layout::Flow))
+}
+
 fn bind_view(view: &Capture, kind: Kind, layout: Option<Layout>) -> Result<String> {
     let mut owner = Sha256::new();
     owner.update(serde_json::to_vec(&(&view.owner, kind)).map_err(|_| CHANGED)?);
@@ -265,7 +318,7 @@ fn bind_view(view: &Capture, kind: Kind, layout: Option<Layout>) -> Result<Strin
     let mut outer = layout.map(|mode| Outer::new(&owner, mode));
     view.snapshot
         .tree
-        .bind(kind, &mut context, outer.as_mut(), false);
+        .bind(kind, &mut context, outer.as_mut(), false, None);
     let mut bound = code(context);
     let page = if let Some(scope) = outer {
         scope.finish(&mut bound)

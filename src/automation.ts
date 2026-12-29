@@ -68,6 +68,9 @@ export const statuses = {
   pending: "待确认", running: "执行中", succeeded: "已执行", failed: "执行失败",
   unknown: "结果待核对", skipped: "已跳过", cancelled: "已取消", watching: "跟踪中",
 } as const;
+interface FlowOffer { token: string; steps: string[] }
+export type ApprovalAction = "skip" | "step" | "flow";
+export type InputMode = "foreground" | "backgroundOnly";
 export interface Run {
   id: number;
   ruleId: string;
@@ -79,6 +82,8 @@ export interface Run {
   detail: string;
   permissionDenied: boolean;
   foregroundAvailable?: boolean;
+  backgroundOnlyAvailable?: boolean;
+  flowOffer?: FlowOffer | null;
   waitingForFocus?: boolean;
   output: string;
 }
@@ -99,6 +104,19 @@ export interface Credentials {
   expectedRevision: string;
 }
 
+// Never infer a wider approval from a saved rule or from the text of a card.
+function validOffer(value: unknown, index: number): value is FlowOffer {
+  if (!value || typeof value !== "object" || !Number.isInteger(index) || index < 0
+    || !("token" in value) || typeof value.token !== "string" || !/^[0-9a-f]{32}$/.test(value.token)
+    || !("steps" in value) || !Array.isArray(value.steps)
+    || value.steps.length < 2 || index + value.steps.length > 8) return false;
+  return Array.from(value.steps).every((line: unknown, i) => {
+    const prefix = "第 " + (index + i + 1) + " 步 · ";
+    return typeof line === "string" && line.startsWith(prefix) && !!line.slice(prefix.length).trim()
+      && !/[\p{Cc}\u2028\u2029]/u.test(line) && line.length <= 256;
+  });
+}
+
 export const automation = {
   async list() {
     const result = await invoke<AutomationState>("automation_list");
@@ -106,6 +124,11 @@ export const automation = {
       const links = Array.isArray(result.links) ? result.links.filter(isBugLink) : [];
       result.linkIssue = !Array.isArray(result.links) || links.length !== result.links.length;
       result.links = links;
+    }
+    for (const run of result.runs) {
+      if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim()
+        || !validOffer(run.flowOffer, run.stepIndex))
+        run.flowOffer = null;
     }
     return result;
   },
@@ -118,11 +141,15 @@ export const automation = {
     if (typeof result !== "boolean") throw "窗口核对结果不完整。";
     return result;
   },
-  decide: (run: Run, approve: boolean, foreground: boolean) =>
-    invoke<void>("automation_decide", {
+  async decide(run: Run, action: ApprovalAction, input?: InputMode) {
+    if (action === "flow" && (!run.flowOffer || input === "foreground")) throw "请重新核对确认范围。";
+    const approve = action !== "skip";
+    return invoke<void>("automation_decide", {
       id: run.id, approve, expectedDetail: run.detail,
-      ...(approve && foreground ? { foreground: true } : {}),
-    }),
+      ...(approve && input ? { [input]: true } : {}),
+      ...(action === "flow" ? { flowToken: run.flowOffer?.token } : {}),
+    });
+  },
   start: (rule: Rule) => invoke<void>("automation_start", { ruleId: rule.id, expected: rule }),
   profile: () => invoke<Profile>("integration_profile"),
   saveProfile: (input: Credentials) => invoke<void>("integration_save", { ...input }),

@@ -44,13 +44,16 @@ fn focused_inputs(node: &Node) -> usize {
     usize::from(focused) + node.children.iter().map(focused_inputs).sum::<usize>()
 }
 
-pub(super) fn live_focus(driver: &impl Driver, field: &Control) -> Result<()> {
+fn has_focus(driver: &impl Driver, field: &Control) -> Result<bool> {
     let state: ElementFocus = driver.read(&["is", &field.reference, "--property", "focused"])?;
-    if state.reference != field.reference
-        || state.property != "focused"
-        || !state.applicable
-        || !state.result
-    {
+    if state.reference != field.reference || state.property != "focused" || !state.applicable {
+        return Err("应用无法核实焦点，未发送正文（FIELD_FOCUS_UNKNOWN）".into());
+    }
+    Ok(state.result)
+}
+
+pub(super) fn live_focus(driver: &impl Driver, field: &Control) -> Result<()> {
+    if !has_focus(driver, field)? {
         return Err("未能核实原文本框的应用内焦点，未发送正文（FIELD_FOCUS_LOST）".into());
     }
     Ok(())
@@ -153,11 +156,22 @@ impl Field {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write(
     driver: &impl Driver,
     step: &Step,
     text: &str,
     preview: &str,
+) -> Reply<Outcome> {
+    write_mode(driver, step, text, preview, false)
+}
+
+pub(super) fn write_mode(
+    driver: &impl Driver,
+    step: &Step,
+    text: &str,
+    preview: &str,
+    background_only: bool,
 ) -> Reply<Outcome> {
     if step.kind != Kind::AppFill || !step.confirm || !input::single_line(text) {
         return Err(Blocked("后台定位填写条件已变化，未发送正文".into()));
@@ -166,26 +180,40 @@ pub(super) fn write(
     ready(driver, &initial.control).map_err(Blocked)?;
     let target = &initial.view.owner.window;
     let original = FrontWindow::read(driver, target).map_err(Blocked)?;
-    let (fresh, pinned) = if initial.control.field_focused {
-        // No focus request was sent. Require the original strict binding.
-        (
-            Field::approved(driver, step, preview)
+    let (fresh, pinned) =
+        if initial.control.field_focused || has_focus(driver, &initial.control).map_err(Blocked)? {
+            // No focus request was sent. Require the original strict binding.
+            (
+                Field::approved(driver, step, preview)
+                    .map_err(Blocked)?
+                    .control,
+                original,
+            )
+        } else if background_only {
+            // A zero-length selection does not request AXFocused or send input.
+            // Its effect is provider-dependent, so re-check both focus scopes.
+            original.recheck(driver, target).map_err(Blocked)?;
+            let selector = super::flow::field_selector(&initial.view, &initial.control)
+                .ok_or_else(|| {
+                    Blocked("无法确认输入框标识，未发送正文（CARET_TARGET_CHANGED）".into())
+                })?;
+            driver.place_caret(target, &selector).map_err(Blocked)?;
+            original.recheck(driver, target).map_err(Blocked)?;
+            let fresh = initial.after_focus(driver, step, false).map_err(Blocked)?;
+            live_focus(driver, &initial.control).map_err(Blocked)?;
+            (fresh, original)
+        } else {
+            let focus: input::WriteReceipt =
+                driver.invoke(&["focus", &initial.control.reference], None)?;
+            if !focus.focus_sent() {
+                return Err(Blocked(
+                    "应用内聚焦未核实，未发送正文（FOCUS_UNVERIFIED）".into(),
+                ));
+            }
+            initial
+                .resolve_focused(driver, step, &original)
                 .map_err(Blocked)?
-                .control,
-            original,
-        )
-    } else {
-        let focus: input::WriteReceipt =
-            driver.invoke(&["focus", &initial.control.reference], None)?;
-        if !focus.focus_sent() {
-            return Err(Blocked(
-                "应用内聚焦未核实，未发送正文（FOCUS_UNVERIFIED）".into(),
-            ));
-        }
-        initial
-            .resolve_focused(driver, step, &original)
-            .map_err(Blocked)?
-    };
+        };
     ready(driver, &fresh).map_err(Blocked)?;
     if !fresh.field_focused {
         return Err(Blocked(

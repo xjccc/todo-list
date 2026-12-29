@@ -53,6 +53,14 @@ impl WebField {
 }
 
 impl Driver for WebField {
+    fn place_caret(&self, _: &discovery::Window, selector: &str) -> Result<()> {
+        assert_eq!(selector, "#entry");
+        if self.change == "no-caret" {
+            return Err("CARET_UNAVAILABLE".into());
+        }
+        assert!(!self.focused.replace(true));
+        Ok(())
+    }
     fn invoke<T: DeserializeOwned>(&self, args: &[&str], text: Option<&str>) -> native::Reply<T> {
         assert!(!args.contains(&"--headed") && !args.contains(&TEXT));
         let focused = self.focused.get();
@@ -176,6 +184,9 @@ impl Driver for WebField {
                     receipt["disposition"]["delivery"] = json!("delivered_unverified");
                 }
                 receipt
+            }
+            "is" if !focused => {
+                json!({"ref":args[1],"property":"focused","applicable":true,"result":false})
             }
             "is" => {
                 assert!(matches!(
@@ -445,4 +456,220 @@ fn unrelated_captures_still_reject_a_focus_edge_with_identical_window_details() 
     assert!(matches!(inspect(&d, &step.app, step.kind), Err(reason) if reason == CHANGED));
     assert_eq!(d.focused_snapshots.get(), 1);
     assert!(!d.sent.get());
+}
+
+#[test]
+fn strict_caret_verifies_both_focus_scopes_and_never_falls_back() {
+    for change in [
+        "none",
+        "no-caret",
+        "front",
+        "duplicate",
+        "autofill",
+        "page",
+        "blur",
+    ] {
+        let d = WebField::new(change);
+        let step = d.app.step(Kind::AppFill, "#entry");
+        let preview = prepare_preview(&d, &step, TEXT).unwrap();
+        assert!(preview.background_available);
+        let result = focused_value::write_mode(&d, &step, TEXT, &preview.detail, true);
+        assert_eq!(result.is_ok(), change == "none", "{change}");
+        assert_eq!(d.sent.get(), change == "none");
+        if change == "no-caret" {
+            assert!(!d.focused.get())
+        }
+    }
+}
+
+fn form(button: &str) -> WebField {
+    let mut d = WebField::new("none");
+    let page = &mut d.app.snapshot["tree"]["children"][0]["children"];
+    page[0]["name"] = json!("待办验收框");
+    page[1] = json!({"role":"button","name":button,"ref_id":"@s123:e3",
+        "native_id":{"kind":"ax_dom_identifier","value":"check"},"available_actions":["Click"]});
+    d
+}
+
+fn sequence(d: &WebField) -> Vec<Step> {
+    vec![
+        d.app.step(Kind::AppFill, "待办验收框"),
+        d.app.step(Kind::AppClick, "#check"),
+    ]
+}
+
+fn offered(d: &WebField, steps: &[Step]) -> Preview {
+    prepare_scope(d, &steps[0], TEXT, 0, steps, None).unwrap()
+}
+
+#[test]
+fn batch_requires_the_real_control_label_and_stops_before_sensitive_actions() {
+    for name in [
+        "核对",
+        "核对验收码",
+        "发送",
+        "核对并发送",
+        "批量删除",
+        "同意",
+        "转账",
+        "",
+    ] {
+        let d = form(name);
+        let mut steps = sequence(&d);
+        steps.push(d.app.step(Kind::AppClear, "#entry"));
+        let preview = offered(&d, &steps);
+        assert!(preview.background_available);
+        assert_eq!(
+            preview.plan.is_some(),
+            matches!(name, "核对" | "核对验收码")
+        );
+        if let Some(plan) = preview.plan {
+            assert_eq!(plan.steps.len(), 2);
+            assert!(plan.steps[0].contains(TEXT) && plan.steps[1].contains(name));
+        }
+        assert!(d.app.writes.borrow().is_empty() && !d.focused.get());
+    }
+    let mut d = form("核对");
+    let mut steps = sequence(&d);
+    steps[1].app = "其他应用".into();
+    assert!(offered(&d, &steps).plan.is_none());
+    d.app.snapshot["tree"]["children"][0]["children"][1]["native_id"]["value"] = json!("send");
+    steps[1] = d.app.step(Kind::AppClick, "#send");
+    assert!(offered(&d, &steps).plan.is_none());
+    let mut d = form("核对");
+    d.app.snapshot["tree"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"webarea","name":"另一个文档"}));
+    assert!(offered(&d, &sequence(&d)).plan.is_none());
+}
+
+#[test]
+fn batch_checks_the_document_and_exact_value_again_after_form_feedback() {
+    let mut d = form("核对");
+    let steps = sequence(&d);
+    d.app.snapshot["tree"]["children"][0]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(
+            json!({"role":"group","native_id":{"kind":"ax_dom_identifier","value":"status"},
+        "children":[{"role":"statictext","name":"请填写"}]}),
+        );
+    let plan = offered(&d, &steps).plan.unwrap();
+    d.focused.set(true);
+    d.sent.set(true);
+    d.app.snapshot["tree"]["children"][0]["children"][2]["children"][0]["name"] = json!("已填写");
+    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.clone()));
+    assert!(check(&d).is_ok());
+    d.change = "partial";
+    assert!(check(&d).err().unwrap().contains("FLOW_VALUE_CHANGED"));
+    for change in [
+        "page",
+        "layout-tab",
+        "layout-account",
+        "layout-selection",
+        "layout-recipient",
+    ] {
+        d.change = change;
+        assert!(check(&d).is_err(), "{change}");
+    }
+    d.change = "none";
+    d.app.snapshot["tree"]["children"][0]["children"][1]["name"] = json!("发送");
+    assert!(check(&d).is_err());
+}
+
+#[test]
+fn grants_are_session_scoped_one_use_and_only_move_to_the_next_confirmed_row() -> Result<()> {
+    use crate::{automation_plan::Rule, storage::Store};
+    for case in [
+        "single", "strict", "both", "expired", "restart", "regular", "stale",
+    ] {
+        let mut store = Store::open(std::path::Path::new(":memory:"))?;
+        let d = form("核对");
+        let mut steps = sequence(&d);
+        steps.push(d.app.step(Kind::AppClick, "#check"));
+        let preview = offered(&d, &steps);
+        let operation=serde_json::from_value(json!({"type":"createBatch","items":[{"id":"local","title":TEXT,"dueDate":null,"dueTime":null}]})).unwrap();
+        store.apply("add", "2026-12-29", &operation)?;
+        let rule: Rule = serde_json::from_value(
+            json!({"id":"rule","taskId":"local","name":"验证","enabled":true,
+            "trigger":"manual","offsetMinutes":0,"workitemId":"","requireStatus":"","steps":steps}),
+        )
+        .unwrap();
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let first = store.next_work()?.unwrap();
+        let now = store.local_minute()?;
+        let id = first.run.id;
+        assert!(!store.authorize_preview(&first, TEXT, &now, true, Some(&preview))?);
+        let card = serde_json::to_value(store.automations()?.runs.remove(0)).unwrap();
+        let token = card["flowOffer"]["token"].as_str().unwrap();
+        assert_eq!(token.len(), 32);
+        assert!(store.decide_flow(id, TEXT, "invalid").is_err());
+        assert!(store.decide_flow(id, "different", token).is_err());
+        match case {
+            "single" => store.decide_checked(id, true, TEXT)?,
+            "strict" => store.decide_background(id, TEXT, None)?,
+            "both" => store.decide_background(id, TEXT, Some(token))?,
+            _ => store.decide_flow(id, TEXT, token)?,
+        }
+        assert!(store.decide_flow(id, TEXT, token).is_err());
+        let mut approved = store.next_work()?.unwrap();
+        if case == "stale" {
+            approved.task.title = "已改动".into();
+        }
+        if case == "expired" {
+            store.expire_test_grant();
+        }
+        let sent = store.authorize_preview(&approved, TEXT, &now, true, Some(&preview))?;
+        if matches!(case, "stale" | "expired") {
+            assert!(!sent && store.next_work()?.is_none());
+            continue;
+        }
+        assert!(sent);
+        store.succeed_with_target_active(&approved, "完成")?;
+        if matches!(case, "single" | "strict") {
+            assert!(store.next_work_with_focus(false)?.is_none());
+            assert!(store.next_work()?.unwrap().grant.is_none());
+            continue;
+        }
+        if case == "restart" {
+            store.recover_actions()?;
+        }
+        let second = store.next_work_with_focus(false)?.unwrap();
+        let continuation = second.grant.as_ref().and_then(|g| g.continuation(1));
+        assert_eq!(continuation.is_some(), case != "restart");
+        d.focused.set(true);
+        d.sent.set(true);
+        let next = prepare_scope(&d, &steps[1], "", 1, &[], continuation)?;
+        assert_eq!(
+            store.authorize_preview(&second, "检查", &now, false, Some(&next))?,
+            case != "restart"
+        );
+        if case != "restart" {
+            store.succeed(&second, "检查已发出")?;
+            let last = store.next_work()?.unwrap();
+            assert!(last.grant.is_none());
+            assert!(!store.authorize(&last, "第三步", &now)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_completed_value_condition_is_read_again_before_a_flow_click() {
+    let mut d = form("核对");
+    let mut steps = sequence(&d);
+    steps[0].kind = Kind::AppRequire;
+    steps[0].target = "#entry".into();
+    steps[0].text = TEXT.into();
+    let plan = offered(&d, &steps).plan.unwrap();
+    d.focused.set(true);
+    d.sent.set(true);
+    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    assert!(check(&d).is_ok());
+    d.change = "partial";
+    assert!(check(&d).err().unwrap().contains("FLOW_VALUE_CHANGED"));
+    d.app.snapshot["tree"]["children"][0]["children"][0]["name"] = json!("收件人");
+    assert!(offered(&d, &steps).plan.is_none());
 }

@@ -79,7 +79,7 @@ function insertVariable(variable: string) {
     <p v-if="isDesktopState(step.kind)">确认后核对控件状态。已符合要求时不重复操作，无法核实时停止。</p>
     <p v-else-if="spec?.note || notes[step.kind]">{{ spec?.note || notes[step.kind] }}</p>
     <p v-if="spec?.foreground" class="caution">前台操作，可能切换窗口或移动指针。</p>
-    <div v-if="mustConfirm(step.kind)" class="required"><UiIcon name="lock" :size="14"/> 需要逐次确认</div>
+    <div v-if="mustConfirm(step.kind)" class="required"><UiIcon name="lock" :size="14"/> 执行前需确认</div>
     <label v-else class="checklabel"><input type="checkbox" class="switch" v-model="step.confirm">执行前确认</label>
     <p v-if="!step.confirm && (step.kind==='wecom'||step.kind==='webhook')" class="caution">触发后自动发送，保存前请核对连接和正文。</p>
   </section>

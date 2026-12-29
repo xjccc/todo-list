@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import { actions, automation, isDesktop, makeRule, needsConnection, statuses, triggerLabel,
+import { actions, automation, isDesktop, makeRule, needsConnection, statuses, triggerLabel, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
@@ -37,11 +37,12 @@ const rules = computed(() => state.value?.rules.filter(rule => tab.value === "te
 const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
-const foreground = shallowRef<Pick<Run, "id" | "detail">>();
+const inputChoice = shallowRef<{ run: Run; mode: InputMode }>();
 const windowFocused = ref(document.hasFocus());
 const loadingApprovals = ref(false);
 const checks = useApprovalChecks(state, (run, allowForeground) => {
-  if (!allowForeground && foreground.value?.id === run.id) foreground.value = undefined;
+  const choice = inputChoice.value;
+  if (choice?.run.id === run.id && choice.mode === "foreground" && !allowForeground) inputChoice.value = undefined;
   guard();
 });
 function approvalBlocked(run: Run) {
@@ -74,9 +75,17 @@ function cancel() {
   else if (dirty.value) discarding.value = true;
   else discard();
 }
-function hasNewApproval(previous: Run[], current: Run[]) {
-  const pending = new Map(previous.filter(run => run.status === "pending").map(run => [run.id, run.detail]));
-  return current.some(run => run.status === "pending" && pending.get(run.id) !== run.detail);
+function sameApproval(a: Run, b: Run) {
+  return a.id === b.id && a.ruleId === b.ruleId && a.taskId === b.taskId && a.stepIndex === b.stepIndex
+    && a.detail === b.detail && a.foregroundAvailable === b.foregroundAvailable
+    && a.backgroundOnlyAvailable === b.backgroundOnlyAvailable && a.flowOffer?.token === b.flowOffer?.token
+    && a.flowOffer?.steps.length === b.flowOffer?.steps.length
+    && (!a.flowOffer || a.flowOffer.steps.every((line, i) => line === b.flowOffer?.steps[i]));
+}
+function approvalsChanged(previous: Run[], current: Run[]) {
+  const before = previous.filter(run => run.status === "pending");
+  const after = current.filter(run => run.status === "pending");
+  return after.length !== before.length || after.some((run, i) => !sameApproval(run, before[i]));
 }
 async function load(review = false) {
   loadingApprovals.value = review && tab.value === "runs";
@@ -91,9 +100,11 @@ async function load(review = false) {
       const result = await automation.list();
       if (current === generation) {
         // A new approval can appear under the click that brought us back.
-        if (tab.value === "runs" && (!state.value || hasNewApproval(state.value.runs, result.runs))) guard();
-        if (foreground.value && !result.runs.some(foregroundSelected)) {
-          foreground.value = undefined;
+        if (tab.value === "runs" && (!state.value || approvalsChanged(state.value.runs, result.runs))) guard();
+        const choice = inputChoice.value;
+        if (choice && (!result.runs.some(selectedInput)
+          || (loadingApprovals.value && (choice.run.flowOffer || choice.mode === "backgroundOnly")))) {
+          inputChoice.value = undefined;
           guard();
         }
         state.value = result;
@@ -124,7 +135,7 @@ function onWindowFocus() {
 }
 function select(value: Tab) {
   if (busy.value || dirty.value || deleting.value) return;
-  if (tab.value !== value) foreground.value = undefined;
+  if (tab.value !== value) inputChoice.value = undefined;
   tab.value = value;
   profile.value = undefined;
   issue.value = notice.value = "";
@@ -228,26 +239,27 @@ async function start(rule: Rule, event: MouseEvent, allowLater = false) {
   }
   void write(() => automation.start(rule), "已请求手动执行，请核对步骤", "runs");
 }
-function canUseForeground(run: Run) {
-  return run.status === "pending" && run.foregroundAvailable === true
-    && typeof run.detail === "string" && checks.current(run)?.foreground !== false;
+function canUseInput(run: Run, mode: InputMode) {
+  if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string") return false;
+  return mode === "backgroundOnly" ? run.backgroundOnlyAvailable === true
+    : run.foregroundAvailable === true && checks.current(run)?.foreground !== false;
 }
-function foregroundSelected(run: Run) {
-  const choice = foreground.value;
-  return !!choice && choice.id === run.id && choice.detail === run.detail && canUseForeground(run);
+function selectedInput(run: Run) {
+  const choice = inputChoice.value;
+  if (choice && sameApproval(choice.run, run) && canUseInput(run, choice.mode)) return choice.mode;
 }
-function toggleForeground(run: Run) {
-  if (approvalBlocked(run) || !canUseForeground(run)) return;
-  foreground.value = foregroundSelected(run) ? undefined : { id: run.id, detail: run.detail };
+function toggleInput(run: Run, mode: InputMode) {
+  if (approvalBlocked(run) || !state.value?.runs.includes(run) || !canUseInput(run, mode)) return;
+  inputChoice.value = selectedInput(run) === mode ? undefined : { run, mode };
   guard();
 }
-function approve(run: Run, value: boolean, event: MouseEvent) {
-  if (blocked.value || event.detail > 1 || !state.value?.runs.includes(run)) return;
-  if (value && approvalBlocked(run)) return;
-  const useForeground = value && foregroundSelected(run);
-  foreground.value = undefined;
+function approve(run: Run, action: ApprovalAction, event: MouseEvent) {
+  if (blocked.value || event.detail > 1 || run.status !== "pending" || !state.value?.runs.includes(run)) return;
+  if (action !== "skip" && approvalBlocked(run)) return;
+  const input = selectedInput(run);
+  inputChoice.value = undefined;
   // The refreshed card owns the decision status, including fast completions.
-  void write(() => automation.decide(run, value, useForeground));
+  void write(() => automation.decide(run, action, input));
 }
 async function copy(run: Run) {
   issue.value = notice.value = "";
@@ -267,7 +279,7 @@ function preventRepeatedActivation(event: KeyboardEvent) {
 function show() {
   const el = dialog.value;
   if (!el || el.open) return;
-  foreground.value = undefined;
+  inputChoice.value = undefined;
   try { el.showModal(); }
   catch { unavailable.value = true; return; }
   unavailable.value = !el.open;
@@ -363,21 +375,43 @@ onBeforeUnmount(() => {
             <AutomationPermission v-if="run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
             <button type="button" v-if="run.output" @click="copy(run)">复制结果</button>
-            <template v-if="canUseForeground(run)">
-              <label class="checklabel">
-                <input type="checkbox" :disabled="approvalBlocked(run)" :checked="foregroundSelected(run)"
-                  :aria-describedby="'foreground-'+run.id" @change="toggleForeground(run)">
-                仅本次前台输入
-              </label>
-              <p :id="'foreground-'+run.id">
-                <template v-if="foregroundSelected(run)">本次改用前台输入。确认后会切到目标窗口，仅在普通空文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。完成后切回待办，保持标签页和接收人不变。</template>
-                <template v-else>勾选并确认后会切到目标窗口模拟输入。</template>
+            <template v-if="canUseInput(run, 'backgroundOnly') || canUseInput(run, 'foreground')">
+              <div class="input-options">
+                <label v-if="canUseInput(run, 'backgroundOnly')" class="checklabel">
+                  <input type="checkbox" :disabled="approvalBlocked(run)" :checked="selectedInput(run)==='backgroundOnly'"
+                    :aria-describedby="'input-'+run.id" @change="toggleInput(run, 'backgroundOnly')">
+                  仅后台，不请求聚焦
+                </label>
+                <label v-if="canUseInput(run, 'foreground')" class="checklabel">
+                  <input type="checkbox" :disabled="approvalBlocked(run)" :checked="selectedInput(run)==='foreground'"
+                    :aria-describedby="'input-'+run.id" @change="toggleInput(run, 'foreground')">
+                  仅本次前台输入
+                </label>
+              </div>
+              <p :id="'input-'+run.id">
+                <template v-if="selectedInput(run)==='foreground'">本次改用前台输入，仅执行当前步骤。确认后会切到目标窗口，仅在普通空文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。完成后切回待办，保持标签页和接收人不变。</template>
+                <template v-else-if="selectedInput(run)==='backgroundOnly'">本次确认的填写都仅用后台。优先复用已有焦点，必要时在空框定位光标。不主动切窗，检测到切窗或无法核实时停止。</template>
+                <template v-else-if="canUseInput(run, 'foreground')">前台输入会切窗模拟按键，仅执行此步。</template>
+                <template v-else>仅后台模式遇到切窗会停止。</template>
               </p>
             </template>
-            <footer v-if="run.status==='pending'">
-              <button type="button" :disabled="blocked" @click="approve(run, false, $event)">跳过</button>
-              <button type="button" class="primary" :disabled="approvalBlocked(run)" @click="approve(run, true, $event)">
-                {{ foregroundSelected(run) ? "确认前台输入" : "确认执行" }}
+            <div v-if="run.flowOffer && selectedInput(run)!=='foreground'" :id="'flow-'+run.id" class="flow-preview">
+              <strong>仅本次连续执行，敏感步骤另行确认</strong>
+              <ol>
+                <li v-for="(line, i) in run.flowOffer.steps" :key="i">{{ line }}</li>
+              </ol>
+            </div>
+            <footer v-if="run.status==='pending'" :class="{ flow: run.flowOffer && selectedInput(run)!=='foreground' }">
+              <button type="button" :disabled="blocked" @click="approve(run, 'skip', $event)">跳过</button>
+              <template v-if="run.flowOffer && selectedInput(run)!=='foreground'">
+                <button type="button" :disabled="approvalBlocked(run)" @click="approve(run, 'step', $event)">仅执行此步</button>
+                <button type="button" class="primary" :key="run.flowOffer.token" :aria-describedby="'flow-'+run.id"
+                  :disabled="approvalBlocked(run)" @click="approve(run, 'flow', $event)">
+                  确认执行 {{ run.flowOffer.steps.length }} 步
+                </button>
+              </template>
+              <button v-else type="button" class="primary" :disabled="approvalBlocked(run)" @click="approve(run, 'step', $event)">
+                {{ selectedInput(run)==="foreground" ? "确认前台输入" : "确认执行" }}
               </button>
             </footer>
           </article>
@@ -415,7 +449,7 @@ onBeforeUnmount(() => {
               <button type="button" class="danger" :disabled="blocked || !!deleting" @click="requestDelete(rule, $event)">删除</button>
             </div>
             <template v-if="deferredStart?.rule===rule && !deleting && task(rule.taskId)?.completed===false">
-              <p>如果第 {{ deferredStart.indexes.map(i => i+1).join('、') }} 步的控件稍后才出现，可在每步执行前检查并确认。仍找不到时会停止。</p>
+              <p>如果第 {{ deferredStart.indexes.map(i => i+1).join('、') }} 步的控件稍后才出现，可在每步执行前重新检查。仍找不到时会停止。</p>
               <button type="button" :disabled="blocked" @click="start(rule, $event, true)">逐步检查并执行</button>
             </template>
           </article>
@@ -455,6 +489,12 @@ nav button:first-child { flex: 1.55; }
 .line { justify-content: space-between; align-items: start; }
 .line span { flex: none; color: var(--brand-ink); font-size: 12px; }
 .pending { background: var(--brand-soft); border-color: var(--selection-border); }
+.input-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.input-options .checklabel { gap: 3px; font-size: 12px; }
+.input-options input { margin: 0; }
+.flow-preview { display: grid; gap: 4px; padding: 8px; border-radius: 9px; background: var(--field); font-size: 12px; }
+.flow-preview strong { color: var(--brand-ink); }
+.flow-preview ol { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; user-select: text; }
 .check-error { color: var(--danger); font-size: 12px; line-height: 1.48; }
 .output { white-space: pre-wrap; user-select: text; }
 .buttons { flex-wrap: wrap; }
@@ -463,6 +503,8 @@ nav button:first-child { flex: 1.55; }
 .actions-center :deep(footer) { display: flex; gap: 7px; }
 .actions-center :deep(footer button) { flex: 1; min-height: 32px; }
 .actions-center :deep(footer button:not(.primary)) { background: var(--soft); }
+.actions-center footer.flow button { flex: auto; padding: 6px 4px; font-size: 12px; }
+.actions-center footer.flow button.primary { flex-grow: 2; }
 .message { display: grid; gap: 6px; }
 .empty { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
 .empty svg { color: var(--brand-ink); }

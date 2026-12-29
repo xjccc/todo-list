@@ -293,6 +293,9 @@ fn decode_reply<T: DeserializeOwned>(
 }
 
 pub(super) trait Driver {
+    fn place_caret(&self, _window: &super::discovery::Window, _selector: &str) -> Result<()> {
+        Err("无法在后台定位光标，未请求聚焦或发送正文（CARET_UNAVAILABLE）".into())
+    }
     fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Reply<T>;
     fn read<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
         self.invoke(args, None).map_err(DispatchError::message)
@@ -353,6 +356,10 @@ pub(crate) fn clear_window_state() {
 }
 
 impl Driver for Session {
+    #[cfg(target_os = "macos")]
+    fn place_caret(&self, window: &super::discovery::Window, selector: &str) -> Result<()> {
+        super::mac_caret::place(window, selector)
+    }
     fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> Reply<T> {
         let mut cmd = Command::new(self.executable);
         // Disallow ambient session, tracing and helper overrides.

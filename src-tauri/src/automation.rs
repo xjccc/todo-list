@@ -61,7 +61,21 @@ pub fn automation_decide(
     approve: bool,
     foreground: Option<bool>,
     expected_detail: String,
+    flow_token: Option<String>,
+    background_only: Option<bool>,
 ) -> Result<()> {
+    if background_only == Some(true) || flow_token.is_some() {
+        if !approve || foreground == Some(true) {
+            return Err("流程授权、仅后台与前台输入选择不兼容".into());
+        }
+        if background_only == Some(true) {
+            return database
+                .with(|s| s.decide_background(id, &expected_detail, flow_token.as_deref()));
+        }
+        if let Some(token) = flow_token {
+            return database.with(|s| s.decide_flow(id, &expected_detail, &token));
+        }
+    }
     if foreground == Some(true) {
         if !approve {
             return Err("仅确认执行时可选择前台输入".into());

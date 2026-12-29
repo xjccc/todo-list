@@ -1,6 +1,8 @@
 //! Queue operations finish under the application's database lock. Never keep a
 //! transaction across an external call. Only the single native worker dispatches.
 use super::*;
+#[path = "flow_grants.rs"]
+mod flow_grants;
 use crate::automation_plan::{Kind, Rule, Step, Trigger};
 
 // Keep v6 queued rows cancellable by all existing triggers. Ordinary queued
@@ -27,6 +29,9 @@ pub struct Run {
     pub detail: String,
     pub permission_denied: bool,
     pub foreground_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_offer: Option<flow_grants::Offer>,
+    pub background_only_available: bool,
     pub waiting_for_focus: bool,
     pub output: String,
 }
@@ -46,6 +51,7 @@ pub struct Work {
     pub previous: String,
     pub force_confirm: bool,
     pub foreground: bool,
+    pub(crate) grant: Option<flow_grants::Grant>,
 }
 
 impl Work {
@@ -73,6 +79,8 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         step_index: row.get::<_, u8>("step_index")? as usize,
         detail,
         permission_denied,
+        flow_offer: None,
+        background_only_available: false,
         waiting_for_focus,
         foreground_available: row.get("foreground_available")?,
         output: row.get("output")?,
@@ -108,6 +116,7 @@ impl Store {
     // The choice lives on this connection only. NULL is an offer, 0 and 1 are
     // explicit, one-step decisions. Losing the row can never select a mode.
     pub(super) fn init_input_approvals(&self) -> Result<()> {
+        flow_grants::init(&self.connection)?;
         db(self.connection.execute_batch(
             "CREATE TEMP TABLE input_approvals(id INTEGER PRIMARY KEY, detail TEXT NOT NULL, foreground INTEGER);
              CREATE TEMP TRIGGER clear_input_approval AFTER UPDATE OF status ON main.automation_runs
@@ -134,7 +143,10 @@ impl Store {
                OR id IN (SELECT id FROM automation_runs ORDER BY id DESC LIMIT 100)
             ORDER BY (status='pending') DESC, id DESC",
         ))?;
-        let runs: Vec<Run> = db(db(recent.query_map([], read_run))?.collect())?;
+        let mut runs: Vec<Run> = db(db(recent.query_map([], read_run))?.collect())?;
+        for run in runs.iter_mut().filter(|run| run.status == "pending") {
+            flow_grants::describe(&self.connection, run)?;
+        }
         Ok(Listing {
             rules,
             runs,
@@ -281,11 +293,19 @@ impl Store {
         } else {
             Decision::Skip
         };
-        self.record_decision(id, decision, expected_detail)
+        self.record_decision(id, decision, expected_detail, None, false)
     }
 
     pub fn decide_foreground(&mut self, id: i64, expected_detail: &str) -> Result<()> {
-        self.record_decision(id, Decision::Foreground, expected_detail)
+        self.record_decision(id, Decision::Foreground, expected_detail, None, false)
+    }
+
+    pub fn decide_flow(&mut self, id: i64, detail: &str, token: &str) -> Result<()> {
+        self.record_decision(id, Decision::Approve, detail, Some(token), false)
+    }
+
+    pub fn decide_background(&mut self, id: i64, detail: &str, token: Option<&str>) -> Result<()> {
+        self.record_decision(id, Decision::Approve, detail, token, true)
     }
 
     fn record_decision(
@@ -293,8 +313,11 @@ impl Store {
         id: i64,
         decision: Decision,
         expected_detail: &str,
+        token: Option<&str>,
+        strict: bool,
     ) -> Result<()> {
         let tx = db(self.connection.transaction())?;
+        flow_grants::select(&tx, id, expected_detail, token, strict)?;
         let approve = decision != Decision::Skip;
         let selected = decision == Decision::Foreground;
         let status = if approve { "approved" } else { "skipped" };
@@ -325,7 +348,7 @@ impl Store {
 
     pub fn recover_actions(&mut self) -> Result<()> {
         let tx = db(self.connection.transaction())?;
-        db(tx.execute_batch("UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
+        db(tx.execute_batch("DELETE FROM flow_grants; UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
             WHERE status='running';
             UPDATE automation_runs SET status='queued',force_confirm=1 WHERE status IN ('approved','queued');
             UPDATE automation_runs SET force_confirm=1 WHERE status='watching';"))?;
@@ -408,6 +431,7 @@ impl Store {
             previous,
             force_confirm: true,
             foreground: false,
+            grant: None,
         })
     }
 
@@ -433,7 +457,7 @@ impl Store {
             FROM automation_runs a JOIN automation_rules r ON a.rule_id=r.id
             WHERE (a.status='queued' AND (?1 OR a.next_poll IS NOT ?2))
                OR a.status='approved' OR (a.status='watching' AND a.next_poll<=unixepoch())
-            ORDER BY a.id LIMIT 1",params![main_focused,ON_MAIN_FOCUS],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
+            ORDER BY EXISTS(SELECT 1 FROM flow_grants WHERE id=a.id AND expires IS NOT NULL) DESC,a.id LIMIT 1",params![main_focused,ON_MAIN_FOCUS],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
                 r.get::<_,String>("binding")?,r.get::<_,bool>("force_confirm")?,r.get::<_,Option<String>>("previous_output")?))).optional())?;
         let Some((run, config, binding, force_confirm, previous)) = row else {
             return Ok(None);
@@ -453,6 +477,7 @@ impl Store {
         };
         let foreground = run.status == "approved" && self.input_decision(&run)? == Some(true);
         Ok(Some(Work {
+            grant: flow_grants::active(&self.connection, run.id)?,
             foreground,
             run,
             task,
@@ -477,12 +502,24 @@ impl Store {
     }
 
     // An approval authorizes the displayed content, never a new payload.
+    #[cfg(test)]
     pub fn authorize_with_input(
         &mut self,
         work: &Work,
         detail: &str,
         now: &str,
         foreground_available: bool,
+    ) -> Result<bool> {
+        self.authorize_preview(work, detail, now, foreground_available, None)
+    }
+
+    pub fn authorize_preview(
+        &mut self,
+        work: &Work,
+        detail: &str,
+        now: &str,
+        foreground_available: bool,
+        preview: Option<&crate::desktop_actions::Preview>,
     ) -> Result<bool> {
         let run = &work.run;
         let approved = run.status == "approved";
@@ -496,6 +533,10 @@ impl Store {
             } else {
                 "确认后内容发生变化，请重新发起并核对".to_string()
             })
+        } else if let Some(grant) = &work.grant
+            && !grant.valid(&self.connection, work, preview)?
+        {
+            Some("本次流程授权已过期或目标变化，未执行（FLOW_EXPIRED）".into())
         } else if (work.foreground && (!approved || !available))
             || (approved && fill && self.input_decision(run)? != Some(work.foreground))
         {
@@ -511,7 +552,8 @@ impl Store {
             ))?;
             return Ok(false);
         }
-        let dispatch = approved || !confirmation;
+        let dispatch = approved || !confirmation || work.grant.is_some();
+        let summary = work.grant.as_ref().map(|g| g.summary(detail));
         let new_status = if dispatch { "running" } else { "pending" };
         let tx = db(self.connection.transaction())?;
         let count = db(tx.execute(
@@ -520,13 +562,19 @@ impl Store {
              WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6",
             params![
                 new_status,
-                detail,
+                summary.as_deref().unwrap_or(detail),
                 run.id,
                 run.status,
                 work.foreground,
                 run.detail
             ],
         ))?;
+        if count == 1
+            && !dispatch
+            && let Some(preview) = preview
+        {
+            flow_grants::issue(&tx, work, detail, preview)?;
+        }
         if count == 1 && !dispatch && available {
             db(tx.execute(
                 "INSERT INTO input_approvals(id,detail) VALUES(?1,?2)",
@@ -606,18 +654,24 @@ impl Store {
                 params![output, work.rule.id, id],
             ))?;
         }
+        let mut child = None;
         if updated == 1
             && let Some(next) = work.rule.steps.get(work.run.step_index + 1)
         {
             // Capture the next desktop approval only once the user has returned to Todo.
-            let wake = (await_return && next.kind.is_desktop()).then_some(ON_MAIN_FOCUS);
-            db(tx.execute(
+            let wake = (await_return && next.kind.is_desktop() && !flow_grants::covers_next(work))
+                .then_some(ON_MAIN_FOCUS);
+            let inserted=db(tx.execute(
                 "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,next_poll)
-                 SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm,?2
+                 SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm OR ?3,?2
                  FROM automation_runs WHERE id=?1 AND stopped=0",
-                params![id, wake],
+                params![id, wake,work.grant.is_some()],
             ))?;
+            if inserted == 1 {
+                child = Some(tx.last_insert_rowid());
+            }
         }
+        flow_grants::advance(&tx, work, child)?;
         db(tx.commit())
     }
 }
@@ -625,3 +679,12 @@ impl Store {
 #[cfg(test)]
 #[path = "automation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+impl Store {
+    pub(crate) fn expire_test_grant(&self) {
+        self.connection
+            .execute("UPDATE temp.flow_grants SET expires=unixepoch()-1", [])
+            .unwrap();
+    }
+}

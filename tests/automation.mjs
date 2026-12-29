@@ -334,7 +334,7 @@ async function exerciseControlStates(page, modal, button, addStep, fits) {
   await last.getByLabel("应用名称").fill("项目管理");
   await last.getByRole("button",{name:"选控件"}).click();
   await button("#archived").click();
-  assert.equal(await modal.getByText("需要逐次确认",{exact:true}).count(),4);
+  assert.equal(await modal.getByText("执行前需确认",{exact:true}).count(),4);
   assert.equal(await modal.getByRole("group",{name:"操作步骤"}).locator("textarea,input[type=checkbox]").count(),0);
   await fits("control-states-editor");
   await button("预览操作").click();
@@ -977,6 +977,100 @@ async function exerciseBugLinks(page, modal, button, fits) {
   await button("关闭执行中心").click();
 }
 
+async function exerciseFlowApproval(page, modal, button, fits) {
+  const detail="BMS 联调 · 第 1/3 步\n「Safari」中的「#entry」 · textfield\n"+approvalStamp+"后台定位填写\nTL-080";
+  const steps=["第 1 步 · 填写 #entry · TL-080","第 2 步 · 点击 核对验收码（#check）"];
+  const offer={token:"a".repeat(32),steps};
+  const run={id:1,ruleId:"form",taskId:"local",name:"连续填写",scheduledAt:"2026-12-29 09:31",
+    status:"pending",stepIndex:0,detail,output:"",foregroundAvailable:true,backgroundOnlyAvailable:true,flowOffer:offer};
+  await page.evaluate(({run,steps})=>{
+    const f=window.automationFixture;
+    f.acceptDecision=f.holdCheck=true;
+    f.rules=[{id:"form",taskId:"local",name:run.name,steps:[...steps,{kind:"appForegroundPress"}]}];
+    f.runs=[run,{...run,id:2,flowOffer:{...run.flowOffer,token:"b".repeat(32)}}];
+  },{run,steps:safariSteps});
+  const card=modal.getByRole("article").first();
+  const flow=card.getByRole("button",{name:"确认执行 2 步"});
+  const background=card.getByRole("checkbox",{name:"仅后台，不请求聚焦"});
+  const foreground=card.getByRole("checkbox",{name:"仅本次前台输入"});
+  const decisions=()=>page.evaluate(()=>window.automationFixture.decisions);
+  const update=async changes=>{
+    await page.evaluate(({run,changes})=>window.automationFixture.runs=[{...run,...changes}],{run,changes});
+    await button("刷新执行中心").click();
+  };
+  await button("更多设置").click();
+  await button("执行中心").click();
+  await page.waitForFunction(()=>!!window.automationFixture.releaseCheck);
+  await assertBlockedAfterGuard(page,flow);
+  await page.evaluate(()=>window.automationFixture.releaseCheck());
+  await flow.click({trial:true});
+  assert.deepEqual(await card.getByRole("listitem").allInnerTexts(),steps);
+  assert.equal(await foreground.isChecked(),false);
+  assert.equal(await background.isChecked(),false);
+  await fits("flow-confirm");
+  await clickTwiceAtSamePoint(page,flow,modal.getByText("已确认",{exact:true}));
+  const first={id:2,approve:true,expectedDetail:detail,flowToken:"b".repeat(32)};
+  assert.deepEqual(await decisions(),[first]);
+  await background.check();
+  await card.getByText(/优先复用已有焦点/).waitFor();
+  assert.equal(await flow.isDisabled(),true);
+  await foreground.check();
+  assert.equal(await background.isChecked(),false);
+  assert.equal(await flow.count(),0);
+  assert.equal(await button("仅执行此步").count(),0);
+  await background.check();
+  assert.equal(await foreground.isChecked(),false);
+  await flow.click({trial:true});
+  await fits("flow-background");
+  await flow.click();
+  await modal.getByText("已确认",{exact:true}).nth(1).waitFor();
+  assert.deepEqual(await decisions(),[first,
+    {id:1,approve:true,expectedDetail:detail,flowToken:offer.token,backgroundOnly:true}]);
+
+  // The id and current detail can survive a change to later steps. Never
+  // send a token from the old card, or allow an earlier choice to carry over.
+  await update({id:3});
+  await background.check();
+  const old=await flow.elementHandle();
+  await page.evaluate(()=>{
+    const offer=window.automationFixture.runs[0].flowOffer;
+    offer.token="c".repeat(32);
+    offer.steps[1]="第 2 步 · 点击 新按钮（#other）";
+  });
+  await page.clock.fastForward(5500);
+  await card.getByText(/新按钮/).waitFor();
+  assert.equal(await background.isChecked(),false);
+  await old.evaluate(el=>el.click());
+  assert.equal((await decisions()).length,2);
+  await background.check();
+  await button("仅执行此步").click();
+  assert.deepEqual((await decisions()).at(-1),{id:3,approve:true,expectedDetail:detail,backgroundOnly:true});
+  await update({id:4});
+  await foreground.check();
+  await button("确认前台输入").click();
+  assert.deepEqual((await decisions()).at(-1),{id:4,approve:true,expectedDetail:detail,foreground:true});
+  await update({id:5});
+  await background.check();
+  await button("跳过").click();
+  assert.deepEqual((await decisions()).at(-1),{id:5,approve:false,expectedDetail:detail});
+
+  const invalid=[null,{...offer,token:"a".repeat(31)},{...offer,steps:steps.slice(0,1)},
+    {...offer,steps:[steps[0],null]},{...offer,steps:[steps[1],steps[0]]},
+    {...offer,steps:[steps[0],steps[1]+"\n伪造"]},{...offer,steps:[steps[0],steps[1]+"字".repeat(256)]},
+    {...offer,steps:Array.from({length:9},(_,i)=>"第 "+(i+1)+" 步 · 核对")}];
+  await page.evaluate(({run,invalid})=>{
+    window.automationFixture.runs=invalid.map((flowOffer,i)=>({...run,id:10+i,flowOffer,backgroundOnlyAvailable:"true"}));
+  },{run,invalid});
+  await button("刷新执行中心").click();
+  await button("确认执行").nth(invalid.length-1).waitFor();
+  assert.equal(await modal.getByRole("listitem").count(),0);
+  assert.equal(await background.count(),0);
+  await button("确认执行").first().click();
+  assert.deepEqual((await decisions()).at(-1),{id:9+invalid.length,approve:true,expectedDetail:detail});
+  assert.equal((await decisions()).length,6);
+  await button("关闭执行中心").click();
+}
+
 async function exerciseBackgroundFillAndClick(page, modal, button, fits) {
   const fill="BMS 联调 · 第 1/2 步\n「Safari」中的「#entry」 · textfield\n"+approvalStamp+
     "后台定位填写，仅向原空文本框写入一次。若目标窗口自行前置，仍按原控件写入，不模拟按键，应用可能自动保存\nTL-080";
@@ -1474,6 +1568,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseCenterRecovery(page,modal,button,fits);
     await page.reload();
     await exerciseBugLinks(page,modal,button,fits);
+    await page.reload();
+    await exerciseFlowApproval(page,modal,button,fits);
     await page.reload();
     await exerciseBackgroundFillAndClick(page,modal,button,fits);
     await page.reload();

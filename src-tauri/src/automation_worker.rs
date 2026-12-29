@@ -109,10 +109,18 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         // Bind the method to the displayed approval, then recompute it on
         // confirmation. Never infer the method by parsing user-supplied text.
         let payload = text.clone();
-        let preview =
-            tokio::task::spawn_blocking(move || desktop_actions::preview(&target, &payload))
-                .await
-                .map_err(|_| "读取应用控件失败")??;
+        let index = work.run.step_index;
+        let remaining = if work.rule.connected() {
+            vec![]
+        } else {
+            work.rule.steps[index..].to_vec()
+        };
+        let continuation = work.grant.as_ref().and_then(|g| g.continuation(index));
+        let preview = tokio::task::spawn_blocking(move || {
+            desktop_actions::preview(&target, &payload, index, &remaining, continuation)
+        })
+        .await
+        .map_err(|_| "读取应用控件失败")??;
         detail.push_str(&preview.detail);
         detail.push('\n');
         Some(preview)
@@ -132,13 +140,13 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         }
         _ => detail.push_str(&step.describe(&text)),
     }
-    Ok(Preparation::Ready(Prepared {
+    Ok(Preparation::Ready(Box::new(Prepared {
         detail,
         text,
         ai,
         connection: client,
         desktop_preview,
-    }))
+    })))
 }
 
 // Read-only verification of a card that may have outlived the window state.
@@ -171,7 +179,7 @@ pub(crate) async fn recheck_pending(db: &Database, id: i64, expected: &str) -> R
 
 enum Preparation {
     Skip(String),
-    Ready(Prepared),
+    Ready(Box<Prepared>),
 }
 enum Response {
     Blocked(String),
@@ -193,8 +201,12 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
             let target = step.clone();
             let foreground = work.foreground;
+            let strict = work
+                .grant
+                .as_ref()
+                .is_some_and(|g| g.strict_at(work.run.step_index));
             let delivery = tokio::task::spawn_blocking(move || {
-                desktop_actions::perform(&target, &text, &preview, foreground)
+                desktop_actions::perform(&target, &text, preview, foreground, strict)
             })
             .await
             .map_err(|_| "桌面操作中断，请核对应用内结果")?;
@@ -309,12 +321,18 @@ pub async fn process_with_focus(
         .desktop_preview
         .as_ref()
         .is_some_and(|p| p.foreground_available);
-    if !db
-        .with(|s| s.authorize_with_input(&work, &prepared.detail, &s.local_minute()?, can_type))?
-    {
+    if !db.with(|s| {
+        s.authorize_preview(
+            &work,
+            &prepared.detail,
+            &s.local_minute()?,
+            can_type,
+            prepared.desktop_preview.as_ref(),
+        )
+    })? {
         return Ok(());
     }
-    let outcome = perform(db, requests, &work, prepared).await;
+    let outcome = perform(db, requests, &work, *prepared).await;
     db.with(|store| match outcome {
         Ok(Response::Stop(reason)) => store.end_action(id, "skipped", &reason, ""),
         Ok(Response::Blocked(reason)) => store.end_action(id, "failed", &reason, ""),

@@ -32,7 +32,7 @@ function missingField(step: Step, index: number) {
   const kind = step.kind;
   const spec = desktopStep(kind);
   if (spec) {
-    if (!step.confirm) return "桌面步骤需要逐次确认";
+    if (!step.confirm) return "桌面步骤需要执行前确认";
     if (spec.target !== "system" && !step.app.trim()) return "请填写应用";
     if (spec.target === "control" && !step.target.trim()) return "请填写控件";
     if (spec.target === "notification" && !step.target.trim()) return "请填写通知标题";
@@ -196,7 +196,7 @@ function sample(value: string) {
       </section>
       <template v-if="hasDesktop">
         <AutomationPermission v-if="rule.steps.some(needsDesktopPermission)" @recheck="checkApps"/>
-        <p>预检只在本机检查目标，不执行操作。桌面步骤需逐次确认。</p>
+        <p>预检只在本机检查目标，不执行操作。可连续执行的步骤会列在同一张确认卡上，敏感步骤另行确认。</p>
         <p v-if="rule.steps.some(s=>isDesktopState(s.kind))">控件已处于目标状态时不会重复操作，无法核实时停止。</p>
       </template>
       <p>已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>

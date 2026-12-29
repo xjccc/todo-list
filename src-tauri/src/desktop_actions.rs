@@ -42,6 +42,8 @@ use discovery::{Owner, Problem};
 mod approval;
 pub(crate) use approval::{change_reason, recheck_reason};
 
+#[path = "desktop_actions/flow.rs"]
+pub(crate) mod flow;
 #[path = "desktop_actions/focused_value.rs"]
 mod focused_value;
 #[path = "desktop_actions/foreground.rs"]
@@ -50,6 +52,9 @@ mod foreground;
 mod front_window;
 #[path = "desktop_actions/input.rs"]
 mod input;
+#[cfg(target_os = "macos")]
+#[path = "desktop_actions/mac_caret.rs"]
+mod mac_caret;
 
 #[path = "desktop_actions/preflight.rs"]
 mod preflight;
@@ -438,9 +443,31 @@ pub(crate) struct Preview {
     pub detail: String,
     pub foreground_available: bool,
     pub fill: Option<FillMethod>,
+    pub plan: Option<flow::Plan>,
+    pub background_available: bool,
+    continuation: Option<flow::Plan>,
+    background_only: bool,
 }
 
+impl Preview {
+    pub(crate) fn continuation(&self) -> Option<&flow::Plan> {
+        self.continuation.as_ref()
+    }
+}
+
+#[cfg(test)]
 fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Preview> {
+    prepare_scope(driver, step, text, 0, &[], None)
+}
+
+fn prepare_scope(
+    driver: &impl Driver,
+    step: &Step,
+    text: &str,
+    index: usize,
+    remaining: &[Step],
+    continuation: Option<flow::Plan>,
+) -> Result<Preview> {
     step.validate()?;
     if !step.kind.is_control() || step.kind == Kind::AppWait {
         if step.kind.needs_access() {
@@ -455,14 +482,26 @@ fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Prev
             detail,
             foreground_available: false,
             fill: None,
+            plan: None,
+            background_available: false,
+            continuation: None,
+            background_only: false,
         });
     }
-    let (mut detail, control) = locate(driver, step)?;
+    let view = inspect(driver, &step.app, step.kind)?;
+    let (mut detail, control) = locate_in(&view, step)?;
+    if let Some(plan) = &continuation {
+        plan.verify(driver, &view, step)?;
+    }
     controls::bind_value(driver, step, &control, &mut detail)?;
     let mut preview = Preview {
         detail,
         foreground_available: false,
         fill: None,
+        plan: None,
+        background_available: false,
+        continuation,
+        background_only: false,
     };
     if step.kind == Kind::AppDrag {
         let view = inspect(driver, &step.app, step.kind)?;
@@ -483,11 +522,22 @@ fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Prev
         preview.fill = Some(choice.method);
         preview.foreground_available = step.confirm && choice.foreground;
     }
+    preview.background_available = preview.fill == Some(FillMethod::FocusedValue)
+        && flow::field_selector(&view, &control).is_some();
+    if preview.continuation.is_none() {
+        preview.plan = flow::offer(&view, index, remaining, text, preview.fill);
+    }
     Ok(preview)
 }
 
-pub(crate) fn preview(step: &Step, text: &str) -> Result<Preview> {
-    prepare_preview(&Session::new()?, step, text)
+pub(crate) fn preview(
+    step: &Step,
+    text: &str,
+    index: usize,
+    remaining: &[Step],
+    continuation: Option<flow::Plan>,
+) -> Result<Preview> {
+    prepare_scope(&Session::new()?, step, text, index, remaining, continuation)
 }
 
 #[derive(Deserialize)]
@@ -522,14 +572,27 @@ impl DispatchError {
     }
 }
 
+#[cfg(test)]
 fn dispatch(
     driver: &impl Driver,
     step: &Step,
     text: &str,
     preview: &str,
 ) -> std::result::Result<(), DispatchError> {
+    dispatch_bound(driver, step, text, preview, None)
+}
+
+fn dispatch_bound(
+    driver: &impl Driver,
+    step: &Step,
+    text: &str,
+    preview: &str,
+    continuation: Option<&flow::Plan>,
+) -> native::Reply<()> {
     use DispatchError::{Blocked, Uncertain};
-    let (observed, control) = locate(driver, step).map_err(Blocked)?;
+    step.validate().map_err(Blocked)?;
+    let view = inspect(driver, &step.app, step.kind).map_err(Blocked)?;
+    let (observed, control) = locate_in(&view, step).map_err(Blocked)?;
     if observed != preview {
         return Err(Blocked(approval::dispatch_reason(preview, &observed)));
     }
@@ -539,6 +602,9 @@ fn dispatch(
         kind if kind.is_desktop_state() => return state::apply(driver, &control),
         Kind::AppClick => {
             preflight::actionable(driver, "click", &control.reference).map_err(Blocked)?;
+            if let Some(plan) = continuation {
+                plan.verify(driver, &view, step).map_err(Blocked)?;
+            }
             driver.invoke(&["click", &control.reference], None)
         }
         Kind::AppFill => {
@@ -605,11 +671,18 @@ pub(crate) enum Outcome {
 pub(crate) fn perform(
     step: &Step,
     text: &str,
-    preview: &Preview,
+    mut preview: Preview,
     foreground: bool,
+    background_only: bool,
 ) -> native::Reply<Outcome> {
+    if background_only && (!preview.background_available || foreground) {
+        return Err(DispatchError::Blocked(
+            "仅后台输入不可用，本次未执行".into(),
+        ));
+    }
+    preview.background_only = background_only;
     let session = Session::new().map_err(DispatchError::Blocked)?;
-    execute(&session, step, text, preview, foreground)
+    execute(&session, step, text, &preview, foreground)
 }
 
 fn execute(
@@ -654,10 +727,22 @@ fn execute(
     } else {
         match preview.fill {
             Some(FillMethod::FocusedValue) => {
-                return focused_value::write(driver, step, text, &preview.detail);
+                return focused_value::write_mode(
+                    driver,
+                    step,
+                    text,
+                    &preview.detail,
+                    preview.background_only,
+                );
             }
             Some(FillMethod::Insert) => input::insert(driver, step, text, &preview.detail),
-            _ => dispatch(driver, step, text, &preview.detail),
+            _ => dispatch_bound(
+                driver,
+                step,
+                text,
+                &preview.detail,
+                preview.continuation.as_ref(),
+            ),
         }?;
     }
     Ok(Outcome::Done(message.into()))

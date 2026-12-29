@@ -5,6 +5,7 @@ import { installDesktopFixture } from "./desktop-fixture.mjs";
 import { exercisePastedGrid } from "./pasted-grid.mjs";
 import { checkPortableTemplates, exerciseTemplateTransfer } from "./template-transfer.mjs";
 import { exerciseWeeklyPreview } from "./weekly-preview.mjs";
+import { exerciseParkedDraft } from "./automation-drafts.mjs";
 
 const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:15",completed:false,createdOrder:1}];
 const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false}, logLevel:"error" });
@@ -1940,6 +1941,10 @@ async function exercise(width, height, material, colorScheme) {
     await page.reload();
     await exerciseCenterRecovery(page,modal,button,fits);
     await page.reload();
+    if (width === 320) {
+      await exerciseParkedDraft(page,modal,button,fits);
+      await page.reload();
+    }
     await exerciseBugLinks(page,modal,button,fits);
     await page.reload();
     await exerciseFlowApproval(page,modal,button,fits);

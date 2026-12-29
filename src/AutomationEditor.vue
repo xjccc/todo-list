@@ -1,3 +1,12 @@
+<script lang="ts">
+export interface DraftFields {
+  prompt: string;
+  replacing: boolean;
+  direction: number;
+  minutes: number | "";
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, shallowRef, toRaw, watch } from "vue";
 import { needsDesktopPermission, makeStep, triggerLabel, triggers, type Proposal, type Rule } from "./automation";
@@ -13,7 +22,7 @@ import AutomationStep from "./AutomationStep.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
-const props = defineProps<{ plugins?: Plugins; initial: Rule; tasks: Task[]; compose: boolean; saving: boolean; canBind: boolean }>();
+const props = defineProps<{ plugins?: Plugins; initial: Rule; tasks: Task[]; compose: boolean; draft?: DraftFields; saving: boolean; canBind: boolean }>();
 const emit = defineEmits<{
   save: [rule: Rule, expectedRevision: string | null, expectedTask: Task | null];
   cancel: [];
@@ -21,8 +30,9 @@ const emit = defineEmits<{
   modify: [];
 }>();
 const rule = ref<Rule>(structuredClone(props.initial));
+const composer = ref<InstanceType<typeof AutomationComposer>>();
 const composing = ref(props.compose);
-const replacing = ref(!props.compose);
+const replacing = ref(props.draft?.replacing ?? !props.compose);
 const review = ref(false);
 const previewTask = shallowRef<Task>();
 const task = computed(() => review.value ? previewTask.value : props.tasks.find(item => item.id === rule.value.taskId));
@@ -32,7 +42,7 @@ const taskOptions = computed(() =>
 const timed = computed(() => rule.value.trigger === "due" || rule.value.trigger === "followUp");
 const scroller = ref<HTMLElement>();
 const stepsPanel = ref<HTMLElement>();
-const prompt = ref("");
+const prompt = ref(props.draft?.prompt ?? "");
 const permissionRevision = ref(0);
 const needsPermission = computed(() => props.plugins?.desktop && rule.value.steps.some(needsDesktopPermission));
 const defaultService = ref("codex");
@@ -62,8 +72,16 @@ function acceptDraft(draft: Proposal, local: boolean) {
   edit();
   preview();
 }
-const direction = ref(Math.sign(rule.value.offsetMinutes));
-const minutes = ref<number | "">(Math.abs(rule.value.offsetMinutes) || 30);
+const direction = ref(props.draft?.direction ?? Math.sign(rule.value.offsetMinutes));
+const minutes = ref<number | "">(props.draft?.minutes ?? (Math.abs(rule.value.offsetMinutes) || 30));
+// Resume in the editor. Task snapshots, connection revisions and preflight results expire on leaving.
+function snapshot() {
+  return {
+    initial: structuredClone(toRaw(rule.value)), compose: composing.value,
+    draft: { prompt: prompt.value, replacing: replacing.value, direction: direction.value, minutes: minutes.value },
+  };
+}
+defineExpose({ snapshot, generating: computed(() => composer.value?.busy) });
 const schedule = computed(() => triggerLabel(rule.value, task.value));
 watch([direction, minutes, timed], () => {
   rule.value.offsetMinutes = timed.value ? direction.value * Number(minutes.value) : 0;
@@ -138,7 +156,7 @@ function confirm(revision: string | null) {
 </script>
 
 <template>
-  <AutomationComposer v-if="composing" :plugins="plugins" v-model="prompt" :replacing="replacing" @edit="edit" @weekly="startWeekly" @draft="acceptDraft">
+  <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" :replacing="replacing" @edit="edit" @weekly="startWeekly" @draft="acceptDraft">
     <UiSelect v-if="canBind" v-model="rule.taskId" label="绑定待办" :options="taskOptions"/>
     <div v-else class="subject"><UiIcon name="check-square" :size="15"/> {{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</div>
   </AutomationComposer>

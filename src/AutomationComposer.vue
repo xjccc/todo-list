@@ -19,6 +19,7 @@ const examples = [
 ] as const;
 const input = ref<HTMLTextAreaElement>();
 const busy = ref(false);
+defineExpose({ busy });
 const { locked, guard } = useActivationGuard();
 const error = ref("");
 const ai = shallowRef<AiConfig>();

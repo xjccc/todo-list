@@ -64,7 +64,7 @@ const issue = computed(() => {
   const index = incomplete.value.findIndex(Boolean);
   if (index >= 0) return `第 ${index + 1} 步 · ${incomplete.value[index]}`;
   const missing = profile.value ? missingConnections(rule.value, profile.value) : [];
-  return missing.length ? "请配置" + missing.join("、") + "。可先停用并保存，再到「连接」设置。" : "";
+  return missing.length ? "请配置" + missing.join("、") + "。在「连接」中保存后，请重新预览。" : "";
 });
 
 async function checkApps() {

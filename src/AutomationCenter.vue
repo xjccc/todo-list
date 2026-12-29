@@ -9,7 +9,7 @@ import { unlinkBug } from "./yunxiao";
 import AutomationLinks from "./AutomationLinks.vue";
 import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from "./automationPlugins";
 import type { Task } from "./tasks";
-import AutomationEditor from "./AutomationEditor.vue";
+import AutomationEditor, { type DraftFields } from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
@@ -28,13 +28,18 @@ const readingPlugins = ref(false);
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接", plugins: "插件" };
 type Tab = keyof typeof tabs;
 const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId ? "rules" : "runs");
-const editor = shallowRef<{ initial: Rule; expected: Rule | null; compose: boolean }>();
+type Edit = { initial: Rule; expected: Rule | null; compose: boolean; draft?: DraftFields };
+const editor = shallowRef<Edit>();
+const form = ref<InstanceType<typeof AutomationEditor>>();
+const parked = shallowRef<{ tab: Tab; edit: Edit }>();
 const transfer = shallowRef<{ source?: Rule }>();
 const title = computed(() => {
   if (transfer.value) return transfer.value.source ? "复制模板" : "导入模板";
-  return editor.value || props.taskId ? "自定义操作" : "执行中心";
+  return editor.value || (props.taskId && !parked.value) ? "自定义操作" : "执行中心";
 });
 const dirty = ref(false);
+const unsaved = computed(() => dirty.value || !!parked.value);
+const leavingDraft = computed(() => !!parked.value && !editor.value && !transfer.value && !dirty.value);
 const discarding = ref(false);
 const deleting = shallowRef<Rule>();
 const busy = ref(false);
@@ -48,6 +53,8 @@ const rules = computed(() => state.value?.rules.filter(rule => tab.value === "te
   ? !rule.taskId : rule.taskId && (!props.taskId || rule.taskId === props.taskId)) ?? []);
 const { locked, guard } = useActivationGuard();
 const blocked = computed(() => busy.value || readFailed.value || locked.value);
+const parkBlocked = computed(() => busy.value || locked.value || form.value?.generating);
+const restoreBlocked = computed(() => busy.value || locked.value || dirty.value || !!deleting.value || discarding.value);
 const tableCopies = computed(() => {
   const copies = new Map<number, { groups: SectionCopy[]; layout: string }>();
   if (!state.value || tab.value !== "runs") return copies;
@@ -89,13 +96,19 @@ function close() {
 }
 function nativeClose() {
   if (!dialog.value || dialog.value.open) return;
-  if (!dirty.value && !busy.value) return close();
+  if (!unsaved.value && !busy.value) return close();
   // Keep the editor and pending IPC alive. Only an explicit user action can reopen it.
   unavailable.value = true;
 }
 function discard() {
-  dirty.value = discarding.value = false;
-  if (!editor.value && !transfer.value) return close();
+  discarding.value = false;
+  if (!editor.value && !transfer.value) {
+    if (!dirty.value || !parked.value) return close();
+    // Discard only unsaved connection fields. Closing the parked editor is a separate choice.
+    dirty.value = false;
+    return select("connections");
+  }
+  dirty.value = false;
   transfer.value = undefined;
   editor.value = undefined;
   issue.value = notice.value = "";
@@ -105,7 +118,7 @@ function cancel() {
   if (busy.value) return;
   if (discarding.value) discarding.value = false;
   else if (deleting.value) deleting.value = undefined;
-  else if (dirty.value) discarding.value = true;
+  else if (dirty.value || leavingDraft.value) discarding.value = true;
   else discard();
 }
 function sameApproval(a: Run, b: Run) {
@@ -183,11 +196,31 @@ function select(value: Tab) {
   issue.value = notice.value = "";
   void refresh();
 }
-function edit(expected: Rule | null, initial: Rule, compose = false) {
+function edit(expected: Rule | null, initial: Rule, compose = false, draft?: DraftFields) {
   generation++;
   deferredStart.value = undefined;
   issue.value = notice.value = "";
-  editor.value = { initial, expected, compose };
+  editor.value = { initial, expected, compose, draft };
+}
+function parkDraft() {
+  if (!editor.value || !form.value || parked.value || parkBlocked.value) return;
+  // Keep the original expected rule for the save conflict check, even if the list refreshes.
+  parked.value = { tab: tab.value, edit: { ...form.value.snapshot(), expected: editor.value.expected } };
+  editor.value = undefined;
+  dirty.value = discarding.value = false;
+  select(tab.value);
+  guard();
+}
+function restoreDraft() {
+  if (!parked.value || editor.value || transfer.value || restoreBlocked.value) return;
+  const { expected, initial, compose, draft } = parked.value.edit;
+  tab.value = parked.value.tab;
+  parked.value = undefined;
+  profile.value = undefined;
+  inputChoice.value = undefined;
+  edit(expected, initial, compose, draft);
+  dirty.value = true;
+  guard();
 }
 function openTransfer(source?: Rule) {
   if (blocked.value || deleting.value) return;
@@ -383,7 +416,7 @@ function show() {
   }, 5000);
 }
 function resume(taskId: string) {
-  if (props.taskId !== taskId && !dirty.value && !busy.value) return false;
+  if (props.taskId !== taskId && !unsaved.value && !busy.value) return false;
   show();
   return true;
 }
@@ -391,7 +424,8 @@ function showConnections() {
   if (!dialog.value?.open) return false;
   if (tab.value === "connections") return true;
   if (editor.value || transfer.value || dirty.value || discarding.value || deleting.value || busy.value) {
-    if (!issue.value) issue.value = "当前操作已保留，请完成后打开「连接」。";
+    if (!issue.value) issue.value = editor.value && !parked.value
+      ? "当前操作已保留，可先暂存草稿，再打开「连接」。" : "当前操作已保留，请完成后打开「连接」。";
     return false;
   }
   select("connections");
@@ -414,22 +448,28 @@ onBeforeUnmount(() => {
 
 <template>
   <div v-if="unavailable" class="banner error" role="alert">
-    <span>{{ dirty ? "执行中心意外关闭，未保存的修改仍在。" : "执行中心暂时无法打开。" }}</span>
+    <span>{{ unsaved ? "执行中心意外关闭，未保存的修改仍在。" : "执行中心暂时无法打开。" }}</span>
     <button type="button" @click="show">重新打开执行中心</button>
-    <button v-if="!dirty && !busy" type="button" @click="close">关闭</button>
+    <button v-if="!unsaved && !busy" type="button" @click="close">关闭</button>
   </div>
   <dialog ref="dialog" class="actions-center" aria-labelledby="automation-title" @cancel.prevent="cancel" @close="nativeClose"
     @pointerdown.capture="locked && guard()" @keydown.stop="preventRepeatedActivation">
     <header>
       <UiIcon name="route" :size="19"/>
       <h2 id="automation-title">{{ title }}</h2>
+      <button v-if="editor && !parked" type="button" class="draft" :disabled="parkBlocked"
+        title="仅在本次执行中心保留，恢复后需重新预览" @click="parkDraft">暂存草稿</button>
+      <button v-if="parked && !editor && !transfer" type="button" class="draft" :disabled="restoreBlocked"
+        @click="restoreDraft">恢复草稿</button>
       <button v-if="!editor && !transfer" type="button" :disabled="busy || dirty || !!deleting" aria-label="刷新执行中心" @click="refresh()"><UiIcon name="refresh" :size="16"/></button>
       <button type="button" autofocus :disabled="busy" :aria-label="editor || transfer ? '返回操作列表' : '关闭执行中心'" @click="cancel">
         <UiIcon :name="editor || transfer ? 'chevron-left' : 'x'"/>
       </button>
     </header>
     <div v-if="discarding" class="message" role="alert">
-      <p>离开会丢弃未保存的修改。</p>
+      <p v-if="leavingDraft">关闭会丢弃暂存草稿。</p>
+      <p v-else-if="parked">只放弃当前修改，暂存草稿会保留。</p>
+      <p v-else>离开会丢弃未保存的修改。</p>
       <footer><button type="button" @click="discarding=false">继续编辑</button><button class="danger" type="button" @click="discard">放弃修改</button></footer>
     </div>
     <p v-if="readFailed" class="panel-error" role="alert">读取失败，请刷新后再操作。</p>
@@ -438,7 +478,7 @@ onBeforeUnmount(() => {
     <div class="body" :inert="discarding || (!!editor && locked)">
       <AutomationTransfer v-if="transfer" :source="transfer.source" :plugins="plugins" :busy="blocked"
         @edit="editImported" @copy="copyTemplate" @dirty="dirty=$event" @cancel="cancel"/>
-      <AutomationEditor v-else-if="editor" :plugins="plugins" :initial="editor.initial" :tasks="tasks" :compose="editor.compose"
+      <AutomationEditor v-else-if="editor" ref="form" :plugins="plugins" :initial="editor.initial" :tasks="tasks" :compose="editor.compose" :draft="editor.draft"
         :can-bind="!taskId && !editor.expected && !!editor.initial.taskId"
         :saving="busy" @dirty="dirty=true" @modify="issue=''" @save="save" @cancel="cancel" />
       <template v-else>
@@ -585,6 +625,7 @@ onBeforeUnmount(() => {
 header, .line, .buttons { display: flex; align-items: center; gap: 6px; }
 header { color: var(--brand-ink); }
 header button { width: 30px; height: 30px; }
+header button.draft { width: auto; font-size: 12px; white-space: nowrap; }
 h2 { flex: 1; font-size: 17px; font-weight: 620; color: var(--text); margin: 0; }
 .body { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 nav button:first-child { flex: 1.55; }

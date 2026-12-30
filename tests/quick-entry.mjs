@@ -1,3 +1,4 @@
+import { checkQuickLink } from "./quick-link.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -548,6 +549,7 @@ try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
+  for(const width of [540,320])await checkQuickLink(browser,base,fixture,width);
   for(const width of [540,320])await checkChromeBug(browser,width);
   for(const width of [540,320])await checkMissingConnection(browser,width);
   await checkConnectionNavigation(browser);

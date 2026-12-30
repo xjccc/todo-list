@@ -43,7 +43,7 @@ fn generated_acl_isolates_local_window_commands() {
             for (_, blocked_window) in windows {
                 let shared_entry = matches!(
                     command.as_str(),
-                    "read_smart_prefs" | "recognize_entry" | "drag_window"
+                    "read_smart_prefs" | "recognize_entry" | "drag_window" | "open_task_link"
                 ) && matches!(allowed_window, "main" | "quick-entry")
                     && matches!(blocked_window, "main" | "quick-entry");
                 if shared_entry

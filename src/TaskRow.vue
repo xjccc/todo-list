@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { Deadline, Priority, Task } from "./tasks";
 import { advanceTime, countdown, isCompositionKey, priorityLabels, repeatLabel, shortDateLabel, waiting } from "./tasks";
+import { openLink, taskLink } from "./taskLink";
 import { taskIcon } from "./intent";
 import DateControl from "./DateControl.vue";
 import FocusTitle from "./FocusTitle.vue";
@@ -50,7 +51,19 @@ const cancelDelete = ref<HTMLButtonElement>();
 const priorities: Priority[] = ["high", "normal", "low"];
 const highlighted = computed(() => props.task.schedule?.focusDate === props.today);
 const canHighlight = computed(() => !props.task.completed && !props.task.schedule?.waitingUntil);
-const scene = computed(() => taskIcon(props.task));
+const link = computed(() => taskLink(props.task.title));
+const linkError = ref("");
+const scene = computed(() => link.value ? "link" : taskIcon(props.task));
+async function visitLink() {
+  const target = link.value;
+  if (props.locked || !target) return;
+  try {
+    await openLink(target.url);
+    closeMenu(true);
+  } catch (cause) {
+    if (menu.value && link.value === target) linkError.value = String(cause);
+  }
+}
 const summaryIcon = computed(() => {
   const { waitingUntil, remindBefore, repeat } = props.task.schedule ?? {};
   if (waitingUntil) return "follow";
@@ -116,6 +129,7 @@ async function askDelete() {
   cancelDelete.value?.focus({ preventScroll: true });
 }
 function closeMenu(focus = false) {
+  linkError.value = "";
   menu.value = false;
   deleting.value = null;
   if (focus) menuTrigger.value?.focus();
@@ -199,13 +213,13 @@ function keydown(event: KeyboardEvent) {
         :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
         @change="complete" />
       <div class="title-cell" :class="{ 'compact-title': compact }">
-        <FocusTitle v-if="compact" :title="task.title" :enabled="!!marqueeTitles" :locked="locked"
+        <FocusTitle v-if="compact" :title="link?.title ?? task.title" :enabled="!!marqueeTitles" :locked="locked"
           :preview-open="!!previewOpen" @preview="emit('preview', $event)" />
         <textarea v-else-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
           @compositionend="composing = false" @blur="save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
-          :aria-label="'修改：' + task.title" @click="startEditing"><UiIcon v-if="scene" class="task-scene" :name="scene" :size="15"/>{{ task.title }}<UiIcon
+          :aria-label="'修改：' + task.title" @click="startEditing"><UiIcon v-if="scene" class="task-scene" :name="scene" :size="15"/>{{ link?.title ?? task.title }}<UiIcon
             v-if="task.priority === 'high' || task.priority === 'low'" class="priority-flag"
             :class="task.priority" name="flag" :size="14" /></button>
       </div>
@@ -232,6 +246,10 @@ function keydown(event: KeyboardEvent) {
             {{ priorityLabels[priority] }}
           </button>
         </div>
+        <button v-if="link" type="button" :title="link.url" :disabled="locked" @click="visitLink">
+          <UiIcon name="link"/><span class="link-host">打开网页 · {{ link.host }}</span>
+        </button>
+        <span v-if="linkError" role="alert">{{ linkError }}</span>
         <template v-if="!task.completed">
           <button v-if="compact && canHighlight" type="button" @click="closeMenu(true); emit('highlight')">
             <UiIcon name="star" />{{ highlighted ? '取消今日重点' : '设为今日重点' }}
@@ -302,6 +320,7 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
 .priority-flag.normal { color: light-dark(#2458bd, #83b4ff); }
 .priority-flag.low { color: var(--muted); }
 .task-title .priority-flag { margin-left: 4px; vertical-align: -2px; }
+.link-host { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .task-menu button {
   display: flex; align-items: center; gap: 11px; width: 100%; min-height: 33px;
   padding: 6px 9px; font-size: 14px; text-align: left; border-radius: 9px;

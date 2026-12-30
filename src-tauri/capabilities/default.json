@@ -23,6 +23,7 @@
     "allow-snap-window",
     "allow-set-window-collapsed",
     "allow-drag-window",
+    "allow-open-task-link",
     "allow-settings-window",
     "allow-read-smart-prefs",
     "allow-recognize-entry",

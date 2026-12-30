@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+
+function installLinkAdapter() {
+  Object.defineProperty(navigator, "platform", { value: "MacIntel" });
+  const state = window.quickFixture;
+  const saved = window.__TAURI_INTERNALS__.invoke;
+  state.links = { reads: [], opens: [], ai: [] };
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+    if (cmd === "read_smart_prefs") return { mode:"ai", ready:true, autoSend:true, providerLabel:"模拟服务",
+      revision:4, profileRevision:5 };
+    if (cmd === "recognize_entry") {
+      state.links.ai.push(args);
+      return {title:"核对资料", dueDate:"2027-01-08", dueTime:"09:30"};
+    }
+    if (cmd === "open_task_link") { state.links.opens.push(args.url); return; }
+    if (cmd !== "quick_link_preview") return saved(cmd, args);
+    state.links.reads.push(args);
+    if (args.url.includes("slow.")) await new Promise(resolve => { state.releaseLink = resolve; });
+    if (args.url.includes("private.") && args.via === "public") throw "公开网页暂不可读";
+    return {
+      title:args.url.includes("slow.") ? "迟到的标题" : "本周项目资料",
+      description:"请在下周五前核对资料，附上完整需求和上线安排。", text:"提交前联系项目负责人复核。",
+      status:"待处理", author:"负责人 @example", price:"", image:"", icon:""
+    };
+  };
+}
+
+export async function checkQuickLink(browser, base, fixture, width) {
+  const page = await browser.newPage({viewport:{width,height:366},colorScheme:width===320?"dark":"light"});
+  page.setDefaultTimeout(8000);
+  await page.addInitScript({content:`(${fixture.toString()})(); (${installLinkAdapter.toString()})();`});
+  await page.goto(base);
+  const input = page.getByRole("combobox");
+  const button = name => page.getByRole("button",{name,exact:true});
+  const state = () => page.evaluate(() => window.quickFixture.links);
+  const title = page.getByLabel("网页待办标题");
+  const url = "https://www.baidu.com";
+  await input.fill("https://slow.example.org");
+  await page.waitForFunction(() => window.quickFixture.releaseLink !== undefined);
+  await input.press("Enter");
+  await input.fill(url);
+  await title.waitFor();
+  await page.evaluate(() => window.quickFixture.releaseLink());
+  await page.waitForTimeout(320);
+  assert.equal(await title.inputValue(), "本周项目资料");
+  assert.equal(await page.evaluate(() => window.quickFixture.calls.length), 0);
+  assert.deepEqual((await state()).reads.at(-1), {url,via:"public"});
+  assert.deepEqual((await state()).ai, []);
+  assert.equal(await page.locator(".quick").evaluate(el => el.scrollWidth > el.clientWidth), false);
+  assert.ok(await button("添加待办").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+  await button("设置截止日期").click();
+  const date = page.getByLabel("网页待办截止日期");
+  await date.focus();
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await date.evaluate(el => el.validity.badInput), true);
+  await button("添加待办").click();
+  await page.getByText("请补全或清空截止日期和时间").waitFor();
+  assert.equal(await page.evaluate(() => window.quickFixture.calls.length),0);
+  await date.fill("2027-01-06");
+  const time = page.getByLabel("网页待办截止时间");
+  await time.focus();
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await time.evaluate(el => el.validity.badInput), true);
+  await button("添加待办").click();
+  assert.equal(await page.evaluate(() => window.quickFixture.calls.length),0);
+  await time.fill("13:30");
+  await button("打开网页").click();
+  assert.deepEqual((await state()).opens, [url]);
+  await button("AI 提取").click();
+  await page.getByLabel("待发送的网页节选").waitFor();
+  await page.keyboard.press("Escape");
+  await title.waitFor();
+  assert.deepEqual((await state()).ai, []);
+  await button("AI 提取").click();
+  await page.getByLabel("待发送的网页节选").fill("只发送\n这段正文");
+  assert.deepEqual((await state()).ai, []);
+  await button("确认发送并提取").click();
+  await title.waitFor();
+  const ai = (await state()).ai;
+  assert.equal(ai.length,1);
+  assert.equal(ai[0].text,"只发送 这段正文");
+  assert.equal(ai[0].approved,true);
+  assert.equal(ai[0].profileRevision,5);
+  assert.equal(await title.inputValue(),"核对资料");
+  await button("添加待办").click();
+  await page.waitForFunction(() => window.quickFixture.hidden === 1);
+  const task = await page.evaluate(() => window.quickFixture.tasks[0]);
+  assert.equal(task.title,"核对资料  " + url);
+  assert.equal(task.dueDate,"2027-01-08");
+  assert.equal(task.dueTime,"09:30");
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  const signed = "https://private.example.org/doc?view=1#top";
+  await input.fill(signed);
+  await page.waitForTimeout(850);
+  assert.equal((await state()).reads.length,2);
+  await button("读取网页").click();
+  await page.getByText("公开网页暂不可读").waitFor();
+  await button("从 Chrome 读取").click();
+  assert.equal((await state()).reads.length,3);
+  await page.keyboard.press("Escape");
+  await button("从 Chrome 读取").waitFor();
+  assert.equal(await input.inputValue(),signed);
+  await button("从 Chrome 读取").click();
+  await button("确认读取").click();
+  await title.waitFor();
+  assert.deepEqual((await state()).reads.at(-1),{url:signed,via:"chrome"});
+  assert.equal((await state()).ai.length,1);
+  await button("仅添加链接").click();
+  await page.waitForFunction(() => window.quickFixture.hidden === 2);
+  assert.equal(await page.evaluate(() => window.quickFixture.tasks[1].title), signed);
+  assert.equal(await page.evaluate(() => window.quickFixture.calls.length),2);
+  await page.close();
+  console.log("PASS: isolated link preview, source retention, AI and Chrome approval", width);
+}

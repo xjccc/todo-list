@@ -77,6 +77,8 @@ fn main() {
             "save_shortcut",
             "show_quick_entry",
             "hide_quick_entry",
+            "quick_link_preview",
+            "open_task_link",
             "quick_entry_submit",
             "quick_yunxiao_preview",
             "quick_yunxiao_start",

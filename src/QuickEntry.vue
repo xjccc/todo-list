@@ -13,8 +13,10 @@ import type {Entry} from "./entryRules";
 import { getBatchPaste } from "./quickDeadline";
 import { alarmLabel, sceneIcon, taskIcon } from "./intent";
 import BatchPreview from "./BatchPreview.vue";
-import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type NewTask, type Task } from "./tasks";
+import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type Deadline, type NewTask, type Task } from "./tasks";
 import QuickTimes from "./QuickTimes.vue";
+import QuickLink from "./QuickLink.vue";
+import { webLink } from "./taskLink";
 import QuickYunxiao from "./QuickYunxiao.vue";
 import { isBugUrl, startBug, type BugStart, type BugVia } from "./yunxiao";
 import { useActivationGuard } from "./useActivationGuard";
@@ -29,6 +31,8 @@ const pending=shallowRef<EntryReceipt|null>(null);
 const { locked:retryLocked, guard:guardRetry } = useActivationGuard();
 const bugPanel = ref<InstanceType<typeof QuickYunxiao>>();
 const bugUrl = computed(() => isBugUrl(draft.value.trim()) ? draft.value.trim() : "");
+const linkPanel = ref<InstanceType<typeof QuickLink>>();
+const linkUrl = computed(() => webLink(draft.value.trim()));
 const canUseChrome = navigator.platform.startsWith("Mac");
 const defaultVia = canUseChrome ? "chrome" : "api";
 const bugVia = ref<BugVia>(defaultVia);
@@ -55,10 +59,11 @@ const today = computed(() => localDay(clock.value));
 const now = computed(() => localTime(clock.value));
 const creating = computed(() => !edit.value && !pending.value && !!draft.value.trim());
 const showBug = computed(() => !!bugUrl.value && creating.value && !composing.value && !batchText.value);
+const showLink = computed(() => !!linkUrl.value && creating.value && !composing.value && !batchText.value);
 const keepOriginal = ref(false);
 const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
-  ()=>creating.value && !bugUrl.value && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
-const detected = computed(()=>bugUrl.value ? null : smart.entry);
+  ()=>creating.value && !/^https?:\/\/\S*$/i.test(draft.value.trim()) && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
+const detected = computed(()=>bugUrl.value || linkUrl.value ? null : smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
@@ -131,6 +136,12 @@ const stacked = ref(narrow.matches);
 const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing) return 366;
   if (pending.value?.kind === "bug" && issue.value) return 186;
+  if (showLink.value) {
+    const panel = linkPanel.value;
+    if (panel?.error || issue.value) return 366;
+    if (panel?.phase === "ai" || panel?.hasPreview) return stacked.value ? 336 : 312;
+    return stacked.value ? 278 : 248;
+  }
   if (showBug.value) {
     if (canUseChrome) {
       if (bugPanel.value?.hasPreview) return stacked.value ? 366 : 340;
@@ -184,7 +195,7 @@ function resetSearch(){
 async function search(){
   resetSearch();
   const query=newTitle.value, sequence=querySequence;
-  if(!query||bugUrl.value||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
+  if(!query||bugUrl.value||linkUrl.value||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
     await new Promise(resolve=>setTimeout(resolve,100));
@@ -206,8 +217,8 @@ watch(draft, (value, previous) => {
   chosenLead.value = undefined;
   keepOriginal.value = false;
   notice.value = "";
-  if (!pending.value && isBugUrl(previous.trim())) issue.value = "";
-  if (bugUrl.value) manual.value = null;
+  if (!pending.value && (isBugUrl(previous.trim()) || webLink(previous.trim()))) issue.value = "";
+  if (bugUrl.value || linkUrl.value) manual.value = null;
   if (!value.trim()) {
     manual.value = null;
     if (issue.value === dateError || issue.value === timeError) issue.value = "";
@@ -235,6 +246,7 @@ function backToSearch(){
 function activate(){
   if(busy.value)return;
   if(pending.value){if (!retryLocked.value) void write();return;}
+  if (showLink.value) { linkPanel.value?.add(); return; }
   if (showBug.value) { void bugPanel.value?.read(); return; }
   if(searching.value||searchIssue.value||composing.value||smart.busy)return;
   const task=selectedTask.value;
@@ -326,6 +338,10 @@ async function submitNew(request: QuickEntryRequest) {
   pending.value = { kind: "create", request, keepDraft: !!batchText.value && !!draft.value.trim() };
   resetSearch();
   await write();
+}
+function addLink(url: string, title: string, deadline: Deadline) {
+  if (!showLink.value || url !== draft.value.trim()) return;
+  void addBatch([{ id: operationId(), title, ...deadline }]);
 }
 function linkBug(url: string, token: string, day: string) {
   if (busy.value || pending.value || !showBug.value || url !== bugUrl.value || day !== localDay()) return;
@@ -466,6 +482,7 @@ function keys(event:KeyboardEvent){
   if(event.key==="Enter"&&event.repeat){event.preventDefault();return;}
   if(event.key==="Escape"){
     event.preventDefault();
+    if (linkPanel.value?.escape()) return;
     if(edit.value&&!busy.value&&!pending.value)backToSearch();else void close();
     return;
   }
@@ -514,7 +531,7 @@ onBeforeUnmount(()=>{
         :aria-activedescendant="showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
         @paste="paste" @blur="cancelEarlyEnter" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
       <div class="hint">
-        <button v-if="creating && !manual && !detected && !composing && !showBug" type="button" class="time-toggle"
+        <button v-if="creating && !manual && !detected && !composing && !showBug && !showLink" type="button" class="time-toggle"
           aria-label="设置时间" title="设置新待办的时间，默认为今天" @click="setDeadline">
           <UiIcon name="calendar" :size="17" /><span v-if="!stacked">今天</span>
         </button>
@@ -524,7 +541,7 @@ onBeforeUnmount(()=>{
         <span v-if="showingResults && !stacked" class="directions" aria-hidden="true" title="上下键选择">
           <UiIcon name="arrow-up" :size="14" /><UiIcon name="arrow-down" :size="14" />
         </span>
-        <button v-if="!showBug" ref="submitButton" type="submit" class="submit" :class="{ retry: pending }"
+        <button v-if="!showBug && !showLink" ref="submitButton" type="submit" class="submit" :class="{ retry: pending }"
           :disabled="busy||composing||retryLocked||(!pending&&(!draft.trim()||searching||smart.busy))"
           :aria-label="busy?'保存中…':pending?'重试原待办':selectedTask?'编辑待办':'新建待办'"
           :title="selectedTask ? '回车编辑所选待办' : pending ? '重试原待办' : searchIssue ? '添加待办' : '回车添加待办'">
@@ -538,6 +555,8 @@ onBeforeUnmount(()=>{
         </button>
       </div>
     </form>
+    <QuickLink v-if="showLink && linkUrl" ref="linkPanel" :key="draft.trim()" :url="linkUrl" :raw="draft.trim()"
+      :can-use-chrome="canUseChrome" :disabled="busy || retryLocked" @add="addLink"/>
     <QuickYunxiao v-if="showBug" ref="bugPanel" :key="bugUrl" :url="bugUrl" :day="today"
       :via="bugVia" @update:via="bugVia=$event;issue=''" :can-use-chrome="canUseChrome"
       :disabled="busy || retryLocked" @read="issue=''" @plain="add()" @start="linkBug" @connect="configureYunxiao"/>
@@ -567,7 +586,7 @@ onBeforeUnmount(()=>{
       </span>
       <button v-if="!manual" type="button" class="cancel" @click="cancelDetection">保留原文</button>
     </div>
-    <SmartStrip v-if="creating && !composing && !batchText && !showBug" :smart="smart" :today="today" :disabled="busy"
+    <SmartStrip v-if="creating && !composing && !batchText && !showBug && !showLink" :smart="smart" :today="today" :disabled="busy"
       :duplicate="duplicate" :preview="previewEntry" @apply="editEntry" @merge="add" @focus="focusInput"/>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
       <div class="editor-title">

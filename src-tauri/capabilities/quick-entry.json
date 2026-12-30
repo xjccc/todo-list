@@ -7,8 +7,10 @@
   ],
   "permissions": [
     "allow-drag-window",
+    "allow-open-task-link",
     "allow-hide-quick-entry",
     "allow-quick-entry-submit",
+    "allow-quick-link-preview",
     "allow-quick-yunxiao-preview",
     "allow-quick-yunxiao-start",
     "allow-quick-entry-search",

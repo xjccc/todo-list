@@ -15,6 +15,7 @@ mod effect;
 mod feishu;
 mod geometry;
 mod integrations;
+mod link_preview;
 mod local_tool;
 mod plugins;
 mod preferences;
@@ -420,6 +421,8 @@ fn main() {
             shortcut::save_shortcut,
             shortcut::show_quick_entry,
             shortcut::hide_quick_entry,
+            link_preview::quick_link_preview,
+            link_preview::open_task_link,
             shortcut::quick_entry_submit,
             shortcut::quick_yunxiao_preview,
             shortcut::quick_yunxiao_start,

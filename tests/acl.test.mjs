@@ -9,8 +9,8 @@ const registered = declaration.split(',').map(s => s.trim().split('::').at(-1)).
 const manifest = read('build.rs').match(/AppManifest::new\(\)\.commands\(&\[([\s\S]*?)\]\)/)[1]
 const declared = [...manifest.matchAll(/"([a-z_]+)"/g)].map(m => m[1])
 const allow = (command) => 'allow-' + command.replaceAll('_', '-')
-const sharedEntry = ['read_smart_prefs', 'recognize_entry', 'drag_window']
-const quick = ['hide_quick_entry', 'quick_entry_submit', 'quick_yunxiao_preview', 'quick_yunxiao_start', 'quick_entry_appearance', 'quick_entry_search', 'quick_entry_edit', 'quick_entry_expand']
+const sharedEntry = ['read_smart_prefs', 'recognize_entry', 'drag_window', 'open_task_link']
+const quick = ['hide_quick_entry', 'quick_link_preview', 'quick_entry_submit', 'quick_yunxiao_preview', 'quick_yunxiao_start', 'quick_entry_appearance', 'quick_entry_search', 'quick_entry_edit', 'quick_entry_expand']
 const reminder = ['reminder_check', 'reminder_current', 'reminder_dismiss', 'play_due_effect']
 const effect = ['effect_current', 'effect_finished', 'effect_cue']
 const effectCapability = json('capabilities/effect.json')

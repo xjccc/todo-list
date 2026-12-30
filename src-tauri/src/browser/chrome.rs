@@ -33,6 +33,7 @@ fn timeout_message(stages: &[u8]) -> &'static str {
         Some("make") => "准备 Chrome 新标签页超时（C06），未发送新开请求",
         Some("insert") => "发送 Chrome 新开请求超时（C07），请核对已打开的页面，勿重复操作",
         Some("confirm") => "核对 Chrome 新标签页超时（C08），请检查已打开的页面，勿重复操作",
+        Some("navigate") => "Chrome 新标签页跳转超时（C09），请核对页面，勿重复操作",
         Some("verify") => "核对 Chrome 目标标签页超时，请检查该页面是否仍然打开",
         Some("probe") => {
             "Chrome 未响应脚本检测。请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」及页面状态"
@@ -206,6 +207,8 @@ fn timeout_hints_use_only_known_stages() {
     assert!(sending.contains("C07") && sending.contains("勿重复"));
     let confirming = timeout_message(b"open\nmake\ninsert\nconfirm\n");
     assert!(confirming.contains("C08") && confirming.contains("勿重复"));
+    let navigating = timeout_message(b"confirm\nnavigate\n");
+    assert!(navigating.contains("C09") && navigating.contains("勿重复"));
     assert!(timeout_message(b"verify\nprobe\n").contains("JavaScript"));
     let after_probe = timeout_message(b"verify\nprobe\nexecute\n");
     assert!(after_probe.contains("脚本") && !after_probe.contains("权限"));
@@ -393,8 +396,7 @@ fn jxa_constructs_a_pid_bound_chrome_tab_event_without_sending_it() {
     let check = r#"
 function run() {
   const pid = processInteger($.NSProcessInfo.processInfo, "processIdentifier");
-  const url = "about:blank#todo-preview";
-  const event = makeChromeTabEvent(pid, "101", url);
+  const event = makeChromeTabEvent(pid, "101");
   const param = key => event.paramDescriptorForKeyword(aeCode(key));
   const field = (record, key) => record.descriptorForKeyword(aeCode(key));
   const address = event.attributeDescriptorForKeyword(aeCode("addr"));
@@ -414,8 +416,8 @@ function run() {
       selector.descriptorType !== $.NSAppleEventDescriptor.descriptorWithString("101").descriptorType ||
       ObjC.unwrap(selector.stringValue) !== "101")
     throw new Error("Expected window by ID");
-  if (ObjC.unwrap(field(param("prdt"), "URL ").stringValue) !== url)
-    throw new Error("Wrong tab URL");
+  if (!missingDescriptor(param("prdt")) || !missingDescriptor(param("data")))
+    throw new Error("New tab must not carry navigation properties");
   return "ok";
 }
 "#;

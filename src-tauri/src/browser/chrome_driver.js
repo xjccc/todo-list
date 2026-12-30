@@ -184,10 +184,9 @@ function missingDescriptor(value) {
   return !value || (typeof value.isNil === "function" && value.isNil());
 }
 
-// Chrome's scripting dictionary defines make (core/crel), tab (CrTb) and
-// URL (URL ). Describe the destination explicitly without allocating a
-// Scripting Bridge proxy for a tab which doesn't exist yet.
-function makeChromeTabEvent(pid, windowId, url) {
+// A URL on "make" or a later AppleScript setURL can bring Chrome to the
+// foreground. Only request a native new tab at the end of the bound window.
+function makeChromeTabEvent(pid, windowId) {
   const AE = $.NSAppleEventDescriptor;
   function record(fields, type) {
     const result = AE.recordDescriptor;
@@ -195,7 +194,6 @@ function makeChromeTabEvent(pid, windowId, url) {
       if (missingDescriptor(fields[key])) throw new Error("Missing Apple event field");
       result.setDescriptorForKeyword(fields[key], aeCode(key));
     }
-    if (!type) return result;
     const typed = result.coerceToDescriptorType(aeCode(type));
     if (missingDescriptor(typed)) throw new Error("Missing Apple event record");
     return typed;
@@ -207,17 +205,14 @@ function makeChromeTabEvent(pid, windowId, url) {
     from: AE.nullDescriptor,
   }, "obj ");
   const location = record({ kobj: win, kpos: AE.descriptorWithEnumCode(aeCode("end ")) }, "insl");
-  const properties = record({ "URL ": AE.descriptorWithString(url) });
   const address = AE.descriptorWithProcessIdentifier(pid);
   if (missingDescriptor(address)) throw new Error("Missing Chrome address");
   const event = AE.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
     aeCode("core"), aeCode("crel"), address, -1, 0);
   event.setParamDescriptorForKeyword(AE.descriptorWithTypeCode(chromeTabs), aeCode("kocl"));
   event.setParamDescriptorForKeyword(location, aeCode("insh"));
-  event.setParamDescriptorForKeyword(properties, aeCode("prdt"));
-  // Chrome treats location and properties as optional. Never send an event
-  // that might silently default to the front window or a blank tab.
-  for (const key of ["kocl", "insh", "prdt"]) {
+  // Without a location Chrome could default to the front window.
+  for (const key of ["kocl", "insh"]) {
     if (missingDescriptor(event.paramDescriptorForKeyword(aeCode(key)))) {
       throw new Error("Incomplete tab event");
     }
@@ -269,21 +264,23 @@ function tabKey(target) {
 
 // Only a rejected bulk selector (errAEEventNotHandled) permits individual
 // ID reads. Bound the cost for this one preview and leave room for its new tab.
-let idFallbackDeadline;
+let idLookupBudgetMs = 1000;
 function previewIds(win, reserve = 0) {
   try {
     return win.tabs.id().map(chromeId);
   } catch (err) {
     if (!err || err.number !== -1708) throw err;
-    if (!idFallbackDeadline) idFallbackDeadline = Date.now() + 1000;
-    if (Date.now() >= idFallbackDeadline) throw err;
+    // Only charge the individual lookups, not the time spent waiting for
+    // a native new-tab document between inventory checks.
+    const start = Date.now();
     const tabs = win.tabs();
     if (tabs.length + reserve > 32) throw err;
     const ids = [];
     for (const tab of tabs) {
       ids.push(chromeId(tab.id()));
-      if (Date.now() >= idFallbackDeadline) throw err;
+      if (Date.now() - start >= idLookupBudgetMs) throw err;
     }
+    idLookupBudgetMs -= Math.max(0, Date.now() - start);
     return ids;
   }
 }
@@ -385,31 +382,109 @@ function targetError(targets, win) {
   ) || win.mode() !== "normal") return changed;
 }
 
-// Chrome may select an appended tab. Never override a user switch or
-// restore by index if any of the original tabs has moved.
+const unverifiedTab = { error: "Chrome 新标签页或目标窗口已变化，请核对已打开的页面（C08）" };
+const customPage = { error: "新标签页不是 Chrome 默认页，未跳转。请在目标窗口打开详情后读取（C08）" };
+const focusChanged = { error: "Chrome 已切到前台，已停止本次联动，请核对当前页面（C10）" };
+const nativeNewTabs = ["chrome://newtab/", "chrome://new-tab-page/", "chrome://new-tab-page-third-party/"];
+
+function frontPID() {
+  return processInteger($.NSWorkspace.sharedWorkspace.frontmostApplication, "processIdentifier");
+}
+
+function gainedFocus(front, pid) {
+  return front !== null && front !== pid && frontPID() === pid;
+}
+
+function isAppend(before, after, id) {
+  return after.length === before.length + 1 && after[before.length] === id &&
+    before.every((old, i) => old === after[i]);
+}
+
+// Chrome may select the appended tab. Do not override a later user switch.
 function restoreSelection(previous, win, createdId) {
   try {
     const ids = previewIds(win);
-    if (ids.length !== previous.ids.length + 1 || ids[ids.length - 1] !== createdId ||
-        !previous.ids.every((id, i) => ids[i] === id) || win.activeTabIndex() !== ids.length) return;
+    if (!isAppend(previous.ids, ids, createdId)) return unverifiedTab;
+    if (win.activeTabIndex() !== ids.length) return;
     win.activeTabIndex = previous.index;
+    if (win.activeTabIndex() !== previous.index) return unverifiedTab;
   } catch (err) {
     if (automationDenied(err)) throw err;
     return { error: "Chrome 已新开标签页，未能恢复原选中标签，请核对当前页面（C08）" };
   }
 }
 
-// Chrome may not expose a new ID immediately. Require exactly one new
-// object in this window and never adopt a different matching URL.
-function openPreview(target, url, targets) {
+// The virtual URL can hide a custom new-tab extension. Check the actual
+// document in the same script as the navigation, before assigning location.
+// Only an explicit "loading" sentinel permits polling the blank document.
+function navigatePreview(target, added, url, targets, tookFocus) {
+  const { win, id } = target;
+  const { tab, createdId, originalIds } = added;
+  const javascript = '(() => { if (location.href === "about:blank") return "loading"; '
+    + 'if (!' + JSON.stringify(nativeNewTabs) + '.includes(location.href)) return "changed"; '
+    + 'location.href = ' + JSON.stringify(url) + '; return "navigating"; })()';
+  let sent = false;
+  mark("navigate");
+  for (let attempt = 0; attempt <= 15; attempt++) {
+    if (attempt) delay(0.15);
+    if (tookFocus()) return focusChanged;
+    if (win.mode() !== "normal" || chromeId(win.id()) !== id || chromeId(tab.id()) !== createdId) {
+      return unverifiedTab;
+    }
+    const address = tab.url();
+    if (sent && address === url) return { ...target, tab };
+    if (address === "" || address === "about:blank") continue;
+    if (!nativeNewTabs.includes(address)) return sent ? unverifiedTab : customPage;
+    if (sent) continue;
+    const error = targetError(targets, win);
+    if (error) return error;
+    // While the new document was loading the user may have selected it,
+    // moved a tab, or opened another. Never navigate through a stale index.
+    const ids = previewIds(win);
+    const selected = win.activeTabIndex();
+    if (!isAppend(originalIds, ids, createdId) || !Number.isInteger(selected)
+        || selected < 1 || selected >= ids.length) return unverifiedTab;
+    if (tookFocus()) return focusChanged;
+    const result = tab.execute({ javascript });
+    if (result === "loading") continue;
+    if (result === "changed") return customPage;
+    if (result !== "navigating") throw new Error("Unknown navigation result");
+    sent = true;
+    if (tookFocus()) return focusChanged;
+    if (tab.url() === url) return { ...target, tab };
+  }
+  return { error: "Chrome 新标签页未能加载原地址，请核对页面，未重试（C09）" };
+}
+
+// Identify the single append before doing anything to the new page. Some
+// Chrome versions only expose its ID through the updated tab inventory.
+function appendedTab(win, id, previous, known) {
+  if (known && previous.ids.includes(known)) return null;
+  for (let attempt = 0; attempt <= 10; attempt++) {
+    if (attempt) delay(0.15);
+    if (win.mode() !== "normal" || chromeId(win.id()) !== id) return null;
+    const after = previewIds(win);
+    // With no ID in the reply, a blank tab appearing on a later poll
+    // could have been opened by the user. Never adopt it.
+    if (known && after.length === previous.ids.length && after.every((item, i) => item === previous.ids[i])) continue;
+    const createdId = after[previous.ids.length];
+    if (!createdId || previous.ids.includes(createdId) || (known && known !== createdId)
+        || !isAppend(previous.ids, after, createdId)) return null;
+    const tab = win.tabs()[previous.ids.length];
+    if (!tab || chromeId(tab.id()) !== createdId) return null;
+    return { tab, createdId, originalIds: previous.ids };
+  }
+  return null;
+}
+
+function openPreview(target, url, targets, front = frontPID()) {
   const { win, chrome, id, pid, pidBound } = target;
   const unconfirmed = { error: "无法核对 Chrome 原选中标签，未新开页面" };
-  let previous, before;
+  let previous;
   try {
     const ids = previewIds(win, 1);
     const index = win.activeTabIndex();
-    before = new Set(ids);
-    if (!Number.isInteger(index) || index <= 0 || index > ids.length || before.size !== ids.length) return unconfirmed;
+    if (!Number.isInteger(index) || index <= 0 || index > ids.length || new Set(ids).size !== ids.length) return unconfirmed;
     const tabs = win.tabs();
     if (tabs.length !== ids.length || chromeId(tabs[index - 1].id()) !== ids[index - 1]) return unconfirmed;
     previous = { ids, index };
@@ -418,9 +493,11 @@ function openPreview(target, url, targets) {
     return unconfirmed;
   }
   mark("make");
-  const created = pidBound ? makeChromeTabEvent(pid, id, url) : chrome.Tab({ url });
+  const created = pidBound ? makeChromeTabEvent(pid, id) : chrome.Tab();
   if (!created || targetError(targets, win) || chromeId(win.id()) !== id
       || win.activeTabIndex() !== previous.index) return unconfirmed;
+  const tookFocus = () => gainedFocus(front, pid);
+  if (tookFocus()) return focusChanged;
   mark("insert");
   let newId;
   if (pidBound) {
@@ -433,35 +510,14 @@ function openPreview(target, url, targets) {
     }
   }
   mark("confirm");
-  const invalid = { error: "Chrome 新标签页或目标窗口已变化，请核对已打开的页面（C08）" };
+  const activated = tookFocus();
   const known = newId == null || newId === "" || newId === 0 || newId === "0" ? null : chromeId(newId);
-  if (known && before.has(known)) return invalid;
-  let tab;
-  for (let attempt = 0; attempt <= 10; attempt++) {
-    if (attempt) delay(0.15);
-    if (win.mode() !== "normal" || chromeId(win.id()) !== id) return invalid;
-    if (!tab) {
-      const after = previewIds(win);
-      const added = after.filter(id => !before.has(id));
-      if (after.length === before.size && added.length === 0) continue;
-      if (after.length !== before.size + 1 || new Set(after).size !== after.length ||
-          added.length !== 1 || (known && known !== added[0])) return invalid;
-      tab = win.tabs()[after.indexOf(added[0])];
-      if (!tab || chromeId(tab.id()) !== added[0]) return invalid;
-      if (known) {
-        const error = restoreSelection(previous, win, known);
-        if (error) return error;
-      }
-    }
-    if (tab.url() === url) {
-      if (!known) {
-        const error = restoreSelection(previous, win, chromeId(tab.id()));
-        if (error) return error;
-      }
-      return { ...target, tab };
-    }
-  }
-  return { error: "未能确认新标签页，请核对 Chrome 已打开的页面（C08）" };
+  const added = appendedTab(win, id, previous, known);
+  if (!added) return unverifiedTab;
+  const error = restoreSelection(previous, win, added.createdId);
+  if (error) return error;
+  if (activated || tookFocus()) return focusChanged;
+  return navigatePreview(target, added, url, targets, tookFocus);
 }
 
 function automationDenied(err) {
@@ -528,6 +584,7 @@ function dispatch(r) {
   const discovery = chromeProcess();
   if (discovery.error) return discovery;
   const targets = discovery.targets;
+  const front = r.background || r.pinnedPreview ? frontPID() : null;
   // The wiki/grid adapters also control native selection. Keep their stricter
   // single-process and ordinary-window contract.
   const wiki = r.op !== "check" && !r.site;
@@ -568,7 +625,7 @@ function dispatch(r) {
     mark("open");
     if (choice && !validDestination(choice, r.windowAnchor)) return changed;
     if (r.background) {
-      match = openPreview(target, r.url, targets);
+      match = openPreview(target, r.url, targets, front);
     } else {
       win.tabs.push(chrome.Tab({ url: r.url }));
       match = findTab(windows, r.url);
@@ -595,6 +652,7 @@ function dispatch(r) {
   if (boundCompletion && r.previousTab !== tab) {
     return { error: "多开 Chrome 时需保留原授权的缺陷标签页，未更新云效" };
   }
+  if (gainedFocus(front, pid)) return focusChanged;
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
   if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
@@ -606,11 +664,13 @@ function dispatch(r) {
   // Also check the committed URL inside the renderer, after Apple event delivery.
   const javascript = "location.href === " + JSON.stringify(r.url) + " && (\n" + r.code + "\n)";
   const loading = r.site === "yunxiao" && r.op === "read"
-    ? 'location.href === "about:blank" ? JSON.stringify({wait:true}) : ' : "";
+    ? '("about:blank" === location.href || ' + JSON.stringify(nativeNewTabs)
+      + '.includes(location.href)) ? JSON.stringify({wait:true}) : ' : "";
   if (r.probe) {
     mark("probe");
     const probe = match.tab.execute({ javascript: loading + "location.href === " + JSON.stringify(r.url) + ' && "ready"' });
     if (match.win.mode() !== "normal" || [pid, match.win.id(), match.tab.id()].join("/") !== tab || match.tab.url() !== r.url) return changed;
+    if (gainedFocus(front, pid)) return focusChanged;
     if (loading && probe === JSON.stringify({ wait: true })) return { tab, result: probe };
     if (probe !== "ready") return changed;
   }
@@ -618,6 +678,7 @@ function dispatch(r) {
   const result = match.tab.execute({ javascript: loading + javascript });
   mark("receipt");
   if (typeof result !== "string" || match.tab.url() !== r.url) return changed;
+  if (gainedFocus(front, pid)) return focusChanged;
   return { tab, result };
 }
 
@@ -647,6 +708,15 @@ function run() {
       return JSON.stringify({ error: "新标签页创建结果未确认，请先核对 Chrome，未重试（C07" + code + "）" });
     }
     if (stage === "confirm") return JSON.stringify({ error: "无法核对 Chrome 新标签页，未重试（C08）" });
+    if (stage === "navigate") {
+      if (err && err.number === 12) {
+        return JSON.stringify({ error: "新标签页未跳转，请在 Chrome「显示 → 开发者」中检查「允许来自 Apple 事件的 JavaScript」（C09）" });
+      }
+      if (err && err.number === 13) {
+        return JSON.stringify({ error: "Chrome 的开发者工具策略不允许脚本跳转，请在目标窗口核对浏览器设置（C09）" });
+      }
+      return JSON.stringify({ error: "Chrome 新标签页跳转未确认，请核对页面及「允许来自 Apple 事件的 JavaScript」，未重试（C09）" });
+    }
     if (stage === "verify" || stage === "receipt") return JSON.stringify(changed);
     if (stage === "probe") return JSON.stringify({ error: "Chrome 未通过脚本检测，请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」" });
     if (stage === "execute" && r.probe) return JSON.stringify({ error: "Chrome 已通过脚本检测，但读取页面失败，请检查页面是否加载完成" });

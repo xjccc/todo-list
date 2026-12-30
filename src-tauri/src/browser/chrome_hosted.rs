@@ -133,7 +133,8 @@ function run(argv) {
     const wasInFront = inFront();
     step = "TAB_CREATE";
     const created = openPreview(destination, url, targets);
-    if (created.error) return stage === "confirm" ? "TAB_CONFIRM" : step;
+    if (created === focusChanged) return "TAB_FOCUS";
+    if (created.error) return stage === "navigate" ? "TAB_NAVIGATE" : "TAB_CONFIRM";
     step = "TAB_CONFIRM";
     const after = previewIds(win);
     if (after.length !== 2 || after[0] !== ids[0] || after[1] === ids[0] ||
@@ -144,12 +145,17 @@ function run(argv) {
     step = "TAB_REUSE";
     const reused = findTab([destination], url);
     if (!reused || !reused.tab || tabKey(reused) !== tabKey(created) || win.activeTabIndex() !== 1) return step;
-    return "PASS";
+    return wasInFront ? "PASS_FOCUS_UNTESTED" : "PASS";
   } catch (error) {
     if (automationDenied(error)) return "SKIP_TCC";
     if (step === "TAB_CREATE" && stage === "make") return "TAB_MAKE";
     if (step === "TAB_CREATE" && stage === "insert") return "TAB_INSERT";
     if (step === "TAB_CREATE" && stage === "confirm") return "TAB_CONFIRM";
+    if (step === "TAB_CREATE" && stage === "navigate") {
+      // Chrome reports disabled Apple-event JavaScript / DevTools policies.
+      if (error.number === 12 || error.number === 13) return "SKIP_JS";
+      return "TAB_NAVIGATE";
+    }
     return step;
   }
 }
@@ -171,12 +177,16 @@ function run(argv) {
     let outcome = match result {
         Ok((true, bytes)) => match String::from_utf8_lossy(&bytes).trim() {
             "PASS" => "PASS",
+            "PASS_FOCUS_UNTESTED" => "PASS_FOCUS_UNTESTED",
+            "SKIP_JS" => "SKIP_JS",
             "SKIP_TCC" => "SKIP_TCC",
             "SKIP_PREFLIGHT" => "SKIP_PREFLIGHT",
             "IDENTITY" => "SKIP_UNAVAILABLE",
             stage @ ("BRIDGE" | "WINDOWS" | "MODE" | "WINDOW_ID" | "TABS" | "TAB_ID"
             | "TAB_URL" | "TAB_CREATE" | "TAB_MAKE" | "TAB_INSERT" | "TAB_CONFIRM"
-            | "TAB_RESTORE" | "TAB_REUSE") => panic!("CHROME_{stage}"),
+            | "TAB_FOCUS" | "TAB_NAVIGATE" | "TAB_RESTORE" | "TAB_REUSE") => {
+                panic!("CHROME_{stage}")
+            }
             _ => panic!("CHROME_OUTPUT"),
         },
         Err(Failure::Timeout) => panic!("CHROME_TIMEOUT"),

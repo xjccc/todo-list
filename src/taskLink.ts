@@ -32,6 +32,12 @@ function cleanEdges(raw: string) {
   return raw.replace(/^[\s\u200b]+|[\s\u200b]+$/gu, "");
 }
 
+// A partial prefix should pause AI without showing an invalid URL warning.
+export function isLinkPrefix(raw: string) {
+  const prefix = cleanEdges(raw).toLowerCase();
+  return prefix.length > 0 && ("https".startsWith(prefix) || "www".startsWith(prefix));
+}
+
 export function looksLikeLink(raw: string) {
   return /^(?:https?\s*[:：/／]|www[.。．]|devops[.。．]aliyun[.。．]com\b|(?:[\w-]+\.)+[a-z]{2,}(?:[/?#]|$))/i.test(cleanEdges(raw));
 }

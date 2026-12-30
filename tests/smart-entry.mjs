@@ -66,10 +66,7 @@ function installSmart(quick) {
     return native(cmd,args);
   };
 }
-async function checkMainLinkHandoff(page,input,btn,shot){
-  const url="https://www.baidu.com";
-  const bug="https://devops.aliyun.com/projex/project/team_8/bug/BMS-218";
-  const read=btn("在快速录入中读取");
+async function checkLinkPrefixes(page,input,btn,shot){
   const before=await page.evaluate(()=>{
     const state=window.todoFixture;
     Object.assign(state.preferences,{mode:"ai",ready:true,autoSend:true});
@@ -79,7 +76,28 @@ async function checkMainLinkHandoff(page,input,btn,shot){
   });
   await input.fill("普通文字");
   await btn("发送本条给 AI").waitFor();
+  for(const prefix of ["h","ht","htt","http","https","w","ww","www"," \u200bHtTpS "," WWW "]){
+    await input.fill(prefix);
+    assert.equal(await btn("发送本条给 AI").count(),0,prefix);
+    assert.equal(await page.getByText(/请核对链接/).count(),0,prefix);
+    await page.clock.fastForward(900);
+    assert.equal(await page.getByText("AI 建议",{exact:true}).count(),0,prefix);
+  }
+  await shot("link-prefix");
+  assert.deepEqual(await page.evaluate(()=>[window.todoFixture.recognitions.length,window.todoFixture.calls.length]),before);
+  for(const text of ["hello","http工作","www 资料整理"]){
+    await input.fill(text);
+    await btn("发送本条给 AI").waitFor();
+  }
+  await page.clock.fastForward(900);
+  assert.equal(await page.evaluate(()=>window.todoFixture.recognitions.at(-1).text),"www 资料整理");
   await input.fill("");
+}
+async function checkMainLinkHandoff(page,input,btn,shot){
+  const url="https://www.baidu.com";
+  const bug="https://devops.aliyun.com/projex/project/team_8/bug/BMS-218";
+  const read=btn("在快速录入中读取");
+  const before=await page.evaluate(()=>[window.todoFixture.recognitions.length,window.todoFixture.calls.length]);
   await input.pressSequentially(url);
   await read.waitFor();
   await page.waitForTimeout(940);
@@ -131,6 +149,7 @@ try {
     const errors=[];
     page.on("pageerror",e=>errors.push(e.message));
 
+    await page.clock.install({time:new Date("2026-12-26T01:30:00Z")});
     await page.clock.setFixedTime(new Date("2026-12-26T01:30:00Z"));
     const seed=[{id:"old",title:"开会",dueDate:"2026-12-26",dueTime:"09:30",priority:"high",completed:false,createdOrder:1}];
     await page.addInitScript({content:"("+installDesktopFixture.toString()+")("+JSON.stringify(seed)+");("+installSmart.toString()+")("+quick+");"});
@@ -265,6 +284,7 @@ try {
       return (latest?.operation??latest)?.title==="手改后保存的事项";
     });
     assert.equal((await calls()).length,requests);
+    await checkLinkPrefixes(page,input,btn,shot);
     if(!quick) await checkMainLinkHandoff(page,input,btn,shot);
     assert.deepEqual(errors,[]);
     await page.close();

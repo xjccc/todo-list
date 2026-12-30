@@ -50,6 +50,7 @@ fn normalize(preview: LinkPreview) -> LinkPreview {
         status: clean(&preview.status, 80),
         icon: candidate(&preview.icon),
         image: candidate(&preview.image),
+        via_proxy: None,
     }
 }
 
@@ -176,6 +177,9 @@ pub(super) fn extract(html: &str) -> Result<LinkPreview> {
     let mut title = meta(&[
         "head meta[property='og:title' i]",
         "head meta[name='twitter:title' i]",
+        "head meta[name='title' i]",
+        "head meta[itemprop='headline' i]",
+        "head meta[itemprop='name' i]",
     ]);
     let head_title = first_text(&doc, &["head title"]);
     if auth_title(&head_title) || auth_title(&title) || auth_title(&first_text(&doc, &["h1"])) {
@@ -185,6 +189,7 @@ pub(super) fn extract(html: &str) -> Result<LinkPreview> {
         "head meta[property='og:description' i]",
         "head meta[name='description' i]",
         "head meta[name='twitter:description' i]",
+        "head meta[itemprop='description' i]",
     ]);
     // Static HTML cannot tell whether a password widget is hidden by a stylesheet.
     // Retain only the anonymous response's head metadata, never any body fields.
@@ -255,6 +260,7 @@ pub(super) fn extract(html: &str) -> Result<LinkPreview> {
         status,
         icon,
         image,
+        via_proxy: None,
     });
     if !preview.has_content() {
         return Err("网页没有可读的静态内容，请打开网页，加载后从 Chrome 读取".into());
@@ -399,6 +405,19 @@ mod tests {
             assert!(chrome.title.is_empty());
             assert!(!chrome.text.is_empty() || !chrome.description.is_empty());
         }
+    }
+
+    #[test]
+    fn network_metadata_without_title_element_and_untrusted_route() {
+        let metadata = parse_page(
+            r#"<meta itemprop="headline" content="今日简报">
+            <meta itemprop="description" content="摘要">
+            <script>document.title = '忽略脚本'</script>"#,
+        );
+        assert_eq!(metadata.title, "今日简报");
+        assert_eq!(metadata.description, "摘要");
+        let page = from_chrome(r#"{"title":"页面","viaProxy":true}"#).unwrap();
+        assert!(page.via_proxy.is_none());
     }
 
     #[test]

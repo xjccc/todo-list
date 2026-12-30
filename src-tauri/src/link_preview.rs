@@ -19,6 +19,9 @@ pub(crate) struct LinkPreview {
     pub status: String,
     pub icon: String,
     pub image: String,
+    // Only the native HTTP client can attest to the final route.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub via_proxy: Option<bool>,
 }
 
 #[derive(Deserialize)]

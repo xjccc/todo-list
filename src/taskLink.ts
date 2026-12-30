@@ -9,6 +9,7 @@ export interface LinkPreview {
   price: string;
   image: string;
   icon: string;
+  viaProxy?: boolean;
 }
 
 export function webLink(raw: string): URL | undefined {

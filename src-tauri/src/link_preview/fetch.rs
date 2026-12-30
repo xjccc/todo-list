@@ -1,12 +1,17 @@
 use super::{LinkPreview, extract, validate};
 use crate::storage::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{Client, Response, header, redirect};
-use std::{net::IpAddr, time::Duration};
+use hyper_util::client::proxy::matcher::Matcher;
+use reqwest::{Client, Proxy, Response, header, redirect};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use tokio::{net::lookup_host, time::timeout};
 use url::Url;
 
 const NETWORK: &str = "无法连接公开网页，请检查网络或使用已打开的 Chrome 页面";
+const PROXY: &str = "无法通过系统代理读取公开网页，请检查 HTTPS 代理设置";
 const PRIVATE: &str = "不读取本机或内网地址";
 const TOO_LARGE: &str = "网页过大，无法生成预览";
 
@@ -39,26 +44,71 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
-// Pin each validated destination, including redirects and images.
-async fn request(url: &Url, document: bool) -> Result<Response> {
+// Use the same proxy matcher as reqwest. Make one routing decision per hop
+// so a change to the system settings cannot turn a proxy-only URL into a
+// direct request. The proxy handles the CONNECT hostname and TLS stays on.
+fn route(proxies: &Matcher, host: &str, addresses: &[SocketAddr]) -> Result<Option<Proxy>> {
+    let origin = format!("https://{host}/").parse().map_err(|_| NETWORK)?;
+    let matched = proxies.intercept(&origin);
+    let local_proxy = matched
+        .as_ref()
+        .and_then(|p| p.uri().host())
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    // Some local proxies return synthetic DNS records in 198.18.0.0/15.
+    // Never dial these addresses or accept mixed/private answers.
+    let synthetic = local_proxy
+        && addresses.iter().all(
+            |addr| matches!(addr.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [198, 18..=19, ..])),
+        );
+    if addresses.is_empty() || (!synthetic && addresses.iter().any(|addr| !public(addr.ip()))) {
+        return Err(PRIVATE.into());
+    }
+    let Some(matched) = matched else {
+        return Ok(None);
+    };
+    if !matches!(matched.uri().scheme_str(), Some("http" | "https")) {
+        return Err(PROXY.into());
+    }
+    let mut proxy = Proxy::https(matched.uri().to_string()).map_err(|_| PROXY)?;
+    if let Some(auth) = matched.basic_auth() {
+        proxy = proxy.custom_http_auth(auth.clone());
+    }
+    Ok(Some(proxy))
+}
+
+fn client(
+    proxies: &Matcher,
+    host: &str,
+    addresses: &[SocketAddr],
+) -> Result<(Client, &'static str)> {
+    let builder = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(4))
+        .user_agent(concat!(
+            "Mozilla/5.0 (compatible; TodoList/",
+            env!("CARGO_PKG_VERSION"),
+            "; Link Preview)"
+        ));
+    let (builder, error) = match route(proxies, host, addresses)? {
+        Some(proxy) => (builder.proxy(proxy), PROXY),
+        None => (
+            builder.no_proxy().resolve_to_addrs(host, addresses),
+            NETWORK,
+        ),
+    };
+    Ok((builder.build().map_err(|_| error)?, error))
+}
+
+async fn request(proxies: &Matcher, url: &Url, document: bool) -> Result<Response> {
     validate(url)?;
     let host = url.domain().ok_or(PRIVATE)?;
     let addresses: Vec<_> = lookup_host((host, 443))
         .await
-        .map_err(|_| NETWORK)?
+        .map_err(|_| "无法解析网页域名，请检查本机 DNS 或代理的域名解析设置")?
         .collect();
-    if addresses.is_empty() || addresses.iter().any(|addr| !public(addr.ip())) {
-        return Err(PRIVATE.into());
-    }
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(4))
-        .user_agent("TodoList (Link Preview)")
-        .build()
-        .map_err(|_| NETWORK)?;
+    let (client, error) = client(proxies, host, &addresses)?;
     let mut request = client.get(url.clone());
     if document {
         request = request
@@ -66,7 +116,7 @@ async fn request(url: &Url, document: bool) -> Result<Response> {
             .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.6")
             .header(header::ACCEPT_ENCODING, "identity");
     }
-    request.send().await.map_err(|_| NETWORK.into())
+    request.send().await.map_err(|_| error.into())
 }
 
 async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
@@ -86,10 +136,10 @@ async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn html(mut url: Url) -> Result<(Url, String)> {
+async fn html(proxies: &Matcher, mut url: Url) -> Result<(Url, String)> {
     for _ in 0..=3 {
         url.set_fragment(None);
-        let response = request(&url, true).await?;
+        let response = request(proxies, &url, true).await?;
         if response.status().is_redirection() {
             url = response
                 .headers()
@@ -152,7 +202,7 @@ fn data_url(bytes: &[u8]) -> Option<String> {
     ))
 }
 
-async fn picture(base: &Url, path: &str, limit: usize) -> String {
+async fn picture(proxies: &Matcher, base: &Url, path: &str, limit: usize) -> String {
     let load = async {
         if path.is_empty() {
             return None;
@@ -161,7 +211,7 @@ async fn picture(base: &Url, path: &str, limit: usize) -> String {
         if base.origin() != url.origin() || base == &url {
             return None;
         }
-        let response = request(&url, false).await.ok()?;
+        let response = request(proxies, &url, false).await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -175,20 +225,36 @@ async fn picture(base: &Url, path: &str, limit: usize) -> String {
 }
 
 pub(super) async fn preview(url: Url) -> Result<LinkPreview> {
-    let (base, text) = timeout(Duration::from_secs(7), html(url))
+    let proxies = Matcher::from_system();
+    let (base, text) = timeout(Duration::from_secs(7), html(&proxies, url))
         .await
         .map_err(|_| "公开网页读取超时，可直接保留链接")??;
+    let origin = base
+        .origin()
+        .ascii_serialization()
+        .parse()
+        .map_err(|_| NETWORK)?;
+    let via_proxy = proxies.intercept(&origin).is_some();
     let mut page = tokio::task::spawn_blocking(move || extract::extract(&text))
         .await
-        .map_err(|_| "网页解析中断，可从 Chrome 读取")??;
+        .map_err(|_| "网页解析中断，可从 Chrome 读取")?
+        .map_err(|reason| {
+            let route = if via_proxy {
+                "系统代理"
+            } else {
+                "公开直连"
+            };
+            format!("{route}已返回网页。{reason}")
+        })?;
+    page.via_proxy = Some(via_proxy);
     let icon = if page.icon.is_empty() {
         "/favicon.ico"
     } else {
         &page.icon
     };
     (page.icon, page.image) = tokio::join!(
-        picture(&base, icon, 64 * 1024),
-        picture(&base, &page.image, 256 * 1024)
+        picture(&proxies, &base, icon, 64 * 1024),
+        picture(&proxies, &base, &page.image, 256 * 1024)
     );
     Ok(page)
 }
@@ -196,6 +262,76 @@ pub(super) async fn preview(url: Url) -> Result<LinkPreview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_origin_obeys_its_proxy_and_address_policy() {
+        let proxies = Matcher::builder()
+            .https("127.0.0.1:7890")
+            .no("direct.example.org")
+            .build();
+        let host = "www.example.org";
+        let public = "8.8.8.8:443".parse().unwrap();
+        let local = "127.0.0.1:443".parse().unwrap();
+        let synthetic = "198.18.0.3:443".parse().unwrap();
+        assert!(route(&proxies, host, &[public]).unwrap().is_some());
+        assert!(
+            route(&proxies, "direct.example.org", &[public])
+                .unwrap()
+                .is_none()
+        );
+        assert!(route(&proxies, host, &[synthetic]).unwrap().is_some());
+        assert!(route(&proxies, "direct.example.org", &[synthetic]).is_err());
+        for addresses in [
+            vec![],
+            vec![local],
+            vec![local, public],
+            vec![synthetic, public],
+            vec![synthetic, local],
+        ] {
+            assert_eq!(route(&proxies, host, &addresses).unwrap_err(), PRIVATE);
+        }
+        let remote = Matcher::builder().https("proxy.example.org:8080").build();
+        assert_eq!(route(&remote, host, &[synthetic]).unwrap_err(), PRIVATE);
+        let unsupported = Matcher::builder().https("socks5://127.0.0.1:7890").build();
+        assert_eq!(route(&unsupported, host, &[public]).unwrap_err(), PROXY);
+    }
+
+    #[tokio::test]
+    async fn local_https_proxy_receives_only_a_tunnel_request_for_the_hostname() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxies = Matcher::builder()
+            .https(listener.local_addr().unwrap().to_string())
+            .build();
+        let (client, error) = client(
+            &proxies,
+            "preview.invalid",
+            &["198.18.1.1:443".parse().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(error, PROXY);
+        let connect = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut received = [0u8; 2048];
+            let mut used = 0;
+            while !received[..used].ends_with(b"\r\n\r\n") {
+                socket.readable().await.unwrap();
+                match socket.try_read(&mut received[used..]) {
+                    Ok(0) => panic!("incomplete CONNECT request"),
+                    Ok(n) => used += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let headers = std::str::from_utf8(&received[..used]).unwrap();
+            assert!(headers.starts_with("CONNECT preview.invalid:443 HTTP/1.1\r\n"));
+            assert!(!headers.contains("198.18.") && !headers.contains("private-path"));
+            // End the tunnel here. No request to an external service is made.
+        };
+        let request = client.get("https://preview.invalid/private-path").send();
+        let (result, received) = tokio::join!(request, timeout(Duration::from_secs(3), connect));
+        received.unwrap();
+        assert!(result.is_err());
+    }
+
     #[test]
     fn only_public_addresses_and_raster_images_are_accepted() {
         for addr in [

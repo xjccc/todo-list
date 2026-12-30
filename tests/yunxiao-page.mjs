@@ -202,6 +202,27 @@ try {
   assert.equal((await invoke()).blocked,"ACCOUNT");
   await render(dashboard.replace('data-workitem-id="task"','data-project-id="other"'));
   await untouched({}, "CHANGED");
+  // Reading a long history should not run a layout check on every activity
+  // node. Count visibility checks instead of using a machine-dependent timer.
+  const entry = '<div class="comment"><span>状态</span><span>已完成</span><p title="实际工时：2h">实际工时 2h</p></div>';
+  await render(markup().replace("</main>", `<section role="log">${entry.repeat(500)}</section>
+    <div style="display:none" aria-label="实际工时：1h">实际工时 1h</div></main>`));
+  await page.evaluate(() => {
+    window.activityChecks = 0;
+    for (const node of document.querySelectorAll("[role=log] *")) {
+      node.checkVisibility = function(options) {
+        window.activityChecks++;
+        return Element.prototype.checkVisibility.call(this, options);
+      };
+    }
+  });
+  assert.deepEqual(await invoke(), snapshot);
+  assert.equal(await page.evaluate(() => window.activityChecks), 0);
+  assert.deepEqual(await events(), []);
+  await page.locator("main").evaluate(el => el.insertAdjacentHTML("beforeend", '<span title="实际工时：1h">工时汇总</span>'));
+  assert.equal((await invoke()).effortMinutes, null, "工时合计冲突时不得选取其中一项");
+  await untouched(date(snapshot), "CHANGED");
+
   await render(markup() + '<input type="password">');
   await untouched({}, "LOGIN_REQUIRED");
   await render(markup() + '<div hidden><span>状态</span><span>待确认</span></div>');

@@ -21,6 +21,7 @@ function yunxiaoPage(r) {
   const ready = el => check(el && el.isConnected && visible(el) && enabled(el) && !el.closest('a[href]'));
   const labels = 'label,dt,th,td,div,span,p,strong,b,[role=rowheader]';
   const ignored = 'nav,[contenteditable=true],.comment,.description,[role=log]';
+  const outsideActivity = css => `:is(${css}):not(:is(${ignored}),:is(${ignored}) *)`;
   function sibling(el) {
     let next = el.nextElementSibling;
     while (next && (!visible(next) || next.matches('svg,i,[role=img]') || /^[*＊:：]$/.test(caption(next)))) next = next.nextElementSibling;
@@ -29,16 +30,19 @@ function yunxiaoPage(r) {
 
   // Only consume the value paired with a visible field name. Do not match
   // unrelated text elsewhere in the description or activity feed.
+  let labelCandidates;
   function field(root, names, exclude = []) {
     const eligible = el => !exclude.some(p => p.contains(el)) && !el.closest(ignored);
-    // Most detail nodes belong to activity or comments. Avoid repeated style
-    // and layout queries on them when resolving the handful of field labels.
-    const matches = [...root.querySelectorAll(labels)].filter(el => el.childElementCount <= 2
-      && el.textContent.length < 30 && [...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim())
-      && names.includes(compact(el.textContent)) && eligible(el) && visible(el)
+    // One label scan per synchronous snapshot, never shared across reads or edits.
+    labelCandidates ??= [...document.querySelectorAll(outsideActivity(labels))]
+      .filter(el => el.childElementCount <= 2 && el.textContent.length < 30)
+      .map(el => ({ el, name: compact(el.textContent) }));
+    const matches = labelCandidates.filter(({ el, name }) => names.includes(name)
+      && el !== root && root.contains(el) && eligible(el)
+      && [...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim()) && visible(el)
       && !el.closest('[role=heading],.ant-modal-title,.next-dialog-header') && names.includes(compact(caption(el))));
     const values = [];
-    for (let el of matches) {
+    for (let { el } of matches) {
       if (el.matches("label[for]") && el.control && root.contains(el.control) && eligible(el.control) && visible(el.control)) {
         values.push(el.control);
         continue;
@@ -48,8 +52,8 @@ function yunxiaoPage(r) {
       const sib = sibling(el);
       if (sib && eligible(sib) && !sib.matches("label,dt,th") && !names.includes(compact(caption(sib)))) values.push(sib);
     }
-    const named = all(root, "input[aria-label],select[aria-label],[role=combobox][aria-label]")
-      .filter(el => eligible(el) && names.includes(compact(el.getAttribute("aria-label"))));
+    const named = [...root.querySelectorAll("input[aria-label],select[aria-label],[role=combobox][aria-label]")]
+      .filter(el => names.includes(compact(el.getAttribute("aria-label"))) && eligible(el) && visible(el));
     const result = outer([...new Set([...values, ...named])]);
     check(result.length < 2, "AMBIGUOUS");
     return result[0];
@@ -93,11 +97,15 @@ function yunxiaoPage(r) {
   function totalMinutes(box, root, exclude) {
     const totals = new Set();
     const sources = box ? [caption(box), box.title, box.getAttribute("aria-label")] : [];
-    for (const el of all(root, 'span,div,p,[title^="实际工时"],[aria-label^="实际工时"]')) {
-      if (el.closest(ignored) || exclude.some(panel => panel.contains(el))) continue;
-      if (el.childElementCount < 3 && el.textContent.length < 32 && /^\s*实际(?:工时)?\s*[:：]?\s*\d/.test(el.textContent)) sources.push(caption(el));
-      if (/^实际工时/.test(el.title)) sources.push(el.title);
-      if (/^实际工时/.test(el.getAttribute("aria-label"))) sources.push(el.getAttribute("aria-label"));
+    const candidates = outsideActivity('span,div,p,[title^="实际工时"],[aria-label^="实际工时"]');
+    for (const el of root.querySelectorAll(candidates)) {
+      const text = el.childElementCount < 3 && el.textContent.length < 32 && /^\s*实际(?:工时)?\s*[:：]?\s*\d/.test(el.textContent);
+      const title = /^实际工时/.test(el.title);
+      const label = /^实际工时/.test(el.getAttribute("aria-label"));
+      if (!(text || title || label) || exclude.some(panel => panel.contains(el)) || !visible(el)) continue;
+      if (text) sources.push(caption(el));
+      if (title) sources.push(el.title);
+      if (label) sources.push(el.getAttribute("aria-label"));
     }
     for (const source of sources) {
       const match = /^(?:实际(?:工时)?)?(\d+(?:\.\d+)?)(小时|h|分钟|min)(?:[+＋]?登记)?$/i.exec(compact(source || ""));

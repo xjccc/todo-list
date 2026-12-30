@@ -10,6 +10,7 @@ function installSettings() {
   state.credential = true;
   state.aiConfig.enabled = true;
   state.aiConfig.model = "synthetic";
+  state.providerReads = 0;
   state.smartReads = [];
   state.smartWrites = [];
   state.writes = [];
@@ -23,6 +24,7 @@ function installSettings() {
     usage: { calls: 7, tokens: 1024, estimatedCalls: 1, costMicro: 25200, unpricedCalls: 0 },
   };
   api.invoke = async (cmd, args) => {
+    if (cmd === "read_ai_settings") state.providerReads++;
     if (["save_ai_settings", "save_ai_key", "save_smart_settings"].includes(cmd)) state.writes.push(cmd);
     if (cmd === "read_smart_settings") {
       const { profileName, model, enabled, revision } = state.aiConfig;
@@ -70,10 +72,17 @@ try {
     await page.addInitScript({content:"(" + installDesktopFixture.toString() + ")([]);(" + installSettings.toString() + ")()"});
     await page.goto(server.resolvedUrls.local[0]);
     await page.getByText("本机保存 · 无需联网", {exact:true}).waitFor({state:"attached"});
+    const providerReads = () => page.evaluate(() => window.todoFixture.providerReads);
     await button("更多设置").click();
     await button("应用设置").click();
+    await button("关于").waitFor();
+    assert.equal(await providerReads(), 0, "display settings must not request credentials");
+    await button("关于").click();
+    await page.getByRole("heading", { name:"备份与恢复" }).waitFor();
+    assert.equal(await providerReads(), 0, "checking the version must not request credentials");
     await button("AI 助手").click();
     await button("仅本地").waitFor();
+    assert.equal(await providerReads(), 1);
     assert.equal(await button("仅本地").getAttribute("aria-pressed"), "true");
     await button("智能混合").click();
     const autoSend = input("允许自动发送当前输入");
@@ -82,6 +91,10 @@ try {
     assert.equal(await input("每日请求上限（次）").inputValue(), "30");
     await app.getByText("识别内容与提示词").click();
     await input("智能录入提示词").fill("下班按17点");
+    await button("外观与窗口").click();
+    await button("AI 助手").click();
+    assert.equal(await input("智能录入提示词").inputValue(), "下班按17点");
+    assert.equal(await providerReads(), 1, "returning to an AI draft must not reread credentials");
     await input("拆分准备清单").uncheck();
     await input("启动时推荐今日三件事").check();
     await input("学习我的提醒时间").check();

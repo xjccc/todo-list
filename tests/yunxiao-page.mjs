@@ -246,6 +246,12 @@ try {
   await untouched(date(snapshot), "BLOCKED");
   await render(markup(native.replace('value="doing"','disabled value="doing"')));
   await untouched(status(snapshot,"处理中"), "BLOCKED");
+  await untouched({...date(snapshot), requiredStatus:"处理中"}, "BLOCKED");
+  await render(markup(native.replace('<option value="done">已完成</option>',"")));
+  assert.deepEqual(await invoke({...date(snapshot), requiredStatus:"处理中"}), sent);
+  assert.deepEqual(await invoke(status(dated,"处理中")), sent);
+  await untouched({...date(active,"plannedFinish"), requiredStatus:"已完成"}, "STATUS_UNSUPPORTED");
+  assert.deepEqual(await invoke(), active);
   console.log("云效本地页面通过只读预览、原生与弹层编辑、日期和状态回读、一次工时登记及变更保护。");
 } finally {
   await browser.close();

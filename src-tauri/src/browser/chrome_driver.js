@@ -170,7 +170,6 @@ function bridgeChrome(app) {
       tabs,
       id: () => field(raw, "id"),
       mode: () => field(raw, "mode"),
-      activeTab: () => wrapTab(raw.activeTab),
       get activeTabIndex() { return () => checked(processInteger(raw, "activeTabIndex"), raw); },
       set activeTabIndex(index) { raw.setValueForKey($.NSNumber.numberWithInt(index), "activeTabIndex"); checked(true, raw); },
     };
@@ -199,12 +198,33 @@ function tabKey(target) {
   return windowKey(target) + "/" + chromeId(target.tab.id());
 }
 
+// Only a rejected bulk selector (errAEEventNotHandled) permits individual
+// ID reads. Bound the cost for this one preview and leave room for its new tab.
+let idFallbackDeadline;
+function previewIds(win, reserve = 0) {
+  try {
+    return win.tabs.id().map(chromeId);
+  } catch (err) {
+    if (!err || err.number !== -1708) throw err;
+    if (!idFallbackDeadline) idFallbackDeadline = Date.now() + 1000;
+    if (Date.now() >= idFallbackDeadline) throw err;
+    const tabs = win.tabs();
+    if (tabs.length + reserve > 32) throw err;
+    const ids = [];
+    for (const tab of tabs) {
+      ids.push(chromeId(tab.id()));
+      if (Date.now() >= idFallbackDeadline) throw err;
+    }
+    return ids;
+  }
+}
+
 // A selected tab must never migrate to another window or account.
 function boundTab(windows, anchor) {
   const [pid, windowId, tabId] = anchor.split("/");
   const target = windows.find(w => w.pid === Number(pid) && chromeId(w.win.id()) === windowId);
   if (!target || target.win.mode() !== "normal") return changed;
-  const ids = target.win.tabs.id().map(chromeId);
+  const ids = previewIds(target.win);
   const index = ids.indexOf(tabId);
   if (index < 0) return changed;
   const tab = target.win.tabs()[index];
@@ -296,22 +316,17 @@ function targetError(targets, win) {
   ) || win.mode() !== "normal") return changed;
 }
 
-// Chrome may select an appended tab. Do not activate Chrome, or restore by
-// index if the original selection moved or the user already selected another.
-function selection(win) {
-  const tabs = win.tabs();
-  const index = win.activeTabIndex();
-  if (!Number.isInteger(index) || index <= 0 || index > tabs.length) return;
-  const id = chromeId(win.activeTab().id());
-  if (chromeId(tabs[index - 1].id()) === id) return { count: tabs.length, id, index };
-}
-
+// Chrome may select an appended tab. Never override a user switch or
+// restore by index if any of the original tabs has moved.
 function restoreSelection(previous, win, createdId) {
-  const tabs = win.tabs();
-  if (tabs.length !== previous.count + 1 || chromeId(tabs[previous.index - 1].id()) !== previous.id) return;
-  const added = chromeId(tabs[tabs.length - 1].id());
-  if (createdId === added && chromeId(win.activeTab().id()) === added) {
+  try {
+    const ids = previewIds(win);
+    if (ids.length !== previous.ids.length + 1 || ids[ids.length - 1] !== createdId ||
+        !previous.ids.every((id, i) => ids[i] === id) || win.activeTabIndex() !== ids.length) return;
     win.activeTabIndex = previous.index;
+  } catch (err) {
+    if (automationDenied(err)) throw err;
+    return { error: "Chrome 已新开标签页，未能恢复原选中标签，请核对当前页面" };
   }
 }
 
@@ -319,14 +334,29 @@ function restoreSelection(previous, win, createdId) {
 // object in this window and never adopt a different matching URL.
 function openPreview(target, url) {
   const { win, chrome } = target;
-  const ids = win.tabs.id().map(chromeId);
-  const before = new Set(ids);
-  if (before.size !== ids.length) return changed;
-  const previous = selection(win);
-  const created = chrome.Tab({ url });
+  const unconfirmed = { error: "无法核对 Chrome 原选中标签，未新开页面" };
+  let previous, created, before;
+  try {
+    const ids = previewIds(win, 1);
+    const index = win.activeTabIndex();
+    before = new Set(ids);
+    if (!Number.isInteger(index) || index <= 0 || index > ids.length || before.size !== ids.length) return unconfirmed;
+    const tabs = win.tabs();
+    if (tabs.length !== ids.length || chromeId(tabs[index - 1].id()) !== ids[index - 1]) return unconfirmed;
+    previous = { ids, index };
+    created = chrome.Tab({ url });
+    if (win.mode() !== "normal" || win.activeTabIndex() !== index) return unconfirmed;
+  } catch (err) {
+    if (automationDenied(err)) throw err;
+    if (previous && !created) return { error: "Chrome 无法准备新标签页，未打开详情" };
+    return unconfirmed;
+  }
   win.tabs.push(created);
   let newId;
-  try { newId = created.id(); } catch (_) { /* Verify by inventory below. */ }
+  try { newId = created.id(); } catch (err) {
+    if (automationDenied(err)) throw err;
+    // Verify by inventory below. Never issue another creation event.
+  }
   const known = newId == null || newId === "" || newId === 0 || newId === "0" ? null : chromeId(newId);
   if (known && before.has(known)) return changed;
   let tab;
@@ -334,17 +364,23 @@ function openPreview(target, url) {
     if (attempt) delay(0.15);
     if (win.mode() !== "normal") return changed;
     if (!tab) {
-      const after = win.tabs.id().map(chromeId);
+      const after = previewIds(win);
       const added = after.filter(id => !before.has(id));
       if (after.length === before.size && added.length === 0) continue;
       if (after.length !== before.size + 1 || new Set(after).size !== after.length ||
           added.length !== 1 || (known && known !== added[0])) return changed;
       tab = win.tabs()[after.indexOf(added[0])];
       if (!tab || chromeId(tab.id()) !== added[0]) return changed;
-      if (known && previous) restoreSelection(previous, win, known);
+      if (known) {
+        const error = restoreSelection(previous, win, known);
+        if (error) return error;
+      }
     }
     if (tab.url() === url) {
-      if (!known && previous) restoreSelection(previous, win, chromeId(tab.id()));
+      if (!known) {
+        const error = restoreSelection(previous, win, chromeId(tab.id()));
+        if (error) return error;
+      }
       return { ...target, tab };
     }
   }

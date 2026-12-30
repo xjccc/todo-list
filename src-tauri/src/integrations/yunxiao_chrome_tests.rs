@@ -7,6 +7,7 @@ const DAY: &str = "2026-12-29";
 struct Browser {
     state: RefCell<Value>,
     phases: RefCell<Vec<String>>,
+    required_statuses: RefCell<Vec<Value>>,
     lose_submit_receipt: Cell<bool>,
     date_ignored: Cell<bool>,
 }
@@ -19,6 +20,7 @@ impl Browser {
                 "plannedStart":null,"plannedFinish":null,"effortMinutes":60,"stamp":"1798390623.5"
             })),
             phases: RefCell::default(),
+            required_statuses: RefCell::default(),
             lose_submit_receipt: Cell::new(false),
             date_ignored: Cell::new(false),
         }
@@ -59,7 +61,12 @@ impl Browser {
             .unwrap_or_else(|| args["op"].as_str().unwrap());
         self.phases.borrow_mut().push(phase.to_owned());
         let response = match phase {
-            "date" => json!({"next":"dateOption"}),
+            "date" => {
+                if let Some(status) = args.get("requiredStatus") {
+                    self.required_statuses.borrow_mut().push(status.clone());
+                }
+                json!({"next":"dateOption"})
+            }
             "dateOption" => {
                 if !self.date_ignored.get() {
                     state[args["field"].as_str().unwrap()] = args["date"].clone();
@@ -96,6 +103,7 @@ impl Browser {
         apply_with(
             &|r| {
                 if r["op"] == "open" {
+                    assert!(!plan.dates_only, "paste must stay on the original tab");
                     assert!(finish.is_some());
                     assert_eq!(r["previousTab"], plan.tab);
                 }
@@ -110,6 +118,112 @@ impl Browser {
 }
 
 #[test]
+fn paste_scope_survives_storage_and_never_opens_or_logs_time() -> Result<()> {
+    for total in [json!(60), Value::Null, json!(u32::MAX)] {
+        let b = Browser::new();
+        let old = serde_json::to_value(b.preview()?.plan).unwrap();
+        assert!(old.get("datesOnly").is_none());
+        let mut plan: Approval = serde_json::from_value(old).unwrap();
+        assert!(!plan.dates_only);
+        plan.limit_to_dates();
+        let stored = serde_json::to_value(plan).unwrap();
+        assert_eq!(stored["datesOnly"], true);
+        let plan = serde_json::from_value(stored).unwrap();
+        assert!(b.run(&plan, None)?.updated);
+        assert_eq!(b.state.borrow()["plannedStart"], DAY);
+        assert_eq!(b.state.borrow()["status"], START);
+        b.state.borrow_mut()["effortMinutes"] = total.clone();
+        let result = b.run(&plan, Some(("2026-12-30", 90)))?;
+        assert!(result.updated);
+        assert_eq!(b.state.borrow()["status"], DONE);
+        assert_eq!(b.state.borrow()["plannedFinish"], "2026-12-30");
+        assert_eq!(b.state.borrow()["effortMinutes"], total);
+        assert_eq!(*b.required_statuses.borrow(), [START, DONE]);
+        assert_eq!(
+            *b.phases.borrow(),
+            [
+                "date",
+                "dateOption",
+                "status",
+                "date",
+                "dateOption",
+                "status"
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn paste_skips_unchanged_values_and_never_replays_a_completion() -> Result<()> {
+    let b = Browser::new();
+    b.state.borrow_mut()["plannedStart"] = json!(DAY);
+    b.state.borrow_mut()["plannedFinish"] = json!(DAY);
+    b.state.borrow_mut()["status"] = json!(START);
+    let mut plan = b.preview()?.plan;
+    plan.limit_to_dates();
+    assert!(b.run(&plan, None)?.updated);
+    assert!(b.phases.borrow().is_empty());
+    assert!(b.run(&plan, Some(("2026-12-28", 5))).is_err());
+    b.state.borrow_mut()["stamp"] = json!("1798399999");
+    assert!(b.run(&plan, Some((DAY, 0)))?.updated);
+    assert!(b.run(&plan, Some((DAY, 0))).is_err());
+    assert_eq!(*b.phases.borrow(), ["status"]);
+    Ok(())
+}
+
+#[test]
+fn paste_requires_open_defect_and_ordered_dates() -> Result<()> {
+    for (status, start, end) in [
+        ("已关闭", None, None),
+        ("已作废", None, None),
+        ("已解决", None, None),
+        ("自定义终态", None, None),
+        ("待处理", None, Some("2026-12-28")),
+        ("处理中", Some("2026-12-31"), Some("2026-12-30")),
+    ] {
+        let b = Browser::new();
+        b.state.borrow_mut()["status"] = json!(status);
+        b.state.borrow_mut()["plannedStart"] = json!(start);
+        b.state.borrow_mut()["plannedFinish"] = json!(end);
+        let mut plan = b.preview()?.plan;
+        plan.validate(URL)?;
+        plan.limit_to_dates();
+        assert!(plan.validate(URL).is_err());
+        assert!(b.run(&plan, None).is_err());
+        assert!(b.phases.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn paste_finish_refuses_account_or_tab_changes_before_edit() -> Result<()> {
+    let b = Browser::new();
+    let mut plan = b.preview()?.plan;
+    plan.limit_to_dates();
+    assert!(b.run(&plan, None)?.updated);
+    b.phases.borrow_mut().clear();
+    b.state.borrow_mut()["account"] = json!("其他用户");
+    assert!(b.run(&plan, Some((DAY, 5))).is_err());
+    b.state.borrow_mut()["account"] = json!("测试用户");
+    let result = apply_with(
+        &|r| {
+            assert_eq!(r["op"], "read");
+            let mut reply = b.send(r)?;
+            reply.tab = "1/2/4".into();
+            Ok(reply)
+        },
+        URL,
+        &plan,
+        Some((DAY, 5)),
+        || Ok(()),
+    );
+    assert!(result.is_err());
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn exact_tab_and_account_then_reopen_with_fresh_effort_baseline() -> Result<()> {
     let b = Browser::new();
     let preview = b.preview()?;
@@ -121,6 +235,7 @@ fn exact_tab_and_account_then_reopen_with_fresh_effort_baseline() -> Result<()> 
     b.state.borrow_mut()["stamp"] = json!("1798399999");
     b.state.borrow_mut()["effortMinutes"] = json!(75);
     assert!(b.run(&plan, Some(("2026-12-30", 90)))?.updated);
+    assert!(b.required_statuses.borrow().is_empty());
     assert_eq!(
         *b.phases.borrow(),
         [

@@ -5,11 +5,12 @@ import { useChromeAccess } from "./useChromeAccess";
 import { useActivationGuard } from "./useActivationGuard";
 import { previewBug, type BugPreview, type BugVia, type WindowPrompt } from "./yunxiao";
 
-const props = defineProps<{ url: string; day: string; disabled: boolean; canUseChrome: boolean }>();
+const props = defineProps<{ url: string; day: string; disabled: boolean; canUseChrome: boolean; inline?: boolean }>();
 const via = defineModel<BugVia>("via", { required: true });
-const emit = defineEmits<{ read: []; plain: []; connect: []; start: [url: string, token: string, day: string] }>();
+const emit = defineEmits<{ read: []; plain: []; connect: []; start: [url: string, token: string, day: string, source?: string] }>();
 const preview = shallowRef<BugPreview>();
 const windows = shallowRef<WindowPrompt>();
+const linkingPaste = ref(false);
 const selected = ref(-1);
 const retainLink = ref(false);
 const multipleInstances = computed(() => windows.value?.windows.some(win => win.instance !== 1));
@@ -47,6 +48,7 @@ function discard() {
   windows.value = undefined;
   selected.value = -1;
   preview.value = undefined;
+  linkingPaste.value = false;
   error.value = "";
 }
 function visible() {
@@ -69,8 +71,15 @@ function visibilityChanged() {
   if (visible()) focus();
   else blur();
 }
-async function read(event?: MouseEvent) {
-  if (unavailable.value || preview.value?.token || (event && event.detail > 1)) return;
+function readPaste(url: string) {
+  if (url !== props.url || !visible() || !props.canUseChrome || via.value !== "chrome"
+      || windows.value) return;
+  void read(undefined, true);
+}
+async function read(event?: MouseEvent, fromPaste = false) {
+  if (unavailable.value || (!fromPaste && preview.value?.token) || (event && event.detail > 1)) return;
+  if (props.inline && !fromPaste) return;
+  if (fromPaste && event && (!event.isTrusted || !visible())) return;
   const prompt = windows.value;
   const index = soleMatch.value ? 0 : selected.value;
   // Partial scans require an explicit primary click, even for one verified match.
@@ -86,7 +95,9 @@ async function read(event?: MouseEvent) {
     if (event?.isTrusted) error.value = "请点快速录入的输入框，再按回车读取。";
     return;
   }
+  const link = prompt ? linkingPaste.value : fromPaste;
   discard();
+  linkingPaste.value = link;
   emit("read");
   const current = ++generation;
   reading.value = true;
@@ -101,11 +112,17 @@ async function read(event?: MouseEvent) {
     }, 30_000);
   }
   try {
-    const value = await previewBug(props.url, via.value, choice);
+    const flow = !link ? "manual" : props.inline ? "mainPaste" : "quickPaste";
+    const value = await previewBug(props.url, via.value, choice, flow);
     if (current !== generation || (via.value !== "chrome" && !visible())) return;
     if ("windows" in value) {
       windows.value = value;
       retainLink.value = true;
+    } else if (link && !value.blocked) {
+      if (props.disabled || props.day !== localDay()) throw "日期或输入状态已变化，本次未联动。";
+      retainLink.value = false;
+      const source = value.number + (value.opened ? " · 本次新开标签" : " · 已复用原标签");
+      emit("start", props.url, value.token, props.day, source);
     } else {
       preview.value = value;
       retainLink.value = false;
@@ -146,13 +163,13 @@ onBeforeUnmount(() => {
   window.removeEventListener("focus", focus);
   document.removeEventListener("visibilitychange", visibilityChanged);
 });
-defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() => !!windows.value),
+defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWindow: computed(() => !!windows.value),
   hasPreview: computed(() => !!preview.value), error });
 </script>
 
 <template>
-  <section ref="panel" tabindex="-1" aria-label="云效缺陷" class="bug" @pointerdown.capture="locked && guard()">
-    <header v-if="canUseChrome">
+  <section ref="panel" tabindex="-1" aria-label="云效缺陷" class="bug" :class="{ inline }" @pointerdown.capture="locked && guard()">
+    <header v-if="canUseChrome && !inline">
       <strong>{{ preview?.account ? '云效账号 · ' + preview.account : '云效缺陷' }}</strong>
       <button v-if="via==='chrome' && !preview && !windows" type="button" data-chrome-check class="check-access" :disabled="unavailable"
         @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
@@ -166,8 +183,9 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       <small v-if="preview.opened !== undefined">{{ preview.opened ? "本次新开标签" : "已复用原标签" }}</small>
     </div>
     <template v-if="preview?.blocked">
-      <p>当前状态「{{ preview.status }}」<template v-if="preview.effortMinutes != null">，实际工时 {{ preview.effortMinutes }} 分钟</template>。</p>
-      <div class="dates">
+      <p v-if="inline">{{ preview.status }} · {{ preview.account || "未核实账号" }}</p>
+      <p v-else>当前状态「{{ preview.status }}」<template v-if="preview.effortMinutes != null">，实际工时 {{ preview.effortMinutes }} 分钟</template>。</p>
+      <div v-if="!inline" class="dates">
         <p>计划开始时间　{{ preview.plannedStart || "以云效页面为准" }}</p>
         <p>计划完成时间　{{ preview.plannedFinish || "以云效页面为准" }}</p>
       </div>
@@ -189,7 +207,14 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
     </template>
     <template v-else-if="windows">
       <strong v-if="windows.partial" role="status" class="overwrite">部分 Chrome 窗口无法核对</strong>
-      <div v-if="soleMatch">{{ choiceLabel(soleMatch) }}</div>
+      <template v-if="linkingPaste">
+        <span>{{ choiceTitle }}</span>
+        <div class="targets" role="group" :aria-label="choiceTitle">
+          <button v-for="(win, index) in windows.windows" :key="index" type="button" :disabled="unavailable"
+            @click="selected=index; read($event, true)">{{ choiceLabel(win) }}</button>
+        </div>
+      </template>
+      <div v-else-if="soleMatch">{{ choiceLabel(soleMatch) }}</div>
       <template v-else>
         <label for="yunxiao-window">{{ choiceTitle }}</label>
         <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
@@ -201,6 +226,7 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       </template>
       <p v-if="windows.partial">只读已匹配的标签，不会新开页面或更新云效。</p>
       <p v-else-if="choosingTab">只预览所选标签，不会新开页面或更新云效。请核对云效账号。</p>
+      <p v-else-if="linkingPaste">选定后将在该窗口后台读取，创建待办并同步状态和日期。</p>
       <p v-else>将在所选窗口后台打开缺陷详情。读取后请核对云效账号。</p>
     </template>
     <template v-else-if="needsConnection">
@@ -212,16 +238,19 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       <p v-if="!checking && !denied">Chrome 菜单「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
     </template>
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
+    <p v-else-if="reading && linkingPaste" role="status">正在后台读取，核对后自动创建待办并同步状态和日期。</p>
     <p v-else-if="reading" role="status">正在读取云效缺陷…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
     <p v-else-if="via==='chrome'" role="status">优先后台读取已打开的详情，缺少时可能新开标签。授权后才更新云效。</p>
     <p v-else role="status">回车读取云效缺陷，确认后才会更新云效。</p>
-    <button v-if="via==='chrome' && canUseChrome && !preview && !reading && !windows" type="button" class="settings"
+    <button v-if="!inline && via==='chrome' && canUseChrome && !preview && !reading && !windows" type="button" class="settings"
       :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
     <div v-if="windows" class="choices">
       <button type="button" :disabled="unavailable" @click="discard(); guard()">取消选择</button>
-      <button type="button" class="primary" :disabled="unavailable || (!soleMatch && selected < 0)" @click="read">{{ choosingTab ? "读取所选标签" : "在所选窗口读取" }}</button>
+      <button v-if="!linkingPaste" type="button" class="primary" :disabled="unavailable || (!soleMatch && selected < 0)" @click="read">{{ choosingTab ? "读取所选标签" : "在所选窗口读取" }}</button>
     </div>
-    <div v-else class="choices">
+    <button v-else-if="inline && !reading" type="button" class="settings"
+      :disabled="unavailable" @click="read($event, true)">重新读取并联动</button>
+    <div v-else-if="!inline && !(reading && linkingPaste)" class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
       <button v-if="preview?.token" type="button" class="primary" :disabled="unavailable" @click="confirm">加入并授权本次联动</button>
       <button v-else-if="needsConnection" type="button" class="primary" :disabled="unavailable" @click="emit('connect')">去配置云效连接</button>
@@ -233,11 +262,15 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
 
 <style scoped>
 .bug { display:grid; grid-template-columns:minmax(0,1fr); flex:none; gap:6px; padding:12px; font-size:13px; border-radius:14px; background:var(--field); overflow-wrap:anywhere; }
+.bug.inline { grid-column:1/-1; padding:2px 5px; background:transparent; }
+.inline h3 { font-size:13px; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .bug header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .segments { width:122px; }
 .check-access,.settings { padding:4px 6px; font-size:inherit; color:var(--brand-ink); }
 .check-access { margin-left:auto; }
 .settings { justify-self:start; background:var(--soft); }
+.targets { display:grid; gap:4px; max-height:92px; overflow:auto; }
+.targets button { padding:6px; min-height:32px; text-align:left; background:var(--soft); color:var(--brand-ink); font:inherit; }
 .bug select { box-sizing:border-box; width:100%; min-width:0; min-height:34px; border-radius:9px;
   color:var(--text); background-color:var(--soft); font:inherit; padding:5px 8px; text-overflow:ellipsis; }
 .bug h3, .bug p { margin:0; line-height:1.5; }

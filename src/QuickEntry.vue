@@ -18,7 +18,7 @@ import QuickTimes from "./QuickTimes.vue";
 import QuickLink from "./QuickLink.vue";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
 import QuickYunxiao from "./QuickYunxiao.vue";
-import { isBugUrl, startBug, type BugStart, type BugVia } from "./yunxiao";
+import { isBugUrl, takeBugPaste, startBug, type BugStart, type BugVia } from "./yunxiao";
 import { useActivationGuard } from "./useActivationGuard";
 import UiIcon from "./UiIcon.vue";
 
@@ -26,7 +26,7 @@ const { scrolling, onScroll } = useScrollActivity();
 const input=ref<HTMLInputElement|null>(null),submitButton=ref<HTMLButtonElement|null>(null);
 const draft=ref(""),busy=ref(false),composing=ref(false),issue=ref(""),notice=ref("");
 type EntryReceipt = { kind:"create"; request:QuickEntryRequest; keepDraft: boolean }
-  | { kind:"edit"; request:QuickEditRequest } | { kind:"bug"; request:BugStart };
+  | { kind:"edit"; request:QuickEditRequest } | { kind:"bug"; request:BugStart; source?:string };
 const pending=shallowRef<EntryReceipt|null>(null);
 const { locked:retryLocked, guard:guardRetry } = useActivationGuard();
 const bugPanel = ref<InstanceType<typeof QuickYunxiao>>();
@@ -146,6 +146,7 @@ const heldLink = "已保留当前输入。请先处理草稿，再从主窗口�
 const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing || notice.value === heldLink) return 366;
   if (pending.value?.kind === "bug" && issue.value) return 186;
+  if (!creating.value && notice.value && !edit.value) return 166;
   if (showLink.value) {
     const panel = linkPanel.value;
     if (panel?.error || issue.value || panel?.phase === "chrome") return 366;
@@ -377,7 +378,18 @@ async function close(){
 }
 function paste(event: ClipboardEvent) {
   const text = getBatchPaste(event);
-  if (!text || busy.value || pending.value || composing.value) return;
+  if (busy.value || pending.value || composing.value || edit.value || batchText.value) return;
+  if (!text) {
+    if (bugVia.value !== "chrome") return;
+    const url = takeBugPaste(event);
+    if (!url) return;
+    cancelEarlyEnter();
+    draft.value = url;
+    void nextTick(() => {
+      if (!closed && showBug.value) bugPanel.value?.readPaste(url);
+    });
+    return;
+  }
   resetSearch();
   issue.value = "";
   batchText.value = text;
@@ -398,9 +410,9 @@ function addLink(url: string, title: string, deadline: Deadline) {
   if (!showLink.value || url !== draft.value.trim()) return;
   void addBatch([{ id: operationId(), title, ...deadline }]);
 }
-function linkBug(url: string, token: string, day: string) {
-  if (busy.value || pending.value || !showBug.value || url !== bugUrl.value || day !== localDay()) return;
-  pending.value = {kind:"bug", request:{token,operationId:operationId(),id:operationId(),day}};
+function linkBug(url: string, token: string, day: string, source?: string) {
+  if (closed || busy.value || pending.value || !showBug.value || url !== bugUrl.value || day !== localDay()) return;
+  pending.value = {kind:"bug", source, request:{token,operationId:operationId(),id:operationId(),day}};
   void write();
 }
 function addBatch(items: NewTask[]) {
@@ -505,6 +517,10 @@ async function write(){
       return;
     }
     edit.value=null;draft.value="";
+    if (receipt.kind === "bug" && receipt.source) {
+      notice.value = receipt.source + "。已建待办，状态和日期等待同步。";
+      return;
+    }
     notice.value=receipt.kind==="edit"?"已保存待办":"已加入待办";
   }catch(error){
     const message = String(error);

@@ -254,6 +254,113 @@ async function checkEarlyEnter(browser) {
   assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
   await page.close();
 }
+async function checkChromePaste(browser) {
+  const page = await browser.newPage({ viewport: { width: 320, height: 366 }, timezoneId: "Asia/Shanghai", permissions: ["clipboard-write"] });
+  await page.clock.install({ time: new Date("2026-12-29T03:00:00Z") });
+  await page.addInitScript({ content: `(${fixture.toString()})();
+    Object.defineProperty(navigator, "platform", { value: "MacIntel" });
+    window.quickFixture.bugs = { reads: [], starts: [], ai: [], hold: true, dates: true, override: { opened: false } };` });
+  await page.goto(base);
+  page.setDefaultTimeout(6000);
+  const url = "https://devops.aliyun.com/projex/project/demo/bug/BMS-218";
+  const input = page.getByRole("combobox");
+  const reads = () => page.evaluate(() => window.quickFixture.bugs.reads);
+  const paste = async text => {
+    await input.selectText();
+    await page.evaluate(value => navigator.clipboard.writeText(value), text);
+    await input.press("ControlOrMeta+v");
+  };
+  await input.fill(url);
+  await page.getByRole("button", { name: "读取云效缺陷" }).waitFor();
+  await input.fill("");
+  await input.evaluate((el, value) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", value);
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  }, url);
+  await input.fill(url.slice(0, -3));
+  await input.press("End");
+  await page.evaluate(() => navigator.clipboard.writeText("218"));
+  await input.press("ControlOrMeta+v");
+  assert.equal(await input.inputValue(), url);
+  await paste("检查 " + url);
+  await page.clock.fastForward(900);
+  assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.ai), [], "混排云效地址也不能自动送给 AI");
+  await paste(url + "?query=1");
+  assert.deepEqual(await reads(), [], "键入、合成粘贴、只粘贴片段、混合文本和非标准地址均不自动读取");
+
+  await input.fill("");
+  await paste(url);
+  await page.waitForFunction(() => !!window.quickFixture.bugs.release);
+  await input.press("Enter");
+  await paste(url);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.quickFixture.emit("quick-entry-focus");
+  });
+  const request = { url, via: "chrome", paste: true };
+  assert.deepEqual(await reads(), [request], "未决的同一链接不能重复读取");
+  assert.equal(await input.evaluate(el => document.activeElement === el), true);
+  await input.fill("替换后的草稿 " + url);
+  await page.evaluate(() => {
+    const bugs = window.quickFixture.bugs;
+    bugs.hold = false;
+    bugs.release();
+  });
+  assert.equal(await input.inputValue(), "替换后的草稿 " + url);
+  assert.equal(await page.getByText("登录页提交校验").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "旧预览返回时不能启动联动");
+
+  const invalid = [{ opened: false, token: "invalid" }, { opened: false, account: " " },
+    { opened: false, plannedFinish: "2027-02-29" }, {}];
+  for (const override of invalid) {
+    await input.fill("");
+    await page.evaluate(value => { window.quickFixture.bugs.override = value; }, override);
+    await paste(url);
+    await page.getByRole("alert").filter({ hasText: /信息不完整|本次未联动/ }).waitFor();
+    assert.equal(await input.inputValue(), url);
+  }
+  assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "预览信息无效时不得联动");
+  await input.fill("选中整条草稿后粘贴");
+  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: false }; });
+  await paste(url);
+  await page.waitForFunction(() => window.quickFixture.bugs.starts.length > 0);
+  const starts = await page.evaluate(() => window.quickFixture.bugs.starts);
+  const { id, operationId } = starts[0];
+  assert.match(id, /^[a-f0-9]{32}$/);
+  assert.match(operationId, /^[a-f0-9]{32}$/);
+  assert.notEqual(id, operationId);
+  assert.deepEqual(starts, [{ token: "b".repeat(32), day: "2026-12-29", id, operationId }]);
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await input.evaluate(el => document.activeElement === el), true);
+  assert.equal(await page.evaluate(() => window.quickFixture.hidden), 0, "粘贴完成不应隐藏快录");
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  assert.equal(await input.inputValue(), "");
+  await paste(url + "\n第二项");
+  const batch = page.getByRole("dialog", { name: "批量添加" });
+  await batch.waitFor();
+  assert.deepEqual(await reads(), Array(2 + invalid.length).fill(request));
+  assert.deepEqual(await page.evaluate(() => {
+    const { bugs, calls } = window.quickFixture;
+    return [bugs.starts, bugs.ai, calls];
+  }), [starts, [], []]);
+  await batch.getByRole("button", { name: "取消" }).click();
+  for (const [failure, message] of [["reject", /预览已失效/], ["loseReply", /未确认/]]) {
+    await input.fill("");
+    await page.evaluate(key => { window.quickFixture.bugs[key] = true; }, failure);
+    const before = await page.evaluate(() => window.quickFixture.bugs.starts.length);
+    const readCount = (await reads()).length;
+    await paste(url + failure);
+    await page.getByRole("alert").filter({ hasText: message }).waitFor();
+    await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+    await page.clock.fastForward(32_000);
+    assert.equal((await reads()).length, readCount + 1, "失败后不能自动重读");
+    assert.equal(await page.evaluate(() => window.quickFixture.bugs.starts.length), before + 1, "失败后不能自动重试");
+    assert.equal(await input.inputValue(), url + failure);
+  }
+  await page.close();
+  console.log("PASS: trusted Chrome paste starts exactly once, ignores late and invalid previews");
+}
 async function checkChromeFirstClick(browser) {
   const page = await browser.newPage({ timezoneId: "Asia/Shanghai" });
   page.setDefaultTimeout(5000);
@@ -719,6 +826,7 @@ async function checkBugLink(browser,width){
 try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
+  await checkChromePaste(browser);
   await checkEarlyEnter(browser);
   for (const width of [540, 320]) {
     await checkQuickLink(browser, base, fixture, width);

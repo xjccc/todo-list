@@ -72,6 +72,7 @@ function browser(options = {}) {
     }
     const items = addresses.map((address, i) => makeTab(id + i + 1, address));
     let active = options.activeTab ?? 0;
+    let selectionReads = 0;
     const tabs = () => items;
     tabs.id = () => { observedTabs = true; return items.map(tab => tab.id()); };
     tabs.url = () => {
@@ -84,14 +85,21 @@ function browser(options = {}) {
       const { url } = created;
       events.push("open " + id);
       for (let n = 0; n < (options.newTabs ?? 1); n++) items.push(makeTab(id + items.length + 1, options.openURL ?? url));
-      if (options.createdId) created.id = () => options.creationOverride ?? items.at(-1).id();
+      if (options.createdId) created.id = () => {
+        if (options.creationError) throw Object.assign(Error("private data"), { number: options.creationError });
+        return options.creationOverride ?? items.at(-1).id();
+      };
       active = options.switchedTo ?? items.length - 1;
       if (options.reordered) items.reverse();
+      if (options.swapNeighbors) [items[0], items[1]] = [items[1], items[0]];
     };
     return {
       activeTab: () => items[active],
-      get activeTabIndex() { return () => active + 1; },
+      get activeTabIndex() {
+        return () => options.selection?.(++selectionReads) ?? active + 1;
+      },
       set activeTabIndex(value) {
+        if (options.restoreError) throw Object.assign(Error("private data"), { number: options.restoreError });
         events.push("restore " + value);
         active = value - 1;
       },
@@ -130,6 +138,7 @@ function browser(options = {}) {
         if (fault === "tabs") throw Error("private data");
         if (key === "URL") return win.tabs.url();
         assert.equal(key, "id");
+        if (options.idSelectorError) throw Object.assign(Error("private data"), { number: options.idSelectorError });
         return win.tabs.id();
       });
       items.addObject = object => {
@@ -150,7 +159,10 @@ function browser(options = {}) {
           return key === "activeTabIndex" ? { stringValue: String(win.activeTabIndex()) } : win[key]();
         },
         setValueForKey(value, key) { assert.equal(key, "activeTabIndex"); win.activeTabIndex = value; },
-        get activeTab() { return wrapTab(win.activeTab()); },
+        get activeTab() {
+          if (fault === "activeTab") throw Error("private data");
+          return wrapTab(win.activeTab());
+        },
       };
     }
     return {
@@ -170,6 +182,7 @@ function browser(options = {}) {
       },
       classForScriptingClass(name) {
         assert.equal(name, "tab");
+        if (fault === "prepare") throw Error("private data");
         return {alloc:{initWithProperties: ({URL}) => ({url:URL})}};
       },
     };
@@ -177,6 +190,7 @@ function browser(options = {}) {
   function send(request) {
     const stdin = typeof request === "string" ? request : JSON.stringify(request);
     const output = driver.runInNewContext({
+      ...(options.now && { Date: { now: options.now } }),
       Application: id => {
         connections.push(id);
         assert.ok(checked.has(id));
@@ -730,6 +744,54 @@ test("two aliases of a workbench open only once and follow the new text ID", () 
   assert.equal(b.send({...pinnedRead,tab:target}).tab,target);
   assert.deepEqual(b.send(initial), {tab:target,opened:false});
   assert.deepEqual(b.events, ["open 100","restore 1","execute 111","execute 111","page 111"]);
+});
+
+test("a background open avoids dynamic activeTab and falls back only for unsupported bulk IDs", () => {
+  const opts = {
+    instances: [[[other]], [[workbench, ...nineUnrelated]]],
+    alias: true, createdId: true, textIds: true, activeTab: 5,
+  };
+  for (const extra of [{ faults: { 771: "activeTab" } }, { idSelectorError: -1708 }]) {
+    const b = browser({ ...opts, ...extra });
+    const target = "771/100/111";
+    assert.deepEqual(b.send(initial), { tab: target, opened: true });
+    assert.equal(b.send({ ...pinnedRead, tab: target }).tab, target);
+    assert.deepEqual(b.send(initial), { tab: target, opened: false });
+    assert.deepEqual(b.events, ["open 100", "restore 6", "execute 111", "execute 111", "page 111"]);
+  }
+  for (const number of [-1743, -1744]) {
+    assert.match(rejected(initial, { ...opts, idSelectorError: number }), /隐私与安全性/);
+  }
+  rejected(initial, { ...opts, idSelectorError: -1712 });
+  rejected(initial, { ...opts, idSelectorError: -1708, instances: [[[workbench, ...Array(100).fill(other)]], []] });
+  let elapsed = 0;
+  rejected(initial, { ...opts, idSelectorError: -1708, now: () => elapsed += 250 });
+});
+
+test("unverified or changing selection stops before creating a preview tab", () => {
+  const instances = [[[other]], [[workbench, other]]];
+  for (const extra of [
+    { faults: { 771: "activeTabIndex" } }, { activeTab: -1 }, { activeTab: 2 },
+    { selection: n => n === 1 ? 1 : 2 },
+  ]) {
+    assert.match(rejected(initial, { instances, ...extra }), /未新开/);
+  }
+  assert.match(rejected(initial, { instances, faults: { 771: "prepare" } }), /准备新标签/);
+});
+
+test("restoration checks all original positions and never repeats an uncertain open", () => {
+  const opts = { instances: [[[other]], [[workbench, other, other]]], activeTab: 2, createdId: true };
+  const moved = browser({ ...opts, swapNeighbors: true });
+  assert.deepEqual(moved.send(initial), { tab: "771/100/104", opened: true });
+  assert.deepEqual(moved.events, ["open 100"]);
+  assert.match(rejected(initial, { ...opts, creationError: -1744 }, ["open 100"]), /自动化/);
+  for (const restoreError of [-1728, -1743]) {
+    const b = browser({ ...opts, restoreError });
+    assert.match(b.send(initial).error, restoreError === -1743 ? /自动化/ : /已新开.*恢复/);
+    assert.deepEqual(b.events, ["open 100"]);
+    assert.deepEqual(b.send(initial), { tab: "771/100/104", opened: false });
+    assert.deepEqual(b.events, ["open 100"]);
+  }
 });
 
 test("distinct real targets with matching IDs in two processes require a specific tab", () => {

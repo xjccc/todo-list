@@ -22,7 +22,8 @@ function installWindowPrompt() {
 }
 
 export async function checkWindowChoice(browser, base, fixture, width) {
-  const page = await browser.newPage({ viewport: { width, height: 264 }, colorScheme: width === 320 ? "dark" : "light" });
+  const page = await browser.newPage({ viewport: { width, height: 264 }, colorScheme: width === 320 ? "dark" : "light",
+    timezoneId: "Asia/Shanghai", permissions: ["clipboard-write"] });
   page.setDefaultTimeout(6000);
   await page.clock.install({ time: new Date("2026-12-29T03:00:00Z") });
   await page.addInitScript({ content: `(${fixture.toString()})(); (${installWindowPrompt.toString()})();` });
@@ -55,6 +56,40 @@ export async function checkWindowChoice(browser, base, fixture, width) {
     assert.ok(await confirm.isEnabled());
   };
 
+  await input.focus();
+  await page.evaluate(() => {
+    const { bugs } = window.quickFixture;
+    bugs.dates = true;
+    bugs.override = { opened: true };
+  });
+  await page.evaluate(url => navigator.clipboard.writeText(url), request.url);
+  await input.press("ControlOrMeta+v");
+  const secondWindow = page.getByRole("button", { name: /实例 2.*6 个标签.*同项目/ });
+  await secondWindow.waitFor();
+  await page.clock.fastForward(900);
+  await checkLayout("pasted-window-choice");
+  assert.equal(await useWindow.count(), 0);
+  await secondWindow.evaluate(el => el.click());
+  await input.press("Enter");
+  assert.deepEqual(await requests(), [{ ...request, paste: true }], "不能自动猜测窗口，回车和合成点击不能代选");
+  assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), []);
+  await secondWindow.click();
+  await page.waitForFunction(() => window.quickFixture.bugs.starts.length > 0);
+  assert.deepEqual(await requests(), [{ ...request, paste: true }, { ...chosen, paste: true }], "粘贴后选定目标即联动，不再确认");
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await approve.count(), 0);
+  assert.deepEqual(await page.evaluate(() => {
+    const { bugs, calls, hidden } = window.quickFixture;
+    return [bugs.starts.map(({ token, day }) => ({ token, day })), bugs.ai, calls, hidden];
+  }), [[{ token: "b".repeat(32), day: "2026-12-29" }], [], [], 0]);
+  await page.evaluate(() => {
+    const { bugs } = window.quickFixture;
+    bugs.requests.length = 0;
+    bugs.reads.length = 0;
+    bugs.starts.length = 0;
+    bugs.dates = false;
+    delete bugs.override;
+  });
   await input.fill(request.url);
   await selectSecond();
   assert.match(await select.locator("option:checked").innerText(), /实例 2.*6 个标签.*同项目/);
@@ -172,6 +207,30 @@ export async function checkWindowChoice(browser, base, fixture, width) {
       { ...request, url }, { ...request, url, windowChoice: { requestId: 7, index: single ? 0 : 1 } },
     ]);
     assert.equal(await approve.count(), 0);
+  }
+
+  for (const prompt of [{ windows: [tab, current] }, { partial: true, windows: [current] }]) {
+    const url = request.url + (prompt.partial ? "Partial" : "Duplicate");
+    await page.evaluate(async ({ url, prompt }) => {
+      const { bugs } = window.quickFixture;
+      bugs.prompt = { requestId: 7, ...prompt };
+      bugs.override = { opened: false, token: "", blocked: "仅限核对标签。" };
+      await navigator.clipboard.writeText(url);
+    }, { url, prompt });
+    const before = (await requests()).length;
+    await input.selectText();
+    await input.press("ControlOrMeta+v");
+    const target = page.getByRole("button", { name: /窗口 1.*标签 7.*当前/ });
+    await target.waitFor();
+    await page.clock.fastForward(900);
+    await target.click();
+    await page.getByRole("alert").filter({ hasText: "仅可预览" }).waitFor();
+    assert.deepEqual((await requests()).slice(before), [
+      { ...request, url, paste: true }, { ...request, url, paste: true, windowChoice: { requestId: 7, index: prompt.partial ? 0 : 1 } },
+    ]);
+    assert.equal(await approve.count(), 0);
+    assert.equal(await input.inputValue(), url);
+    assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), []);
   }
 
   const invalidPartial = [

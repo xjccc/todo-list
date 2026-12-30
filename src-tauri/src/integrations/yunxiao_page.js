@@ -213,15 +213,18 @@ function yunxiaoPage(r) {
   function popups(selector) {
     return all(document, selector).filter(el => !el.closest(ignored + ',aside,[role=navigation]'));
   }
+  function nativeStatusValue(el, status) {
+    check(!el.multiple && el.size <= 1, "STATUS_UNSUPPORTED");
+    const option = only([...el.options].filter(o => o.label.trim() === status), "STATUS_UNSUPPORTED");
+    check(enabled(option) && !option.hidden && option.value && [...el.options].filter(o => o.value === option.value).length === 1);
+    return option.value;
+  }
   function statusChange(ctx) {
     check(["处理中", "已完成"].includes(r.status) && ctx.current.status !== r.status
       && ctx.current.status !== "已完成" && (r.status !== "已完成" || ctx.current.status === "处理中"), "INVALID");
     if (ctx.selected) {
-      const el = ctx.selected;
-      check(!r.phase && !el.multiple && el.size <= 1, "STATUS_UNSUPPORTED");
-      const option = only([...el.options].filter(o => o.label.trim() === r.status), "STATUS_UNSUPPORTED");
-      check(enabled(option) && !option.hidden && option.value && [...el.options].filter(o => o.value === option.value).length === 1);
-      set(el, option.value);
+      check(!r.phase, "STATUS_UNSUPPORTED");
+      set(ctx.selected, nativeStatusValue(ctx.selected, r.status));
     } else {
       if (!r.phase) return open(ctx.status, "statusOption");
       check(r.phase === "statusOption", "INVALID");
@@ -237,6 +240,8 @@ function yunxiaoPage(r) {
   function dateChange(ctx) {
     check(["plannedStart","plannedFinish"].includes(r.field) && typeof r.date === "string"
       && iso(r.date) === r.date && ctx.current[r.field] !== r.date, "INVALID");
+    // A native select exposes its workflow before we change the first field.
+    if (r.requiredStatus && ctx.selected) nativeStatusValue(ctx.selected, r.requiredStatus);
     const box = ctx[r.field];
     if (!r.phase) {
       const native = box.matches('input[type=date]') ? box : onlyOrNone(all(box, 'input[type=date]'));

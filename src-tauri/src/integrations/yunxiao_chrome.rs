@@ -109,9 +109,16 @@ pub struct Approval {
     account_hash: String,
     stamp: String,
     tab: String,
+    // Existing, explicitly approved jobs keep their original worklog scope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dates_only: bool,
 }
 
 impl Approval {
+    pub fn limit_to_dates(&mut self) {
+        self.dates_only = true;
+    }
+
     pub fn validate(&self, url: &str) -> Result<()> {
         let (project, id) = parse_bug_url(url)?;
         if self.project_id != project
@@ -130,6 +137,22 @@ impl Approval {
                 .any(|s| !valid_date(s))
         {
             return Err(CHANGED.into());
+        }
+        if self.dates_only {
+            // A custom workflow may name terminal states arbitrarily. Never
+            // reopen a defect based on an unfamiliar status label.
+            if !matches!(
+                self.item.status.as_str(),
+                "待处理" | START | "新建" | "打开" | "已打开" | "再次打开" | "重新打开" | "待修复"
+            ) {
+                return Err("无法确认缺陷处于可开始状态，未自动联动".into());
+            }
+            if let Some(end) = &self.planned_finish
+                && (end < &self.date
+                    || self.planned_start.as_ref().is_some_and(|start| start > end))
+            {
+                return Err("计划开始日期晚于计划完成日期，未自动联动".into());
+            }
         }
         Ok(())
     }
@@ -362,6 +385,7 @@ fn preview_with(
         account_hash: account_digest(&s.account),
         stamp: s.stamp,
         tab: page.tab,
+        dates_only: false,
     };
     if blocked.is_none() {
         plan.validate(url)?;
@@ -400,27 +424,25 @@ fn apply_with(
 ) -> Result<BugReceipt> {
     plan.validate(url)?;
     guard()?;
-    let (day, target, field, page) = if let Some((date, minutes)) = finish {
-        if !valid_date(date) || date < plan.date.as_str() || minutes == 0 {
+    let (day, target, field) = if let Some((date, minutes)) = finish {
+        if !valid_date(date) || date < plan.date.as_str() || (!plan.dates_only && minutes == 0) {
             return Err(CHANGED.into());
         }
-        (
-            date,
-            DONE,
-            "plannedFinish",
-            Page::reopen(driver, url, &plan.tab)?,
-        )
+        (date, DONE, "plannedFinish")
     } else {
-        (
-            plan.date.as_str(),
-            START,
-            "plannedStart",
-            Page {
-                driver,
-                url,
-                tab: plan.tab.clone(),
-            },
-        )
+        (plan.date.as_str(), START, "plannedStart")
+    };
+    // A paste authorizes only the originally verified tab at both stages.
+    // Only a manual completion may reopen a page and register work.
+    let worklog = finish.filter(|_| !plan.dates_only);
+    let page = if worklog.is_some() {
+        Page::reopen(driver, url, &plan.tab)?
+    } else {
+        Page {
+            driver,
+            url,
+            tab: plan.tab.clone(),
+        }
     };
     let mut current = page.read(finish.is_some())?;
     if !plan.matches(&current, finish.is_some()) {
@@ -428,7 +450,7 @@ fn apply_with(
     }
     // A partial finish is allowed only when the preview warned about a
     // missing total. Do not silently downgrade an approved full workflow.
-    if let Some((_, minutes)) = finish {
+    if let Some((_, minutes)) = worklog {
         match current.effort_minutes {
             None if plan.effort_minutes.is_some() => {
                 return Err("实际工时合计已不可见，未更新完成日期或状态".into());
@@ -456,10 +478,14 @@ fn apply_with(
         } else {
             next.planned_start = Some(day.into());
         }
-        change(json!({"op":"date","field":field,"date":day}), next.clone())?;
+        let mut date = json!({"op":"date","field":field,"date":day});
+        if plan.dates_only && next.status != target {
+            date["requiredStatus"] = json!(target);
+        }
+        change(date, next.clone())?;
         next.status = target.into();
         change(json!({"op":"status","status":target}), next.clone())?;
-        if let Some((_, minutes)) = finish {
+        if let Some((_, minutes)) = worklog {
             let total = next
                 .effort_minutes
                 .and_then(|v| v.checked_add(minutes))
@@ -469,6 +495,8 @@ fn apply_with(
             Ok(format!(
                 "Chrome 页面已核对完成日期、已完成状态及工时增加 {minutes} 分钟"
             ))
+        } else if finish.is_some() {
+            Ok("Chrome 页面已核对计划完成日期和已完成状态，未登记工时".into())
         } else {
             Ok("Chrome 页面已核对计划开始日期和处理中状态".into())
         }
@@ -476,8 +504,13 @@ fn apply_with(
     Ok(BugReceipt {
         updated: outcome.is_ok(),
         effort_id: None,
-        message: outcome
-            .unwrap_or_else(|e| format!("{e}。请核对云效状态、日期和工时，勿重复操作。")),
+        message: outcome.unwrap_or_else(|e| {
+            if plan.dates_only {
+                format!("{e}。请核对云效状态和日期，勿重复操作。")
+            } else {
+                format!("{e}。请核对云效状态、日期和工时，勿重复操作。")
+            }
+        }),
     })
 }
 

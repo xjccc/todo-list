@@ -33,7 +33,8 @@ import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
 import { shortcutApi, type ShortcutStatus } from "./shortcut";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
-import { isBugUrl } from "./yunxiao";
+import { isBugUrl, startBug, takeBugPaste, type BugStart } from "./yunxiao";
+import QuickYunxiao from "./QuickYunxiao.vue";
 import { useActivationGuard } from "./useActivationGuard";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
@@ -111,12 +112,15 @@ const draftLink = computed(() => {
 const linkInput = computed(() => !!draftLink.value || looksLikeLink(draft.value));
 const correction = computed(() => draftLink.value ? undefined : suggestedLink(draft.value));
 const openingLink = ref(false);
+const pastedBug = ref("");
+const bugPanel = ref<InstanceType<typeof QuickYunxiao>>();
 const linkFailed = ref(false);
 const { locked: linkGuarded, guard: guardLink } = useActivationGuard();
 const customDeadline = ref<Deadline | null>(null);
 const keepOriginal = ref(false);
 const chosenLead = ref<number>();
 watch(draft, value => {
+  if (value.trim() !== pastedBug.value) pastedBug.value = "";
   linkFailed.value = false;
   keepOriginal.value = false;
   chosenLead.value = undefined;
@@ -160,7 +164,8 @@ const draftAlarm = computed(() => {
 const loaded = ref(false);
 const loading = ref(false);
 const busy = ref(false);
-const pending = shallowRef<Pending | null>(null);
+const pending = shallowRef<Pending | { bug: BugStart; source: string } | null>(null);
+const savingBug = computed(() => !!pending.value && "bug" in pending.value);
 const issue = ref("");
 const notice = ref("");
 const aiSavedMessage = "已确认写入 AI 建议";
@@ -603,12 +608,27 @@ onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", refreshDay);
 });
 
+function linkPastedBug(url: string, token: string, day: string, source?: string) {
+  if (locked.value || !source || url !== pastedBug.value || day !== localDay() || composing.value || batchText.value) return;
+  mutationGeneration++;
+  pending.value = { bug: { token, id: operationId(), operationId: operationId(), day }, source };
+  void retry();
+}
+
 async function retry() {
   const request = pending.value;
   if (!request || busy.value) return;
   busy.value = true;
   issue.value = "";
   try {
+    if ("bug" in request) {
+      await startBug(request.bug, true);
+      pending.value = null;
+      draft.value = "";
+      dismissNotice();
+      notice.value = request.source + "。已建待办，状态和日期等待同步。";
+      return;
+    }
     tasks.value = await desktop.mutate(request.id, request.day, request.operation);
     void refreshReminders();
     pending.value = null;
@@ -616,6 +636,15 @@ async function retry() {
     request.done();
   } catch(error) {
     const message = String(error);
+    if ("bug" in request) {
+      if (message.startsWith("YUNXIAO_REJECTED:")) {
+        pending.value = null;
+        issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || "未建待办，请重新核对缺陷。";
+      } else {
+        issue.value = "联动回执未确认，请重试原请求，不会重复创建。";
+      }
+      return;
+    }
     const stalePlan = request.operation.type === "applyAi" && message.startsWith("AI_PLAN_REJECTED:");
     const staleTask = message.startsWith("TASK_CONFLICT:");
     const batchRejected = request.operation.type === "createBatch" && message.startsWith("BATCH_REJECTED:");
@@ -631,6 +660,7 @@ async function retry() {
     } else { issue.value = message; }
   } finally {
     busy.value = false;
+    if ("bug" in request && !pending.value) void checkQuickEntry();
   }
 }
 
@@ -701,6 +731,7 @@ function create(event?: KeyboardEvent, merge?: Task) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
   if (!draft.value.trim() || locked.value || smart.busy || smart.reviewing) return;
+  if (event?.repeat || bugPanel.value?.reading || bugPanel.value?.choosingWindow) return;
   refreshDay();
   smart.suspend();
   const lead = draftAdvance.value;
@@ -735,7 +766,14 @@ function pasteTasks(event: ClipboardEvent) {
   if (text) {
     issue.value = "";
     batchText.value = text;
+    return;
   }
+  if (!available || openingLink.value || batchText.value) return;
+  const url = takeBugPaste(event);
+  if (!url) return;
+  draft.value = url;
+  pastedBug.value = url;
+  void nextTick(() => bugPanel.value?.readPaste(url));
 }
 
 function addBatch(items: NewTask[]) {
@@ -1100,19 +1138,21 @@ function confirmRestore() {
         <button :disabled="locked" aria-label="查看待确认操作" @click="openAutomation()">执行中心</button>
       </div>
       <section class="new-task" aria-label="添加待办">
-        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy" @click="draft.trim() ? create() : focusInput()">
+        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy || bugPanel?.reading || bugPanel?.choosingWindow" @click="draft.trim() ? create() : focusInput()">
           <UiIcon :name="draft.trim() ? 'arrow-return' : 'plus'" :size="18" />
         </button>
-        <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
+        <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked && !savingBug" :readonly="savingBug"
           @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
           :disabled="locked" label="新任务日期" draft @change="smart.suspend(); chosenLead=undefined; customDeadline = $event" />
-        <div v-if="linkInput && !composing" class="parsed">
+        <QuickYunxiao v-if="pastedBug && !composing && !batchText && !savingBug" ref="bugPanel" :key="pastedBug" :url="pastedBug"
+          inline can-use-chrome via="chrome" :day="today" :disabled="locked || openingLink" @start="linkPastedBug"/>
+        <div v-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed">
           <UiIcon name="link" :size="16" />
           <template v-if="draftLink">
             <span>{{ isBugUrl(draftLink) ? '云效缺陷' : '网页链接' }}</span>
             <button type="button" class="suggest" :disabled="locked || openingLink || linkGuarded"
-              :aria-busy="openingLink" @click="showDraftLink">在快速录入中读取</button>
+              :aria-busy="openingLink" @click="showDraftLink">{{ pastedBug ? '前往快速录入' : '在快速录入中读取' }}</button>
             <p v-if="linkFailed" class="link-error" role="alert">未能打开快速录入，链接已保留，请重试。</p>
           </template>
           <template v-else-if="correction">
@@ -1326,6 +1366,7 @@ function confirmRestore() {
 .plus.ready { background: var(--accent-fill); color: var(--accent-text); }
 .plus .ui-icon { stroke-width: 2.25; }
 .new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 15px; caret-color: var(--focus); }
+.new-task:has(.bug) { max-height: min(58vh, 278px); }
 @supports selector(:has(*)) {
   .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 11%, transparent); }
   .new-task input:focus-visible { outline: none; }

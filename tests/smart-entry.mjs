@@ -21,6 +21,8 @@ function installSmart(quick) {
   const state=window.todoFixture,api=window.__TAURI_INTERNALS__,native=api.invoke;
   state.recognitions=[];
   state.linkHandoffs=[];
+  state.bugPreviews=[];
+  state.bugStarts=[];
   state.directLinkCalls=[];
   state.preferences={ready:true,mode:"hybrid",providerLabel:"本地测试模型",autoSend:false,
     dailyPlan:true,learn:true,revision:1,profileRevision:3};
@@ -34,6 +36,19 @@ function installSmart(quick) {
   }
   api.invoke=async(cmd,args={})=>{
     if(cmd==="read_smart_prefs")return structuredClone(state.preferences);
+    if(!quick && cmd==="main_yunxiao_preview"){
+      state.bugPreviews.push(structuredClone(args));
+      await new Promise(resolve=>{state.finishPreview=resolve;});
+      delete state.finishPreview;
+      return {number:"BMS-218", title:"校验后台读取", status:"待处理", account:"测试用户", opened:false,
+        via:"chrome", plannedStart:"2026-12-27", plannedFinish:"2027-01-05", effortMinutes:0,
+        startStatus:"处理中", doneStatus:"已完成", token:"a".repeat(32), ...state.bugOverride};
+    }
+    if(!quick && cmd==="main_yunxiao_start"){
+      state.bugStarts.push(structuredClone(args));
+      if(state.bugFailure)throw state.bugFailure;
+      return null;
+    }
     if(!quick && cmd==="show_quick_entry"){
       state.linkHandoffs.push(structuredClone(args));
       if(state.holdLink)await new Promise(resolve=>{state.releaseLink=resolve;});
@@ -42,7 +57,7 @@ function installSmart(quick) {
     }
     if(!quick && ["quick_link_preview","quick_yunxiao_preview","quick_yunxiao_start","quick_check_chrome","open_task_link"].includes(cmd)){
       state.directLinkCalls.push(cmd);
-      throw Error("The main window must only hand off the link");
+      throw Error("The main window may not use quick-entry commands");
     }
     if(cmd==="recognize_entry"){
       state.recognitions.push(structuredClone(args));
@@ -92,6 +107,95 @@ async function checkLinkPrefixes(page,input,btn,shot){
   await page.clock.fastForward(900);
   assert.equal(await page.evaluate(()=>window.todoFixture.recognitions.at(-1).text),"www 资料整理");
   await input.fill("");
+}
+async function checkMainBugPaste(browser, base) {
+  const page = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai", permissions: ["clipboard-write"] });
+  await page.clock.install({ time: new Date("2026-12-29T03:00:00Z") });
+  await page.addInitScript({ content: `(${installDesktopFixture.toString()})();(${installSmart.toString()})(false);
+    Object.defineProperty(navigator, "platform", { value: "MacIntel" });` });
+  await page.goto(base);
+  page.setDefaultTimeout(6000);
+  const input = page.getByRole("textbox", { name: "添加待办", exact: true });
+  const url = "https://devops.aliyun.com/projex/project/team_8/bug/BMS-218";
+  await input.fill(url);
+  await page.getByText("云效缺陷", { exact: true }).waitFor();
+  await input.selectText();
+  await input.evaluate((el, value) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", value);
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  }, url);
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.bugPreviews), []);
+  await input.fill("");
+  await page.evaluate(() => { window.todoFixture.bugOverride = { token: "", blocked: "该缺陷仅可预览" }; });
+  await page.evaluate(value => navigator.clipboard.writeText(value), url);
+  await input.press("ControlOrMeta+v");
+  await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+  await input.selectText();
+  await input.press("ControlOrMeta+v");
+  await page.keyboard.down("Enter");
+  await page.evaluate(() => window.todoFixture.finishPreview());
+  await page.getByText(/校验后台读取/).waitFor();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.calls), [], "读取完成时长按回车不能创建待办");
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), [], "受限预览不得启动联动");
+  assert.equal(await input.inputValue(), url);
+  assert.ok(await input.evaluate(el => document.activeElement === el));
+  assert.ok(await page.locator(".todo").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  if(process.env.TODO_SHOTS) await page.screenshot({path:process.env.TODO_SHOTS+"/smart-main-bug-paste.png"});
+  await input.fill("");
+  await page.getByText(/校验后台读取/).waitFor({ state: "detached" });
+  await page.evaluate(() => { delete window.todoFixture.bugOverride; });
+  await input.press("ControlOrMeta+v");
+  await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+  await input.fill("新的草稿");
+  await page.evaluate(() => window.todoFixture.finishPreview());
+  assert.equal(await input.inputValue(), "新的草稿");
+  assert.equal(await page.getByText(/校验后台读取/).count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), [], "失效的预览不得启动联动");
+
+  await input.selectText();
+  await input.press("ControlOrMeta+v");
+  await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+  await input.selectText();
+  await input.press("ControlOrMeta+v");
+  await page.evaluate(() => window.todoFixture.finishPreview());
+  await page.waitForFunction(() => window.todoFixture.bugStarts.length > 0);
+  const starts = await page.evaluate(() => window.todoFixture.bugStarts);
+  const { id, operationId } = starts[0];
+  assert.match(id, /^[a-f0-9]{32}$/);
+  assert.match(operationId, /^[a-f0-9]{32}$/);
+  assert.notEqual(id, operationId);
+  assert.deepEqual(starts, [{ token: "a".repeat(32), day: "2026-12-29", id, operationId }]);
+  assert.equal(await input.inputValue(), "");
+  assert.ok(await input.evaluate(el => document.activeElement === el));
+  assert.deepEqual(await page.evaluate(() => {
+    const state = window.todoFixture;
+    return [state.bugPreviews, state.linkHandoffs, state.directLinkCalls, state.recognitions, state.calls];
+  }), [Array(3).fill({ url }), [], [], [], []]);
+  for (const [failure, message] of [["YUNXIAO_REJECTED: 预览已失效", /预览已失效/], ["模拟回执丢失", /未确认/]]) {
+    await input.fill("");
+    const before = await page.evaluate(reason => {
+      window.todoFixture.bugFailure = reason;
+      return window.todoFixture.bugStarts.length;
+    }, failure);
+    await input.press("ControlOrMeta+v");
+    await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+    await page.evaluate(() => window.todoFixture.finishPreview());
+    await page.getByRole("alert").filter({ hasText: message }).waitFor();
+    await page.clock.fastForward(32_000);
+    assert.equal(await input.inputValue(), url);
+    assert.equal(await page.evaluate(() => window.todoFixture.bugStarts.length), before + 1);
+  }
+  assert.ok(await input.evaluate(el => el.readOnly), "回执不明时不能替换原请求");
+  await page.evaluate(() => { delete window.todoFixture.bugFailure; });
+  await page.getByRole("button", { name: "重试保存" }).click();
+  const attempts = await page.evaluate(() => window.todoFixture.bugStarts);
+  assert.deepEqual(attempts.at(-1), attempts.at(-2), "只有手动重试才可重放原请求");
+  assert.equal(await input.inputValue(), "");
+  await page.close();
+  console.log("PASS main Chrome paste links once in place, no focus transfer, AI or extra writes");
 }
 async function checkMainLinkHandoff(page,input,btn,shot){
   const url="https://www.baidu.com";
@@ -144,6 +248,7 @@ let browser;
 try {
   await server.listen();
   browser=await chromium.launch(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{});
+  await checkMainBugPaste(browser,server.resolvedUrls.local[0]);
   for(const quick of [false,true]){
     const page=await browser.newPage({viewport:{width:quick?320:360,height:quick?366:460},timezoneId:"Asia/Shanghai",colorScheme:quick?"dark":"light"});
     const errors=[];

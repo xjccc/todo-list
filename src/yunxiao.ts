@@ -37,6 +37,21 @@ export function isBugUrl(value: string) {
   return /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/bug\/[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
 
+// Only an intentional full-link paste can authorize automatic linking. Draft restoration and
+// inserting a URL into other text must never contact the browser.
+export function takeBugPaste(event: ClipboardEvent): string | undefined {
+  const input = event.currentTarget;
+  if (!navigator.platform.startsWith("Mac") || !event.isTrusted || event.defaultPrevented
+      || !event.cancelable || document.visibilityState !== "visible" || !document.hasFocus()
+      || !(input instanceof HTMLInputElement) || input !== document.activeElement
+      || input.disabled || input.readOnly || input.selectionStart === null || input.selectionEnd === null
+      || input.value.slice(0, input.selectionStart).trim() || input.value.slice(input.selectionEnd).trim()) return;
+  const url = event.clipboardData?.getData("text/plain").trim();
+  if (!url || !isBugUrl(url)) return;
+  event.preventDefault();
+  return url;
+}
+
 function text(value: unknown): value is string {
   return typeof value === "string" && !!value.trim();
 }
@@ -130,16 +145,29 @@ function isWindowPrompt(value: unknown): value is WindowPrompt {
   return true;
 }
 
-export async function previewBug(url: string, via: BugVia, choice?: WindowChoice) {
+type BugFlow = "manual" | "mainPaste" | "quickPaste";
+
+export async function previewBug(url: string, via: BugVia, choice?: WindowChoice, flow: BugFlow = "manual") {
   if (!isBugUrl(url)) throw "请粘贴完整的云效缺陷地址。";
-  const windowChoice = choice && { requestId: choice.requestId, index: choice.index };
-  const result = await invoke<unknown>("quick_yunxiao_preview", { url, via, ...(windowChoice && { windowChoice }) });
+  if (flow !== "manual" && via !== "chrome") throw "粘贴联动仅支持 Chrome。";
+  const target = choice ? { windowChoice: { requestId: choice.requestId, index: choice.index } } : {};
+  const result = flow === "mainPaste"
+    ? await invoke<unknown>("main_yunxiao_preview", { url, ...target })
+    : await invoke<unknown>("quick_yunxiao_preview", { url, via, ...target, ...(flow === "quickPaste" && { paste: true }) });
   if (via === "chrome" && !choice && isWindowPrompt(result)) return result;
   if (!isPreview(result, via) || (choice?.existingTab && (result.opened !== false || !result.blocked))) {
     throw "云效缺陷信息不完整，请重新读取。";
   }
+  if (flow !== "manual" && !result.blocked &&
+      (typeof result.opened !== "boolean" || result.startStatus !== "处理中" || result.doneStatus !== "已完成"
+        || result.status === result.doneStatus || !("plannedStart" in result) || !("plannedFinish" in result))) {
+    throw "未能核对缺陷状态、日期或来源，本次未联动。";
+  }
   return result;
 }
 
-export const startBug = (request: BugStart) => invoke<void>("quick_yunxiao_start", { ...request });
+export async function startBug(request: BugStart, main = false) {
+  const receipt = await invoke<unknown>(main ? "main_yunxiao_start" : "quick_yunxiao_start", { ...request });
+  if (receipt != null) throw Error("云效联动回执异常");
+}
 export const unlinkBug = ({ taskId, url }: BugLink) => invoke<void>("automation_unlink_bug", { taskId, url });

@@ -1,6 +1,6 @@
 use super::LinkPreview;
 use crate::storage::Result;
-use dom_query::Document;
+use dom_query::{Document, Matcher, Selection};
 
 pub(super) const PAGE: &str = include_str!("page.js");
 
@@ -122,26 +122,30 @@ fn auth_title(title: &str) -> bool {
         })
 }
 
-fn first_text(doc: &Document, selectors: &[&str]) -> String {
+fn first_value(doc: &Document, selectors: &[&str], attribute: Option<&str>) -> String {
+    let root = Selection::from(doc.root());
     for selector in selectors {
-        let value = doc.select_single(selector).formatted_text();
-        if !value.is_empty() {
-            return value.to_string();
+        let matcher = Matcher::new(selector).expect("invalid fixed preview selector");
+        // Skip placeholders without collecting every match on a large page.
+        for node in root.select_matcher_iter(&matcher).take(12) {
+            let value = match attribute {
+                Some(name) => node.attr(name).unwrap_or_default(),
+                None => node.formatted_text(),
+            };
+            if !clean(&value, 1).is_empty() {
+                return value.to_string();
+            }
         }
     }
     String::new()
 }
 
+fn first_text(doc: &Document, selectors: &[&str]) -> String {
+    first_value(doc, selectors, None)
+}
+
 fn attribute(doc: &Document, selectors: &[&str], name: &str) -> String {
-    selectors
-        .iter()
-        .find_map(|s| {
-            doc.select_single(s)
-                .attr(name)
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| v.to_string())
-        })
-        .unwrap_or_default()
+    first_value(doc, selectors, Some(name))
 }
 
 // Parse detached HTML only. Scripts, including embedded state and hydration data,
@@ -263,7 +267,7 @@ pub(super) fn extract(html: &str) -> Result<LinkPreview> {
         via_proxy: None,
     });
     if !preview.has_content() {
-        return Err("网页没有可读的静态内容，请打开网页，加载后从 Chrome 读取".into());
+        return Err("没有可读的静态内容。可打开网页，加载后从 Chrome 读取".into());
     }
     Ok(preview)
 }
@@ -324,7 +328,29 @@ mod tests {
     #[test]
     fn an_empty_script_shell_is_not_an_authentication_error() {
         let empty = extract("<div id='root'></div><script>document.title = 'loaded'</script>");
-        assert!(empty.err().unwrap().contains("静态内容"));
+        assert!(empty.err().unwrap().contains("没有可读的静态内容"));
+    }
+
+    #[test]
+    fn skips_empty_metadata_and_headings_without_using_hidden_or_script_content() {
+        let page = parse_page(
+            r#"<meta property="og:title" content="&#x200b;">
+            <meta property="og:title" content="公开标题">
+            <meta name="description" content=" ">
+            <meta name="description" content="公开摘要">
+            <title>备用标题</title>"#,
+        );
+        assert_eq!(page.title, "公开标题");
+        assert_eq!(page.description, "公开摘要");
+        let fallback =
+            parse_page("<meta property='og:title' content='&#xfeff;'><title>网站首页</title>");
+        assert_eq!(fallback.title, "网站首页");
+        let heading = parse_page(
+            "<h1>&#x200b;</h1><h1 hidden>隐藏</h1><h1>今日公告</h1><script>ignored()</script>",
+        );
+        assert_eq!(heading.title, "今日公告");
+        let login = extract("<h1></h1><h1>登录</h1><article>私密信息</article>");
+        assert!(login.err().unwrap().contains("验证"));
     }
 
     #[test]

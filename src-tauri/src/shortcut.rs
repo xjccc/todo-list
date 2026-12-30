@@ -510,6 +510,15 @@ pub struct QuickBug {
     planned_finish: Option<String>,
 }
 
+// The renderer cannot supply a target, expression or Apple event here.
+#[tauri::command]
+pub async fn quick_check_chrome(window: WebviewWindow) -> Result<()> {
+    only(&window, WINDOW)?;
+    tokio::task::spawn_blocking(crate::browser::chrome::check_access)
+        .await
+        .map_err(|_| "Chrome 权限检测中断")?
+}
+
 #[tauri::command]
 pub async fn quick_yunxiao_preview(
     app: AppHandle,

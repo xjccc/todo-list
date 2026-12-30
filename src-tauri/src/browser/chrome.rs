@@ -31,9 +31,10 @@ fn timeout_message(stages: &[u8]) -> &'static str {
         Some("tabs") => "获取 Chrome 标签页地址超时，请检查浏览器是否仍能正常操作",
         Some("open") => "确认新标签页超时，请先检查 Chrome 中已打开的页面",
         Some("verify") => "核对 Chrome 目标标签页超时，请检查该页面是否仍然打开",
-        Some("execute") => {
-            "Chrome 页面脚本响应超时，请检查页面及「允许来自 Apple 事件的 JavaScript」权限"
+        Some("probe") => {
+            "Chrome 未响应脚本检测。请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」及页面状态"
         }
+        Some("execute") => "Chrome 页面脚本响应超时，请等待目标页面加载完成后再试",
         Some("receipt") => "核对 Chrome 页面返回结果超时，请检查目标页面状态",
         _ => "启动 Chrome 自动化工具超时，请检查系统自动化工具状态",
     }
@@ -45,19 +46,59 @@ pub(crate) fn invoke(input: Value) -> Result<Reply> {
     invoke_with_timeout(input, LIMIT)
 }
 
-// A preview can require several page-load checks. Those checks share one
-// deadline. Edit and receipt operations retain their own independent budgets.
+// Request window access only. Page JavaScript is verified separately on the
+// exact user-selected tab, never by probing an unrelated active tab.
+pub(crate) fn check_access() -> Result<()> {
+    let reply = invoke_with_timeout(
+        serde_json::json!({ "op": "check" }),
+        Duration::from_secs(20),
+    )?;
+    if let Some(error) = reply.error {
+        return Err(error);
+    }
+    if reply.result.as_deref() != Some("ready") || !reply.tab.is_empty() || reply.opened {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn preview_driver() -> impl Fn(Value) -> Result<Reply> {
+    preview_with(invoke_with_timeout)
+}
+
+// One authorization probe per preview, not per poll. A stalled renderer must
+// not consume the entire navigation budget. Write and receipt calls use invoke.
+fn preview_with(
+    dispatch: impl Fn(Value, Duration) -> Result<Reply>,
+) -> impl Fn(Value) -> Result<Reply> {
     let start = Instant::now();
-    move |input| {
-        if input["op"] != "open" && input["op"] != "read" {
+    let probed = std::cell::Cell::new(false);
+    move |mut input| {
+        let reading = input["op"] == "read";
+        if (!reading && input["op"] != "open")
+            || (input["site"] != "yunxiao" && input["site"] != "link")
+        {
             return Err(INVALID.into());
         }
         let remaining = LIMIT.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Err("Chrome 预览等待页面加载超时，请先打开目标详情页".into());
         }
-        invoke_with_timeout(input, remaining)
+        if reading && !probed.get() {
+            input["probe"] = Value::Bool(true);
+        } else if !reading && input["site"] == "yunxiao" {
+            input["background"] = Value::Bool(true);
+        }
+        let timeout = if reading {
+            remaining.min(Duration::from_secs(8))
+        } else {
+            remaining
+        };
+        let reply = dispatch(input, timeout)?;
+        if reading && reply.error.is_none() {
+            probed.set(true);
+        }
+        Ok(reply)
     }
 }
 
@@ -80,7 +121,7 @@ fn invoke_with_timeout(input: Value, timeout: Duration) -> Result<Reply> {
         let stopped = child.wait().is_ok();
         let message = match data {
             Err(Failure::Timeout) => {
-                // At most eight fixed lines. Read once after the only writer exits.
+                // Read the fixed stage markers only after the sole writer exits.
                 let mut stages = [0; 128];
                 let count = child
                     .stderr
@@ -144,8 +185,37 @@ pub(crate) fn send(driver: Driver, input: Value) -> Result<Reply> {
 fn timeout_hints_use_only_known_stages() {
     assert!(timeout_message(b"input\nprocess\nwindows\n").contains("授权"));
     assert!(timeout_message(b"windows\ntabs\n").contains("标签页"));
-    assert!(timeout_message(b"verify\nexecute\n").contains("脚本"));
+    assert!(timeout_message(b"verify\nprobe\n").contains("JavaScript"));
+    let after_probe = timeout_message(b"verify\nprobe\nexecute\n");
+    assert!(after_probe.contains("脚本") && !after_probe.contains("权限"));
     assert!(!timeout_message(b"private data").contains("private"));
+}
+
+#[test]
+fn preview_opens_in_background_and_probes_only_once() {
+    use serde_json::json;
+    let requests = std::cell::RefCell::new(Vec::new());
+    let read = preview_with(|input, timeout| {
+        requests.borrow_mut().push((input, timeout));
+        Ok(Reply {
+            tab: "1/2/3".into(),
+            opened: false,
+            result: Some("ok".into()),
+            error: None,
+        })
+    });
+    assert!(read(json!({"site":"yunxiao","op":"write"})).is_err());
+    assert!(read(json!({"site":"other","op":"read"})).is_err());
+    read(json!({"site":"yunxiao","op":"open"})).unwrap();
+    for _ in 0..2 {
+        read(json!({"site":"yunxiao","op":"read"})).unwrap();
+    }
+    let calls = requests.borrow();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].0["background"], true);
+    assert_eq!(calls[1].0["probe"], true);
+    assert!(calls[2].0.get("probe").is_none());
+    assert!(calls[1].1 <= Duration::from_secs(8));
 }
 
 #[test]

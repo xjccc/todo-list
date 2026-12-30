@@ -16,11 +16,12 @@ function installLinkAdapter() {
     if (cmd !== "quick_link_preview") return saved(cmd, args);
     state.links.reads.push(args);
     if (args.url.includes("digest.")) return {
-      title:"", description:"本周展览正在预约", text:"", author:"", status:"", price:"", icon:"", image:""
+      viaProxy:true, title:"", description:"本周展览正在预约", text:"", author:"", status:"", price:"", icon:"", image:""
     };
     if (args.url.includes("slow.")) await new Promise(resolve => { state.releaseLink = resolve; });
     if (args.url.includes("private.") && args.via === "public") throw "公开网页暂不可读";
     return {
+      viaProxy:args.via === "public" ? false : undefined,
       title:args.url.includes("slow.") ? "迟到的标题" : "本周项目资料",
       description:"请在下周五前核对资料，附上完整需求和上线安排。", text:"提交前联系项目负责人复核。",
       status:"待处理", author:"负责人 @example", price:"", image:"", icon:""
@@ -46,6 +47,7 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await page.evaluate(() => window.quickFixture.releaseLink());
   await page.waitForTimeout(320);
   assert.equal(await title.inputValue(), "本周项目资料");
+  assert.equal(await page.locator(".source").innerText(), "公开直连");
   assert.equal(await page.evaluate(() => window.quickFixture.calls.length), 0);
   assert.deepEqual((await state()).reads.at(-1), {url,via:"public"});
   assert.deepEqual((await state()).ai, []);
@@ -100,13 +102,28 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await page.getByText("公开网页暂不可读").waitFor();
   await button("从 Chrome 读取").click();
   assert.equal((await state()).reads.length,3);
+  await page.evaluate(() => { window.quickFixture.holdCheck = true; });
+  await button("检测权限").click();
+  await page.getByText(/正在检测自动化/).waitFor();
+  assert.ok(await button("确认读取").isDisabled());
   await page.keyboard.press("Escape");
   await button("从 Chrome 读取").waitFor();
   assert.equal(await input.inputValue(),signed);
   await button("从 Chrome 读取").click();
+  await page.evaluate(() => {
+    window.quickFixture.holdCheck = false;
+    window.quickFixture.finishCheck();
+  });
+  assert.equal(await page.getByText(/系统自动化可用/).count(),0,"离开后忽略旧检测结果");
+  await button("检测权限").click();
+  await page.getByText(/系统自动化可用/).waitFor();
+  assert.equal((await state()).reads.length,3,"检测窗口权限不应执行网页脚本");
+  assert.equal(await page.evaluate(() => window.quickFixture.checks),2);
+  assert.equal(await page.locator(".quick").evaluate(el=>el.scrollWidth>el.clientWidth || el.scrollHeight>el.clientHeight),false);
   await button("确认读取").click();
   await title.waitFor();
   assert.deepEqual((await state()).reads.at(-1),{url:signed,via:"chrome"});
+  assert.equal(await page.locator(".source").innerText(),"Chrome");
   assert.equal((await state()).ai.length,1);
   await button("仅添加链接").click();
   await page.waitForFunction(() => window.quickFixture.hidden === 2);
@@ -117,6 +134,7 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await page.getByText("本周展览正在预约").waitFor();
   await page.getByText(/暂用域名/).waitFor();
   assert.equal(await title.inputValue(), "digest.example.org");
+  assert.equal(await page.locator(".source").innerText(), "系统代理");
   await title.fill("预约展览");
   assert.equal(await page.getByText(/暂用域名/).count(), 0);
   await button("AI 提取").click();

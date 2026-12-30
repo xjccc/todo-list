@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vu
 import { autoPreview, openLink, readLink, type LinkPreview } from "./taskLink";
 import { readSmartPrefs, recognizeEntry, type SmartPrefs } from "./smartApi";
 import { validDeadline, type Deadline } from "./tasks";
+import { useChromeAccess } from "./useChromeAccess";
 import { useActivationGuard } from "./useActivationGuard";
 import UiIcon from "./UiIcon.vue";
 
@@ -22,7 +23,8 @@ const title = ref(""), date = ref(""), time = ref("");
 const aiPrefs = shallowRef<SmartPrefs>();
 const excerpt = ref("");
 const details = computed(() => [page.value?.status, page.value?.author, page.value?.price].filter(Boolean).join(" · "));
-const unavailable = computed(() => props.disabled || !!waiting.value || locked.value);
+const { checking, access, denied, checkAccess, resetAccess } = useChromeAccess(guard);
+const unavailable = computed(() => props.disabled || checking.value || !!waiting.value || locked.value);
 const length = computed(() => Array.from(props.raw).length);
 const room = computed(() => 2000 - length.value - 2);
 const validTitle = computed(() => !!title.value.trim() && Array.from(title.value.trim()).length <= room.value);
@@ -43,6 +45,7 @@ onMounted(() => {
 onBeforeUnmount(() => { active = false; window.clearTimeout(timer); });
 
 async function read(via: "public" | "chrome", automatic = false) {
+  resetAccess();
   phase.value = "preview";
   error.value = "";
   waiting.value = via === "chrome" ? "正在读取对应的 Chrome 标签页…" : "正在读取公开网页…";
@@ -116,7 +119,7 @@ function add(original = false) {
   if (!validDeadline(dueDate, dueTime)) { error.value = "请核对截止时间"; return; }
   emit("add", props.raw, original ? props.raw : title.value.trim() + "  " + props.raw, {dueDate, dueTime});
 }
-function back() { phase.value = "preview"; error.value = ""; }
+function back() { resetAccess(); phase.value = "preview"; error.value = ""; }
 function escape() {
   if (phase.value === "preview") return false;
   if (!waiting.value) back();
@@ -131,12 +134,16 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
       <img v-if="page?.icon" :src="page.icon" alt="" width="16" height="16" />
       <UiIcon v-else name="link" :size="16"/>
       <strong :title="url.hostname">{{ url.hostname }}</strong>
+      <small v-if="page" class="source">{{ page.viaProxy === undefined ? 'Chrome' : page.viaProxy ? '系统代理' : '公开直连' }}</small>
       <button type="button" :disabled="disabled" @click="open">打开网页</button>
     </header>
     <template v-if="phase==='chrome'">
-      <p>请先用 Chrome 普通窗口打开此链接。仅从地址完全相同的一个标签页读取标题、摘要和正文节选。</p>
+      <p>仅读取普通窗口中唯一匹配的标签页。请先打开原链接，可留在后台。</p>
+      <p v-if="access" :role="denied ? 'alert' : 'status'" :class="{ problem: denied }">{{ access }}</p>
+      <p>请核对 Chrome「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
       <div class="actions">
         <button type="button" @click="back">返回</button>
+        <button type="button" :disabled="unavailable" @click="panel?.focus({ preventScroll: true }); checkAccess()">{{ checking ? '检测中…' : '检测权限' }}</button>
         <button type="button" class="primary" :disabled="unavailable" @click="read('chrome')">确认读取</button>
       </div>
     </template>
@@ -191,6 +198,7 @@ strong,.summary>div { min-width:0; flex:1; }
 strong,.details { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 p { line-height:1.4; margin:0; color:var(--muted); }
 .problem { color:var(--danger); }
+.source { flex:none; font-size:12px; color:var(--muted); }
 button { flex:none; padding:5px 8px; min-height:30px; font-size:inherit; }
 header button { min-height:24px; padding-block:2px; }
 .actions { justify-content:flex-end; flex-wrap:wrap; }

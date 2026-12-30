@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSAppleEventsUsageDescription</key>
-  <string>按你的选择，通过 Google Chrome 读取指定的云效缺陷或飞书表格。授权后更新状态、日期和工时，或填写表格空行，并回读核对。</string>
+  <string>按你的选择，检测 Chrome 自动化权限，或读取指定的网页、云效缺陷或飞书表格。授权后更新状态、日期和工时，或填写表格空行，并回读核对。</string>
 </dict>
 </plist>

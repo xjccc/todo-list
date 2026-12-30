@@ -22,7 +22,13 @@ function request() {
   const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
   const text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
   const r = JSON.parse(ObjC.unwrap(text));
+  if (r && r.op === "check") return Object.keys(r).length === 1 ? r : null;
   if (!r || typeof r.url !== "string") return null;
+  if (r.background !== undefined &&
+      (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
+  if (r.previousTab !== undefined && (typeof r.previousTab !== "string" || !binding.test(r.previousTab) ||
+      r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true || r.background !== undefined)) return null;
+  if (r.probe !== undefined && (r.probe !== true || r.op !== "read" || !r.site)) return null;
   if (r.site === "yunxiao") {
     if (!bugURL.test(r.url) || !["open", "read", "write"].includes(r.op)) return null;
   } else if (r.site === "link") {
@@ -82,22 +88,22 @@ function chromeProcess() {
   const failed = { error: "系统无法核实 Google Chrome 进程，请待浏览器启动完成后重新核对" };
   try {
     const apps = applicationRecords($.NSRunningApplication.runningApplicationsWithBundleIdentifier(chromeBundle));
-    let selected;
+    const targets = [];
     for (const app of apps) {
       const pid = chromePID(app);
       if (pid === null) continue;
-      if (selected && (selected.pid !== pid || !selected.app.isEqual(app))) {
-        return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
+      const previous = targets.find(target => target.pid === pid);
+      if (previous) {
+        if (!previous.app.isEqual(app)) return failed;
+        continue;
       }
-      selected = { app, pid };
+      // Check every instance before addressing any of them with Apple events.
+      const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+      if (!current || !app.isEqual(current) || chromePID(current) !== pid) return failed;
+      targets.push({ app, pid });
     }
-    if (!selected) return { error: "未找到运行中的 Google Chrome 主进程，请打开正式版 Chrome 普通窗口" };
-
-    // Confirm the same application instance still owns this PID before sending Apple events.
-    const { app, pid } = selected;
-    const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-    if (!current || !app.isEqual(current) || chromePID(current) !== pid) return failed;
-    return { pid, app };
+    if (!targets.length) return { error: "未找到运行中的 Google Chrome 主进程，请打开正式版 Chrome 普通窗口" };
+    return { targets };
   } catch (_) {
     return failed;
   }
@@ -107,50 +113,89 @@ function chromeProcess() {
 // about:blank wait. Keep only Chrome's object specifier for an exact match.
 function findTab(windows, url) {
   let match;
-  for (const win of windows) {
+  for (const { pid, win } of windows) {
+    if (win.mode() !== "normal") return changed;
     const urls = win.tabs.url();
     const tabs = win.tabs();
     if (!Array.isArray(urls) || urls.length !== tabs.length || !urls.every(u => typeof u === "string")) return changed;
     const index = urls.indexOf(url);
     if (index < 0) continue;
     if (match || index !== urls.lastIndexOf(url)) {
-      return { error: "Chrome 有多个同地址标签页，请只保留一个" };
+      return { error: "Chrome 中有多个相同链接，请仅在目标账号保留一个同地址标签页" };
     }
-    match = { win, tab: tabs[index] };
+    match = { pid, win, tab: tabs[index] };
   }
   return match;
 }
 
-function targetError(target, win) {
+function targetError(targets, win) {
   const current = chromeProcess();
   if (current.error) return current;
-  if (current.pid !== target.pid || !target.app.isEqual(current.app) || win.mode() !== "normal") return changed;
+  if (current.targets.length !== targets.length || !targets.every(target =>
+    current.targets.some(now => now.pid === target.pid && target.app.isEqual(now.app))
+  ) || win.mode() !== "normal") return changed;
+}
+
+// Chrome may select an appended tab. Do not activate Chrome, or restore by
+// index if the original selection moved or the user already selected another.
+function selection(win) {
+  const tabs = win.tabs();
+  const index = win.activeTabIndex();
+  if (!Number.isInteger(index) || index <= 0 || index > tabs.length) return;
+  const id = win.activeTab().id();
+  if (tabs[index - 1].id() === id) return { count: tabs.length, id, index };
+}
+
+function restoreSelection(previous, match) {
+  const tabs = match.win.tabs();
+  if (tabs.length !== previous.count + 1 || tabs[previous.index - 1].id() !== previous.id) return;
+  const added = tabs[tabs.length - 1].id();
+  if (match.tab.id() === added && match.win.activeTab().id() === added) {
+    match.win.activeTabIndex = previous.index;
+  }
 }
 
 function dispatch(r) {
   mark("process");
-  const target = chromeProcess();
-  if (target.error) return target;
-  const pid = target.pid;
-  if (r.tab && !r.tab.startsWith(pid + "/")) return changed;
+  const discovery = chromeProcess();
+  if (discovery.error) return discovery;
+  const targets = discovery.targets;
+  // The wiki/grid adapters also control native selection. Keep their stricter
+  // single-process and ordinary-window contract.
+  const wiki = r.op !== "check" && !r.site;
+  if (wiki && targets.length !== 1) return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
+  if (r.tab && !targets.some(target => r.tab.startsWith(target.pid + "/"))) return changed;
   mark("windows");
-  const chrome = Application(pid);
-  const windows = chrome.windows();
-  if (!windows.length || windows.some(w => w.mode() !== "normal")) {
-    return { error: "请打开 Chrome 普通窗口并关闭隐身窗口" };
+  const windows = [];
+  for (const { pid } of targets) {
+    const chrome = Application(pid);
+    for (const win of chrome.windows()) {
+      const mode = win.mode();
+      if (!wiki && mode === "incognito") continue;
+      if (mode !== "normal") return { error: "请打开 Chrome 普通窗口并关闭隐身窗口" };
+      windows.push({ pid, chrome, win });
+    }
   }
+  if (!windows.length) return { error: "请打开 Chrome 普通窗口" };
+  if (r.op === "check") return { result: "ready" };
 
   mark("tabs");
+  // Completion reopens a URL, but must not migrate a prior approval to
+  // another account when independent Chrome instances are running.
+  const boundCompletion = r.site === "yunxiao" && r.op === "open" && r.allowOpen !== false && !r.background && targets.length > 1;
   let match = findTab(windows, r.url);
   let opened = false;
+  let previous;
   if (!match) {
     if (r.site === "link" && r.op === "open") return { error: "请先在 Chrome 普通窗口打开与输入完全一致的链接，再确认读取" };
-    if (r.op !== "open" || r.allowOpen === false) return changed;
+    if (r.op !== "open" || r.allowOpen === false || boundCompletion) return changed;
     if (windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
-    const error = targetError(target, windows[0]);
+    const { win, chrome } = windows[0];
+    const error = targetError(targets, win);
     if (error) return error;
     mark("open");
-    windows[0].tabs.push(chrome.Tab({ url: r.url }));
+    if (r.background) previous = selection(win);
+    win.tabs.push(chrome.Tab({ url: r.url }));
     opened = true;
     match = findTab(windows, r.url);
     // Chrome can return the new tab while the URL still reads about:blank.
@@ -166,22 +211,34 @@ function dispatch(r) {
   // Keep the Chrome object specifiers returned by the enumeration, never
   // the active tab or a positional index that could now refer to a neighbor.
   mark("verify");
-  const error = targetError(target, match.win);
+  const error = targetError(targets, match.win);
   if (error) return error;
+  const pid = match.pid;
   const tab = [pid, match.win.id(), match.tab.id()].join("/");
   if (!binding.test(tab) || match.tab.url() !== r.url) return changed;
+  if (boundCompletion && r.previousTab !== tab) {
+    return { error: "多开 Chrome 时需保留原授权的缺陷标签页，未更新云效" };
+  }
+  if (previous) restoreSelection(previous, match);
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
   if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
     return { error: "请先在 Chrome 窗口选中目标表格标签，再核对填写内容" };
   }
   if (r.op === "select" && (processInteger($.NSWorkspace.sharedWorkspace.frontmostApplication, "processIdentifier") !== pid
-      || windows[0].id() !== match.win.id())) return changed;
+      || windows[0].win.id() !== match.win.id())) return changed;
 
   // Also check the committed URL inside the renderer, after Apple event delivery.
   const javascript = "location.href === " + JSON.stringify(r.url) + " && (\n" + r.code + "\n)";
   const loading = r.site === "yunxiao" && r.op === "read"
     ? 'location.href === "about:blank" ? JSON.stringify({wait:true}) : ' : "";
+  if (r.probe) {
+    mark("probe");
+    const probe = match.tab.execute({ javascript: loading + "location.href === " + JSON.stringify(r.url) + ' && "ready"' });
+    if (match.win.mode() !== "normal" || [pid, match.win.id(), match.tab.id()].join("/") !== tab || match.tab.url() !== r.url) return changed;
+    if (loading && probe === JSON.stringify({ wait: true })) return { tab, result: probe };
+    if (probe !== "ready") return changed;
+  }
   mark("execute");
   const result = match.tab.execute({ javascript: loading + javascript });
   mark("receipt");
@@ -209,6 +266,8 @@ function run() {
     if (stage === "tabs") return JSON.stringify({ error: "无法获取 Chrome 标签页地址，请检查窗口及标签页状态" });
     if (stage === "open") return JSON.stringify({ error: "无法确认新标签页，请先核对 Chrome 已打开的页面" });
     if (stage === "verify" || stage === "receipt") return JSON.stringify(changed);
+    if (stage === "probe") return JSON.stringify({ error: "Chrome 未通过脚本检测，请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」" });
+    if (stage === "execute" && r.probe) return JSON.stringify({ error: "Chrome 已通过脚本检测，但读取页面失败，请检查页面是否加载完成" });
     return JSON.stringify({ error: "请核对 Chrome 页面及「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」权限" });
   }
 }

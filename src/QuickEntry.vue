@@ -138,13 +138,14 @@ const expandedHeight = computed(() => {
   if (pending.value?.kind === "bug" && issue.value) return 186;
   if (showLink.value) {
     const panel = linkPanel.value;
-    if (panel?.error || issue.value) return 366;
+    if (panel?.error || issue.value || panel?.phase === "chrome") return 366;
     if (panel?.phase === "ai" || panel?.hasPreview) return stacked.value ? 336 : 312;
     return stacked.value ? 278 : 248;
   }
   if (showBug.value) {
     if (canUseChrome) {
       if (bugPanel.value?.hasPreview) return stacked.value ? 366 : 340;
+      if (bugPanel.value?.access) return stacked.value ? 324 : 272;
       return issue.value || bugPanel.value?.error ? 280 : 220;
     }
     if (bugPanel.value?.hasPreview) return stacked.value ? 340 : 310;

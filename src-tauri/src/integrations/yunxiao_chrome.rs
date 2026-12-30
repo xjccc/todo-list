@@ -163,12 +163,13 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn open(driver: Driver<'a>, url: &'a str) -> Result<Self> {
+    fn open(driver: Driver<'a>, url: &'a str, previous_tab: Option<&str>) -> Result<Self> {
         parse_bug_url(url)?;
-        let reply = send(
-            driver,
-            json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true}),
-        )?;
+        let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
+        if let Some(tab) = previous_tab {
+            args["previousTab"] = json!(tab);
+        }
+        let reply = send(driver, args)?;
         if reply.opened {
             pause();
         }
@@ -293,7 +294,7 @@ pub fn preview(url: &str, day: &str) -> Result<Preview> {
 
 fn preview_with(driver: Driver, url: &str, day: &str) -> Result<Preview> {
     let (project_id, id) = parse_bug_url(url)?;
-    let page = Page::open(driver, url)?;
+    let page = Page::open(driver, url, None)?;
     let s = page.read(true)?;
     let blocked = s.blocker();
     let plan = Approval {
@@ -344,7 +345,12 @@ fn apply_with(
         if !valid_date(date) || date < plan.date.as_str() || minutes == 0 {
             return Err(CHANGED.into());
         }
-        (date, DONE, "plannedFinish", Page::open(driver, url)?)
+        (
+            date,
+            DONE,
+            "plannedFinish",
+            Page::open(driver, url, Some(&plan.tab))?,
+        )
     } else {
         (
             plan.date.as_str(),

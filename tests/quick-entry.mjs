@@ -109,6 +109,12 @@ function fixture(){
       if(command==="quick_entry_expand"){state.expands.push(structuredClone(args));return null;}
       if(command==="read_smart_prefs" && state.bugs)return {ready:true,mode:"ai",autoSend:true,revision:1,profileRevision:1};
       if(command==="recognize_entry" && state.bugs){state.bugs.ai.push(args.text);throw "模拟识别失败";}
+      if(command==="quick_check_chrome"){
+        state.checks = (state.checks ?? 0) + 1;
+        if (state.holdCheck) await new Promise(resolve => { state.finishCheck = resolve; });
+        if (state.denied) throw "请在系统设置 → 隐私与安全性 → 自动化中允许控制 Google Chrome";
+        return;
+      }
       if(command==="quick_yunxiao_preview"){
         const {bugs}=state;
         bugs.reads.push(structuredClone(args));
@@ -360,6 +366,30 @@ async function checkChromeBug(browser, width) {
   assert.equal(await page.evaluate(()=>window.quickFixture.dragCount),2,"图标可拖动，右键、输入框和按钮不拖动");
   assert.deepEqual(await page.evaluate(()=>window.quickFixture.bugs.reads),[]);
   assert.deepEqual(await page.evaluate(()=>window.quickFixture.calls),[]);
+  const check = button("检测权限");
+  await page.evaluate(()=>{ window.quickFixture.holdCheck = true; });
+  await check.click();
+  await page.getByText(/正在检测自动化/).waitFor();
+  assert.ok(await read.isDisabled());
+  await input.press("Enter");
+  await page.evaluate(()=>{
+    const f = window.quickFixture;
+    f.holdCheck = false;
+    f.denied = true;
+    f.finishCheck();
+  });
+  await page.getByRole("alert").filter({hasText:"隐私与安全性"}).waitFor();
+  await checkLayout("denied");
+  await page.evaluate(()=>{ window.quickFixture.denied = false; });
+  await check.click();
+  await page.getByText(/系统自动化可用/).waitFor();
+  await checkLayout("permission");
+  assert.equal(await input.inputValue(),url);
+  assert.deepEqual(await page.evaluate(()=>{
+    const {checks, bugs, calls} = window.quickFixture;
+    return [checks, bugs.reads.length, bugs.starts.length, bugs.ai.length, calls.length];
+  }),[2,0,0,0,0], "单独检测不读取网页、不授权、不写入");
+  await read.click({trial:true});
   await input.press("Enter");
   await page.waitForFunction(()=>!!window.quickFixture.bugs.release);
   assert.equal(await button("API").isDisabled(),true);

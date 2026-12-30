@@ -94,7 +94,19 @@ impl Browser {
     }
 
     fn run(&self, plan: &Approval, finish: Option<(&str, u32)>) -> Result<BugReceipt> {
-        apply_with(&|r| self.send(r), URL, plan, finish, || Ok(()))
+        apply_with(
+            &|r| {
+                if r["op"] == "open" {
+                    assert!(finish.is_some());
+                    assert_eq!(r["previousTab"], plan.tab);
+                }
+                self.send(r)
+            },
+            URL,
+            plan,
+            finish,
+            || Ok(()),
+        )
     }
 }
 

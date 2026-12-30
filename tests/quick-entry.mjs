@@ -241,6 +241,88 @@ async function checkEarlyEnter(browser) {
   assert.equal(await calls(), 2, "改字、保留原文、输入法、查询失败或关闭后不能自动创建");
   await page.close();
 }
+async function checkChromeFirstClick(browser) {
+  const page = await browser.newPage({ timezoneId: "Asia/Shanghai" });
+  page.setDefaultTimeout(5000);
+  await page.clock.install({ time: new Date("2026-12-29T03:00:00Z") });
+  await page.addInitScript({ content: `(${fixture.toString()})();
+    Object.defineProperty(navigator, "platform", { value: "MacIntel" });
+    window.quickFixture.bugs = { reads: [], starts: [], ai: [], hold: true };` });
+  // Moving focus to the host blurs the real document while it remains visible.
+  // Delay the frame's default focus transfer to model the first macOS click.
+  await page.route(base + "/focus-host", route => route.fulfill({
+    contentType: "text/html; charset=utf-8",
+    body: '<button>移出焦点</button><iframe src="/" width="540" height="366"></iframe>',
+  }));
+  await page.goto(base + "/focus-host");
+  const frame = page.frameLocator("iframe");
+  const input = frame.getByRole("combobox");
+  const button = name => frame.getByRole("button", { name, exact: true });
+  const read = button("读取云效缺陷");
+  const url = "https://devops.aliyun.com/projex/project/acme_1/bug/BMS-218";
+  const reads = () => input.evaluate(() => window.quickFixture.bugs.reads);
+  await input.fill(url);
+  assert.equal(await read.getAttribute("data-chrome-preview"), "");
+  await read.evaluate(node => {
+    window.addEventListener("mousedown", event => event.preventDefault(), true);
+    node.addEventListener("click", event => {
+      window.quickFixture.firstClick = [event.isTrusted, document.hasFocus(), document.visibilityState];
+    }, { once: true });
+  });
+  await page.getByRole("button", { name: "移出焦点" }).click();
+  assert.equal(await input.evaluate(() => document.hasFocus()), false);
+  await read.click();
+  assert.deepEqual(await input.evaluate(() => window.quickFixture.firstClick), [true, false, "visible"]);
+  assert.deepEqual(await reads(), [{ url, via: "chrome" }]);
+  await frame.getByRole("status").filter({ hasText: "正在读取云效缺陷" }).waitFor();
+  assert.ok(await read.isDisabled());
+  await read.evaluate(node => node.click());
+  await page.clock.fastForward(31_000);
+  await frame.getByRole("alert").filter({ hasText: "超时" }).waitFor();
+  await page.clock.fastForward(1000);
+  assert.equal(await read.isEnabled(), true);
+  assert.equal((await reads()).length, 1, "等待期间和超时后均不得自动重试");
+
+  await read.evaluate(node => node.click());
+  await input.evaluate(() => { Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" }); });
+  await read.click();
+  await input.evaluate(() => { delete document.visibilityState; });
+  await button("API").click();
+  assert.equal(await read.getAttribute("data-chrome-preview"), null);
+  await read.click();
+  assert.equal((await reads()).length, 1, "失焦时的合成点击、隐藏页和 API 均不能读取");
+  await button("Chrome").click();
+  await input.evaluate(() => {
+    const bugs = window.quickFixture.bugs;
+    bugs.hold = false;
+    bugs.override = { title: "主动重新读取的结果" };
+  });
+  await read.click();
+  const current = frame.getByText("主动重新读取的结果");
+  await current.waitFor();
+  await input.evaluate(() => {
+    const bugs = window.quickFixture.bugs;
+    bugs.override = { title: "已超时的旧结果" };
+    bugs.release();
+  });
+  await page.clock.fastForward(1000);
+  assert.ok(await current.isVisible(), "旧请求不得替换新预览");
+  const confirm = button("加入并授权本次联动");
+  assert.equal(await confirm.getAttribute("data-chrome-preview"), null);
+  await confirm.click();
+  assert.equal(await input.evaluate(() => document.hasFocus()), false);
+  assert.deepEqual(await confirm.evaluate(async node => {
+    document.querySelector("#quick-title").focus();
+    node.click();
+    await Promise.resolve();
+    return [document.hasFocus(), node.disabled];
+  }), [true, true], "回焦时立即点击仍不得授权");
+  assert.deepEqual(await reads(), Array(2).fill({ url, via: "chrome" }));
+  assert.deepEqual(await input.evaluate(() => window.quickFixture.bugs.starts), []);
+  assert.deepEqual(await input.evaluate(() => window.quickFixture.calls), []);
+  await page.close();
+  console.log("PASS: unfocused single Chrome read, timeout, late result and focused authorization guard");
+}
 async function checkChromeBug(browser, width) {
   const page = await browser.newPage({viewport:{width,height:112},colorScheme:width===320?"dark":"light",timezoneId:"Asia/Shanghai"});
   page.setDefaultTimeout(8000);
@@ -550,6 +632,7 @@ try{
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
   for(const width of [540,320])await checkQuickLink(browser,base,fixture,width);
+  await checkChromeFirstClick(browser);
   for(const width of [540,320])await checkChromeBug(browser,width);
   for(const width of [540,320])await checkMissingConnection(browser,width);
   await checkConnectionNavigation(browser);

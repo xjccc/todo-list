@@ -14,8 +14,10 @@ const needsConnection = computed(() => via.value === "api" && error.value === "Y
 const { locked, guard } = useActivationGuard();
 const unavailable = computed(() => props.disabled || reading.value || locked.value);
 let generation = 0;
+let readTimer: number | undefined;
 
 function discard() {
+  window.clearTimeout(readTimer);
   generation++;
   reading.value = false;
   preview.value = undefined;
@@ -40,14 +42,31 @@ function visibilityChanged() {
   if (visible()) focus();
   else blur();
 }
-async function read() {
-  // Enter in the URL field can read but never authorize a write.
-  if (unavailable.value || preview.value?.token || !visible()) return;
+async function read(event?: MouseEvent) {
+  if (unavailable.value || preview.value?.token || (event && event.detail > 1)) return;
+  // On macOS the first click can reach a visible window before WebKit
+  // reports focus. Only an explicit Chrome preview click gets this exception.
+  const firstClick = props.canUseChrome && via.value === "chrome"
+    && event?.isTrusted && event.button === 0 && event.detail === 1;
+  if (document.visibilityState !== "visible") return;
+  if (!document.hasFocus() && !firstClick) {
+    if (event?.isTrusted) error.value = "请点快速录入的输入框，再按回车读取。";
+    return;
+  }
   emit("read");
   const current = ++generation;
   preview.value = undefined;
   reading.value = true;
   error.value = "";
+  if (via.value === "chrome") {
+    // Give the native 25-second deadline time to return its specific error.
+    readTimer = window.setTimeout(() => {
+      if (current !== generation) return;
+      discard();
+      error.value = "读取云效缺陷超时，未自动重试。请检查 Chrome 页面和系统自动化授权。";
+      guard();
+    }, 30_000);
+  }
   try {
     const value = await previewBug(props.url, via.value);
     if (current === generation && (via.value === "chrome" || visible())) preview.value = value;
@@ -55,6 +74,7 @@ async function read() {
     if (current === generation) error.value = typeof reason === "string" ? reason : "读取失败，请检查访问权限。";
   } finally {
     if (current === generation) {
+      window.clearTimeout(readTimer);
       reading.value = false;
       guard();
     }
@@ -124,14 +144,15 @@ defineExpose({ read, hasPreview: computed(() => !!preview.value), error });
       <p>链接将保留，保存连接后请重新唤起快速录入并读取。</p>
     </template>
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
-    <p v-else-if="reading" role="status">正在读取云效缺陷…</p>
+    <p v-else-if="reading" role="status">正在读取云效缺陷…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
     <p v-else-if="via==='chrome'" role="status">回车用已登录的 Chrome 读取，可能打开新标签页。授权后才更新云效。</p>
     <p v-else role="status">回车读取云效缺陷，确认后才会更新云效。</p>
     <div class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
       <button v-if="preview?.token" type="button" class="primary" :disabled="unavailable" @click="confirm">加入并授权本次联动</button>
       <button v-else-if="needsConnection" type="button" class="primary" :disabled="unavailable" @click="emit('connect')">去配置云效连接</button>
-      <button v-else type="button" class="primary" :disabled="unavailable" @click="read">读取云效缺陷</button>
+      <button v-else type="button" class="primary" :disabled="unavailable" :aria-busy="reading"
+        :data-chrome-preview="via==='chrome' ? '' : undefined" @click="read">读取云效缺陷</button>
     </div>
   </section>
 </template>

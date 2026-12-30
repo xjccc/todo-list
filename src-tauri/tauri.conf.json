@@ -33,6 +33,7 @@
       },
       {
         "label": "quick-entry",
+        "acceptFirstMouse": true,
         "title": "快速添加待办",
         "width": 540,
         "height": 112,

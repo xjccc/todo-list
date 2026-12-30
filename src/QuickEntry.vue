@@ -175,7 +175,42 @@ let enterForQuery: number | undefined;
 function cancelEarlyEnter() {
   enterForQuery = undefined;
 }
+// macOS delivers an inactive window's first mouse click to this WebView.
+// Keep that gesture off saves, authorization, and AI even after a long press.
+const { locked: refocusing, guard: guardFocus } = useActivationGuard();
+const focusNotice = "请先聚焦快速录入窗口，核对后再操作。";
+let returning = false;
+let activationPress = false;
+function lostFocus() {
+  returning = true;
+  cancelEarlyEnter();
+}
+function gainedFocus() {
+  if (canUseChrome && returning) guardFocus();
+  returning = false;
+  focusEntry();
+}
+function activationOnly() {
+  return canUseChrome && (refocusing.value || !document.hasFocus() || document.hidden);
+}
+// Wait until click bubbles so clearing the notice cannot move a pressed button.
+function clearFocusNotice() {
+  if (notice.value === focusNotice) notice.value = "";
+}
+function protectActions(event: Event) {
+  if (!canUseChrome) return;
+  const click = event instanceof MouseEvent;
+  const button = event.target instanceof Element ? event.target.closest("button") : null;
+  // The channel switch is local. The preview component independently verifies
+  // a visible, trusted primary click and never grants write permission here.
+  if (click && (!button || button.matches("[data-chrome-preview], .bug .segments button"))) return;
+  if (!activationOnly() && !(click && event.detail > 0 && activationPress)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  notice.value = focusNotice;
+}
 function onQuickPointerDown(event: PointerEvent) {
+  activationPress = activationOnly();
   cancelEarlyEnter();
   if (event.button !== 0 || !(event.target instanceof Element)) return;
   if (!event.target.closest(".window-grip, .entry-icon") && !isDialogDragTarget(event.target, event.clientY)) return;
@@ -504,7 +539,11 @@ async function connect(event:string,handler:()=>void){
 }
 onMounted(()=>{
   narrow.addEventListener("change",updateWidth);
-  window.addEventListener("focus",focusEntry);
+  window.addEventListener("focus",gainedFocus);
+  window.addEventListener("blur",lostFocus);
+  document.addEventListener("click",protectActions,true);
+  document.addEventListener("click",clearFocusNotice);
+  document.addEventListener("submit",protectActions,true);
   void connect("quick-entry-focus",focusEntry);
   void connect("quick-entry-appearance-changed",()=>void refreshAppearance());
   void connect("quick-entry-close-requested",()=>void close());
@@ -512,7 +551,11 @@ onMounted(()=>{
 });
 onBeforeUnmount(()=>{
   narrow.removeEventListener("change",updateWidth);
-  closed=true;window.removeEventListener("focus",focusEntry);
+  closed=true;window.removeEventListener("focus",gainedFocus);
+  window.removeEventListener("blur",lostFocus);
+  document.removeEventListener("click",protectActions,true);
+  document.removeEventListener("click",clearFocusNotice);
+  document.removeEventListener("submit",protectActions,true);
   for(const stop of unlisteners)stop();
 });
 </script>

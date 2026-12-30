@@ -53,6 +53,7 @@ const keepEditing = ref<HTMLButtonElement>();
 const back = ref<HTMLButtonElement>();
 const { locked: discardLocked, guard: guardDiscard } = useActivationGuard();
 let previousFocus: HTMLElement | null = null;
+let escapeHeld = false;
 const deleting = shallowRef<Rule>();
 const busy = ref(false);
 const checkingRuleId = ref("");
@@ -219,6 +220,7 @@ function refresh(review = true) {
   if (!busy.value && !editor.value && !transfer.value && !deleting.value && !dirty.value) void load(review);
 }
 function onWindowBlur() {
+  escapeHeld = false;
   windowFocused.value = false;
 }
 function onWindowFocus() {
@@ -452,9 +454,23 @@ async function initialize() {
   await load(true);
   if (props.taskId && state.value && !editor.value && !rules.value.length && tab.value === "rules") create();
 }
-function preventRepeatedActivation(event: KeyboardEvent) {
+function onDialogKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
+    // Some WebViews deliver a non-cancelable dialog cancel after consecutive Esc presses.
+    event.preventDefault();
+    escapeHeld = true;
+    if (!event.repeat) cancel();
+    return;
+  }
   if (event.repeat && (event.key === "Enter" || event.key === " ") && event.target instanceof HTMLButtonElement)
     event.preventDefault();
+}
+function nativeCancel(event: Event) {
+  if (!escapeHeld) cancel();
+  if (!event.cancelable && unsaved.value) requestAnimationFrame(show);
+}
+function onKeyup(event: KeyboardEvent) {
+  if (event.key === "Escape") escapeHeld = false;
 }
 function show() {
   const el = dialog.value;
@@ -495,12 +511,14 @@ defineExpose({ resume, showConnections });
 onMounted(() => {
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("focus", onWindowFocus);
+  window.addEventListener("keyup", onKeyup, true);
   show();
 });
 onBeforeUnmount(() => {
   generation++;
   window.removeEventListener("blur", onWindowBlur);
   window.removeEventListener("focus", onWindowFocus);
+  window.removeEventListener("keyup", onKeyup, true);
   window.clearInterval(timer);
   dialog.value?.close();
 });
@@ -513,8 +531,8 @@ onBeforeUnmount(() => {
     <button v-if="!unsaved && !busy" type="button" @click="close">关闭</button>
   </div>
   <dialog ref="dialog" class="actions-center" :class="{ confirming: discarding }" aria-labelledby="automation-title"
-    :aria-describedby="discarding ? 'automation-discard-note' : undefined" @cancel.prevent="cancel" @close="nativeClose"
-    @pointerdown.capture="locked && guard()" @keydown.stop="preventRepeatedActivation">
+    :aria-describedby="discarding ? 'automation-discard-note' : undefined" @cancel.prevent="nativeCancel" @close="nativeClose"
+    @pointerdown.capture="locked && guard()" @keydown.stop="onDialogKeydown">
     <header>
       <UiIcon :name="discarding ? 'alert' : 'route'" :size="19"/>
       <h2 id="automation-title">{{ title }}</h2>

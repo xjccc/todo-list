@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { nextTick, onMounted, ref, shallowRef } from "vue";
 import type { AiConfig } from "./assistant";
 import { automation, type Proposal } from "./automation";
+import { desktop } from "./desktop";
 import { useActivationGuard } from "./useActivationGuard";
 import type { TableChannel } from "./sessionSteps";
 import type { Plugins } from "./automationPlugins";
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{
-  plugins?: Plugins; replacing: boolean; templateMode: boolean; ai?: AiConfig; aiMessage: string;
+  plugins?: Plugins; replacing: boolean; templateMode: boolean;
 }>();
 const prompt = defineModel<string>({ required: true });
-const emit = defineEmits<{ readAi: []; edit: []; weekly: [channel: TableChannel]; draft: [proposal: Proposal, local: boolean] }>();
+const emit = defineEmits<{ edit: []; weekly: [channel: TableChannel]; draft: [proposal: Proposal, local: boolean] }>();
 const examples = [
   { name: "打开网址", icon: "link", text: "截止时打开 https://example.org" },
   { name: "操作应用", icon: "monitor", text: "截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」" },
@@ -23,7 +24,9 @@ const busy = ref(false);
 defineExpose({ busy });
 const { locked, guard } = useActivationGuard();
 const error = ref("");
-watch(() => props.ai, () => { if (props.templateMode) guard(); });
+const ai = shallowRef<AiConfig>();
+const aiMessage = ref("");
+let readingAi = false;
 onMounted(() => input.value?.focus({ preventScroll: true }));
 
 function illustrate(text: string) {
@@ -31,8 +34,28 @@ function illustrate(text: string) {
   error.value = "";
   input.value?.focus();
 }
-function onToggle(event: Event) {
-  if (event.target instanceof HTMLDetailsElement && event.target.open) emit("readAi");
+async function onToggle(event: Event) {
+  const details = event.target;
+  if (!(details instanceof HTMLDetailsElement) || !details.open || readingAi) return;
+  readingAi = true;
+  ai.value = undefined;
+  aiMessage.value = "正在读取 AI 设置…";
+  try {
+    const settings = await desktop.aiSettings();
+    if (settings.config.enabled && settings.credentialSaved) {
+      ai.value = settings.config;
+      if (props.templateMode) guard();
+    } else if (settings.credentialSaved === null) {
+      aiMessage.value = "无法确认系统凭据。可收起后重新展开重试，也可在本机解析。";
+    } else {
+      aiMessage.value = "可在设置中启用 AI 助手，也可直接在本机解析。";
+    }
+  } catch {
+    aiMessage.value = "暂时无法读取 AI 设置，可在本机解析。";
+  } finally { readingAi = false; }
+  await nextTick();
+  if (details.open && details.isConnected && document.activeElement !== input.value)
+    details.scrollIntoView({ block: "nearest" });
 }
 async function generate(source: "local" | "ai") {
   const text = prompt.value.trim();
@@ -41,7 +64,7 @@ async function generate(source: "local" | "ai") {
   error.value = "";
   try {
     if (source === "local") emit("draft", await automation.parse(text), true);
-    else if (props.ai) emit("draft", await automation.propose(text, props.ai, props.templateMode), false);
+    else if (ai.value) emit("draft", await automation.propose(text, ai.value, props.templateMode), false);
   } catch (reason) {
     if (source === "ai") guard();
     error.value = String(reason);
@@ -83,33 +106,27 @@ async function generate(source: "local" | "ai") {
         <p v-else-if="templateMode">先预览步骤，再修改或复制给他人。不会自动执行。</p>
         <p v-else class="local">在本机解析，预览时不会执行。</p>
       </section>
-      <details v-if="!templateMode" @toggle="onToggle">
-        <summary><UiIcon name="sparkles" :size="15"/> 用 AI 起草操作</summary>
+      <details @toggle="onToggle">
+        <summary><UiIcon name="sparkles" :size="15"/> {{ templateMode ? "用 AI 起草模板" : "用 AI 起草操作" }}</summary>
         <p v-if="ai">仅将上方描述发送给 {{ ai.profileName }} · {{ ai.model }}，可能产生费用。请勿填写密钥等敏感信息。</p>
         <p v-else>{{ aiMessage }}</p>
         <p v-if="ai">可在「插件」中调整 AI 能使用的操作。生成草稿不会执行步骤。</p>
-        <button v-if="ai" class="wide" type="button" :disabled="!prompt.trim() || busy || locked" @pointerdown="locked && guard()" @click="generate('ai')">确认发送并起草</button>
+        <button v-if="ai" class="wide" type="button" :disabled="!prompt.trim() || busy || locked"
+          @pointerdown="locked && guard()" @click="generate('ai')">{{ templateMode ? "AI 生成模板" : "确认发送并起草" }}</button>
       </details>
     </div>
     <p role="alert" v-if="error" class="panel-error">{{ error }}</p>
-    <p v-if="templateMode && ai" class="ai-note">点「AI 生成模板」仅发送上方描述给 {{ ai.profileName }} · {{ ai.model }}，可能产生费用。请勿填写密钥。</p>
-    <p v-else-if="templateMode" class="ai-note">{{ aiMessage }}</p>
-    <footer :class="{ compact: templateMode && ai }">
+    <footer>
       <button type="button" :disabled="busy" @click="emit('edit')">{{ replacing ? "返回编辑" : "手动编排" }}</button>
-      <button type="submit" :class="{ primary: !templateMode || !ai }" :disabled="!prompt.trim() || busy">
+      <button type="submit" class="primary" :disabled="!prompt.trim() || busy">
         {{ templateMode ? "本机解析" : busy ? "正在生成…" : "生成预览" }}
       </button>
-      <button v-if="templateMode && ai" class="primary" type="button" :disabled="!prompt.trim() || busy || locked"
-        @pointerdown="locked && guard()" @click="generate('ai')">{{ busy ? "生成中…" : "AI 生成模板" }}</button>
     </footer>
   </form>
 </template>
 
 <style scoped>
 .composer { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
-.ai-note { color: var(--muted); font-size: 12px; line-height: 1.45; overflow-y: auto; max-height: 4.35em; flex-shrink: 0; }
-.composer footer.compact button { padding-inline: 3px; font-size: 12px; }
-.composer footer.compact .primary { flex-grow: 1.35; }
 section label strong { font-size: 15px; }
 section label textarea { line-height: 1.6; padding: 10px; margin-top: 4px; }
 .examples { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--muted); }

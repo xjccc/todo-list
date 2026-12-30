@@ -15,6 +15,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   };
   await page.evaluate(rule => {
     const f = window.automationFixture;
+    f.plugins.session = true;
     f.rules = [rule];
     f.quickShows = [];
     f.unexpected = [];
@@ -67,11 +68,23 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await keep.click();
   assert.equal(await name.inputValue(), "未保存操作");
   await name.focus();
-  await page.keyboard.press("Escape");
+  await page.keyboard.down("Escape");
   await keep.waitFor();
+  await page.keyboard.down("Escape");
+  await modal.dispatchEvent("cancel", { bubbles: false, cancelable: true });
+  await page.keyboard.up("Escape");
+  assert.equal(await keep.isVisible(), true, "a held Escape and native cancel cannot navigate twice");
   await page.keyboard.press("Escape");
   await name.waitFor();
   assert.equal(await name.evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press("Escape");
+  await keep.waitFor();
+  await modal.evaluate(dialog => {
+    dialog.dispatchEvent(new Event("cancel", { cancelable: false }));
+    dialog.close();
+  });
+  await name.waitFor();
+  assert.equal(await button("重新打开执行中心").count(), 0);
   assert.equal(await name.inputValue(), "未保存操作");
   assert.deepEqual((await data()).writes, []);
   await button("重新描述").click();
@@ -158,6 +171,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await button("保存并启用").click();
   await modal.getByText(/操作已更改/).waitFor();
   const f = await data();
+  assert.equal(f.aiSettingsReads, 0, "editing, parking and resuming must not inspect Keychain");
   assert.equal(f.preflights.length, 2);
   assert.deepEqual(f.attempt.expected, original);
   assert.deepEqual(f.unexpected, []);

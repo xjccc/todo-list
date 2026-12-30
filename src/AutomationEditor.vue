@@ -12,8 +12,7 @@ import { computed, nextTick, onMounted, ref, shallowRef, toRaw, watch } from "vu
 import { needsDesktopPermission, makeStep, triggerLabel, triggers, type Proposal, type Rule } from "./automation";
 import AutomationReview from "./AutomationReview.vue";
 import { weeklyDraft, type TableChannel } from "./sessionSteps";
-import type { AiConfig } from "./assistant";
-import { desktop } from "./desktop";
+import { readSmartPrefs } from "./smartApi";
 import { pluginIssue, type Plugins } from "./automationPlugins";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
@@ -46,25 +45,12 @@ const stepsPanel = ref<HTMLElement>();
 const prompt = ref(props.draft?.prompt ?? "");
 const permissionRevision = ref(0);
 const needsPermission = computed(() => props.plugins?.desktop && rule.value.steps.some(needsDesktopPermission));
-const ai = shallowRef<AiConfig>();
-const aiMessage = ref("");
-const defaultService = computed(() => ai.value ? "provider" : "codex");
-let request = 0;
-async function readAi() {
-  const current = ++request;
-  ai.value = undefined;
-  aiMessage.value = "正在读取 AI 设置…";
-  try {
-    const settings = await desktop.aiSettings();
-    if (current !== request) return;
-    if (settings.config.enabled && settings.credentialSaved) ai.value = settings.config;
-    else aiMessage.value = "可在设置中启用 AI 助手，也可直接在本机解析。";
-  } catch {
-    if (current === request) aiMessage.value = "暂时无法读取 AI 设置，可在本机解析。";
-  }
-}
-onMounted(() => {
-  if (props.plugins?.session || !rule.value.taskId) void readAi();
+const defaultService = ref("codex");
+onMounted(async () => {
+  if (!props.plugins?.session) return;
+  // Local metadata only. Seed new steps without reading Keychain or changing an existing choice.
+  const prefs = await readSmartPrefs().catch(() => undefined);
+  if (prefs?.ready) defaultService.value = "provider";
 });
 function edit() {
   composing.value = false;
@@ -170,7 +156,7 @@ function confirm(revision: string | null) {
 
 <template>
   <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" :replacing="replacing"
-    :template-mode="!rule.taskId" :ai="ai" :ai-message="aiMessage" @read-ai="readAi"
+    :template-mode="!rule.taskId"
     @edit="edit" @weekly="startWeekly" @draft="acceptDraft">
     <UiSelect v-if="canBind" v-model="rule.taskId" label="绑定待办" :options="taskOptions"/>
     <div v-else class="subject"><UiIcon name="check-square" :size="15"/> {{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</div>

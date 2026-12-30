@@ -16,7 +16,7 @@ function installAutomation() {
   const state = window.automationFixture = {
     plugins:{desktop:true,session:false,feishu:false}, pluginWrites:[],
     rules:[], runs:[], writes:[], decisions:[], rechecks:[], proposals:[], searches:[], saves:[],
-    parses:[], desktopReads:0, targetReads:[], preflights:[], delayTargets:false, materialReads:[],
+    parses:[], aiSettingsReads:0, desktopReads:0, targetReads:[], preflights:[], delayTargets:false, materialReads:[],
     permission:{state:"denied",detail:"在「隐私与安全 → 系统与 App 保护覆盖」中为待办清单允许目标应用。未列出时点「＋」查看最近请求。"},
     permissionReads:0, requests:[], starts:[],
     profile:{organizationId:"org",hasToken:true,hasWecom:true,hasWebhook:false,revision:"rev-1"}
@@ -24,6 +24,10 @@ function installAutomation() {
   const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
   api.invoke = async (cmd, args) => {
     switch (cmd) {
+      case "read_smart_prefs": return {ready:window.todoFixture.aiConfig.enabled && !!window.todoFixture.aiConfig.model};
+      case "read_ai_settings":
+        state.aiSettingsReads++;
+        return invoke(cmd,args);
       case "automation_plugins": return structuredClone(state.plugins);
       case "automation_set_plugins":
         state.pluginWrites.push(structuredClone(args));
@@ -441,6 +445,7 @@ async function exerciseSessions(page, modal, button, pick, fits) {
   await pick("写入方式","Google Chrome（Mac）");
   await pick("写入方式","飞书 CLI");
   assert.equal(await modal.getByRole("combobox",{name:"会话服务"}).getAttribute("value"),"provider");
+  assert.equal((await data()).aiSettingsReads,0,"weekly draft defaults must not inspect Keychain");
   await pick("会话服务","Codex CLI");
   await modal.getByLabel("待办标题关键词").fill("BMS");
   await modal.getByLabel("参考日期").fill("2026-12-31");

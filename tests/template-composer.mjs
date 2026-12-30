@@ -12,13 +12,15 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   await button("添加模板").click();
   const input = modal.getByLabel("描述自动化需求");
   await input.fill("https://example.org/team");
-  await modal.getByText(/可在设置中启用 AI/).waitFor();
+  const chooseAi = modal.getByText("用 AI 起草模板");
+  await chooseAi.waitFor();
   assert.equal(await button("AI 生成模板").count(), 0);
   await fits("template-local");
   await advance("本机解析");
   await advance("保存模板");
   await modal.getByText("模板已保存").waitFor();
   const local = await state();
+  assert.equal(local.aiSettingsReads, 0);
   assert.deepEqual([local.proposals, local.writes.length, local.writes[0].rule.enabled], [[], 1, false]);
 
   await page.evaluate(() => {
@@ -39,7 +41,18 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   await modal.getByLabel("模板内容").fill(description);
   await advance("用描述创建");
   assert.equal(await input.inputValue(), description);
+  assert.equal((await state()).aiSettingsReads, 0);
+  await page.evaluate(() => { window.todoFixture.credentialUnknown = true; });
+  await chooseAi.click();
+  await modal.getByText(/无法确认系统凭据/).waitFor();
+  assert.equal(await button("AI 生成模板").count(), 0);
+  assert.equal(await input.inputValue(), description);
+  await chooseAi.click();
+  await page.evaluate(() => { window.todoFixture.credentialUnknown = false; });
+  await chooseAi.click();
   await modal.getByText(/测试服务 · test-local/).waitFor();
+  await modal.getByText(/可能产生费用/).waitFor();
+  assert.equal((await state()).aiSettingsReads, 2);
   await fits("template-natural");
   await advance("本机解析");
   await modal.getByRole("alert").waitFor();

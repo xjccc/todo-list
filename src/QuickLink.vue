@@ -23,7 +23,7 @@ const title = ref(""), date = ref(""), time = ref("");
 const aiPrefs = shallowRef<SmartPrefs>();
 const excerpt = ref("");
 const details = computed(() => [page.value?.status, page.value?.author, page.value?.price].filter(Boolean).join(" · "));
-const { checking, access, denied, checkAccess, resetAccess } = useChromeAccess(guard);
+const { checking, access, denied, checkAccess, openSettings, resetAccess } = useChromeAccess(guard);
 const unavailable = computed(() => props.disabled || checking.value || !!waiting.value || locked.value);
 const length = computed(() => Array.from(props.raw).length);
 const room = computed(() => 2000 - length.value - 2);
@@ -32,13 +32,17 @@ let timer: number | undefined;
 let active = true;
 
 onMounted(() => {
-  if (autoPreview(props.url)) {
+  if (!autoPreview(props.url)) return;
+  // A confirmed correction may mount this card while the click guard is active.
+  function schedulePreview() {
     waiting.value = "准备读取公开网页…";
     timer = window.setTimeout(() => {
       if (!active || props.disabled || document.hidden) { waiting.value = ""; return; }
       void read("public", true);
     }, 550);
   }
+  if (props.disabled) watch(() => props.disabled, schedulePreview, { once: true });
+  else schedulePreview();
 });
 // The parent keys this component by exact input. Never apply a late result
 // to a new link or submit an automatic write.
@@ -46,12 +50,12 @@ onBeforeUnmount(() => { active = false; window.clearTimeout(timer); });
 
 async function read(via: "public" | "chrome", automatic = false) {
   resetAccess();
-  phase.value = "preview";
   error.value = "";
   waiting.value = via === "chrome" ? "正在读取对应的 Chrome 标签页…" : "正在读取公开网页…";
   try {
     const result = await readLink(props.raw, via);
     if (!active) return;
+    phase.value = "preview";
     page.value = result;
     title.value = Array.from(result.title || props.url.hostname).slice(0, Math.max(0, room.value)).join("");
     date.value = time.value = "";
@@ -140,10 +144,13 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
     <template v-if="phase==='chrome'">
       <p>仅读取普通窗口中唯一匹配的标签页。请先打开原链接，可留在后台。</p>
       <p v-if="access" :role="denied ? 'alert' : 'status'" :class="{ problem: denied }">{{ access }}</p>
-      <p>请核对 Chrome「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
+      <p class="permission">macOS 需允许控制 Chrome
+        <button type="button" :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
+      </p>
+      <p>Chrome 菜单「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
       <div class="actions">
-        <button type="button" @click="back">返回</button>
-        <button type="button" :disabled="unavailable" @click="panel?.focus({ preventScroll: true }); checkAccess()">{{ checking ? '检测中…' : '检测权限' }}</button>
+        <button type="button" :disabled="!!waiting" @click="back">返回</button>
+        <button type="button" :disabled="unavailable" @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
         <button type="button" class="primary" :disabled="unavailable" @click="read('chrome')">确认读取</button>
       </div>
     </template>
@@ -200,7 +207,8 @@ p { line-height:1.4; margin:0; color:var(--muted); }
 .problem { color:var(--danger); }
 .source { flex:none; font-size:12px; color:var(--muted); }
 button { flex:none; padding:5px 8px; min-height:30px; font-size:inherit; }
-header button { min-height:24px; padding-block:2px; }
+header button,.permission button { min-height:24px; padding-block:2px; }
+.permission button { color:var(--brand-ink); background:var(--soft); }
 .actions { justify-content:flex-end; flex-wrap:wrap; }
 .actions button:not(.primary),.deadline button { background:var(--soft); }
 .actions button:first-child:not(.primary) { margin-right:auto; }

@@ -26,6 +26,7 @@ pub struct ShortcutRuntime {
     quick: Binding,
     cycle: Binding,
     cycle_events: Mutex<Option<tauri::ipc::Channel<()>>>,
+    link_channel: Mutex<Option<tauri::ipc::Channel<String>>>,
     available: tokio::sync::watch::Sender<Option<bool>>,
     window_warning: Mutex<Option<String>>,
     revision: AtomicU32,
@@ -303,12 +304,53 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
+// Register the destination before accepting any link. A focus event alone
+// cannot tell the sender whether the other WebView is ready.
+#[tauri::command]
+pub fn quick_listen_links(
+    app: AppHandle,
+    window: WebviewWindow,
+    on_link: tauri::ipc::JavaScriptChannelId,
+) -> Result<()> {
+    only(&window, WINDOW)?;
+    let channel = on_link.channel_on(window.as_ref().clone());
+    *app.state::<ShortcutRuntime>()
+        .link_channel
+        .lock()
+        .map_err(|_| "未能建立快速录入连接")? = Some(channel);
+    Ok(())
+}
+
 // Opening is independent of the user's hotkey settings. Both entry points
 // refocus the existing WebView, including any pending input or write receipt.
 #[tauri::command]
-pub fn show_quick_entry(app: AppHandle, window: WebviewWindow) -> Result<()> {
+pub fn show_quick_entry(app: AppHandle, window: WebviewWindow, link: Option<String>) -> Result<()> {
     only(&window, MAIN)?;
-    present_quick_entry(&app)
+    let Some(raw) = link else {
+        return present_quick_entry(&app);
+    };
+    validate_quick_link(&raw)?;
+    let channel = app
+        .state::<ShortcutRuntime>()
+        .link_channel
+        .lock()
+        .ok()
+        .and_then(|channel| channel.clone())
+        .ok_or("快速录入尚未就绪，请稍后重试")?;
+    present_quick_entry(&app)?;
+    channel
+        .send(raw)
+        .map_err(|_| "未能将链接带入快速录入，请保留原文".into())
+}
+
+fn validate_quick_link(raw: &str) -> Result<()> {
+    if raw.chars().count() > 2000 {
+        return Err("链接过长，请核对地址".into());
+    }
+    if crate::integrations::parse_bug_url(raw).is_ok() {
+        return Ok(());
+    }
+    crate::link_preview::parse(raw).map(|_| ())
 }
 
 fn present_quick_entry(app: &AppHandle) -> Result<()> {
@@ -517,6 +559,30 @@ pub async fn quick_check_chrome(window: WebviewWindow) -> Result<()> {
     tokio::task::spawn_blocking(crate::browser::chrome::check_access)
         .await
         .map_err(|_| "Chrome 权限检测中断")?
+}
+
+// The caller cannot supply an application, a settings URL or any arguments.
+#[tauri::command]
+pub async fn quick_open_automation_settings(window: WebviewWindow) -> Result<()> {
+    only(&window, WINDOW)?;
+    #[cfg(target_os = "macos")]
+    {
+        const PANE: &str =
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
+        let opened = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("/usr/bin/open")
+                .args(["-b", "com.apple.systempreferences", PANE])
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .await;
+        if matches!(opened, Ok(true)) {
+            return Ok(());
+        }
+        Err("请手动打开系统设置 → 隐私与安全性 → 自动化".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("此设置仅适用于 macOS".into())
 }
 
 #[tauri::command]
@@ -786,6 +852,24 @@ pub fn quick_entry_expand(
 mod tests {
     use super::{create_request, quick_create, quick_entry_height};
     use crate::storage::Store;
+
+    #[test]
+    fn handoff_accepts_only_valid_public_or_exact_defect_links() {
+        let defect = "https://devops.aliyun.com/projex/project/demo/bug/BMS-123";
+        assert!(super::validate_quick_link(defect).is_ok());
+        assert!(super::validate_quick_link("https://www.baidu.com").is_ok());
+        for bad in [
+            "https://user@www.example.org",
+            "http://www.baidu.com",
+            "x-apple.systempreferences:other",
+            "https://127.0.0.1",
+            "https://work.internal",
+            &format!("{defect}?other=1"),
+            &format!("https://example.org/{}", "a".repeat(2000)),
+        ] {
+            assert!(super::validate_quick_link(bad).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn early_status_waits_for_plugin_success_or_failure() {

@@ -109,6 +109,12 @@ function fixture(){
       if(command==="quick_entry_expand"){state.expands.push(structuredClone(args));return null;}
       if(command==="read_smart_prefs" && state.bugs)return {ready:true,mode:"ai",autoSend:true,revision:1,profileRevision:1};
       if(command==="recognize_entry" && state.bugs){state.bugs.ai.push(args.text);throw "模拟识别失败";}
+      if(command==="quick_listen_links"){state.onLink=args.onLink;return;}
+      if(command==="quick_open_automation_settings"){
+        state.settings = (state.settings ?? 0) + 1;
+        if (state.settingsFailed) throw "请手动打开系统设置 → 隐私与安全性 → 自动化";
+        return;
+      }
       if(command==="quick_check_chrome"){
         state.checks = (state.checks ?? 0) + 1;
         if (state.holdCheck) await new Promise(resolve => { state.finishCheck = resolve; });
@@ -380,6 +386,11 @@ async function checkChromeBug(browser, width) {
   });
   await page.getByRole("alert").filter({hasText:"隐私与安全性"}).waitFor();
   await checkLayout("denied");
+  assert.equal(await page.evaluate(()=>window.quickFixture.settings ?? 0), 0);
+  await button("打开自动化设置").click();
+  await page.getByText(/返回后点「检测权限」/).waitFor();
+  assert.equal(await page.evaluate(()=>window.quickFixture.settings), 1);
+  await checkLayout("automation");
   await page.evaluate(()=>{ window.quickFixture.denied = false; });
   await check.click();
   await page.getByText(/系统自动化可用/).waitFor();

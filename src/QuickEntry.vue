@@ -16,7 +16,7 @@ import BatchPreview from "./BatchPreview.vue";
 import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type Deadline, type NewTask, type Task } from "./tasks";
 import QuickTimes from "./QuickTimes.vue";
 import QuickLink from "./QuickLink.vue";
-import { webLink } from "./taskLink";
+import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
 import QuickYunxiao from "./QuickYunxiao.vue";
 import { isBugUrl, startBug, type BugStart, type BugVia } from "./yunxiao";
 import { useActivationGuard } from "./useActivationGuard";
@@ -60,10 +60,19 @@ const now = computed(() => localTime(clock.value));
 const creating = computed(() => !edit.value && !pending.value && !!draft.value.trim());
 const showBug = computed(() => !!bugUrl.value && creating.value && !composing.value && !batchText.value);
 const showLink = computed(() => !!linkUrl.value && creating.value && !composing.value && !batchText.value);
+const linkHint = computed(() => creating.value && !composing.value && !batchText.value &&
+  !showBug.value && !showLink.value && looksLikeLink(draft.value));
+const correction = computed(() => linkHint.value ? suggestedLink(draft.value) : undefined);
+function applyCorrection() {
+  if (!correction.value || busy.value || pending.value) return;
+  draft.value = correction.value;
+  guardRetry();
+  focusInput();
+}
 const keepOriginal = ref(false);
 const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
-  ()=>creating.value && !/^https?:\/\/\S*$/i.test(draft.value.trim()) && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
-const detected = computed(()=>bugUrl.value || linkUrl.value ? null : smart.entry);
+  ()=>creating.value && !looksLikeLink(draft.value) && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
+const detected = computed(()=>bugUrl.value || linkUrl.value || linkHint.value ? null : smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
@@ -133,8 +142,9 @@ watch(creating, (visible, _, onCleanup) => {
 });
 const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
+const heldLink = "已保留当前输入。请先处理草稿，再从主窗口带入链接。";
 const expandedHeight = computed(() => {
-  if (batchText.value || smart.reviewing) return 366;
+  if (batchText.value || smart.reviewing || notice.value === heldLink) return 366;
   if (pending.value?.kind === "bug" && issue.value) return 186;
   if (showLink.value) {
     const panel = linkPanel.value;
@@ -145,8 +155,8 @@ const expandedHeight = computed(() => {
   if (showBug.value) {
     if (canUseChrome) {
       if (bugPanel.value?.hasPreview) return stacked.value ? 366 : 340;
-      if (bugPanel.value?.access) return stacked.value ? 324 : 272;
-      return issue.value || bugPanel.value?.error ? 280 : 220;
+      if (bugPanel.value?.access) return stacked.value ? 366 : 332;
+      return issue.value || bugPanel.value?.error ? 332 : 264;
     }
     if (bugPanel.value?.hasPreview) return stacked.value ? 340 : 310;
     return issue.value || bugPanel.value?.error ? 266 : 184;
@@ -163,7 +173,7 @@ const expandedHeight = computed(() => {
   const message = issue.value || searchIssue.value ? 72 : notice.value ? 40 : 0;
   const recognition = smart.canRequest || smart.warning || duplicate.value || smart.edited || detected.value?.schedule?.checklist ||
     detected.value?.schedule?.repeat || detected.value?.schedule?.waitingUntil;
-  const extra = timing + results + reminder + message + (recognition ? (duplicate.value ? 86 : 46) : 0)
+  const extra = (linkHint.value ? 62 : 0) + timing + results + reminder + message + (recognition ? (duplicate.value ? 86 : 46) : 0)
     + (smart.warning || previewEntry.value?.note ? 43 : 0);
   return extra ? (stacked.value ? 76 : 88) + extra : null;
 });
@@ -534,6 +544,17 @@ function keys(event:KeyboardEvent){
     else activate();
   }
 }
+function receiveLink(raw: unknown) {
+  if (closed || typeof raw !== "string" || raw.length > 2000 || (!isBugUrl(raw) && !webLink(raw))) return;
+  // Only a blank idle bar may accept a link from the main window.
+  if (busy.value || composing.value || edit.value || batchText.value || pending.value || draft.value) {
+    if (draft.value.trim() !== raw) notice.value = heldLink;
+    return;
+  }
+  cancelEarlyEnter();
+  draft.value = raw;
+  focusInput();
+}
 async function connect(event:string,handler:()=>void){
   try{const unlisten=await listen(event,handler);if(closed)unlisten();else unlisteners.push(unlisten);}
   catch{/* DOM focus and the on-page close button remain available. */}
@@ -545,6 +566,8 @@ onMounted(()=>{
   document.addEventListener("click",protectActions,true);
   document.addEventListener("click",clearFocusNotice);
   document.addEventListener("submit",protectActions,true);
+  // Registration failure leaves typing available. The sender can retry.
+  void shortcutApi.listenLinks(receiveLink).catch(() => {});
   void connect("quick-entry-focus",focusEntry);
   void connect("quick-entry-appearance-changed",()=>void refreshAppearance());
   void connect("quick-entry-close-requested",()=>void close());
@@ -630,7 +653,14 @@ onBeforeUnmount(()=>{
       </span>
       <button v-if="!manual" type="button" class="cancel" @click="cancelDetection">保留原文</button>
     </div>
-    <SmartStrip v-if="creating && !composing && !batchText && !showBug && !showLink" :smart="smart" :today="today" :disabled="busy"
+    <div v-if="linkHint" class="link-hint" role="status">
+      <template v-if="correction">
+        <span :title="correction">{{ correction }}</span>
+        <button type="button" :disabled="busy || retryLocked" @click="applyCorrection">修正网址</button>
+      </template>
+      <template v-else>请核对链接，使用完整的 https:// 地址。</template>
+    </div>
+    <SmartStrip v-else-if="creating && !composing && !batchText && !showBug && !showLink" :smart="smart" :today="today" :disabled="busy"
       :duplicate="duplicate" :preview="previewEntry" @apply="editEntry" @merge="add" @focus="focusInput"/>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
       <div class="editor-title">
@@ -725,6 +755,9 @@ onBeforeUnmount(()=>{
 .quick[data-material="mica"] { border-radius:14px; }
 .quick:not([data-material="opaque"])[data-surface="dense"] { background:color-mix(in srgb,var(--base) 97%,transparent); }
 .quick.matching { justify-content:flex-start; }
+.link-hint { display:flex; flex:none; align-items:center; gap:8px; font-size:13px; color:var(--muted); }
+.link-hint span { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.link-hint button { flex:none; min-height:32px; color:var(--brand-ink); background:var(--soft); padding:4px 8px; }
 .window-grip,.entry-icon,.quick :deep(dialog > header) { cursor:grab; -webkit-user-select:none; user-select:none; }
 .window-grip {
   position:absolute;

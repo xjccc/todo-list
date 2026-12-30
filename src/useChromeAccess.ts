@@ -15,15 +15,19 @@ export function useChromeAccess(guard: () => void) {
     access.value = "";
   }
 
-  async function checkAccess() {
+  async function accessChrome(action: "check" | "settings") {
     if (checking.value) return;
     const current = ++generation;
     checking.value = true;
     denied.value = false;
-    access.value = "正在检测自动化权限，请留意系统提示…";
+    const settings = action === "settings";
+    access.value = settings ? "正在打开自动化设置…" : "正在检测自动化权限，请留意系统提示…";
     try {
-      await invoke<void>("quick_check_chrome");
-      if (current === generation) access.value = "系统自动化可用。读取时会在目标页检测脚本权限。";
+      await invoke<void>(settings ? "quick_open_automation_settings" : "quick_check_chrome");
+      if (current !== generation) return;
+      access.value = settings
+        ? "在「自动化」中找到待办清单 → Google Chrome，返回后点「检测权限」。"
+        : "系统自动化可用。读取时会在目标页检测脚本权限。";
     } catch (reason) {
       if (current !== generation) return;
       denied.value = true;
@@ -37,5 +41,7 @@ export function useChromeAccess(guard: () => void) {
   }
 
   onBeforeUnmount(resetAccess);
-  return { checking, access, denied, checkAccess, resetAccess };
+  const checkAccess = () => accessChrome("check");
+  const openSettings = () => accessChrome("settings");
+  return { checking, access, denied, checkAccess, openSettings, resetAccess };
 }

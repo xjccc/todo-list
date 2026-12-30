@@ -79,6 +79,8 @@ fn main() {
             "hide_quick_entry",
             "quick_link_preview",
             "quick_check_chrome",
+            "quick_listen_links",
+            "quick_open_automation_settings",
             "open_task_link",
             "quick_entry_submit",
             "quick_yunxiao_preview",

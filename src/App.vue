@@ -32,6 +32,9 @@ import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
 import { shortcutApi, type ShortcutStatus } from "./shortcut";
+import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
+import { isBugUrl } from "./yunxiao";
+import { useActivationGuard } from "./useActivationGuard";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
 import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
@@ -101,19 +104,29 @@ const undoButton = ref<HTMLButtonElement>();
 const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
+const draftLink = computed(() => {
+  const raw = draft.value.trim();
+  return isBugUrl(raw) || webLink(raw) ? raw : "";
+});
+const linkInput = computed(() => !!draftLink.value || looksLikeLink(draft.value));
+const correction = computed(() => draftLink.value ? undefined : suggestedLink(draft.value));
+const openingLink = ref(false);
+const linkFailed = ref(false);
+const { locked: linkGuarded, guard: guardLink } = useActivationGuard();
 const customDeadline = ref<Deadline | null>(null);
 const keepOriginal = ref(false);
 const chosenLead = ref<number>();
 watch(draft, value => {
+  linkFailed.value = false;
   keepOriginal.value = false;
   chosenLead.value = undefined;
   if (!value.trim()) customDeadline.value = null;
 }, { flush: "sync" });
 const composing = ref(false);
 const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.value + "T" + now.value),
-  () => !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
+  () => !linkInput.value && !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
     !center.value && automationTask.value === null && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
-const parsed = computed(() => smart.entry);
+const parsed = computed(() => linkInput.value ? null : smart.entry);
 const duplicate = computed(() => duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
 const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
   dueDate: parsed.value ? parsed.value.dueDate : today.value,
@@ -662,6 +675,28 @@ function setCompleted(expected: Task, completed: boolean) {
   mutate({ type: "complete", id: expected.id, expected, completed });
 }
 
+function correctLink() {
+  if (!correction.value || composing.value || locked.value || linkGuarded.value) return;
+  guardLink();
+  draft.value = correction.value;
+  focusInput();
+}
+
+async function showDraftLink() {
+  const link = draftLink.value;
+  if (!link || composing.value || locked.value || openingLink.value || linkGuarded.value) return;
+  openingLink.value = true;
+  linkFailed.value = false;
+  guardLink();
+  try {
+    await shortcutApi.showLink(link);
+  } catch {
+    if (draftLink.value === link) linkFailed.value = true;
+  } finally {
+    openingLink.value = false;
+  }
+}
+
 function create(event?: KeyboardEvent, merge?: Task) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
@@ -1072,7 +1107,21 @@ function confirmRestore() {
           @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
           :disabled="locked" label="新任务日期" draft @change="smart.suspend(); chosenLead=undefined; customDeadline = $event" />
-        <div v-if="parsed" class="parsed" role="status">
+        <div v-if="linkInput && !composing" class="parsed">
+          <UiIcon name="link" :size="16" />
+          <template v-if="draftLink">
+            <span>{{ isBugUrl(draftLink) ? '云效缺陷' : '网页链接' }}</span>
+            <button type="button" class="suggest" :disabled="locked || openingLink || linkGuarded"
+              :aria-busy="openingLink" @click="showDraftLink">在快速录入中读取</button>
+            <p v-if="linkFailed" class="link-error" role="alert">未能打开快速录入，链接已保留，请重试。</p>
+          </template>
+          <template v-else-if="correction">
+            <span :title="correction">{{ correction }}</span>
+            <button type="button" class="suggest" :disabled="locked || linkGuarded" @click="correctLink">修正网址</button>
+          </template>
+          <template v-else>请核对链接，使用完整的 https:// 地址。</template>
+        </div>
+        <div v-else-if="parsed" class="parsed" role="status">
           <UiIcon :name="entryIcon(parsed) ?? 'sparkles'" :size="15" />
           <span :title="parsed.title">{{ parsed.title }}</span>
           <time v-if="draftAlarm && !chosenLead">{{ draftAlarm }}{{ remindersOn===false ? '（已关闭）' : '' }}</time>
@@ -1083,7 +1132,7 @@ function confirmRestore() {
           </button>
           <button :disabled="locked" @click="keepOriginal=true; chosenLead=undefined; customDeadline=null; focusInput()">保留原文</button>
         </div>
-        <SmartStrip v-if="draft.trim() && !composing" :smart="smart" :duplicate="duplicate" :today="today"
+        <SmartStrip v-if="draft.trim() && !composing && !linkInput" :smart="smart" :duplicate="duplicate" :today="today"
           :disabled="locked" :preview="previewEntry" @apply="editEntry" @merge="create(undefined,$event)" @focus="focusInput"/>
       </section>
       <DailyPicks v-if="smart.prefs?.dailyPlan && !draft.trim() && view!=='waiting'" :tasks="tasks"
@@ -1265,6 +1314,7 @@ function confirmRestore() {
 .parsed button, .backlog-toggle { flex: none; min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
 .parsed .suggest { display: inline-flex; align-items: center; gap: 3px; color: var(--brand-ink); background: var(--brand-soft); }
 .parsed .suggest[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--brand); }
+.parsed .link-error { flex-basis: 100%; margin: 0; color: var(--danger); }
 .backlog-toggle { font-size: 13px; display: flex; align-items: center; gap: 4px; }
 .new-task {
   display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 6px 8px;

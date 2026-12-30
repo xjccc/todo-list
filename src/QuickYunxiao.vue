@@ -14,7 +14,7 @@ const reading = ref(false);
 const error = ref("");
 const needsConnection = computed(() => via.value === "api" && error.value === "YUNXIAO_NOT_CONFIGURED");
 const { locked, guard } = useActivationGuard();
-const { checking, access, denied, checkAccess, resetAccess } = useChromeAccess(guard);
+const { checking, access, denied, checkAccess, openSettings, resetAccess } = useChromeAccess(guard);
 const unavailable = computed(() => props.disabled || checking.value || reading.value || locked.value);
 let generation = 0;
 let readTimer: number | undefined;
@@ -117,7 +117,7 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
     <header v-if="canUseChrome">
       <strong>{{ preview?.account ? '云效账号 · ' + preview.account : '云效缺陷' }}</strong>
       <button v-if="via==='chrome' && !preview" type="button" class="check-access" :disabled="unavailable"
-        @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">{{ checking ? '检测中…' : '检测权限' }}</button>
+        @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
       <div class="segments" role="group" aria-label="云效访问方式">
         <button type="button" :aria-pressed="via==='chrome'" :disabled="unavailable" @click="switchVia('chrome')">Chrome</button>
         <button type="button" :aria-pressed="via==='api'" :disabled="unavailable" @click="switchVia('api')">API</button>
@@ -152,12 +152,14 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
     </template>
     <template v-else-if="via==='chrome' && access">
       <p :role="denied ? 'alert' : 'status'" :class="{ 'read-error': denied }">{{ access }}</p>
-      <p v-if="!checking">Chrome「显示 → 开发者」中可核对「允许来自 Apple 事件的 JavaScript」。</p>
+      <p v-if="!checking && !denied">Chrome 菜单「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
     </template>
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
     <p v-else-if="reading" role="status">正在读取云效缺陷…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
     <p v-else-if="via==='chrome'" role="status">优先后台读取已打开的详情，缺少时可能新开标签。授权后才更新云效。</p>
     <p v-else role="status">回车读取云效缺陷，确认后才会更新云效。</p>
+    <button v-if="via==='chrome' && canUseChrome && !preview && !reading" type="button" class="settings"
+      :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
     <div class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
       <button v-if="preview?.token" type="button" class="primary" :disabled="unavailable" @click="confirm">加入并授权本次联动</button>
@@ -172,7 +174,9 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
 .bug { display:grid; grid-template-columns:minmax(0,1fr); flex:none; gap:6px; padding:12px; font-size:13px; border-radius:14px; background:var(--field); overflow-wrap:anywhere; }
 .bug header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .segments { width:122px; }
-.check-access { margin-left:auto; padding:4px 6px; font-size:inherit; color:var(--brand-ink); }
+.check-access,.settings { padding:4px 6px; font-size:inherit; color:var(--brand-ink); }
+.check-access { margin-left:auto; }
+.settings { justify-self:start; background:var(--soft); }
 .bug h3, .bug p { margin:0; line-height:1.5; }
 .bug h3 { font-size:15px; }
 .bug h3 span { color:var(--brand-ink); }

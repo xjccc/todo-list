@@ -38,7 +38,7 @@ impl LinkPreview {
     }
 }
 
-fn parse(raw: &str) -> Result<Url> {
+pub(crate) fn parse(raw: &str) -> Result<Url> {
     browser::validate_url(raw)?;
     let url = Url::parse(raw).map_err(|_| INVALID)?;
     validate(&url)?;

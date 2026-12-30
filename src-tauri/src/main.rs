@@ -423,6 +423,8 @@ fn main() {
             shortcut::hide_quick_entry,
             link_preview::quick_link_preview,
             shortcut::quick_check_chrome,
+            shortcut::quick_listen_links,
+            shortcut::quick_open_automation_settings,
             link_preview::open_task_link,
             shortcut::quick_entry_submit,
             shortcut::quick_yunxiao_preview,

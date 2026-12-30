@@ -20,6 +20,8 @@ assert.equal(reminderHint({...prep,schedule:{hint:"带上两份资料",icon:"hea
 function installSmart(quick) {
   const state=window.todoFixture,api=window.__TAURI_INTERNALS__,native=api.invoke;
   state.recognitions=[];
+  state.linkHandoffs=[];
+  state.directLinkCalls=[];
   state.preferences={ready:true,mode:"hybrid",providerLabel:"本地测试模型",autoSend:false,
     dailyPlan:true,learn:true,revision:1,profileRevision:3};
   state.response={title:"提交年终总结",dueDate:"2027-01-01",dueTime:"17:00",
@@ -32,6 +34,16 @@ function installSmart(quick) {
   }
   api.invoke=async(cmd,args={})=>{
     if(cmd==="read_smart_prefs")return structuredClone(state.preferences);
+    if(!quick && cmd==="show_quick_entry"){
+      state.linkHandoffs.push(structuredClone(args));
+      if(state.holdLink)await new Promise(resolve=>{state.releaseLink=resolve;});
+      if(state.failLink)throw "模拟快速录入不可用";
+      return;
+    }
+    if(!quick && ["quick_link_preview","quick_yunxiao_preview","quick_yunxiao_start","quick_check_chrome","open_task_link"].includes(cmd)){
+      state.directLinkCalls.push(cmd);
+      throw Error("The main window must only hand off the link");
+    }
     if(cmd==="recognize_entry"){
       state.recognitions.push(structuredClone(args));
       if(state.fail)throw "今日 AI 次数已用完";
@@ -53,6 +65,61 @@ function installSmart(quick) {
     }
     return native(cmd,args);
   };
+}
+async function checkMainLinkHandoff(page,input,btn,shot){
+  const url="https://www.baidu.com";
+  const bug="https://devops.aliyun.com/projex/project/team_8/bug/BMS-218";
+  const read=btn("在快速录入中读取");
+  const before=await page.evaluate(()=>{
+    const state=window.todoFixture;
+    Object.assign(state.preferences,{mode:"ai",ready:true,autoSend:true});
+    state.preferences.revision++;
+    window.dispatchEvent(new Event("smart-prefs-changed"));
+    return [state.recognitions.length,state.calls.length];
+  });
+  await input.fill("普通文字");
+  await btn("发送本条给 AI").waitFor();
+  await input.fill("");
+  await input.pressSequentially(url);
+  await read.waitFor();
+  await page.waitForTimeout(940);
+  assert.equal(await btn("发送本条给 AI").count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.linkHandoffs),[]);
+  await page.evaluate(()=>{window.todoFixture.holdLink=true;});
+  await read.dblclick();
+  await page.waitForFunction(()=>!!window.todoFixture.releaseLink);
+  assert.ok(await read.isDisabled());
+  await page.evaluate(()=>{window.todoFixture.holdLink=false;window.todoFixture.releaseLink();});
+  assert.equal(await input.inputValue(),url);
+  await input.fill("  "+bug+" ");
+  await page.getByText("云效缺陷",{exact:true}).waitFor();
+  await shot("link-bug");
+  await read.click();
+  assert.equal(await input.inputValue(),"  "+bug+" ");
+  const typo="https：//www.baidu.com";
+  await input.fill(typo);
+  await page.waitForTimeout(940);
+  assert.equal(await read.count(),0);
+  assert.equal(await input.inputValue(),typo);
+  await page.getByTitle(url,{exact:true}).waitFor();
+  await shot("link-correction");
+  await btn("修正网址").click();
+  assert.equal(await input.inputValue(),url);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.linkHandoffs),[{link:url},{link:bug}]);
+  await page.evaluate(()=>{window.todoFixture.failLink=true;});
+  await read.click();
+  await page.getByRole("alert").filter({hasText:"未能打开快速录入"}).waitFor();
+  assert.equal(await input.inputValue(),url);
+  await shot("link-error");
+  assert.deepEqual(await page.evaluate(()=>{
+    const state=window.todoFixture;
+    return [state.recognitions.length,state.calls.length,state.directLinkCalls,state.linkHandoffs];
+  }),[...before,[],[{link:url},{link:bug},{link:url}]]);
+  await btn("添加新任务").click();
+  await page.waitForFunction(url=>window.todoFixture.calls.at(-1)?.operation?.title===url,url);
+  assert.equal(await page.getByText(/未能打开快速录入/).count(),0);
+  assert.equal(await input.inputValue(),"");
+  console.log("PASS main link handoff, explicit correction, retained input, no automatic AI or write");
 }
 const server=await createServer({server:{host:"127.0.0.1",port:0,strictPort:false},logLevel:"error"});
 let browser;
@@ -198,6 +265,7 @@ try {
       return (latest?.operation??latest)?.title==="手改后保存的事项";
     });
     assert.equal((await calls()).length,requests);
+    if(!quick) await checkMainLinkHandoff(page,input,btn,shot);
     assert.deepEqual(errors,[]);
     await page.close();
     console.log("PASS smart entry, local fallback, merged draft, preview, exact payload, cache, late response and IME",quick?"quick":"main");

@@ -48,6 +48,11 @@ async function refresh() {
   }
 }
 
+function onQuietBusy(value: boolean) {
+  if (value) generation++; // Ignore a listing read that started before a settings write.
+  quietBusy.value = value;
+}
+
 function close() {
   if (busy.value) return;
   dialog.value?.close();
@@ -106,7 +111,7 @@ onBeforeUnmount(() => {
       <button type="button" aria-label="关闭提醒中心" autofocus :disabled="busy" @click="close"><UiIcon name="x" /></button>
     </header>
     <div class="body">
-      <QuietHours :state="state" @changed="refresh" @busy="quietBusy = $event" />
+      <QuietHours :state="state" :read-failed="readFailed" @changed="refresh" @busy="onQuietBusy" />
       <p v-if="readFailed" role="alert" class="panel-error">无法读取提醒。<button type="button" @click="refresh">重新读取</button></p>
       <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
       <template v-if="state">

@@ -1,0 +1,4 @@
+{
+  "extends":"../../tsconfig.json",
+  "include":["./Preparation.vue","./preparation-entry.ts","./preparation-fixture.ts","./preparation.ts"]
+}

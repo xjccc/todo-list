@@ -197,9 +197,9 @@ try {
   assert.deepEqual(await invoke(),active);
   assert.equal((await events()).some(([,id])=>id==="otherIssue"),false);
   await render(dashboard.replace('alt="成员甲"','alt="用户头像"'));
-  assert.equal((await invoke()).blocked,"ACCOUNT");
+  assert.equal((await invoke()).accountUnavailable,true);
   await render(dashboard.replace('alt="成员甲"','alt="用户头像"').replace('class="avatar"','class="user-avatar"'));
-  assert.equal((await invoke()).blocked,"ACCOUNT");
+  assert.equal((await invoke()).accountUnavailable,true);
   await render(dashboard.replace('data-workitem-id="task"','data-project-id="other"'));
   await untouched({}, "CHANGED");
   // Reading a long history should not run a layout check on every activity
@@ -285,7 +285,7 @@ try {
   assert.deepEqual(await invoke(),snapshot);
   await render(inside('<div data-workitem-id="other"><span aria-label="当前账号：成员乙"></span></div>')
     .replace("当前账号：成员甲","头像"));
-  assert.equal((await invoke()).blocked, "ACCOUNT");
+  assert.equal((await invoke()).accountUnavailable, true);
   await untouched(date(snapshot),"CHANGED");
   assert.deepEqual(await events(),[]);
 
@@ -314,6 +314,30 @@ try {
   assert.deepEqual(await invoke(), {...snapshot, title:"已更新"});
   await untouched(date(snapshot), "CHANGED");
   await render(fullPage.replace("ST-123", "ST-456"));
+  await untouched(date(snapshot), "CHANGED");
+  await render(fullPage.replace('<span aria-label="当前账号：成员甲">头像</span>', '<div class="nav-avatar"><img></div>'));
+  const unnamed = {...snapshot, account:"", accountUnavailable:true};
+  assert.deepEqual(await invoke(), unnamed);
+  await untouched(effort(unnamed), "CHANGED");
+  await untouched(date(snapshot), "CHANGED");
+  await render(fullPage);
+  await untouched(date(unnamed), "CHANGED");
+  await render(fullPage.replace("</header>", '<span aria-label="当前账号：成员乙">头像</span></header>'));
+  assert.equal((await invoke()).blocked, "ACCOUNT");
+  await untouched(date(unnamed), "CHANGED");
+  await render(fullPage.replace("当前账号：成员甲", "头像").replace("计划完成时间", "其他字段"));
+  assert.equal((await invoke()).blocked, "DATES");
+  await render(fullPage.replace("当前账号：成员甲", "头像").replace('id="state"', 'id="state" aria-disabled="true"'));
+  assert.equal((await invoke()).blocked, "READ_ONLY");
+  await render(fullPage.replace("当前账号：成员甲", "当前账号：未登录"));
+  await untouched({}, "LOGIN_REQUIRED");
+  await render(fullPage.replace("当前账号：成员甲", "头像").replace("</header>", "<button>登录</button></header>"));
+  await untouched({}, "LOGIN_REQUIRED");
+  await render(fullPage.replace("当前账号：成员甲", "头像").replace("</header>", '<form action="/login"><input type="password"></form></header>'));
+  await untouched({}, "LOGIN_REQUIRED");
+  await render(fullPage.replace("当前账号：成员甲", "头像"));
+  assert.deepEqual(await invoke(date(unnamed)), sent);
+  await render(fullPage.replace("当前账号：成员甲", "头像"));
   await untouched(date(snapshot), "CHANGED");
   for (const incomplete of [
     fullPage.replace(/<textarea.*?<\/textarea>/, ""),
@@ -400,7 +424,7 @@ try {
   await render(markup().replace("当前账号：成员甲","当前账号：成员乙"));
   await untouched(date(snapshot), "CHANGED");
   await render(markup().replace("当前账号：成员甲","头像"));
-  assert.equal((await invoke()).blocked,"ACCOUNT");
+  assert.equal((await invoke()).accountUnavailable,true);
   await untouched(date(snapshot), "CHANGED");
   await render(markup().replace("计划完成时间","其他时间"));
   assert.equal((await invoke()).blocked,"DATES");

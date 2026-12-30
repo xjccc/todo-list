@@ -14,6 +14,7 @@ export interface BugPreview {
   via: BugVia;
   opened?: boolean;
   account?: string | null;
+  accountUnavailable?: true;
   blocked?: string | null;
   effortMinutes?: number | null;
   token: string;
@@ -67,18 +68,21 @@ export function isBugLink(value: unknown): value is BugLink {
     && "status" in value && text(value.status) && "detail" in value && typeof value.detail === "string";
 }
 
-function isPreview(value: unknown, via: BugVia): value is BugPreview {
+function isPreview(value: unknown, via: BugVia, flow: BugFlow): value is BugPreview {
   if (!value || typeof value !== "object" || !("via" in value) || value.via !== via || !("token" in value)) return false;
   if ("windows" in value || "requestId" in value || "partial" in value) return false;
   if ("opened" in value && (via !== "chrome" || typeof value.opened !== "boolean")) return false;
   const blocked = "blocked" in value ? value.blocked : null;
   const account = "account" in value ? value.account : null;
   const effort = "effortMinutes" in value ? value.effortMinutes : null;
+  const unnamed = "accountUnavailable" in value;
+  if (unnamed && (value.accountUnavailable !== true || via !== "chrome" || account !== "")) return false;
   if (account != null && typeof account !== "string") return false;
   if (effort != null && (typeof effort !== "number" || !Number.isSafeInteger(effort) || effort < 0)) return false;
   if (blocked != null) {
     if (via !== "chrome" || !text(blocked) || value.token !== "") return false;
-  } else if (!text(value.token) || !/^[0-9a-f]{32}$/.test(value.token) || (via === "chrome" && !text(account))) {
+  } else if (!text(value.token) || !/^[0-9a-f]{32}$/.test(value.token)
+      || (via === "chrome" && !text(account) && !(unnamed && flow !== "manual"))) {
     return false;
   }
   return "title" in value && text(value.title) && "number" in value && text(value.number)
@@ -155,7 +159,7 @@ export async function previewBug(url: string, via: BugVia, choice?: WindowChoice
     ? await invoke<unknown>("main_yunxiao_preview", { url, ...target })
     : await invoke<unknown>("quick_yunxiao_preview", { url, via, ...target, ...(flow === "quickPaste" && { paste: true }) });
   if (via === "chrome" && !choice && isWindowPrompt(result)) return result;
-  if (!isPreview(result, via) || (choice?.existingTab && (result.opened !== false || !result.blocked))) {
+  if (!isPreview(result, via, flow) || (choice?.existingTab && (result.opened !== false || !result.blocked))) {
     throw "云效缺陷信息不完整，请重新读取。";
   }
   if (flow !== "manual" && !result.blocked &&

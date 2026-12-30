@@ -125,7 +125,7 @@ fn paste_scope_survives_storage_and_never_opens_or_logs_time() -> Result<()> {
         assert!(old.get("datesOnly").is_none());
         let mut plan: Approval = serde_json::from_value(old).unwrap();
         assert!(!plan.dates_only);
-        plan.limit_to_dates();
+        plan.dates_only = true;
         let stored = serde_json::to_value(plan).unwrap();
         assert_eq!(stored["datesOnly"], true);
         let plan = serde_json::from_value(stored).unwrap();
@@ -161,7 +161,7 @@ fn paste_skips_unchanged_values_and_never_replays_a_completion() -> Result<()> {
     b.state.borrow_mut()["plannedFinish"] = json!(DAY);
     b.state.borrow_mut()["status"] = json!(START);
     let mut plan = b.preview()?.plan;
-    plan.limit_to_dates();
+    plan.dates_only = true;
     assert!(b.run(&plan, None)?.updated);
     assert!(b.phases.borrow().is_empty());
     assert!(b.run(&plan, Some(("2026-12-28", 5))).is_err());
@@ -188,7 +188,7 @@ fn paste_requires_open_defect_and_ordered_dates() -> Result<()> {
         b.state.borrow_mut()["plannedFinish"] = json!(end);
         let mut plan = b.preview()?.plan;
         plan.validate(URL)?;
-        plan.limit_to_dates();
+        plan.dates_only = true;
         assert!(plan.validate(URL).is_err());
         assert!(b.run(&plan, None).is_err());
         assert!(b.phases.borrow().is_empty());
@@ -200,7 +200,7 @@ fn paste_requires_open_defect_and_ordered_dates() -> Result<()> {
 fn paste_finish_refuses_account_or_tab_changes_before_edit() -> Result<()> {
     let b = Browser::new();
     let mut plan = b.preview()?.plan;
-    plan.limit_to_dates();
+    plan.dates_only = true;
     assert!(b.run(&plan, None)?.updated);
     b.phases.borrow_mut().clear();
     b.state.borrow_mut()["account"] = json!("其他用户");
@@ -291,7 +291,8 @@ fn unverified_identity_and_missing_fields_are_never_authorized() -> Result<()> {
             &|_| panic!("invalid URL reached driver"),
             &format!("{URL}?bad"),
             DAY,
-            None
+            None,
+            false
         )
         .is_err()
     );
@@ -376,7 +377,7 @@ fn wait_for_loading_widgets_but_stop_if_a_known_total_disappears() -> Result<()>
 }
 
 fn ready(driver: Driver) -> Result<Preview> {
-    match preview_with(driver, URL, DAY, None)? {
+    match preview_with(driver, URL, DAY, None, false)? {
         PreviewResult::Ready { preview, opened } => {
             assert!(!opened);
             Ok(*preview)
@@ -405,12 +406,12 @@ fn window_choice_stops_before_read_and_only_binds_the_next_open() -> Result<()> 
         })
     };
     assert!(matches!(
-        preview_with(&list, URL, DAY, None)?,
+        preview_with(&list, URL, DAY, None, false)?,
         PreviewResult::Choose(_)
     ));
     assert_eq!(prompts.get(), 1);
     let chosen = windows::Anchor::Window("1/2/9".into());
-    assert!(preview_with(&list, URL, DAY, Some(&chosen)).is_err());
+    assert!(preview_with(&list, URL, DAY, Some(&chosen), false).is_err());
     let b = Browser::new();
     let selected = |request: Value| {
         if request["op"] == "open" {
@@ -426,7 +427,7 @@ fn window_choice_stops_before_read_and_only_binds_the_next_open() -> Result<()> 
         b.send(request)
     };
     let PreviewResult::Ready { preview, opened } =
-        preview_with(&selected, URL, DAY, Some(&chosen))?
+        preview_with(&selected, URL, DAY, Some(&chosen), false)?
     else {
         panic!("expected new tab preview");
     };
@@ -453,7 +454,7 @@ fn a_selected_duplicate_is_read_only_and_keeps_existing_blockers() -> Result<()>
     };
     for reason in ["所选标签", "计划日期"] {
         let PreviewResult::Ready { preview, opened } =
-            preview_with(&selected, URL, DAY, Some(&choice))?
+            preview_with(&selected, URL, DAY, Some(&choice), false)?
         else {
             panic!("expected existing tab preview");
         };
@@ -481,7 +482,7 @@ fn one_match_after_a_partial_scan_still_requires_explicit_read_only_confirmation
             ]}).to_string()),
         })
     };
-    let PreviewResult::Choose(options) = preview_with(&list, URL, DAY, None)? else {
+    let PreviewResult::Choose(options) = preview_with(&list, URL, DAY, None, false)? else {
         panic!("a partial scan must prompt before reading");
     };
     let prompt = json!(picker.present(revision, URL, options)?);
@@ -503,7 +504,7 @@ fn one_match_after_a_partial_scan_still_requires_explicit_read_only_confirmation
         b.send(request)
     };
     let PreviewResult::Ready { preview, opened } =
-        preview_with(&selected, URL, DAY, anchor.as_ref())?
+        preview_with(&selected, URL, DAY, anchor.as_ref(), false)?
     else {
         panic!("expected a read-only preview");
     };
@@ -535,7 +536,7 @@ fn a_selection_never_follows_a_replacement_or_opens_a_duplicate() {
                 result: None,
             })
         };
-        assert!(preview_with(&driver, URL, DAY, Some(&choice)).is_err());
+        assert!(preview_with(&driver, URL, DAY, Some(&choice), false).is_err());
     }
 }
 
@@ -619,10 +620,88 @@ fn failure_after_tab_resolution_reports_origin_once() {
                 error: None,
             })
         };
-        let Err(message) = preview_with(&driver, URL, DAY, None) else {
+        let Err(message) = preview_with(&driver, URL, DAY, None, false) else {
             panic!("unexpected preview");
         };
         assert_eq!(message, format!("{label}。模拟页面读取失败"));
         assert_eq!(calls.get(), 2);
     }
+}
+
+#[test]
+fn unnamed_paste_records_state_without_reopening_or_logging_effort() -> Result<()> {
+    let b = Browser::new();
+    b.state.borrow_mut()["account"] = json!("");
+    b.state.borrow_mut()["accountUnavailable"] = json!(true);
+    assert!(b.preview()?.blocked.is_some());
+    let PreviewResult::Ready { preview, .. } = preview_with(&|r| b.send(r), URL, DAY, None, true)?
+    else {
+        panic!("expected preview")
+    };
+    assert!(preview.blocked.is_none());
+    let stored = serde_json::to_value(preview.plan).unwrap();
+    assert_eq!(stored["accountUnavailable"], true);
+    assert_eq!(stored["datesOnly"], true);
+    let mut plan: Approval = serde_json::from_value(stored).unwrap();
+    plan.dates_only = false;
+    assert!(plan.validate(URL).is_err());
+    plan.dates_only = true;
+    assert!(b.run(&plan, None)?.message.contains("未显示账号名"));
+    b.phases.borrow_mut().clear();
+    let finish = Some(("2026-12-30", 90));
+    b.state.borrow_mut()["stamp"] = json!("123");
+    assert!(b.run(&plan, finish).is_err());
+    b.state.borrow_mut()["stamp"] = json!(plan.stamp);
+    b.state.borrow_mut()["account"] = json!("测试用户");
+    b.state
+        .borrow_mut()
+        .as_object_mut()
+        .unwrap()
+        .remove("accountUnavailable");
+    assert!(b.run(&plan, finish).is_err());
+    assert!(b.phases.borrow().is_empty());
+    b.state.borrow_mut()["account"] = json!("");
+    b.state.borrow_mut()["accountUnavailable"] = json!(true);
+    assert!(b.run(&plan, finish)?.updated);
+    assert_eq!(b.state.borrow()["effortMinutes"], 60);
+    assert_eq!(b.state.borrow()["status"], DONE);
+    Ok(())
+}
+
+#[test]
+fn unnamed_paste_rejects_missing_marker_conflict_and_incomplete_scan() -> Result<()> {
+    let b = Browser::new();
+    let driver = |r| b.send(r);
+    b.state.borrow_mut()["account"] = json!("");
+    for reason in [None, Some("ACCOUNT"), Some("READ_ONLY"), Some("DATES")] {
+        if let Some(reason) = reason {
+            b.state.borrow_mut()["blocked"] = json!(reason);
+        }
+        let PreviewResult::Ready { preview, .. } = preview_with(&driver, URL, DAY, None, true)?
+        else {
+            panic!()
+        };
+        assert!(preview.blocked.is_some());
+    }
+    b.state
+        .borrow_mut()
+        .as_object_mut()
+        .unwrap()
+        .remove("blocked");
+    b.state.borrow_mut()["accountUnavailable"] = json!(true);
+    for anchor in [
+        windows::Anchor::PartialTab("1/2/3".into()),
+        windows::Anchor::Tab("1/2/3".into()),
+    ] {
+        let PreviewResult::Ready { preview, .. } =
+            preview_with(&driver, URL, DAY, Some(&anchor), true)?
+        else {
+            panic!()
+        };
+        assert!(preview.blocked.is_some());
+    }
+    b.state.borrow_mut()["account"] = json!("另一个账号");
+    assert!(preview_with(&driver, URL, DAY, None, true).is_err());
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
 }

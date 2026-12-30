@@ -34,6 +34,8 @@ struct Snapshot {
     planned_start: Option<String>,
     planned_finish: Option<String>,
     account: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    account_unavailable: bool,
     effort_minutes: Option<u32>,
     stamp: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +70,7 @@ impl Snapshot {
             || !valid_text(&s.status, 128)
             || (!s.number.is_empty() && !valid_text(&s.number, 128))
             || (!s.account.is_empty() && !valid_text(&s.account, 128))
+            || (s.account_unavailable && !s.account.is_empty())
             || !valid_text(&s.stamp, 32)
             || !s
                 .stamp
@@ -83,13 +86,15 @@ impl Snapshot {
         Ok(s)
     }
 
-    fn blocker(&self) -> Option<&'static str> {
+    fn blocker(&self, dates_only: bool) -> Option<&'static str> {
         match self.blocked.as_deref() {
             Some("ACCOUNT") => Some("无法核对当前账号，请在 Chrome 中确认登录并显示账号名称"),
             Some("DATES") => Some("无法识别两个计划日期，请展开基础字段后重新读取"),
             Some("READ_ONLY") => Some("状态或计划日期为只读，请核对项目权限"),
             Some(_) => Some(BUSY),
-            None if self.account.is_empty() => Some("未识别到当前登录账号，不能授权联动"),
+            None if self.account.is_empty() && !(dates_only && self.account_unavailable) => {
+                Some("未识别到当前登录账号，不能授权工时联动")
+            }
             None if self.status == DONE => Some("该缺陷已完成，无法开始联动"),
             None => None,
         }
@@ -108,6 +113,8 @@ pub struct Approval {
     pub planned_finish: Option<String>,
     pub effort_minutes: Option<u32>,
     account_hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_unavailable: bool,
     stamp: String,
     tab: String,
     // Existing, explicitly approved jobs keep their original worklog scope.
@@ -116,10 +123,6 @@ pub struct Approval {
 }
 
 impl Approval {
-    pub fn limit_to_dates(&mut self) {
-        self.dates_only = true;
-    }
-
     pub fn validate(&self, url: &str) -> Result<()> {
         let (project, id) = parse_bug_url(url)?;
         if self.project_id != project
@@ -130,7 +133,9 @@ impl Approval {
             || self.item.status == DONE
             || self.account_hash.len() != 64
             || !self.account_hash.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.account_hash == account_digest("")
+            || self.account_unavailable != (self.account_hash == account_digest(""))
+            || (self.account_unavailable
+                && (!self.dates_only || !valid_text(&self.item.number, 128)))
             || self
                 .planned_start
                 .iter()
@@ -159,7 +164,10 @@ impl Approval {
     }
 
     fn matches(&self, s: &Snapshot, finishing: bool) -> bool {
-        s.blocker().is_none()
+        s.blocker(self.dates_only).is_none()
+            && self.account_unavailable == s.account_unavailable
+            // Without a name, even completion must stay on the original document.
+            && (!self.account_unavailable || s.stamp == self.stamp)
             && self.item.title == s.title
             && self.item.number == s.number
             && self.account_hash == account_digest(&s.account)
@@ -342,8 +350,19 @@ pub enum PreviewResult {
     Choose(windows::Candidates),
 }
 
-pub fn preview(url: &str, day: &str, anchor: Option<&windows::Anchor>) -> Result<PreviewResult> {
-    preview_with(&crate::browser::chrome::preview_driver(), url, day, anchor)
+pub fn preview(
+    url: &str,
+    day: &str,
+    anchor: Option<&windows::Anchor>,
+    paste: bool,
+) -> Result<PreviewResult> {
+    preview_with(
+        &crate::browser::chrome::preview_driver(),
+        url,
+        day,
+        anchor,
+        paste,
+    )
 }
 
 fn preview_with(
@@ -351,6 +370,7 @@ fn preview_with(
     url: &str,
     day: &str,
     anchor: Option<&windows::Anchor>,
+    paste: bool,
 ) -> Result<PreviewResult> {
     let (project_id, id) = parse_bug_url(url)?;
     let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
@@ -388,7 +408,7 @@ fn preview_with(
         };
         format!("{origin}。{reason}")
     })?;
-    let blocked = s.blocker();
+    let blocked = s.blocker(paste);
     let plan = Approval {
         item: Item {
             id,
@@ -402,19 +422,20 @@ fn preview_with(
         planned_finish: s.planned_finish,
         effort_minutes: s.effort_minutes,
         account_hash: account_digest(&s.account),
+        account_unavailable: s.account_unavailable,
         stamp: s.stamp,
         tab: page.tab,
-        dates_only: false,
+        dates_only: paste,
     };
-    if blocked.is_none() {
-        plan.validate(url)?;
-    }
     // A selected tab is read-only when uniqueness could not be established.
     let blocked = blocked.or(match anchor {
         Some(windows::Anchor::PartialTab(_)) => Some(PARTIAL_SCAN),
         Some(windows::Anchor::Tab(_)) => Some(DUPLICATE_TAB),
         Some(windows::Anchor::Window(_)) | None => None,
     });
+    if blocked.is_none() {
+        plan.validate(url)?;
+    }
     Ok(PreviewResult::Ready {
         preview: Box::new(Preview {
             plan,
@@ -520,16 +541,21 @@ fn apply_with(
             Ok("Chrome 页面已核对计划开始日期和处理中状态".into())
         }
     })();
+    let updated = outcome.is_ok();
+    let mut message = outcome.unwrap_or_else(|e| {
+        if plan.dates_only {
+            format!("{e}。请核对云效状态和日期，勿重复操作。")
+        } else {
+            format!("{e}。请核对云效状态、日期和工时，勿重复操作。")
+        }
+    });
+    if plan.account_unavailable {
+        message.push_str("（Chrome 未显示账号名）");
+    }
     Ok(BugReceipt {
-        updated: outcome.is_ok(),
+        updated,
         effort_id: None,
-        message: outcome.unwrap_or_else(|e| {
-            if plan.dates_only {
-                format!("{e}。请核对云效状态和日期，勿重复操作。")
-            } else {
-                format!("{e}。请核对云效状态、日期和工时，勿重复操作。")
-            }
-        }),
+        message,
     })
 }
 

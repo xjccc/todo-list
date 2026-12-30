@@ -73,6 +73,8 @@ function yunxiaoPage(r) {
     const explicit = '[aria-label^="当前用户"],[aria-label^="当前账号"],[title^="当前账号"],[title^="当前用户"],[aria-label^="登录账号"]';
     const bar = ':is(header,[role=banner],nav,[class*=topbar i],[class*=top-bar i],[class*=global-header i])';
     const profile = ':is([class*=user-avatar i],[class*=userAvatar i],[class*=account-avatar i],[class*=profile-avatar i],[class*=user-profile i],[class*=user-menu i])';
+    check(!all(document, bar + " :is(a,button,[role=button])").some(el =>
+      /^(?:未登录|登录|请登录|立即登录)$/.test(caption(el))), "LOGIN_REQUIRED");
     const selector = [explicit, bar + ' :is([class*=user-name i],[class*=userName i],[class*=account-name i])',
       bar + ' ' + profile + ':is([title],[aria-label],img[alt])', bar + ' ' + profile + ' img[alt]'].join(",");
     for (const el of all(document, selector)) {
@@ -82,9 +84,11 @@ function yunxiaoPage(r) {
       const text = [label,el.title].find(s => /^(?:当前用户|当前账号|登录账号)/.test(s))
         || (el.matches("img") ? el.alt : el.title || label || caption(el));
       const name = text.replace(/^(?:当前用户|当前账号|登录账号)[\s:：]*/, "").trim();
-      if (name && name.length <= 128 && !/^(?:用户|头像|avatar|user|登录|个人中心|个人设置|账号设置|用户中心|用户头像|默认头像|未登录|登录账号|[A-Za-z])$/i.test(name)) names.add(name);
+      check(!/^(?:未登录|登录|请登录|立即登录)$/.test(name), "LOGIN_REQUIRED");
+      if (name && name.length <= 128 && !/^(?:用户|头像|avatar|user|个人中心|个人设置|账号设置|用户中心|用户头像|默认头像|登录账号|[A-Za-z])$/i.test(name)) names.add(name);
     }
-    return names.size === 1 ? [...names][0] : "";
+    // A hidden display name is distinct from conflicting identities.
+    return names.size > 1 ? null : [...names][0] ?? "";
   }
 
   function iso(text) {
@@ -261,11 +265,13 @@ function yunxiaoPage(r) {
     const plannedFinish = locate("FINISH", ["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
     const start = dateValue(plannedStart), finish = dateValue(plannedFinish);
     const effort = locate("EFFORT", ["实际工时"]);
+    const name = account();
     const current = {
       title, number, status: state, plannedStart: start ?? null, plannedFinish: finish ?? null,
-      account: account(), effortMinutes: totalMinutes(effort, detail, belongs), stamp: String(performance.timeOrigin),
+      account: name ?? "", effortMinutes: totalMinutes(effort, detail, belongs), stamp: String(performance.timeOrigin),
     };
-    if (!current.account) current.blocked = "ACCOUNT";
+    if (name === "") current.accountUnavailable = true;
+    if (name === null) current.blocked = "ACCOUNT";
     else if (start === undefined || finish === undefined) current.blocked = "DATES";
     else if ([status, selected, plannedStart, plannedFinish].some(el => el && !enabled(el))) current.blocked = "READ_ONLY";
     return { current, status, selected, plannedStart, plannedFinish, effort, others };
@@ -443,6 +449,7 @@ function yunxiaoPage(r) {
       if (ctx.others.length) ctx.current.blocked = "BLOCKED";
       return ctx.current;
     }
+    check(!ctx.current.accountUnavailable || r.op === "date" || r.op === "status", "CHANGED");
     check(r.expected && !r.expected.blocked && !ctx.current.blocked
       && Object.keys(ctx.current).every(k => ctx.current[k] === r.expected[k]), "CHANGED");
     if (r.op !== "effort" || !r.phase) check(!ctx.others.length);

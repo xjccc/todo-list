@@ -155,6 +155,7 @@ async function checkMainBugPaste(browser, base) {
   assert.equal(await page.getByText(/校验后台读取/).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), [], "失效的预览不得启动联动");
 
+  await page.evaluate(() => { window.todoFixture.bugOverride = { account: "", accountUnavailable: true }; });
   await input.selectText();
   await input.press("ControlOrMeta+v");
   await page.waitForFunction(() => !!window.todoFixture.finishPreview);
@@ -174,6 +175,8 @@ async function checkMainBugPaste(browser, base) {
     const state = window.todoFixture;
     return [state.bugPreviews, state.linkHandoffs, state.directLinkCalls, state.recognitions, state.calls];
   }), [Array(3).fill({ url }), [], [], [], []]);
+  await page.getByText(/账号名未显示。已建待办，状态和日期等待同步/).waitFor();
+  await page.evaluate(() => { delete window.todoFixture.bugOverride; });
   for (const [failure, message] of [["YUNXIAO_REJECTED: 预览已失效", /预览已失效/], ["模拟回执丢失", /未确认/]]) {
     await input.fill("");
     const before = await page.evaluate(reason => {

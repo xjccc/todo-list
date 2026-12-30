@@ -545,6 +545,8 @@ pub struct QuickBug {
     #[serde(skip_serializing_if = "Option::is_none")]
     opened: Option<bool>,
     account: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    account_unavailable: bool,
     blocked: Option<&'static str>,
     effort_minutes: Option<u32>,
     token: String,
@@ -678,7 +680,7 @@ impl ShortcutRuntime {
         let target = url.to_owned();
         let (outcome, _reservation) = tokio::task::spawn_blocking(move || {
             (
-                chrome::preview(&target, &now[..10], anchor.as_ref()),
+                chrome::preview(&target, &now[..10], anchor.as_ref(), paste),
                 reservation,
             )
         })
@@ -689,13 +691,7 @@ impl ShortcutRuntime {
                 .picker
                 .present(revision, url, options)
                 .map(QuickPreview::Choose),
-            chrome::PreviewResult::Ready {
-                mut preview,
-                opened,
-            } => {
-                if paste {
-                    preview.plan.limit_to_dates();
-                }
+            chrome::PreviewResult::Ready { preview, opened } => {
                 let token = if preview.blocked.is_none() {
                     let token = db.with(|s| s.issue_browser_bug(url, &preview))?;
                     window.token = Some(token.clone());
@@ -709,6 +705,7 @@ impl ShortcutRuntime {
                     via: BugChannel::Chrome,
                     opened: Some(opened),
                     account: Some(preview.account),
+                    account_unavailable: plan.account_unavailable,
                     blocked: preview.blocked,
                     effort_minutes: plan.effort_minutes,
                     title: plan.item.title,
@@ -814,6 +811,7 @@ pub async fn quick_yunxiao_preview(
         via,
         opened: None,
         account: None,
+        account_unavailable: false,
         blocked: None,
         effort_minutes: None,
         token,

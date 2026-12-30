@@ -507,6 +507,33 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_chrome_paste_keeps_account_state_in_the_queued_plan() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let (mut store, api) = setup()?;
+        let day = &api.date;
+        let plan = serde_json::from_value(serde_json::json!({
+            "item":{"id":"defect","number":"BUG-42","title":"示例","status":"待处理"},
+            "projectId":"project","date":day,"plannedStart":null,"plannedFinish":null,
+            "accountHash":Sha256::digest(b"").iter().map(|b| format!("{b:02x}")).collect::<String>(), "accountUnavailable":true,
+            "datesOnly":true,"tab":"1/2/3","stamp":"123"
+        }))
+        .unwrap();
+        let preview = chrome::Preview {
+            plan,
+            account: String::new(),
+            blocked: None,
+        };
+        let token = store.issue_browser_bug(URL, &preview)?;
+        store.start_bug(&token, "op", "task", day, chrome::REVISION)?;
+        let job = store.claim_bug()?.unwrap();
+        let saved: chrome::Approval = serde_json::from_str(&job.preview).unwrap();
+        saved.validate(URL)?;
+        assert!(saved.account_unavailable);
+        assert!(!job.preview.contains("\"account\""));
+        Ok(())
+    }
+
+    #[test]
     fn single_use_approval_is_bound_to_defect_connection_day_and_operation() -> Result<()> {
         let (mut store, preview) = setup()?;
         let day = &preview.date;

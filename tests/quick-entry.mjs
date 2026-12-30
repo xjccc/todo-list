@@ -312,6 +312,8 @@ async function checkChromePaste(browser) {
   assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "旧预览返回时不能启动联动");
 
   const invalid = [{ opened: false, token: "invalid" }, { opened: false, account: " " },
+    { opened: false, account: "" }, { opened: false, accountUnavailable: true },
+    { opened: false, account: "", accountUnavailable: "true" },
     { opened: false, plannedFinish: "2027-02-29" }, {}];
   for (const override of invalid) {
     await input.fill("");
@@ -322,9 +324,10 @@ async function checkChromePaste(browser) {
   }
   assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "预览信息无效时不得联动");
   await input.fill("选中整条草稿后粘贴");
-  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: false }; });
+  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: false, account: "", accountUnavailable: true }; });
   await paste(url);
   await page.waitForFunction(() => window.quickFixture.bugs.starts.length > 0);
+  await page.getByText(/账号名未显示。已建待办，状态和日期等待同步/).waitFor();
   const starts = await page.evaluate(() => window.quickFixture.bugs.starts);
   const { id, operationId } = starts[0];
   assert.match(id, /^[a-f0-9]{32}$/);
@@ -606,7 +609,7 @@ async function checkChromeBug(browser, width) {
   await page.getByRole("alert").filter({hasText:"Chrome 登录"}).waitFor();
   assert.equal(await button("去配置云效连接").count(),0);
   await page.evaluate(()=>window.quickFixture.bugs.readError=null);
-  const invalid=[{account:null},{via:"api"},{effortMinutes:-1},{blocked:"缺少权限"}];
+  const invalid=[{account:null},{account:"",accountUnavailable:true},{via:"api"},{effortMinutes:-1},{blocked:"缺少权限"}];
   for(const override of invalid){
     await page.evaluate(value=>window.quickFixture.bugs.override=value,override);
     await read.click();

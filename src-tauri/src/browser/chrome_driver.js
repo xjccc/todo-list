@@ -26,6 +26,10 @@ function request() {
   if (!r || typeof r.url !== "string") return null;
   if (r.background !== undefined &&
       (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
+  if (r.pinnedPreview !== undefined &&
+      (r.pinnedPreview !== true || r.site !== "yunxiao" || r.op !== "read")) return null;
+  if (r.tabAnchor !== undefined && (r.background !== true || r.windowAnchor !== undefined ||
+      typeof r.tabAnchor !== "string" || !binding.test(r.tabAnchor))) return null;
   if (r.windowAnchor !== undefined &&
       (r.background !== true || typeof r.windowAnchor !== "string" || !binding.test(r.windowAnchor))) return null;
   if (r.previousTab !== undefined && (typeof r.previousTab !== "string" || !binding.test(r.previousTab) ||
@@ -115,29 +119,120 @@ function isYunxiao(address) {
   return typeof address === "string" && address.startsWith("https://devops.aliyun.com/");
 }
 
-// The first scan of a multi-window preview also collects possible destinations.
-// Do not query every tab separately or return its address to the caller.
+// JXA's Application(pid) can resolve multiple PIDs to the same app. For
+// simultaneous instances use a separate, PID-addressed Scripting Bridge
+// connection throughout discovery, tab creation and script execution.
+function processChrome(pid) {
+  ObjC.import("ScriptingBridge");
+  return bridgeChrome($.SBApplication.alloc.initWithProcessIdentifier(pid));
+}
+
+function bridgeChrome(app) {
+  function checked(value, owner = app) {
+    const error = owner.lastError;
+    if (error && !error.isNil()) throw { number: processInteger(error, "code") };
+    if (value == null) throw new Error("No Chrome response");
+    return value;
+  }
+  // Resolve collections to object references before indexing.
+  function objects(array) {
+    const items = array.get;
+    const refs = checked(Array.isArray(items) ? items : ObjC.unwrap(items));
+    if (!Array.isArray(refs)) throw new Error("Invalid Chrome collection");
+    return refs;
+  }
+  const list = (array, name) => checked(ObjC.deepUnwrap(array.arrayByApplyingSelector($.NSSelectorFromString(name))));
+  const field = (item, key) => checked(ObjC.unwrap(item.valueForKey(key)), item);
+  function wrapTab(raw) {
+    return {
+      id: () => field(raw, "id"),
+      url: () => field(raw, "URL"),
+      execute: ({ javascript }) => checked(ObjC.unwrap(raw.executeJavascript(javascript)), raw),
+    };
+  }
+  function wrapWindow(raw) {
+    const tabs = () => objects(raw.tabs).map(wrapTab);
+    tabs.url = () => list(raw.tabs, "URL");
+    tabs.id = () => list(raw.tabs, "id");
+    tabs.push = tab => {
+      raw.tabs.addObject(tab.raw);
+      checked(true);
+    };
+    return {
+      tabs,
+      id: () => field(raw, "id"),
+      mode: () => field(raw, "mode"),
+      activeTab: () => wrapTab(raw.activeTab),
+      get activeTabIndex() { return () => checked(processInteger(raw, "activeTabIndex"), raw); },
+      set activeTabIndex(index) { raw.setValueForKey($.NSNumber.numberWithInt(index), "activeTabIndex"); checked(true, raw); },
+    };
+  }
+  return {
+    windows: () => objects(app.windows).map(wrapWindow),
+    Tab({ url }) {
+      const raw = app.classForScriptingClass("tab").alloc.initWithProperties({ URL: url });
+      return { raw, id: () => field(raw, "id") };
+    },
+  };
+}
+
+// Chrome declares text IDs. Some versions bridge them as numbers.
+function chromeId(id) {
+  if (typeof id === "string" && /^[1-9]\d*$/.test(id)) return id;
+  if (Number.isSafeInteger(id) && id > 0) return String(id);
+  throw new Error("Invalid Chrome object ID");
+}
+
+function windowKey(target) {
+  return target.pid + "/" + chromeId(target.win.id());
+}
+
+function tabKey(target) {
+  return windowKey(target) + "/" + chromeId(target.tab.id());
+}
+
+// A selected tab must never migrate to another window or account.
+function boundTab(windows, anchor) {
+  const [pid, windowId, tabId] = anchor.split("/");
+  const target = windows.find(w => w.pid === Number(pid) && chromeId(w.win.id()) === windowId);
+  if (!target || target.win.mode() !== "normal") return changed;
+  const ids = target.win.tabs.id().map(chromeId);
+  const index = ids.indexOf(tabId);
+  if (index < 0) return changed;
+  const tab = target.win.tabs()[index];
+  if (!tab || chromeId(tab.id()) !== tabId) return changed;
+  return { ...target, tab };
+}
+
+// Neither URLs nor titles leave the driver as part of a choice.
 function findTab(windows, url, candidates) {
-  let match;
+  const matches = [];
   for (const target of windows) {
-    const { pid, win } = target;
+    const { win } = target;
     if (win.mode() !== "normal") return changed;
     const urls = win.tabs.url();
     const tabs = win.tabs();
     if (!Array.isArray(urls) || urls.length !== tabs.length || !urls.every(u => typeof u === "string")) return changed;
     if (candidates && urls.some(isYunxiao)) candidates.push({ target, tabs, urls });
-    const index = urls.indexOf(url);
-    if (index < 0) continue;
-    if (match || index !== urls.lastIndexOf(url)) {
-      return { error: "Chrome 中有多个相同链接，请仅在目标账号保留一个同地址标签页" };
+    for (let i = urls.indexOf(url); i >= 0; i = urls.indexOf(url, i + 1)) {
+      matches.push({ ...target, tab: tabs[i], tabIndex: i + 1, tabs: tabs.length });
     }
-    match = { pid, win, tab: tabs[index] };
   }
-  return match;
-}
-
-function windowKey(target) {
-  return target.pid + "/" + target.win.id();
+  if (matches.length <= 1) return matches[0];
+  if (!candidates) return { error: "Chrome 中有多个相同链接，请仅在目标账号保留一个同地址标签页" };
+  const rows = [];
+  const visited = new Set();
+  for (const match of matches) {
+    if (match.win.mode() !== "normal" || match.tab.url() !== url) return changed;
+    const anchor = tabKey(match);
+    if (visited.has(anchor)) continue;
+    visited.add(anchor);
+    rows.push({
+      anchor, position: match.position, tabs: match.tabs, tabIndex: match.tabIndex,
+      active: match.win.activeTabIndex() === match.tabIndex, project: true,
+    });
+  }
+  return rows.length === 1 ? matches[0] : { result: JSON.stringify({ windows: rows }) };
 }
 
 function previewDestination(r, candidates) {
@@ -190,17 +285,53 @@ function selection(win) {
   const tabs = win.tabs();
   const index = win.activeTabIndex();
   if (!Number.isInteger(index) || index <= 0 || index > tabs.length) return;
-  const id = win.activeTab().id();
-  if (tabs[index - 1].id() === id) return { count: tabs.length, id, index };
+  const id = chromeId(win.activeTab().id());
+  if (chromeId(tabs[index - 1].id()) === id) return { count: tabs.length, id, index };
 }
 
 function restoreSelection(previous, win, createdId) {
   const tabs = win.tabs();
-  if (tabs.length !== previous.count + 1 || tabs[previous.index - 1].id() !== previous.id) return;
-  const added = tabs[tabs.length - 1].id();
-  if (createdId === added && win.activeTab().id() === added) {
+  if (tabs.length !== previous.count + 1 || chromeId(tabs[previous.index - 1].id()) !== previous.id) return;
+  const added = chromeId(tabs[tabs.length - 1].id());
+  if (createdId === added && chromeId(win.activeTab().id()) === added) {
     win.activeTabIndex = previous.index;
   }
+}
+
+// Chrome may not expose a new ID immediately. Require exactly one new
+// object in this window and never adopt a different matching URL.
+function openPreview(target, url) {
+  const { win, chrome } = target;
+  const ids = win.tabs.id().map(chromeId);
+  const before = new Set(ids);
+  if (before.size !== ids.length) return changed;
+  const previous = selection(win);
+  const created = chrome.Tab({ url });
+  win.tabs.push(created);
+  let newId;
+  try { newId = created.id(); } catch (_) { /* Verify by inventory below. */ }
+  const known = newId == null || newId === "" || newId === 0 || newId === "0" ? null : chromeId(newId);
+  if (known && before.has(known)) return changed;
+  let tab;
+  for (let attempt = 0; attempt <= 10; attempt++) {
+    if (attempt) delay(0.15);
+    if (win.mode() !== "normal") return changed;
+    if (!tab) {
+      const after = win.tabs.id().map(chromeId);
+      const added = after.filter(id => !before.has(id));
+      if (after.length === before.size && added.length === 0) continue;
+      if (after.length !== before.size + 1 || new Set(after).size !== after.length ||
+          added.length !== 1 || (known && known !== added[0])) return changed;
+      tab = win.tabs()[after.indexOf(added[0])];
+      if (!tab || chromeId(tab.id()) !== added[0]) return changed;
+      if (known && previous) restoreSelection(previous, win, known);
+    }
+    if (tab.url() === url) {
+      if (!known && previous) restoreSelection(previous, win, chromeId(tab.id()));
+      return { ...target, tab };
+    }
+  }
+  return { error: "未能确认新标签页，请核对 Chrome 已打开的页面" };
 }
 
 function dispatch(r) {
@@ -215,65 +346,63 @@ function dispatch(r) {
   if (r.tab && !targets.some(target => r.tab.startsWith(target.pid + "/"))) return changed;
   mark("windows");
   const windows = [];
+  const pinned = r.pinnedPreview ? r.tab : r.tabAnchor;
   for (const { pid } of targets) {
-    const chrome = Application(pid);
+    if (pinned && !pinned.startsWith(pid + "/")) continue;
+    const chrome = targets.length > 1 ? processChrome(pid) : Application(pid);
     let position = 0;
+    const seenWindows = new Set();
     for (const win of chrome.windows()) {
       const mode = win.mode();
       if (!wiki && mode === "incognito") continue;
       if (mode !== "normal") return { error: "请打开 Chrome 普通窗口并关闭隐身窗口" };
+      // IDs are unique only within one Chrome instance.
+      const id = chromeId(win.id());
+      if (seenWindows.has(id)) continue;
+      seenWindows.add(id);
       windows.push({ pid, chrome, win, position: ++position });
     }
   }
-  if (!windows.length) return { error: "请打开 Chrome 普通窗口" };
+  if (!windows.length) return pinned ? changed : { error: "请打开 Chrome 普通窗口" };
   if (r.op === "check") return { result: "ready" };
 
   mark("tabs");
   // Completion reopens a URL, but must not migrate a prior approval to
   // another account when independent Chrome instances are running.
   const boundCompletion = r.site === "yunxiao" && r.op === "open" && r.allowOpen !== false && !r.background && targets.length > 1;
-  const candidates = r.background && (windows.length > 1 || r.windowAnchor) ? [] : undefined;
-  let match = findTab(windows, r.url, candidates);
+  const candidates = r.background && !pinned ? [] : undefined;
+  let match = pinned ? boundTab(windows, pinned) : findTab(windows, r.url, candidates);
   if (match && match.error) return match;
+  if (match && match.result) return r.windowAnchor ? changed : match;
   let choice;
-  if (candidates && (!match || r.windowAnchor)) {
+  if (candidates && (windows.length > 1 || r.windowAnchor) && (!match || r.windowAnchor)) {
     choice = previewDestination(r, candidates);
     if (!choice.target) return choice;
     // A concurrent exact match may only be reused in the chosen window.
     if (match && (windowKey(match) !== choice.key || !validDestination(choice, r.windowAnchor))) return changed;
   }
   let opened = false;
-  let previous;
-  let createdId;
   if (!match) {
     if (r.site === "link" && r.op === "open") return { error: "请先在 Chrome 普通窗口打开与输入完全一致的链接，再确认读取" };
     if (r.op !== "open" || r.allowOpen === false || boundCompletion) return changed;
     if (!choice && windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
-    const { win, chrome } = choice ? choice.target : windows[0];
+    const target = choice ? choice.target : windows[0];
+    const { win, chrome } = target;
     const error = targetError(targets, win);
     if (error) return error;
     mark("open");
-    if (r.background) previous = selection(win);
     if (choice && !validDestination(choice, r.windowAnchor)) return changed;
-    const created = chrome.Tab({ url: r.url });
-    win.tabs.push(created);
-    opened = true;
-    // Some Chrome versions expose the created tab's ID before navigation.
-    // Restore once, without waiting for redirects or disturbing later clicks.
-    if (previous) {
-      try { createdId = created.id(); } catch (_) { /* Fall back to the verified URL below. */ }
-      if (Number.isSafeInteger(createdId) && createdId > 0) {
-        restoreSelection(previous, win, createdId);
-        previous = undefined;
-      } else createdId = undefined;
-    }
-    match = findTab(windows, r.url);
-    // Chrome can return the new tab while the URL still reads about:blank.
-    // Wait only for the one navigation already requested.
-    for (let i = 0; r.site === "yunxiao" && !match && i < 10; i++) {
-      delay(0.15);
+    if (r.background) {
+      match = openPreview(target, r.url);
+    } else {
+      win.tabs.push(chrome.Tab({ url: r.url }));
       match = findTab(windows, r.url);
+      for (let i = 0; r.site === "yunxiao" && !match && i < 10; i++) {
+        delay(0.15);
+        match = findTab(windows, r.url);
+      }
     }
+    opened = true;
     if (!match) return { error: "未能确认新标签页，请核对 Chrome 已打开的页面" };
   }
   if (match.error) return match;
@@ -284,14 +413,13 @@ function dispatch(r) {
   const error = targetError(targets, match.win);
   if (error) return error;
   const pid = match.pid;
-  const tab = [pid, match.win.id(), match.tab.id()].join("/");
+  const tab = tabKey(match);
+  if (pinned && tab !== pinned) return changed;
   if (choice && !tab.startsWith(choice.key + "/")) return changed;
   if (!binding.test(tab) || match.tab.url() !== r.url) return changed;
   if (boundCompletion && r.previousTab !== tab) {
     return { error: "多开 Chrome 时需保留原授权的缺陷标签页，未更新云效" };
   }
-  if (createdId !== undefined && match.tab.id() !== createdId) return changed;
-  if (previous) restoreSelection(previous, match.win, match.tab.id());
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
   if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {

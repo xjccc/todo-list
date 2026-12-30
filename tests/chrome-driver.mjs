@@ -22,6 +22,7 @@ function browser(options = {}) {
   const stages = [];
   const queries = { windows: 0, single: 0 };
   const checked = new Set();
+  let observedTabs = false;
   function runningApp({
     processIdentifier = pid, terminated = false, activationPolicy = 0,
     bundleIdentifier = "com.google.Chrome", instance = processIdentifier,
@@ -40,9 +41,10 @@ function browser(options = {}) {
   const defaults = Array.from({ length: count }, (_, i) => ({ processIdentifier: pid + i }));
   const records = (options.records ?? defaults).map(runningApp);
   const apps = { count: String(records.length), records };
+  const chromeId = value => options.textIds ? String(value) : value;
   function makeTab(id, address) {
     return {
-      id: () => id,
+      id: () => chromeId(id),
       get address() { return address; },
       url() {
         queries.single++;
@@ -66,7 +68,9 @@ function browser(options = {}) {
     const items = addresses.map((address, i) => makeTab(id + i + 1, address));
     let active = options.activeTab ?? 0;
     const tabs = () => items;
+    tabs.id = () => { observedTabs = true; return items.map(tab => tab.id()); };
     tabs.url = () => {
+      observedTabs = true;
       queries.windows++;
       if (options.queryError) throw Object.assign(new Error("private data"), { number: options.queryError });
       return options.urls?.(queries.windows) ?? items.map(item => item.address);
@@ -75,7 +79,7 @@ function browser(options = {}) {
       const { url } = created;
       events.push("open " + id);
       for (let n = 0; n < (options.newTabs ?? 1); n++) items.push(makeTab(id + items.length + 1, options.openURL ?? url));
-      if (options.createdId) created.id = items.at(-1).id;
+      if (options.createdId) created.id = () => options.creationOverride ?? items.at(-1).id();
       active = options.switchedTo ?? items.length - 1;
       if (options.reordered) items.reverse();
     };
@@ -86,13 +90,61 @@ function browser(options = {}) {
         events.push("restore " + value);
         active = value - 1;
       },
-      id: () => id,
-      mode: () => options.incognito === index || (options.privateAfter && queries.windows > 0) ? "incognito" : "normal",
+      id: () => chromeId(id),
+      mode: () => options.incognito === index || (options.privateAfter && observedTabs) ? "incognito" : "normal",
       tabs,
     };
   }
   const instances = (options.instances ?? Array.from({ length: count }, () => windows))
     .map(rows => rows.map(makeWindow));
+  // Application(pid) can alias the first instance. The native bridge must
+  // address each actual PID, even when session-local IDs happen to collide.
+  function directChrome(id) {
+    connections.push(id);
+    assert.ok(checked.has(id));
+    function array(get, selector) {
+      return {
+        get get() { return get(); },
+        arrayByApplyingSelector: key => selector(key),
+      };
+    }
+    function wrapTab(tab) {
+      return {
+        valueForKey: key => key === "URL" ? tab.url() : tab.id(),
+        executeJavascript: javascript => tab.execute({ javascript }),
+      };
+    }
+    function wrapWindow(win) {
+      const items = array(() => win.tabs().map(wrapTab), key => {
+        if (key === "URL") return win.tabs.url();
+        assert.equal(key, "id");
+        return win.tabs.id();
+      });
+      items.addObject = object => {
+        win.tabs.push(object);
+        object.valueForKey = () => object.id?.();
+      };
+      return {
+        tabs: items,
+        valueForKey: key => key === "activeTabIndex" ? { stringValue: String(win.activeTabIndex()) } : win[key](),
+        setValueForKey(value, key) { assert.equal(key, "activeTabIndex"); win.activeTabIndex = value; },
+        get activeTab() { return wrapTab(win.activeTab()); },
+      };
+    }
+    return {
+      lastError: options.bridgeError
+        ? {isNil: () => false, valueForKey: key => ({stringValue: String(key === "code" ? options.bridgeError : 0)})}
+        : {isNil: () => true},
+      get windows() {
+        if (options.windowsError) throw Object.assign(new Error("private data"), { number: options.windowsError });
+        return array(() => instances[id - pid].map(wrapWindow));
+      },
+      classForScriptingClass(name) {
+        assert.equal(name, "tab");
+        return {alloc:{initWithProperties: ({URL}) => ({url:URL})}};
+      },
+    };
+  }
   function send(request) {
     const stdin = typeof request === "string" ? request : JSON.stringify(request);
     const output = driver.runInNewContext({
@@ -102,16 +154,20 @@ function browser(options = {}) {
         return {
           windows() {
             if (options.windowsError) throw Object.assign(new Error("private data"), { number: options.windowsError });
-            const windows = instances[id - pid];
+            const windows = instances[options.alias ? 0 : id - pid];
+            if (options.repeatWindow) return [windows[0], ...windows];
             return options.reverseWindows ? windows.slice().reverse() : windows;
           },
           Tab: properties => properties,
         };
       },
       delay: () => events.push("delay"),
-      ObjC: { import() {}, unwrap: value => value === apps ? apps.records : value },
+      ObjC: { import() {}, deepUnwrap: value => value, unwrap: value => value === apps ? apps.records : value },
       $: Object.assign(text => ({ dataUsingEncoding: () => text }), {
         NSUTF8StringEncoding: 4,
+        NSSelectorFromString: name => name,
+        NSNumber: { numberWithInt: value => value },
+        SBApplication: { alloc: { initWithProcessIdentifier: directChrome } },
         NSWorkspace: { sharedWorkspace: { frontmostApplication: runningApp({ processIdentifier: options.front ?? pid }) } },
         NSFileHandle: {
           fileHandleWithStandardInput: { readDataToEndOfFile: stdin },
@@ -122,7 +178,7 @@ function browser(options = {}) {
           runningApplicationsWithBundleIdentifier(bundle) {
             assert.equal(bundle, "com.google.Chrome");
             if (options.discoveryError) throw new Error("private data");
-            if (options.afterEnumeration && queries.windows > 0) return options.afterEnumeration.map(runningApp);
+            if (options.afterEnumeration && observedTabs) return options.afterEnumeration.map(runningApp);
             return apps;
           },
           runningApplicationWithProcessIdentifier(id) {
@@ -405,7 +461,7 @@ test("a missing defect opens in the sole Yunxiao window and keeps the previous t
     assert.deepEqual(b.send(initial), { tab: target, opened: true });
     assert.deepEqual(b.send(initial), { tab: target, opened: false });
     assert.deepEqual(b.events, ["open " + target.split("/")[1], "restore 1"]);
-    assert.equal(b.queries.windows, 6);
+    assert.equal(b.queries.windows, 4, "only the initial URL scan for each request");
     // Ordinary bug opens, completion and page scripts cannot use this route.
     rejected({ ...initial, background: undefined }, options);
     rejected({ ...initial, background: undefined, previousTab: target }, options);
@@ -444,7 +500,9 @@ test("the exact defect always wins unless a previous choice points elsewhere", (
   const chosen = { ...initial, windowAnchor: "770/100/101" };
   rejected(chosen, opts);
   rejected(chosen, { windows: [[workbench, defect], [defect]] });
-  rejected(initial, { windows: [[workbench, defect], [defect]] });
+  const duplicate = browser({windows:[[workbench, defect], [defect]]});
+  assert.deepEqual(JSON.parse(duplicate.send(initial).result).windows.map(row=>row.tabIndex), [2, 1]);
+  assert.deepEqual(duplicate.events, []);
 });
 
 test("unverified, private and lookalike tabs cannot route a preview", () => {
@@ -504,9 +562,15 @@ test("a verified new tab can restore the original even if navigation never finis
 test("a racing match in another window is never used after an open", () => {
   const options = {
     windows: [[other], [workbench]],
-    urls: n => n === 3 ? [defect] : n === 4 ? [workbench, "about:blank"] : undefined,
+    urls: n => n === 3 ? [defect] : undefined, openURL: "about:blank",
   };
-  rejected(initial, options, ["open 200"]);
+  const stalled = browser(options);
+  assert.match(stalled.send(initial).error, /新标签页/);
+  assert.deepEqual(stalled.events.filter(e => e !== "delay"), ["open 200"]);
+  assert.equal(stalled.queries.windows, 2);
+  const loaded = browser({...options, openURL:defect});
+  assert.deepEqual(loaded.send(initial), {tab:"770/200/202",opened:true});
+  assert.equal(loaded.queries.windows, 2);
 });
 
 test("explicit permission check only contacts verified Chrome windows, never tabs or scripts", () => {
@@ -549,7 +613,7 @@ test("a unique exact background page in a second Chrome process works without ac
 
 test("ambiguous or stale Chrome instances cannot choose a replacement tab or submit a write", () => {
   for (const req of [initial, firstRead, boundWrite]) {
-    rejected(req, { instances: [[[defect]], [[defect]]] });
+    if (req !== initial) rejected(req, { instances: [[[defect]], [[defect]]] });
     rejected(req, { instances: [[[other]], [[other]]] });
     rejected(req, { instances: [[[defect]], [[other]]], currentByPid: { 771: { instance: "reused" } } });
     rejected(req, { instances: [[[defect]], [[other]]], afterEnumeration: [{}] });
@@ -614,4 +678,81 @@ test("completion with concurrent Chrome instances requires the approved tab", ()
   rejected({ ...finish, previousTab:"invalid" }, {windows:[[defect]]});
   // Preserve the existing single-instance rebind after a browser restart.
   assert.equal(browser({ pid:800, windows:[[defect]] }).send(finish).tab,"800/100/101");
+});
+
+const pinnedRead = { ...firstRead, pinnedPreview: true };
+const nineUnrelated = Array.from({ length: 9 }, (_, i) => "https://other.invalid/" + i);
+
+test("one real detail among ten tabs is reused even if JXA aliases the same window twice", () => {
+  for (const instances of [[[[defect,...nineUnrelated]], []], [[[workbench, ...nineUnrelated]], [[defect, ...nineUnrelated]]]]) {
+    const b = browser({ instances, alias: true, textIds: true });
+    const target = instances[1].length ? "771/100/101" : tab;
+    assert.deepEqual(b.send(initial), {tab:target, opened:false});
+    assert.equal(b.send({...pinnedRead,tab:target}).tab,target);
+    assert.deepEqual(b.events, ["execute 101","execute 101","page 101"]);
+  }
+});
+
+test("two aliases of a workbench open only once and follow the new text ID", () => {
+  const b = browser({instances:[[[workbench,...nineUnrelated]],[]], alias:true, createdId:true,textIds:true});
+  const target = "770/100/111";
+  assert.deepEqual(b.send(initial), {tab:target,opened:true});
+  assert.deepEqual(b.events, ["open 100","restore 1"]);
+  assert.equal(b.send({...pinnedRead,tab:target}).tab,target);
+  assert.deepEqual(b.send(initial), {tab:target,opened:false});
+  assert.deepEqual(b.events, ["open 100","restore 1","execute 111","execute 111","page 111"]);
+});
+
+test("distinct real targets with matching IDs in two processes require a specific tab", () => {
+  const opts = {instances:[[[defect,...nineUnrelated]],[[defect,...nineUnrelated]]],alias:true,textIds:true};
+  const b = browser(opts);
+  const {windows} = JSON.parse(b.send(initial).result);
+  assert.deepEqual(windows.map(w=>[w.anchor,w.tabIndex,w.tabs,w.active]),[[tab,1,10,true],["771/100/101",1,10,true]]);
+  assert.deepEqual(b.events,[]);
+  const second = windows[1].anchor;
+  assert.deepEqual(b.send({...initial,tabAnchor:second}),{tab:second,opened:false});
+  assert.equal(b.send({...pinnedRead,tab:second}).tab,second);
+  rejected({...boundWrite,tab:second},opts);
+  rejected({...firstRead,tab:second},opts);
+  rejected({...initial,tabAnchor:second},{instances:[[[defect]],[[workbench]]]});
+  rejected({...initial,tabAnchor:second},{windows:[[defect]]});
+});
+
+test("specific tab selection can disambiguate one window without opening or changing tabs", () => {
+  const b = browser({windows:[[defect,other,defect]], activeTab:2});
+  const {windows} = JSON.parse(b.send(initial).result);
+  assert.deepEqual(windows.map(w=>[w.tabIndex,w.active]),[[1,false],[3,true]]);
+  const second = windows[1].anchor;
+  assert.deepEqual(b.send({...initial,tabAnchor:second}),{tab:second,opened:false});
+  assert.equal(b.send({...pinnedRead,tab:second}).tab,second);
+  assert.deepEqual(b.events,["execute 103","execute 103","page 103"]);
+  for (const request of [
+    {...initial,tabAnchor:tab,windowAnchor:tab}, {...initial,tabAnchor:"1/2/03"},
+    {...firstRead,tabAnchor:tab}, {...boundWrite,pinnedPreview:true}, {...initial,pinnedPreview:true},
+    {...initial,tabAnchor:tab,background:undefined}, {...firstRead,pinnedPreview:1},
+  ]) rejected(request,{windows:[[defect]]});
+});
+
+test("when a new background tab stalls, a Chrome text ID restores selection and never leaves its window", () => {
+  const b=browser({windows:[[other],[workbench]],textIds:true,createdId:true,openURL:"about:blank"});
+  assert.match(b.send(initial).error,/新标签页/);
+  assert.deepEqual(b.events.slice(0,2),["open 200","restore 1"]);
+  assert.ok(b.queries.windows<8,"do not rescan all windows while the new page loads");
+  const wrong=browser({windows:[[workbench]],textIds:true,createdId:true,creationOverride:"103"});
+  assert.ok(wrong.send(initial).error);
+  assert.deepEqual(wrong.events,["open 100"]);
+});
+
+test("a repeated native window ID is counted once in its process; uncertainty cannot open a replacement", () => {
+  const b=browser({windows:[[defect,...nineUnrelated]], repeatWindow:true});
+  assert.deepEqual(b.send(initial),{tab,opened:false});
+  assert.equal(b.send(pinnedRead).tab,tab);
+  assert.deepEqual(b.events,["execute 101","execute 101","page 101"]);
+  assert.match(rejected(initial, { count:2, bridgeError:-1743 }), /自动化/);
+  for (const request of [pinnedRead,{...initial,tabAnchor:tab}]) {
+    rejected(request,{windows:[[other,defect]]});
+    rejected(request,{windows:[[other],[defect]]});
+    rejected(request,{windows:[[defect]],privateAfter:true});
+    rejected(request,{windows:[[defect]],afterEnumeration:[]});
+  }
 });

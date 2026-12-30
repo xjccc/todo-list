@@ -262,7 +262,10 @@ fn wait_for_loading_widgets_but_stop_if_a_known_total_disappears() -> Result<()>
 
 fn ready(driver: Driver) -> Result<Preview> {
     match preview_with(driver, URL, DAY, None)? {
-        PreviewResult::Ready(data) => Ok(*data),
+        PreviewResult::Ready { preview, opened } => {
+            assert!(!opened);
+            Ok(*preview)
+        }
         PreviewResult::Choose(_) => panic!("expected a preview"),
     }
 }
@@ -291,21 +294,104 @@ fn window_choice_stops_before_read_and_only_binds_the_next_open() -> Result<()> 
         PreviewResult::Choose(_)
     ));
     assert_eq!(prompts.get(), 1);
-    assert!(preview_with(&list, URL, DAY, Some("1/2/3")).is_err());
+    let chosen = windows::Anchor::Window("1/2/9".into());
+    assert!(preview_with(&list, URL, DAY, Some(&chosen)).is_err());
     let b = Browser::new();
     let selected = |request: Value| {
         if request["op"] == "open" {
-            assert_eq!(request["windowAnchor"], "1/2/3");
+            assert_eq!(request["windowAnchor"], "1/2/9");
+            assert!(request.get("tabAnchor").is_none());
+            let mut reply = b.send(request)?;
+            reply.opened = true;
+            return Ok(reply);
         } else {
             assert_eq!(request["op"], "read");
             assert!(request.get("windowAnchor").is_none());
         }
         b.send(request)
     };
-    assert!(matches!(
-        preview_with(&selected, URL, DAY, Some("1/2/3"))?,
-        PreviewResult::Ready(_)
-    ));
+    let PreviewResult::Ready { preview, opened } =
+        preview_with(&selected, URL, DAY, Some(&chosen))?
+    else {
+        panic!("expected new tab preview");
+    };
+    assert!(opened);
+    assert!(preview.blocked.is_none());
     assert!(b.phases.borrow().is_empty());
     Ok(())
+}
+
+#[test]
+fn a_selected_duplicate_is_read_only_and_keeps_existing_blockers() -> Result<()> {
+    let b = Browser::new();
+    let choice = windows::Anchor::Tab("1/2/3".into());
+    let selected = |request: Value| {
+        if request["op"] == "open" {
+            assert_eq!(request["tabAnchor"], "1/2/3");
+            assert!(request.get("windowAnchor").is_none());
+        } else {
+            assert_eq!(request["op"], "read");
+            assert!(request.get("tabAnchor").is_none());
+            assert_eq!(request["tab"], "1/2/3");
+        }
+        b.send(request)
+    };
+    for reason in ["所选标签", "计划日期"] {
+        let PreviewResult::Ready { preview, opened } =
+            preview_with(&selected, URL, DAY, Some(&choice))?
+        else {
+            panic!("expected existing tab preview");
+        };
+        assert!(!opened);
+        assert!(preview.blocked.is_some_and(|text| text.contains(reason)));
+        assert_eq!(preview.plan.tab, "1/2/3");
+        b.state.borrow_mut()["blocked"] = json!("DATES");
+    }
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_selection_never_follows_a_replacement_or_opens_a_duplicate() {
+    for (choice, opened) in [
+        (windows::Anchor::Window("1/5/3".into()), false),
+        (windows::Anchor::Window("7/2/3".into()), true),
+        (windows::Anchor::Tab("1/2/4".into()), false),
+        (windows::Anchor::Tab("1/2/3".into()), true),
+    ] {
+        let driver = |request: Value| {
+            assert_eq!(request["op"], "open", "must stop before reading a page");
+            Ok(Reply {
+                tab: "1/2/3".into(),
+                opened,
+                error: None,
+                result: None,
+            })
+        };
+        assert!(preview_with(&driver, URL, DAY, Some(&choice)).is_err());
+    }
+}
+
+#[test]
+fn failure_after_tab_resolution_reports_origin_once() {
+    for (opened, label) in [(false, "已复用原标签"), (true, "本次新开标签")] {
+        let calls = std::cell::Cell::new(0);
+        let driver = |request: Value| {
+            calls.set(calls.get() + 1);
+            if request["op"] == "read" {
+                return Err("模拟页面读取失败".into());
+            }
+            Ok(Reply {
+                tab: "1/2/3".into(),
+                opened,
+                result: None,
+                error: None,
+            })
+        };
+        let Err(message) = preview_with(&driver, URL, DAY, None) else {
+            panic!("unexpected preview");
+        };
+        assert_eq!(message, format!("{label}。模拟页面读取失败"));
+        assert_eq!(calls.get(), 2);
+    }
 }

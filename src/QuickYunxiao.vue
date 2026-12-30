@@ -13,6 +13,7 @@ const windows = shallowRef<WindowPrompt>();
 const selected = ref(-1);
 const retainLink = ref(false);
 const multipleInstances = computed(() => windows.value?.windows.some(win => win.instance !== 1));
+const choosingTab = computed(() => windows.value?.windows[0].tabIndex !== undefined);
 const panel = ref<HTMLElement>();
 const reading = ref(false);
 const error = ref("");
@@ -22,6 +23,15 @@ const { checking, access, denied, checkAccess, openSettings, resetAccess } = use
 const unavailable = computed(() => props.disabled || checking.value || reading.value || locked.value);
 let generation = 0;
 let readTimer: number | undefined;
+
+function choiceLabel(win: WindowPrompt["windows"][number]) {
+  const instance = multipleInstances.value ? `实例 ${win.instance} · ` : "";
+  const name = `${instance}窗口 ${win.position}`;
+  if (win.tabIndex !== undefined) {
+    return `${name} · 标签 ${win.tabIndex}/${win.tabs}${win.active ? " · 当前" : ""}`;
+  }
+  return `${name} · ${win.tabs} 个标签${win.project ? " · 同项目" : ""}${win.active ? " · 当前页是云效" : ""}`;
+}
 
 function discard() {
   resetAccess();
@@ -58,7 +68,7 @@ async function read(event?: MouseEvent) {
   const prompt = windows.value;
   // Only the dedicated button can submit a window choice, never Enter in the URL field.
   if (prompt && (!event?.isTrusted || !visible() || !prompt.windows[selected.value])) return;
-  const choice = prompt ? { requestId: prompt.requestId, index: selected.value } : undefined;
+  const choice = prompt ? { requestId: prompt.requestId, index: selected.value, existingTab: choosingTab.value } : undefined;
   // On macOS the first click can reach a visible window before WebKit
   // reports focus. Only an explicit Chrome preview click gets this exception.
   const firstClick = props.canUseChrome && via.value === "chrome"
@@ -143,7 +153,10 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
         <button type="button" :aria-pressed="via==='api'" :disabled="unavailable" @click="switchVia('api')">API</button>
       </div>
     </header>
-    <h3 v-if="preview"><span>{{ preview.number }}</span> {{ preview.title }}</h3>
+    <div v-if="preview" class="bug-heading">
+      <h3><span>{{ preview.number }}</span> {{ preview.title }}</h3>
+      <small v-if="preview.opened !== undefined">{{ preview.opened ? "本次新开标签" : "已复用原标签" }}</small>
+    </div>
     <template v-if="preview?.blocked">
       <p>当前状态「{{ preview.status }}」<template v-if="preview.effortMinutes != null">，实际工时 {{ preview.effortMinutes }} 分钟</template>。</p>
       <div class="dates">
@@ -167,14 +180,15 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       </p>
     </template>
     <template v-else-if="windows">
-      <label for="yunxiao-window">多个窗口已打开云效，请选择一个</label>
+      <label for="yunxiao-window">{{ choosingTab ? "多个标签打开了同一缺陷，请选择一个" : "多个窗口已打开云效，请选择一个" }}</label>
       <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
-        <option disabled :value="-1">选择 Chrome 窗口</option>
+        <option disabled :value="-1">{{ choosingTab ? "选择已有标签" : "选择 Chrome 窗口" }}</option>
         <option v-for="(win, index) in windows.windows" :key="index" :value="index">
-          {{ multipleInstances ? '实例 ' + win.instance + ' · ' : '' }}窗口 {{ win.position }} · {{ win.tabs }} 个标签{{ win.project ? ' · 同项目' : '' }}{{ win.active ? ' · 当前页是云效' : '' }}
+          {{ choiceLabel(win) }}
         </option>
       </select>
-      <p>将在所选窗口后台打开缺陷详情。读取后请核对云效账号。</p>
+      <p v-if="choosingTab">只预览所选标签，不会新开页面或更新云效。请核对云效账号。</p>
+      <p v-else>将在所选窗口后台打开缺陷详情。读取后请核对云效账号。</p>
     </template>
     <template v-else-if="needsConnection">
       <p class="read-error" role="alert">云效 API 尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
@@ -192,7 +206,7 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
     <div v-if="windows" class="choices">
       <button type="button" :disabled="unavailable" @click="discard(); guard()">取消选择</button>
-      <button type="button" class="primary" :disabled="unavailable || selected < 0" @click="read">在所选窗口读取</button>
+      <button type="button" class="primary" :disabled="unavailable || selected < 0" @click="read">{{ choosingTab ? "读取所选标签" : "在所选窗口读取" }}</button>
     </div>
     <div v-else class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
@@ -214,6 +228,8 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
 .bug select { box-sizing:border-box; width:100%; min-width:0; min-height:34px; border-radius:9px;
   color:var(--text); background-color:var(--soft); font:inherit; padding:5px 8px; text-overflow:ellipsis; }
 .bug h3, .bug p { margin:0; line-height:1.5; }
+.bug-heading { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:4px; }
+.bug-heading small { font-size:12px; color:var(--muted); }
 .bug h3 { font-size:15px; }
 .bug h3 span { color:var(--brand-ink); }
 .bug p { color:var(--muted); }

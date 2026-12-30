@@ -540,6 +540,8 @@ pub enum BugChannel {
 #[serde(rename_all = "camelCase")]
 pub struct QuickBug {
     via: BugChannel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opened: Option<bool>,
     account: Option<String>,
     blocked: Option<&'static str>,
     effort_minutes: Option<u32>,
@@ -619,17 +621,17 @@ pub async fn quick_yunxiao_preview(
     if matches!(via, BugChannel::Chrome) {
         let target = url.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            chrome::preview(&target, &now[..10], anchor.as_deref())
+            chrome::preview(&target, &now[..10], anchor.as_ref())
         })
         .await
         .map_err(|_| "无法读取 Chrome 中的云效缺陷")??;
-        let preview = match outcome {
+        let (preview, opened) = match outcome {
             chrome::PreviewResult::Choose(options) => {
                 return picker()?
                     .present(revision, &url, options)
                     .map(QuickPreview::Choose);
             }
-            chrome::PreviewResult::Ready(preview) => *preview,
+            chrome::PreviewResult::Ready { preview, opened } => (*preview, opened),
         };
         let token = if preview.blocked.is_none() {
             db.with(|s| s.issue_browser_bug(&url, &preview))?
@@ -640,6 +642,7 @@ pub async fn quick_yunxiao_preview(
         return Ok(QuickPreview::Ready(Box::new(QuickBug {
             token,
             via,
+            opened: Some(opened),
             account: Some(preview.account),
             blocked: preview.blocked,
             effort_minutes: plan.effort_minutes,
@@ -674,6 +677,7 @@ pub async fn quick_yunxiao_preview(
     let token = db.with(|s| s.issue_bug(&url, client.revision(), &preview))?;
     Ok(QuickPreview::Ready(Box::new(QuickBug {
         via,
+        opened: None,
         account: None,
         blocked: None,
         effort_minutes: None,

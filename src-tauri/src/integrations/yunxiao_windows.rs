@@ -1,5 +1,5 @@
 //! Only native code holds Chrome bindings. The UI selects a row for one
-//! preview of the original defect, never a process, tab or executable action.
+//! preview of the original defect and never supplies native IDs.
 use crate::storage::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +15,7 @@ pub struct Candidates {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Candidate {
     #[serde(skip_serializing)]
     anchor: String,
@@ -23,8 +23,29 @@ struct Candidate {
     instance: usize,
     position: u32,
     tabs: u32,
+    #[serde(
+        default,
+        deserialize_with = "tab_index",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tab_index: Option<u32>,
     active: bool,
     project: bool,
+}
+
+// Only a missing index denotes a window. A null index must not turn a
+// request to reuse an existing tab into permission to create a new one.
+fn tab_index<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum Anchor {
+    Window(String),
+    Tab(String),
 }
 
 impl Candidates {
@@ -37,8 +58,12 @@ impl Candidates {
             return Err(INVALID.into());
         }
         let mut instances = HashMap::new();
-        let mut windows = HashSet::new();
-        let mut positions = HashSet::new();
+        let selecting_tab = result.windows[0].tab_index.is_some();
+        let mut windows = HashMap::new();
+        let mut positions = HashMap::new();
+        let mut anchors = HashSet::new();
+        let mut slots = HashSet::new();
+        let mut active_tabs = HashSet::new();
         for win in &mut result.windows {
             let ids = win.anchor.split('/').collect::<Vec<_>>();
             if ids.len() != 3
@@ -49,13 +74,29 @@ impl Candidates {
                 })
                 || win.tabs == 0
                 || win.position == 0
-                || !windows.insert((ids[0], ids[1]))
-                || !positions.insert((ids[0], win.position))
+                || win.tab_index.is_some() != selecting_tab
+                || win.tab_index.is_some_and(|i| i == 0 || i > win.tabs)
+            {
+                return Err(INVALID.into());
+            }
+            // A window may occur repeatedly only for distinct exact tabs.
+            // Positions are scoped to a process, tab numbers to a window.
+            let (pid, window_id) = (ids[0], ids[1]);
+            let window = (pid, window_id);
+            let details = (win.position, win.tabs);
+            if *windows.entry(window).or_insert(details) != details
+                || *positions.entry((pid, win.position)).or_insert(window_id) != window_id
+            {
+                return Err(INVALID.into());
+            }
+            if !anchors.insert(&win.anchor)
+                || !slots.insert((window, win.tab_index))
+                || (win.active && !active_tabs.insert(window))
             {
                 return Err(INVALID.into());
             }
             let next = instances.len() + 1;
-            win.instance = *instances.entry(ids[0]).or_insert(next);
+            win.instance = *instances.entry(pid).or_insert(next);
         }
         Ok(result)
     }
@@ -78,7 +119,7 @@ pub struct Prompt {
 struct Pending {
     url: String,
     created: Instant,
-    anchors: Vec<String>,
+    anchors: Vec<Anchor>,
 }
 
 // A late reply for a previous input must not replace the current list.
@@ -89,7 +130,7 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn begin(&mut self, url: &str, choice: Option<Choice>) -> Result<(u32, Option<String>)> {
+    pub fn begin(&mut self, url: &str, choice: Option<Choice>) -> Result<(u32, Option<Anchor>)> {
         let anchor = if let Some(choice) = choice {
             let list = self.pending.as_ref().ok_or(STALE)?;
             if choice.request_id != self.revision
@@ -122,7 +163,13 @@ impl Picker {
             anchors: candidates
                 .windows
                 .iter_mut()
-                .map(|win| std::mem::take(&mut win.anchor))
+                .map(|win| {
+                    let id = std::mem::take(&mut win.anchor);
+                    match win.tab_index {
+                        Some(_) => Anchor::Tab(id),
+                        None => Anchor::Window(id),
+                    }
+                })
                 .collect(),
         });
         Ok(Prompt {
@@ -145,6 +192,78 @@ mod tests {
         .to_string()
     }
 
+    fn tabs() -> serde_json::Value {
+        json!({"windows":[
+            {"anchor":"71/22/33","position":1,"tabs":10,"tabIndex":1,"active":true,"project":true},
+            {"anchor":"71/22/44","position":1,"tabs":10,"tabIndex":10,"active":false,"project":true}
+        ]})
+    }
+
+    #[test]
+    fn same_window_tabs_keep_their_display_positions_and_hide_private_ids() -> Result<()> {
+        let mut picker = Picker::default();
+        let (id, _) = picker.begin("now", None)?;
+        let prompt = picker.present(id, "now", Candidates::parse(&tabs().to_string())?)?;
+        let visible = json!(prompt);
+        assert_eq!(visible["windows"][1]["instance"], 1);
+        assert_eq!(visible["windows"][1]["tabIndex"], 10);
+        assert!(!visible.to_string().contains("anchor"));
+        assert!(!visible.to_string().contains("71/22"));
+        let choose = || {
+            Some(Choice {
+                request_id: id,
+                index: 1,
+            })
+        };
+        assert_eq!(
+            picker.begin("now", choose())?.1,
+            Some(Anchor::Tab("71/22/44".into()))
+        );
+        assert!(picker.begin("now", choose()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_lists_and_ambiguous_or_inconsistent_tabs_are_rejected() {
+        for (field, value) in [
+            ("tabIndex", json!(null)),
+            ("tabIndex", json!(0)),
+            ("tabIndex", json!(11)),
+            ("tabIndex", json!(1)),
+            ("tabIndex", json!("2")),
+            ("anchor", json!("71/22/33")),
+            ("anchor", json!("71/23/44")),
+            ("position", json!(2)),
+            ("tabs", json!(11)),
+            ("active", json!(true)),
+        ] {
+            let mut invalid = tabs();
+            invalid["windows"][1][field] = value;
+            assert!(
+                Candidates::parse(&invalid.to_string()).is_err(),
+                "{invalid}"
+            );
+        }
+        let mut mixed = tabs();
+        mixed["windows"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("tabIndex");
+        mixed["windows"][1]["anchor"] = json!("72/22/33");
+        assert!(Candidates::parse(&mixed.to_string()).is_err());
+    }
+
+    #[test]
+    fn identical_window_and_tab_ids_in_separate_processes_stay_distinct() -> Result<()> {
+        let mut rows = tabs();
+        rows["windows"][1] = rows["windows"][0].clone();
+        rows["windows"][1]["anchor"] = json!("72/22/33");
+        let parsed = Candidates::parse(&rows.to_string())?;
+        assert_eq!(parsed.windows[0].instance, 1);
+        assert_eq!(parsed.windows[1].instance, 2);
+        Ok(())
+    }
+
     #[test]
     fn only_an_unexpired_selection_for_the_same_request_can_be_used_once() -> Result<()> {
         let mut picker = Picker::default();
@@ -159,6 +278,7 @@ mod tests {
         let visible = json!(prompt);
         assert_eq!(visible["requestId"], current);
         assert_eq!(visible["windows"][1]["instance"], 2);
+        assert!(visible["windows"][1].get("tabIndex").is_none());
         assert!(!visible.to_string().contains("anchor"));
         assert!(!visible.to_string().contains("72/22/43"));
         let choose = || {
@@ -180,8 +300,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            picker.begin("now", choose())?.1.as_deref(),
-            Some("72/22/43")
+            picker.begin("now", choose())?.1,
+            Some(Anchor::Window("72/22/43".into()))
         );
         assert!(picker.begin("now", choose()).is_err());
         let (id, _) = picker.begin("now", None)?;

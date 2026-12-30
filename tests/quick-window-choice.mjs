@@ -31,29 +31,33 @@ export async function checkWindowChoice(browser, base, fixture, width) {
   const button = name => page.getByRole("button", { name, exact: true });
   const read = button("读取云效缺陷");
   const useWindow = button("在所选窗口读取");
+  const useTab = button("读取所选标签");
   const approve = button("加入并授权本次联动");
   const request = { url: "https://devops.aliyun.com/projex/project/demo/bug/BMS-218", via: "chrome" };
   const chosen = { ...request, windowChoice: { requestId: 7, index: 1 } };
   const requests = () => page.evaluate(() => window.quickFixture.bugs.requests);
-  const selectSecond = async () => {
+  const checkLayout = async name => {
+    const height = await page.evaluate(() => window.quickFixture.expands.at(-1).contentHeight);
+    await page.setViewportSize({ width, height });
+    assert.ok(await page.locator(".quick").evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight), name);
+    if (process.env.TODO_QUICK_SCREENSHOT) {
+      await page.screenshot({ path: process.env.TODO_QUICK_SCREENSHOT.replace(".png", `-${name}-${width}.png`) });
+    }
+  };
+  const selectSecond = async (confirm = useWindow) => {
     await read.click();
     await select.waitFor();
     await page.clock.fastForward(900);
-    assert.ok(await useWindow.isDisabled(), "没有默认选择");
+    assert.ok(await confirm.isDisabled(), "没有默认选择");
     assert.equal(await approve.count(), 0);
     await select.selectOption({ index: 2 }); // The first option is a placeholder.
-    assert.ok(await useWindow.isEnabled());
+    assert.ok(await confirm.isEnabled());
   };
 
   await input.fill(request.url);
   await selectSecond();
   assert.match(await select.locator("option:checked").innerText(), /实例 2.*6 个标签.*同项目/);
-  const height = await page.evaluate(() => window.quickFixture.expands.at(-1).contentHeight);
-  await page.setViewportSize({ width, height });
-  assert.ok(await page.locator(".quick").evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
-  if (process.env.TODO_QUICK_SCREENSHOT) {
-    await page.screenshot({ path: process.env.TODO_QUICK_SCREENSHOT.replace(".png", `-window-choice-${width}.png`) });
-  }
+  await checkLayout("window-choice");
   await input.press("Enter");
   await useWindow.evaluate(el => el.click());
   assert.deepEqual(await requests(), [request], "选择、地址栏回车和合成点击均不能确认窗口");
@@ -62,40 +66,75 @@ export async function checkWindowChoice(browser, base, fixture, width) {
   assert.equal(await input.inputValue(), request.url);
   assert.deepEqual(await requests(), [request]);
 
+  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: true }; });
   await selectSecond();
   await useWindow.click();
   await page.getByText(/云效账号.*示例用户/).waitFor();
+  await page.getByText("本次新开标签").waitFor();
   await approve.waitFor();
+  await checkLayout("window-preview");
   assert.deepEqual(await requests(), [request, request, chosen]);
+
+  const tab = { instance: 1, position: 1, tabs: 10, tabIndex: 2, active: false, project: true };
+  const current = { ...tab, tabIndex: 7, active: true };
+  const tabUrl = request.url + "T";
+  await input.fill(tabUrl);
+  await page.evaluate(windows => {
+    const bugs = window.quickFixture.bugs;
+    bugs.prompt.windows = windows;
+    bugs.override = { opened: false, token: "", blocked: "已读取所选标签。" };
+  }, [tab, current]);
+  await selectSecond(useTab);
+  assert.equal(await useWindow.count(), 0);
+  assert.match(await select.locator("option:checked").innerText(), /窗口 1.*标签 7.*当前/);
+  await input.press("Enter");
+  await useTab.evaluate(el => el.click());
+  assert.equal((await requests()).length, 4, "仅真实点击指定按钮才读取所选标签");
+  await checkLayout("tab-choice");
+  await useTab.click();
+  await page.getByText("已复用原标签").waitFor();
+  await page.getByRole("alert").filter({ hasText: "仅可预览" }).waitFor();
+  await checkLayout("tab-preview");
+  assert.equal(await page.getByText("本次新开标签").count(), 0);
+  assert.deepEqual((await requests()).at(-1), { ...chosen, url: tabUrl });
+  assert.equal(await approve.count(), 0);
 
   await input.fill(request.url + "A");
   await page.evaluate(() => { window.quickFixture.bugs.readError = "窗口已变化"; });
-  await selectSecond();
-  await useWindow.click();
+  await selectSecond(useTab);
+  await useTab.click();
   await page.getByRole("alert").filter({ hasText: "窗口已变化" }).waitFor();
   assert.equal(await approve.count(), 0);
   await page.clock.fastForward(900);
-  await page.evaluate(() => {
-    const bugs = window.quickFixture.bugs;
-    bugs.readError = null;
-    bugs.override = { windows: [], requestId: 7 };
-  });
-  await selectSecond();
-  await useWindow.click();
-  await page.getByRole("alert").filter({ hasText: "信息不完整" }).waitFor();
-  assert.equal(await select.count(), 0, "预览与选窗混合的响应不得打开选择器");
-  assert.equal(await approve.count(), 0);
+  await page.evaluate(() => { window.quickFixture.bugs.readError = null; });
+  const badPreviews = [{ windows: [], requestId: 7 }, { opened: false },
+    { opened: true, token: "", blocked: "不是原标签" }];
+  for (const override of badPreviews) {
+    await page.evaluate(value => { window.quickFixture.bugs.override = value; }, override);
+    await selectSecond(useTab);
+    await useTab.click();
+    await page.getByRole("alert").filter({ hasText: "信息不完整" }).waitFor();
+    assert.equal(await select.count(), 0);
+    assert.equal(await approve.count(), 0, "选取同地址标签只能预览");
+    await page.clock.fastForward(900);
+  }
 
-  await input.fill(request.url + "B");
-  await page.evaluate(() => { window.quickFixture.bugs.prompt.windows[1].tabs = 0; });
-  await read.click();
-  await page.getByRole("alert").filter({ hasText: "信息不完整" }).waitFor();
-  assert.equal(await select.count(), 0);
-  assert.equal(await approve.count(), 0);
+  const win = { instance: 1, position: 1, tabs: 10, active: true, project: true };
+  const invalid = [[win, win], [win, { ...win, position: 2, tabs: 0 }], [tab, tab], [tab, win],
+    [tab, { ...current, tabIndex: 0 }], [tab, { ...current, tabIndex: 11 }], [tab, { ...current, tabIndex: null }],
+    [tab, { ...current, tabs: 9 }], [{ ...tab, active: true }, current]];
+  for (const [i, windows] of invalid.entries()) {
+    await input.fill(request.url + "B" + i);
+    await page.evaluate(options => { window.quickFixture.bugs.prompt.windows = options; }, windows);
+    await read.click();
+    await page.getByRole("alert").filter({ hasText: "信息不完整" }).waitFor();
+    assert.equal(await select.count(), 0);
+    assert.equal(await approve.count(), 0);
+  }
   assert.deepEqual(await page.evaluate(() => {
     const { bugs, calls } = window.quickFixture;
     return [bugs.requests.length, bugs.reads.length, bugs.starts.length, bugs.ai.length, calls.length];
-  }), [8, 3, 0, 0, 0]);
+  }), [7 + badPreviews.length * 2 + invalid.length, 3 + badPreviews.length, 0, 0, 0]);
   await page.close();
-  console.log("PASS: explicit Chrome window choice, cancel, stale and malformed selections, preview only", width);
+  console.log("PASS: explicit Chrome window choice, same-window tabs, preview source, cancellation and stale selections", width);
 }

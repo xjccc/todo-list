@@ -17,6 +17,8 @@ const CHANGED: &str = "云效账号、缺陷或页面内容已变化，请重新
 const INVALID: &str = "无法核对云效页面返回的字段，请检查缺陷详情";
 const LOADING: &str = "未找到完整的云效缺陷，请在 Chrome 登录并打开该缺陷详情后重试";
 const BUSY: &str = "云效页面有弹窗或控件不可用，请检查页面";
+const DUPLICATE_TAB: &str =
+    "已读取所选标签。若要授权联动，请仅保留目标账号的同地址详情，再重新读取。";
 
 #[path = "yunxiao_windows.rs"]
 pub mod windows;
@@ -293,11 +295,11 @@ impl<'a> Page<'a> {
 }
 
 pub enum PreviewResult {
-    Ready(Box<Preview>),
+    Ready { preview: Box<Preview>, opened: bool },
     Choose(windows::Candidates),
 }
 
-pub fn preview(url: &str, day: &str, anchor: Option<&str>) -> Result<PreviewResult> {
+pub fn preview(url: &str, day: &str, anchor: Option<&windows::Anchor>) -> Result<PreviewResult> {
     preview_with(&crate::browser::chrome::preview_driver(), url, day, anchor)
 }
 
@@ -305,13 +307,21 @@ fn preview_with(
     driver: Driver,
     url: &str,
     day: &str,
-    anchor: Option<&str>,
+    anchor: Option<&windows::Anchor>,
 ) -> Result<PreviewResult> {
     let (project_id, id) = parse_bug_url(url)?;
     let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
-    if let Some(value) = anchor {
-        args["windowAnchor"] = json!(value);
-    }
+    let selected_tab = match anchor {
+        Some(windows::Anchor::Tab(id)) => {
+            args["tabAnchor"] = json!(id);
+            Some(id.as_str())
+        }
+        Some(windows::Anchor::Window(id)) => {
+            args["windowAnchor"] = json!(id);
+            None
+        }
+        None => None,
+    };
     let reply = driver(args)?;
     if let Some(text) = &reply.result {
         if anchor.is_some() || reply.opened || !reply.tab.is_empty() || reply.error.is_some() {
@@ -319,8 +329,22 @@ fn preview_with(
         }
         return windows::Candidates::parse(text).map(PreviewResult::Choose);
     }
-    let page = Page::from_reply(driver, url, checked_reply(reply, None, false)?);
-    let s = page.read(true)?;
+    let reply = checked_reply(reply, selected_tab, selected_tab.is_some())?;
+    if let Some(windows::Anchor::Window(id)) = anchor
+        && id.rsplit_once('/').map(|v| v.0) != reply.tab.rsplit_once('/').map(|v| v.0)
+    {
+        return Err(CHANGED.into());
+    }
+    let opened = reply.opened;
+    let page = Page::from_reply(driver, url, reply);
+    let s = page.read(true).map_err(|reason| {
+        let origin = if opened {
+            "本次新开标签"
+        } else {
+            "已复用原标签"
+        };
+        format!("{origin}。{reason}")
+    })?;
     let blocked = s.blocker();
     let plan = Approval {
         item: Item {
@@ -341,11 +365,17 @@ fn preview_with(
     if blocked.is_none() {
         plan.validate(url)?;
     }
-    Ok(PreviewResult::Ready(Box::new(Preview {
-        plan,
-        account: s.account,
-        blocked,
-    })))
+    // Selecting a duplicate is permission to inspect it, not to mint a
+    // write approval while there are multiple possible accounts.
+    let blocked = blocked.or(selected_tab.is_some().then_some(DUPLICATE_TAB));
+    Ok(PreviewResult::Ready {
+        preview: Box::new(Preview {
+            plan,
+            account: s.account,
+            blocked,
+        }),
+        opened,
+    })
 }
 
 pub fn apply(

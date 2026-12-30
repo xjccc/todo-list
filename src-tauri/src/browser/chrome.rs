@@ -84,6 +84,11 @@ fn preview_with(
         if remaining.is_zero() {
             return Err("Chrome 预览等待页面加载超时，请先打开目标详情页".into());
         }
+        // Poll the original tab even if a different account opens the same
+        // defect later. This flag never reaches write or completion drivers.
+        if reading && input["site"] == "yunxiao" {
+            input["pinnedPreview"] = Value::Bool(true);
+        }
         if reading && !probed.get() {
             input["probe"] = Value::Bool(true);
         } else if !reading && input["site"] == "yunxiao" {
@@ -220,6 +225,9 @@ fn preview_opens_in_background_and_probes_only_once() {
     let calls = requests.borrow();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].0["background"], true);
+    assert!(calls[0].0.get("pinnedPreview").is_none());
+    assert_eq!(calls[1].0["pinnedPreview"], true);
+    assert_eq!(calls[2].0["pinnedPreview"], true);
     assert_eq!(calls[1].0["probe"], true);
     assert!(calls[2].0.get("probe").is_none());
     assert!(calls[1].1 <= Duration::from_secs(8));
@@ -307,4 +315,52 @@ function run() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn jxa_bridges_chrome_ids_indices_and_errors_without_sending_apple_events() {
+    // Use real Cocoa values on the macOS runner. Never instantiate a target
+    // application or inspect any windows in the user's browser.
+    let (driver, _) = include_str!("chrome_driver.js")
+        .split_once("function run()")
+        .unwrap();
+    let check = r#"
+function run() {
+  ObjC.import("ScriptingBridge");
+  if (!$.SBApplication.instancesRespondToSelector($.NSSelectorFromString("initWithProcessIdentifier:")) ||
+      !$.SBElementArray.instancesRespondToSelector($.NSSelectorFromString("arrayByApplyingSelector:")))
+    throw new Error("Missing process bridge");
+  const nil = $.NSDictionary.dictionary.objectForKey("absent");
+  const raw = {
+    lastError: nil,
+    valueForKey(key) {
+      if (key === "activeTabIndex") return $.NSNumber.numberWithInt(1);
+      if (key === "id") return $("101");
+      throw new Error("Unexpected key");
+    },
+    tabs: { arrayByApplyingSelector: () => $.NSArray.arrayWithObject($("102")) }
+  };
+  const app = {lastError: nil, windows: { get: $.NSArray.array }};
+  if (bridgeChrome(app).windows().length !== 0) throw new Error("Expected an empty window list");
+  app.windows.get = [raw];
+  const target = bridgeChrome(app);
+  const window = target.windows()[0];
+  if (chromeId(window.id()) !== "101" || window.activeTabIndex() !== 1 || window.tabs.id()[0] !== "102")
+    throw new Error("Unexpected Chrome property");
+  app.lastError = $.NSError.errorWithDomainCodeUserInfo("bridge.test", -1743, $.NSDictionary.dictionary);
+  try { target.windows(); } catch (e) { if (e.number === -1743) return "ok"; throw e; }
+  throw new Error("Ignored automation denial");
+}
+"#;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &format!("{driver}{check}")])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
 }

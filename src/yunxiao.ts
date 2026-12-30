@@ -12,6 +12,7 @@ export interface BugLink {
 export type BugVia = "chrome" | "api";
 export interface BugPreview {
   via: BugVia;
+  opened?: boolean;
   account?: string | null;
   blocked?: string | null;
   effortMinutes?: number | null;
@@ -54,6 +55,7 @@ export function isBugLink(value: unknown): value is BugLink {
 function isPreview(value: unknown, via: BugVia): value is BugPreview {
   if (!value || typeof value !== "object" || !("via" in value) || value.via !== via || !("token" in value)) return false;
   if ("windows" in value || "requestId" in value) return false;
+  if ("opened" in value && (via !== "chrome" || typeof value.opened !== "boolean")) return false;
   const blocked = "blocked" in value ? value.blocked : null;
   const account = "account" in value ? value.account : null;
   const effort = "effortMinutes" in value ? value.effortMinutes : null;
@@ -75,6 +77,7 @@ interface ChromeWindow {
   instance: number;
   position: number;
   tabs: number;
+  tabIndex?: number;
   active: boolean;
   project: boolean;
 }
@@ -87,6 +90,7 @@ export interface WindowPrompt {
 export interface WindowChoice {
   requestId: number;
   index: number;
+  existingTab: boolean;
 }
 
 function positive(value: unknown): value is number {
@@ -96,22 +100,40 @@ function positive(value: unknown): value is number {
 function isChromeWindow(item: unknown): item is ChromeWindow {
   return !!item && typeof item === "object" && "instance" in item && positive(item.instance)
     && "position" in item && positive(item.position) && "tabs" in item && positive(item.tabs)
+    && (!("tabIndex" in item) || (positive(item.tabIndex) && item.tabIndex <= item.tabs))
     && "active" in item && typeof item.active === "boolean"
     && "project" in item && typeof item.project === "boolean";
 }
 
 function isWindowPrompt(value: unknown): value is WindowPrompt {
-  return !!value && typeof value === "object" && !("token" in value) && !("via" in value)
-    && "requestId" in value && positive(value.requestId)
-    && "windows" in value && Array.isArray(value.windows) && value.windows.length >= 2
-    && value.windows.length <= 64 && value.windows.every(isChromeWindow);
+  if (!value || typeof value !== "object" || "token" in value || "via" in value || "opened" in value
+      || !("requestId" in value) || !positive(value.requestId) || !("windows" in value)) return false;
+  const options = value.windows;
+  if (!Array.isArray(options) || options.length < 2 || options.length > 64 || !options.every(isChromeWindow)) return false;
+  // A prompt chooses either an existing tab or a destination for a new one.
+  const choosingTab = options[0].tabIndex !== undefined;
+  const seen = new Map<string, { tabs: number; active: boolean; indices: Set<number> }>();
+  for (const item of options) {
+    if ((item.tabIndex !== undefined) !== choosingTab) return false;
+    const key = `${item.instance}/${item.position}`;
+    const win = seen.get(key) ?? { tabs: item.tabs, active: false, indices: new Set<number>() };
+    const index = item.tabIndex ?? 0;
+    if (item.tabs !== win.tabs || (win.active && item.active) || win.indices.has(index)) return false;
+    win.active ||= item.active;
+    win.indices.add(index);
+    seen.set(key, win);
+  }
+  return true;
 }
 
-export async function previewBug(url: string, via: BugVia, windowChoice?: WindowChoice) {
+export async function previewBug(url: string, via: BugVia, choice?: WindowChoice) {
   if (!isBugUrl(url)) throw "请粘贴完整的云效缺陷地址。";
+  const windowChoice = choice && { requestId: choice.requestId, index: choice.index };
   const result = await invoke<unknown>("quick_yunxiao_preview", { url, via, ...(windowChoice && { windowChoice }) });
-  if (via === "chrome" && !windowChoice && isWindowPrompt(result)) return result;
-  if (!isPreview(result, via)) throw "云效缺陷信息不完整，请重新读取。";
+  if (via === "chrome" && !choice && isWindowPrompt(result)) return result;
+  if (!isPreview(result, via) || (choice?.existingTab && (result.opened !== false || !result.blocked))) {
+    throw "云效缺陷信息不完整，请重新读取。";
+  }
   return result;
 }
 

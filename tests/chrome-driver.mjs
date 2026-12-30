@@ -71,9 +71,11 @@ function browser(options = {}) {
       if (options.queryError) throw Object.assign(new Error("private data"), { number: options.queryError });
       return options.urls?.(queries.windows) ?? items.map(item => item.address);
     };
-    tabs.push = ({ url }) => {
+    tabs.push = created => {
+      const { url } = created;
       events.push("open " + id);
-      for (let n = 0; n < (options.newTabs ?? 1); n++) items.push(makeTab(id + items.length + 1, url));
+      for (let n = 0; n < (options.newTabs ?? 1); n++) items.push(makeTab(id + items.length + 1, options.openURL ?? url));
+      if (options.createdId) created.id = items.at(-1).id;
       active = options.switchedTo ?? items.length - 1;
       if (options.reordered) items.reverse();
     };
@@ -100,7 +102,8 @@ function browser(options = {}) {
         return {
           windows() {
             if (options.windowsError) throw Object.assign(new Error("private data"), { number: options.windowsError });
-            return instances[id - pid];
+            const windows = instances[id - pid];
+            return options.reverseWindows ? windows.slice().reverse() : windows;
           },
           Tab: properties => properties,
         };
@@ -390,6 +393,121 @@ const defect = "https://devops.aliyun.com/projex/project/acme/bug/T-3";
 const initial = { ...open, site: "yunxiao", url: defect, background: true };
 const firstRead = { ...read, site: "yunxiao", url: defect, probe: true };
 const boundWrite = { ...write, site: "yunxiao", url: defect };
+const workbench = "https://devops.aliyun.com/workbench?_userId=private";
+const sameProject = "https://devops.aliyun.com/projex/project/acme/bug/T-2";
+
+test("a missing defect opens in the sole Yunxiao window and keeps the previous tab", () => {
+  for (const [options, target] of [
+    [{ windows: [[other], [other, workbench, sameProject]] }, "770/200/204"],
+    [{ instances: [[[other]], [[other, workbench, sameProject]]] }, "771/100/104"],
+  ]) {
+    const b = browser({ ...options, front: 555 });
+    assert.deepEqual(b.send(initial), { tab: target, opened: true });
+    assert.deepEqual(b.send(initial), { tab: target, opened: false });
+    assert.deepEqual(b.events, ["open " + target.split("/")[1], "restore 1"]);
+    assert.equal(b.queries.windows, 6);
+    // Ordinary bug opens, completion and page scripts cannot use this route.
+    rejected({ ...initial, background: undefined }, options);
+    rejected({ ...initial, background: undefined, previousTab: target }, options);
+    rejected(firstRead, options);
+    rejected(boundWrite, options);
+  }
+});
+
+test("ambiguous Yunxiao windows return only descriptive flags and bind the chosen anchor", () => {
+  const b = browser({ instances: [
+    [[other], [workbench, sameProject]],
+    [[other, workbench, sameProject.replace("acme", "acme2")]],
+  ] });
+  const reply = b.send(initial);
+  assert.deepEqual(Object.keys(reply), ["result"]);
+  const { windows } = JSON.parse(reply.result);
+  assert.deepEqual(windows, [
+    { anchor: "770/200/201", position: 2, tabs: 2, active: true, project: true },
+    { anchor: "771/100/102", position: 1, tabs: 3, active: false, project: false },
+  ]);
+  assert.equal(b.queries.windows, 3, "reuse the initial URL snapshots");
+  assert.deepEqual(b.events, []);
+  const chosen = { ...initial, windowAnchor: windows[1].anchor };
+  assert.deepEqual(b.send(chosen), { tab: "771/100/104", opened: true });
+  assert.deepEqual(b.send(chosen), { tab: "771/100/104", opened: false });
+  assert.deepEqual(b.events, ["open 100", "restore 1"]);
+});
+
+test("the exact defect always wins unless a previous choice points elsewhere", () => {
+  const opts = { windows: [[workbench], [workbench, defect]] };
+  const b = browser(opts);
+  const expected = { tab: "770/200/202", opened: false };
+  assert.deepEqual(b.send(initial), expected);
+  assert.deepEqual(b.send({ ...initial, windowAnchor: "770/200/201" }), expected);
+  assert.deepEqual(b.events, []);
+  const chosen = { ...initial, windowAnchor: "770/100/101" };
+  rejected(chosen, opts);
+  rejected(chosen, { windows: [[workbench, defect], [defect]] });
+  rejected(initial, { windows: [[workbench, defect], [defect]] });
+});
+
+test("unverified, private and lookalike tabs cannot route a preview", () => {
+  const invalid = [other, "https://devops.aliyun.com.example.org/",
+    "https://devops.aliyun.com@example.org/", "https://devops.aliyun.com:8443/",
+    "http://devops.aliyun.com/", "https://example.org/?next=" + workbench];
+  assert.match(rejected(initial, { windows: [invalid, [other], [workbench]], incognito: 2 }), /云效工作台/);
+  const normal = browser({ windows: [[workbench], [other], [workbench], [workbench]], incognito: 0 });
+  const candidates = JSON.parse(normal.send(initial).result).windows;
+  assert.deepEqual(candidates.map(c => c.position), [2, 3]);
+  assert.deepEqual(normal.events, []);
+  const options = { windows: [[workbench], [other]] };
+  rejected(initial, { ...options, urls: i => i === 2 ? [workbench] : [other] });
+  rejected(initial, { ...options, afterEnumeration: [] });
+  rejected(initial, { ...options, privateAfter: true });
+});
+
+test("selection cannot migrate or authorize a different operation", () => {
+  const chosen = { ...initial, windowAnchor: tab };
+  const reordered = browser({ windows: [[workbench], [sameProject]], reverseWindows: true });
+  assert.deepEqual(reordered.send(chosen), { tab: "770/100/102", opened: true });
+  assert.deepEqual(reordered.events, ["open 100", "restore 1"]);
+  for (const options of [
+    { windows: [[other], [workbench]] },
+    { windows: [[other, workbench]] },
+    { windows: [[workbench], [workbench]], incognito: 0 },
+    { windows: [[workbench]], pid: 771 },
+    { windows: [[other, defect]] },
+  ]) rejected(chosen, options);
+  for (const request of [
+    ...[null, 42, 0, "", tab + "/1", "0/1/1", [tab]].map(windowAnchor => ({ ...initial, windowAnchor })),
+    { ...chosen, background: undefined }, { ...chosen, previousTab: tab },
+    ...[open, firstRead, boundWrite, { op: "check" }, { ...open, site: "link", url: other, allowOpen: false }]
+      .map(r => ({ ...r, windowAnchor: tab })),
+  ]) {
+    const b = browser({ windows: [[workbench]] });
+    assert.match(b.send(request).error, /无效/);
+    assert.deepEqual(b.connections, []);
+  }
+});
+
+test("a verified new tab can restore the original even if navigation never finishes", () => {
+  for (const openURL of ["about:blank", "https://example.org/login"]) {
+    const opts = { windows: [[other], [workbench]], createdId: true, openURL };
+    const b = browser(opts);
+    assert.match(b.send(initial).error, /新标签页/);
+    assert.deepEqual(b.events.slice(0, 2), ["open 200", "restore 1"]);
+    assert.ok(b.events.slice(2).every(e => e === "delay"));
+    for (const altered of [{ createdId: false }, { reordered: true }, { switchedTo: 0 }]) {
+      const moved = browser({ ...opts, ...altered });
+      assert.ok(moved.send(initial).error);
+      assert.deepEqual(moved.events.filter(e => e !== "delay"), ["open 200"]);
+    }
+  }
+});
+
+test("a racing match in another window is never used after an open", () => {
+  const options = {
+    windows: [[other], [workbench]],
+    urls: n => n === 3 ? [defect] : n === 4 ? [workbench, "about:blank"] : undefined,
+  };
+  rejected(initial, options, ["open 200"]);
+});
 
 test("explicit permission check only contacts verified Chrome windows, never tabs or scripts", () => {
   const check = { op: "check" };

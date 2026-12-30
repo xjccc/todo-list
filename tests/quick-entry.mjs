@@ -1,4 +1,5 @@
 import { checkQuickLink } from "./quick-link.mjs";
+import { checkWindowChoice } from "./quick-window-choice.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -347,6 +348,41 @@ async function checkChromeFirstClick(browser) {
   await page.close();
   console.log("PASS: unfocused single Chrome read, timeout, late result and focused authorization guard");
 }
+async function checkChromeRetryDraft(browser) {
+  const page = await browser.newPage({ viewport: { width: 320, height: 366 } });
+  page.setDefaultTimeout(5000);
+  await page.addInitScript({ content: `(${fixture.toString()})();
+    Object.defineProperty(navigator, "platform", { value: "MacIntel" });
+    window.quickFixture.bugs = { reads: [], starts: [], ai: [], readError: "Chrome 有多个窗口" };` });
+  await page.goto(base);
+  const input = page.getByRole("combobox");
+  const button = name => page.getByRole("button", { name, exact: true });
+  const url = "https://devops.aliyun.com/projex/project/demo/bug/T-12";
+  const reopen = async times => {
+    await page.waitForFunction(n => window.quickFixture.hidden === n, times);
+    await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  };
+  await input.fill(url);
+  await button("读取云效缺陷").click();
+  await page.getByRole("alert").filter({ hasText: "Chrome 有多个窗口" }).waitFor();
+  await button("关闭快速输入").click();
+  await reopen(1);
+  assert.equal(await input.inputValue(), url);
+  assert.equal(await page.getByRole("alert").count(), 0, "重开只保留原链接");
+  assert.equal(await button("加入并授权本次联动").count(), 0);
+  await page.evaluate(() => { window.quickFixture.bugs.readError = null; });
+  await button("读取云效缺陷").click();
+  await button("加入并授权本次联动").waitFor();
+  await input.press("Escape");
+  await reopen(2);
+  assert.equal(await input.inputValue(), "", "预览成功后取消仍清空");
+  assert.deepEqual(await page.evaluate(() => {
+    const { bugs, calls } = window.quickFixture;
+    return [bugs.reads.length, bugs.starts.length, bugs.ai.length, calls.length];
+  }), [2, 0, 0, 0], "没有自动重试、联动、AI 或提交");
+  await page.close();
+  console.log("PASS: Chrome read failure retains only the link until the next successful preview");
+}
 async function checkChromeBug(browser, width) {
   const page = await browser.newPage({viewport:{width,height:112},colorScheme:width===320?"dark":"light",timezoneId:"Asia/Shanghai"});
   page.setDefaultTimeout(8000);
@@ -684,8 +720,12 @@ try{
   for(let i=0;i<50;i++){if(await fetch(base).then(r=>r.ok).catch(()=>false))break;await sleep(200);}
   browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.TODO_CHROMIUM?{executablePath:process.env.TODO_CHROMIUM,args:["--no-sandbox"]}:{})});
   await checkEarlyEnter(browser);
-  for(const width of [540,320])await checkQuickLink(browser,base,fixture,width);
+  for (const width of [540, 320]) {
+    await checkQuickLink(browser, base, fixture, width);
+    await checkWindowChoice(browser, base, fixture, width);
+  }
   await checkChromeFirstClick(browser);
+  await checkChromeRetryDraft(browser);
   for(const width of [540,320])await checkChromeBug(browser,width);
   for(const width of [540,320])await checkMissingConnection(browser,width);
   await checkConnectionNavigation(browser);

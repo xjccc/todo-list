@@ -27,6 +27,7 @@ pub struct ShortcutRuntime {
     cycle: Binding,
     cycle_events: Mutex<Option<tauri::ipc::Channel<()>>>,
     link_channel: Mutex<Option<tauri::ipc::Channel<String>>>,
+    bug_windows: Mutex<chrome::windows::Picker>,
     available: tokio::sync::watch::Sender<Option<bool>>,
     window_warning: Mutex<Option<String>>,
     revision: AtomicU32,
@@ -585,29 +586,58 @@ pub async fn quick_open_automation_settings(window: WebviewWindow) -> Result<()>
     Err("此设置仅适用于 macOS".into())
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum QuickPreview {
+    Ready(Box<QuickBug>),
+    Choose(chrome::windows::Prompt),
+}
+
 #[tauri::command]
 pub async fn quick_yunxiao_preview(
     app: AppHandle,
     window: WebviewWindow,
     url: String,
     via: BugChannel,
-) -> Result<QuickBug> {
+    window_choice: Option<chrome::windows::Choice>,
+) -> Result<QuickPreview> {
     only(&window, WINDOW)?;
     crate::integrations::parse_bug_url(&url)?;
+    if window_choice.is_some() && !matches!(via, BugChannel::Chrome) {
+        return Err("只有 Chrome 预览可以选择窗口".into());
+    }
+    let runtime = app.state::<ShortcutRuntime>();
+    let picker = || {
+        runtime
+            .bug_windows
+            .lock()
+            .map_err(|_| "无法核对 Chrome 窗口")
+    };
+    let (revision, anchor) = picker()?.begin(&url, window_choice)?;
     let db = app.state::<Database>();
     let now = db.with(|s| s.local_minute())?;
     if matches!(via, BugChannel::Chrome) {
         let target = url.clone();
-        let preview = tokio::task::spawn_blocking(move || chrome::preview(&target, &now[..10]))
-            .await
-            .map_err(|_| "无法读取 Chrome 中的云效缺陷")??;
+        let outcome = tokio::task::spawn_blocking(move || {
+            chrome::preview(&target, &now[..10], anchor.as_deref())
+        })
+        .await
+        .map_err(|_| "无法读取 Chrome 中的云效缺陷")??;
+        let preview = match outcome {
+            chrome::PreviewResult::Choose(options) => {
+                return picker()?
+                    .present(revision, &url, options)
+                    .map(QuickPreview::Choose);
+            }
+            chrome::PreviewResult::Ready(preview) => *preview,
+        };
         let token = if preview.blocked.is_none() {
             db.with(|s| s.issue_browser_bug(&url, &preview))?
         } else {
             String::new()
         };
         let plan = preview.plan;
-        return Ok(QuickBug {
+        return Ok(QuickPreview::Ready(Box::new(QuickBug {
             token,
             via,
             account: Some(preview.account),
@@ -624,7 +654,7 @@ pub async fn quick_yunxiao_preview(
             done_status: chrome::DONE.into(),
             planned_start: plan.planned_start,
             planned_finish: plan.planned_finish,
-        });
+        })));
     }
     let client = crate::integrations::load()?;
     client
@@ -642,7 +672,7 @@ pub async fn quick_yunxiao_preview(
         return Err("云效连接已更改，请重新读取".into());
     }
     let token = db.with(|s| s.issue_bug(&url, client.revision(), &preview))?;
-    Ok(QuickBug {
+    Ok(QuickPreview::Ready(Box::new(QuickBug {
         via,
         account: None,
         blocked: None,
@@ -655,7 +685,7 @@ pub async fn quick_yunxiao_preview(
         done_status: preview.done_status,
         planned_start: preview.planned_start,
         planned_finish: preview.planned_finish,
-    })
+    })))
 }
 
 #[tauri::command]

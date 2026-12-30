@@ -53,6 +53,7 @@ export function isBugLink(value: unknown): value is BugLink {
 
 function isPreview(value: unknown, via: BugVia): value is BugPreview {
   if (!value || typeof value !== "object" || !("via" in value) || value.via !== via || !("token" in value)) return false;
+  if ("windows" in value || "requestId" in value) return false;
   const blocked = "blocked" in value ? value.blocked : null;
   const account = "account" in value ? value.account : null;
   const effort = "effortMinutes" in value ? value.effortMinutes : null;
@@ -70,9 +71,46 @@ function isPreview(value: unknown, via: BugVia): value is BugPreview {
     && (!("plannedFinish" in value) || optionalDate(value.plannedFinish));
 }
 
-export async function previewBug(url: string, via: BugVia) {
+interface ChromeWindow {
+  instance: number;
+  position: number;
+  tabs: number;
+  active: boolean;
+  project: boolean;
+}
+
+export interface WindowPrompt {
+  requestId: number;
+  windows: ChromeWindow[];
+}
+
+export interface WindowChoice {
+  requestId: number;
+  index: number;
+}
+
+function positive(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isChromeWindow(item: unknown): item is ChromeWindow {
+  return !!item && typeof item === "object" && "instance" in item && positive(item.instance)
+    && "position" in item && positive(item.position) && "tabs" in item && positive(item.tabs)
+    && "active" in item && typeof item.active === "boolean"
+    && "project" in item && typeof item.project === "boolean";
+}
+
+function isWindowPrompt(value: unknown): value is WindowPrompt {
+  return !!value && typeof value === "object" && !("token" in value) && !("via" in value)
+    && "requestId" in value && positive(value.requestId)
+    && "windows" in value && Array.isArray(value.windows) && value.windows.length >= 2
+    && value.windows.length <= 64 && value.windows.every(isChromeWindow);
+}
+
+export async function previewBug(url: string, via: BugVia, windowChoice?: WindowChoice) {
   if (!isBugUrl(url)) throw "请粘贴完整的云效缺陷地址。";
-  const result = await invoke<unknown>("quick_yunxiao_preview", { url, via });
+  const result = await invoke<unknown>("quick_yunxiao_preview", { url, via, ...(windowChoice && { windowChoice }) });
+  if (via === "chrome" && !windowChoice && isWindowPrompt(result)) return result;
   if (!isPreview(result, via)) throw "云效缺陷信息不完整，请重新读取。";
   return result;
 }

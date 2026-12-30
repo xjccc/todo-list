@@ -2,7 +2,7 @@
 //! forward browser login data, or retry a possibly dispatched edit.
 use super::{BugReceipt, Item, parse_bug_url};
 use crate::{
-    browser::chrome::{Driver, invoke, send},
+    browser::chrome::{Driver, Reply, checked_reply, invoke, send},
     storage::{Result, valid_date},
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ const CHANGED: &str = "云效账号、缺陷或页面内容已变化，请重新
 const INVALID: &str = "无法核对云效页面返回的字段，请检查缺陷详情";
 const LOADING: &str = "未找到完整的云效缺陷，请在 Chrome 登录并打开该缺陷详情后重试";
 const BUSY: &str = "云效页面有弹窗或控件不可用，请检查页面";
+
+#[path = "yunxiao_windows.rs"]
+pub mod windows;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -163,21 +166,22 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn open(driver: Driver<'a>, url: &'a str, previous_tab: Option<&str>) -> Result<Self> {
+    fn reopen(driver: Driver<'a>, url: &'a str, previous_tab: &str) -> Result<Self> {
         parse_bug_url(url)?;
-        let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
-        if let Some(tab) = previous_tab {
-            args["previousTab"] = json!(tab);
-        }
+        let args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true,"previousTab":previous_tab});
         let reply = send(driver, args)?;
+        Ok(Self::from_reply(driver, url, reply))
+    }
+
+    fn from_reply(driver: Driver<'a>, url: &'a str, reply: Reply) -> Self {
         if reply.opened {
             pause();
         }
-        Ok(Self {
+        Self {
             driver,
             url,
             tab: reply.tab,
-        })
+        }
     }
 
     fn call(&self, mut args: Value) -> Result<Value> {
@@ -288,13 +292,34 @@ impl<'a> Page<'a> {
     }
 }
 
-pub fn preview(url: &str, day: &str) -> Result<Preview> {
-    preview_with(&crate::browser::chrome::preview_driver(), url, day)
+pub enum PreviewResult {
+    Ready(Box<Preview>),
+    Choose(windows::Candidates),
 }
 
-fn preview_with(driver: Driver, url: &str, day: &str) -> Result<Preview> {
+pub fn preview(url: &str, day: &str, anchor: Option<&str>) -> Result<PreviewResult> {
+    preview_with(&crate::browser::chrome::preview_driver(), url, day, anchor)
+}
+
+fn preview_with(
+    driver: Driver,
+    url: &str,
+    day: &str,
+    anchor: Option<&str>,
+) -> Result<PreviewResult> {
     let (project_id, id) = parse_bug_url(url)?;
-    let page = Page::open(driver, url, None)?;
+    let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
+    if let Some(value) = anchor {
+        args["windowAnchor"] = json!(value);
+    }
+    let reply = driver(args)?;
+    if let Some(text) = &reply.result {
+        if anchor.is_some() || reply.opened || !reply.tab.is_empty() || reply.error.is_some() {
+            return Err(INVALID.into());
+        }
+        return windows::Candidates::parse(text).map(PreviewResult::Choose);
+    }
+    let page = Page::from_reply(driver, url, checked_reply(reply, None, false)?);
     let s = page.read(true)?;
     let blocked = s.blocker();
     let plan = Approval {
@@ -316,11 +341,11 @@ fn preview_with(driver: Driver, url: &str, day: &str) -> Result<Preview> {
     if blocked.is_none() {
         plan.validate(url)?;
     }
-    Ok(Preview {
+    Ok(PreviewResult::Ready(Box::new(Preview {
         plan,
         account: s.account,
         blocked,
-    })
+    })))
 }
 
 pub fn apply(
@@ -349,7 +374,7 @@ fn apply_with(
             date,
             DONE,
             "plannedFinish",
-            Page::open(driver, url, Some(&plan.tab))?,
+            Page::reopen(driver, url, &plan.tab)?,
         )
     } else {
         (

@@ -1,5 +1,4 @@
 use super::*;
-use crate::browser::chrome::Reply;
 use std::cell::{Cell, RefCell};
 
 const URL: &str = "https://devops.aliyun.com/projex/project/project/bug/defect";
@@ -90,7 +89,7 @@ impl Browser {
     }
 
     fn preview(&self) -> Result<Preview> {
-        preview_with(&|r| self.send(r), URL, DAY)
+        ready(&|r| self.send(r))
     }
 
     fn run(&self, plan: &Approval, finish: Option<(&str, u32)>) -> Result<BugReceipt> {
@@ -176,7 +175,8 @@ fn unverified_identity_and_missing_fields_are_never_authorized() -> Result<()> {
         preview_with(
             &|_| panic!("invalid URL reached driver"),
             &format!("{URL}?bad"),
-            DAY
+            DAY,
+            None
         )
         .is_err()
     );
@@ -235,31 +235,77 @@ fn no_effort_resend_on_lost_receipt_and_no_assumed_zero() -> Result<()> {
 fn wait_for_loading_widgets_but_stop_if_a_known_total_disappears() -> Result<()> {
     let b = Browser::new();
     let reads = Cell::new(0);
-    let preview = preview_with(
-        &|request| {
-            if request["op"] == "read" {
-                reads.set(reads.get() + 1);
-                if reads.get() < 3 {
-                    b.state.borrow_mut()["blocked"] = json!("DATES");
-                } else {
-                    b.state
-                        .borrow_mut()
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("blocked");
-                }
+    let preview = ready(&|request| {
+        if request["op"] == "read" {
+            reads.set(reads.get() + 1);
+            if reads.get() < 3 {
+                b.state.borrow_mut()["blocked"] = json!("DATES");
+            } else {
+                b.state
+                    .borrow_mut()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("blocked");
             }
-            b.send(request)
-        },
-        URL,
-        DAY,
-    )?;
+        }
+        b.send(request)
+    })?;
     assert_eq!(reads.get(), 3);
     assert!(preview.blocked.is_none());
     assert!(b.run(&preview.plan, None)?.updated);
     b.phases.borrow_mut().clear();
     b.state.borrow_mut()["effortMinutes"] = Value::Null;
     assert!(b.run(&preview.plan, Some((DAY, 30))).is_err());
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
+}
+
+fn ready(driver: Driver) -> Result<Preview> {
+    match preview_with(driver, URL, DAY, None)? {
+        PreviewResult::Ready(data) => Ok(*data),
+        PreviewResult::Choose(_) => panic!("expected a preview"),
+    }
+}
+
+#[test]
+fn window_choice_stops_before_read_and_only_binds_the_next_open() -> Result<()> {
+    let prompts = Cell::new(0);
+    let list = |request: Value| {
+        prompts.set(prompts.get() + 1);
+        assert_eq!(request["op"], "open");
+        Ok(Reply {
+            tab: String::new(),
+            opened: false,
+            error: None,
+            result: Some(
+                json!({"windows":[
+                    {"anchor":"1/2/3","position":1,"tabs":2,"active":true,"project":true},
+                    {"anchor":"2/2/3","position":1,"tabs":3,"active":false,"project":false}
+                ]})
+                .to_string(),
+            ),
+        })
+    };
+    assert!(matches!(
+        preview_with(&list, URL, DAY, None)?,
+        PreviewResult::Choose(_)
+    ));
+    assert_eq!(prompts.get(), 1);
+    assert!(preview_with(&list, URL, DAY, Some("1/2/3")).is_err());
+    let b = Browser::new();
+    let selected = |request: Value| {
+        if request["op"] == "open" {
+            assert_eq!(request["windowAnchor"], "1/2/3");
+        } else {
+            assert_eq!(request["op"], "read");
+            assert!(request.get("windowAnchor").is_none());
+        }
+        b.send(request)
+    };
+    assert!(matches!(
+        preview_with(&selected, URL, DAY, Some("1/2/3"))?,
+        PreviewResult::Ready(_)
+    ));
     assert!(b.phases.borrow().is_empty());
     Ok(())
 }

@@ -154,6 +154,7 @@ const expandedHeight = computed(() => {
   }
   if (showBug.value) {
     if (canUseChrome) {
+      if (bugPanel.value?.choosingWindow) return 366;
       if (bugPanel.value?.hasPreview) return stacked.value ? 366 : 340;
       if (bugPanel.value?.access) return stacked.value ? 366 : 332;
       return issue.value || bugPanel.value?.error ? 332 : 264;
@@ -365,7 +366,9 @@ async function close(){
       edit.value = null;
       conflict.value = false;
       resetSearch();
-      draft.value = "";
+      // Failed Chrome previews keep the URL in memory, never the window choice or approval.
+      if (bugPanel.value?.retainLink) bugPanel.value.discard();
+      else draft.value = "";
       issue.value = "";
       notice.value = "";
     }

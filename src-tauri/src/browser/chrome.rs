@@ -164,7 +164,14 @@ pub(crate) type Driver<'a> = &'a dyn Fn(Value) -> Result<Reply>;
 pub(crate) fn send(driver: Driver, input: Value) -> Result<Reply> {
     let requested_tab = input["tab"].as_str().map(str::to_owned);
     let must_reuse = requested_tab.is_some() || input["allowOpen"] == false;
-    let reply = driver(input)?;
+    checked_reply(driver(input)?, requested_tab.as_deref(), must_reuse)
+}
+
+pub(crate) fn checked_reply(
+    reply: Reply,
+    requested_tab: Option<&str>,
+    must_reuse: bool,
+) -> Result<Reply> {
     if let Some(error) = reply.error {
         return Err(error);
     }

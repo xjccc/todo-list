@@ -3,12 +3,16 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vu
 import { localDay } from "./tasks";
 import { useChromeAccess } from "./useChromeAccess";
 import { useActivationGuard } from "./useActivationGuard";
-import { previewBug, type BugPreview, type BugVia } from "./yunxiao";
+import { previewBug, type BugPreview, type BugVia, type WindowPrompt } from "./yunxiao";
 
 const props = defineProps<{ url: string; day: string; disabled: boolean; canUseChrome: boolean }>();
 const via = defineModel<BugVia>("via", { required: true });
 const emit = defineEmits<{ read: []; plain: []; connect: []; start: [url: string, token: string, day: string] }>();
 const preview = shallowRef<BugPreview>();
+const windows = shallowRef<WindowPrompt>();
+const selected = ref(-1);
+const retainLink = ref(false);
+const multipleInstances = computed(() => windows.value?.windows.some(win => win.instance !== 1));
 const panel = ref<HTMLElement>();
 const reading = ref(false);
 const error = ref("");
@@ -24,6 +28,8 @@ function discard() {
   window.clearTimeout(readTimer);
   generation++;
   reading.value = false;
+  windows.value = undefined;
+  selected.value = -1;
   preview.value = undefined;
   error.value = "";
 }
@@ -33,6 +39,7 @@ function visible() {
 function switchVia(next: BugVia) {
   if (next === via.value || unavailable.value) return;
   discard();
+  retainLink.value = false;
   via.value = next;
 }
 function blur() {
@@ -48,6 +55,10 @@ function visibilityChanged() {
 }
 async function read(event?: MouseEvent) {
   if (unavailable.value || preview.value?.token || (event && event.detail > 1)) return;
+  const prompt = windows.value;
+  // Only the dedicated button can submit a window choice, never Enter in the URL field.
+  if (prompt && (!event?.isTrusted || !visible() || !prompt.windows[selected.value])) return;
+  const choice = prompt ? { requestId: prompt.requestId, index: selected.value } : undefined;
   // On macOS the first click can reach a visible window before WebKit
   // reports focus. Only an explicit Chrome preview click gets this exception.
   const firstClick = props.canUseChrome && via.value === "chrome"
@@ -57,26 +68,34 @@ async function read(event?: MouseEvent) {
     if (event?.isTrusted) error.value = "请点快速录入的输入框，再按回车读取。";
     return;
   }
-  resetAccess();
+  discard();
   emit("read");
   const current = ++generation;
-  preview.value = undefined;
   reading.value = true;
-  error.value = "";
   if (via.value === "chrome") {
     // Give the native 25-second deadline time to return its specific error.
     readTimer = window.setTimeout(() => {
       if (current !== generation) return;
       discard();
+      retainLink.value = true;
       error.value = "读取云效缺陷超时，未自动重试。请检查 Chrome 页面和系统自动化授权。";
       guard();
     }, 30_000);
   }
   try {
-    const value = await previewBug(props.url, via.value);
-    if (current === generation && (via.value === "chrome" || visible())) preview.value = value;
+    const value = await previewBug(props.url, via.value, choice);
+    if (current !== generation || (via.value !== "chrome" && !visible())) return;
+    if ("windows" in value) {
+      windows.value = value;
+      retainLink.value = true;
+    } else {
+      preview.value = value;
+      retainLink.value = false;
+    }
   } catch (reason) {
-    if (current === generation) error.value = typeof reason === "string" ? reason : "读取失败，请检查访问权限。";
+    if (current !== generation) return;
+    retainLink.value = via.value === "chrome";
+    error.value = typeof reason === "string" ? reason : "读取失败，请检查访问权限。";
   } finally {
     if (current === generation) {
       window.clearTimeout(readTimer);
@@ -109,14 +128,15 @@ onBeforeUnmount(() => {
   window.removeEventListener("focus", focus);
   document.removeEventListener("visibilitychange", visibilityChanged);
 });
-defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error });
+defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() => !!windows.value),
+  hasPreview: computed(() => !!preview.value), error });
 </script>
 
 <template>
   <section ref="panel" tabindex="-1" aria-label="云效缺陷" class="bug" @pointerdown.capture="locked && guard()">
     <header v-if="canUseChrome">
       <strong>{{ preview?.account ? '云效账号 · ' + preview.account : '云效缺陷' }}</strong>
-      <button v-if="via==='chrome' && !preview" type="button" data-chrome-check class="check-access" :disabled="unavailable"
+      <button v-if="via==='chrome' && !preview && !windows" type="button" data-chrome-check class="check-access" :disabled="unavailable"
         @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
       <div class="segments" role="group" aria-label="云效访问方式">
         <button type="button" :aria-pressed="via==='chrome'" :disabled="unavailable" @click="switchVia('chrome')">Chrome</button>
@@ -146,6 +166,16 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
         <template v-else>工时登记在完成日。</template>
       </p>
     </template>
+    <template v-else-if="windows">
+      <label for="yunxiao-window">多个窗口已打开云效，请选择一个</label>
+      <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
+        <option disabled :value="-1">选择 Chrome 窗口</option>
+        <option v-for="(win, index) in windows.windows" :key="index" :value="index">
+          {{ multipleInstances ? '实例 ' + win.instance + ' · ' : '' }}窗口 {{ win.position }} · {{ win.tabs }} 个标签{{ win.project ? ' · 同项目' : '' }}{{ win.active ? ' · 当前页是云效' : '' }}
+        </option>
+      </select>
+      <p>将在所选窗口后台打开缺陷详情。读取后请核对云效账号。</p>
+    </template>
     <template v-else-if="needsConnection">
       <p class="read-error" role="alert">云效 API 尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
       <p>链接将保留，保存连接后请重新唤起快速录入并读取。</p>
@@ -158,9 +188,13 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
     <p v-else-if="reading" role="status">正在读取云效缺陷…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
     <p v-else-if="via==='chrome'" role="status">优先后台读取已打开的详情，缺少时可能新开标签。授权后才更新云效。</p>
     <p v-else role="status">回车读取云效缺陷，确认后才会更新云效。</p>
-    <button v-if="via==='chrome' && canUseChrome && !preview && !reading" type="button" class="settings"
+    <button v-if="via==='chrome' && canUseChrome && !preview && !reading && !windows" type="button" class="settings"
       :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
-    <div class="choices">
+    <div v-if="windows" class="choices">
+      <button type="button" :disabled="unavailable" @click="discard(); guard()">取消选择</button>
+      <button type="button" class="primary" :disabled="unavailable || selected < 0" @click="read">在所选窗口读取</button>
+    </div>
+    <div v-else class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
       <button v-if="preview?.token" type="button" class="primary" :disabled="unavailable" @click="confirm">加入并授权本次联动</button>
       <button v-else-if="needsConnection" type="button" class="primary" :disabled="unavailable" @click="emit('connect')">去配置云效连接</button>
@@ -177,6 +211,8 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
 .check-access,.settings { padding:4px 6px; font-size:inherit; color:var(--brand-ink); }
 .check-access { margin-left:auto; }
 .settings { justify-self:start; background:var(--soft); }
+.bug select { box-sizing:border-box; width:100%; min-width:0; min-height:34px; border-radius:9px;
+  color:var(--text); background-color:var(--soft); font:inherit; padding:5px 8px; text-overflow:ellipsis; }
 .bug h3, .bug p { margin:0; line-height:1.5; }
 .bug h3 { font-size:15px; }
 .bug h3 span { color:var(--brand-ink); }

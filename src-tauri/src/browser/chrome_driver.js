@@ -26,6 +26,8 @@ function request() {
   if (!r || typeof r.url !== "string") return null;
   if (r.background !== undefined &&
       (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
+  if (r.windowAnchor !== undefined &&
+      (r.background !== true || typeof r.windowAnchor !== "string" || !binding.test(r.windowAnchor))) return null;
   if (r.previousTab !== undefined && (typeof r.previousTab !== "string" || !binding.test(r.previousTab) ||
       r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true || r.background !== undefined)) return null;
   if (r.probe !== undefined && (r.probe !== true || r.op !== "read" || !r.site)) return null;
@@ -109,15 +111,21 @@ function chromeProcess() {
   }
 }
 
-// Query all URLs with one Apple event per window, including during the
-// about:blank wait. Keep only Chrome's object specifier for an exact match.
-function findTab(windows, url) {
+function isYunxiao(address) {
+  return typeof address === "string" && address.startsWith("https://devops.aliyun.com/");
+}
+
+// The first scan of a multi-window preview also collects possible destinations.
+// Do not query every tab separately or return its address to the caller.
+function findTab(windows, url, candidates) {
   let match;
-  for (const { pid, win } of windows) {
+  for (const target of windows) {
+    const { pid, win } = target;
     if (win.mode() !== "normal") return changed;
     const urls = win.tabs.url();
     const tabs = win.tabs();
     if (!Array.isArray(urls) || urls.length !== tabs.length || !urls.every(u => typeof u === "string")) return changed;
+    if (candidates && urls.some(isYunxiao)) candidates.push({ target, tabs, urls });
     const index = urls.indexOf(url);
     if (index < 0) continue;
     if (match || index !== urls.lastIndexOf(url)) {
@@ -126,6 +134,46 @@ function findTab(windows, url) {
     match = { pid, win, tab: tabs[index] };
   }
   return match;
+}
+
+function windowKey(target) {
+  return target.pid + "/" + target.win.id();
+}
+
+function previewDestination(r, candidates) {
+  if (r.windowAnchor) {
+    const [pid, winId, tabId] = r.windowAnchor.split("/");
+    const key = pid + "/" + winId;
+    const candidate = candidates.find(c => windowKey(c.target) === key);
+    if (!candidate) return changed;
+    const { target, tabs, urls } = candidate;
+    const index = urls.findIndex((u, i) => isYunxiao(u) && String(tabs[i].id()) === tabId);
+    return index < 0 ? changed : { target, key, anchor: tabs[index] };
+  }
+  if (!candidates.length) return { error: "请在目标 Chrome 窗口打开云效工作台，再读取缺陷" };
+  if (candidates.length === 1) {
+    const { target, tabs, urls } = candidates[0];
+    return { target, key: windowKey(target), anchor: tabs[urls.findIndex(isYunxiao)] };
+  }
+  const project = r.url.slice(0, r.url.lastIndexOf("/bug/"));
+  const windows = [];
+  for (const { target, tabs, urls } of candidates) {
+    const anchor = windowKey(target) + "/" + tabs[urls.findIndex(isYunxiao)].id();
+    if (!binding.test(anchor) || target.win.mode() !== "normal") return changed;
+    windows.push({
+      anchor, position: target.position, tabs: tabs.length,
+      active: isYunxiao(urls[target.win.activeTabIndex() - 1]),
+      project: urls.some(u => u.startsWith(project) && /^(?:[/?#]|$)/.test(u.slice(project.length))),
+    });
+  }
+  return { result: JSON.stringify({ windows }) };
+}
+
+function validDestination(choice, selected) {
+  const { target, key, anchor } = choice;
+  const id = windowKey(target) + "/" + anchor.id();
+  return binding.test(id) && id.startsWith(key + "/") && (!selected || id === selected)
+    && isYunxiao(anchor.url()) && target.win.mode() === "normal";
 }
 
 function targetError(targets, win) {
@@ -146,12 +194,12 @@ function selection(win) {
   if (tabs[index - 1].id() === id) return { count: tabs.length, id, index };
 }
 
-function restoreSelection(previous, match) {
-  const tabs = match.win.tabs();
+function restoreSelection(previous, win, createdId) {
+  const tabs = win.tabs();
   if (tabs.length !== previous.count + 1 || tabs[previous.index - 1].id() !== previous.id) return;
   const added = tabs[tabs.length - 1].id();
-  if (match.tab.id() === added && match.win.activeTab().id() === added) {
-    match.win.activeTabIndex = previous.index;
+  if (createdId === added && win.activeTab().id() === added) {
+    win.activeTabIndex = previous.index;
   }
 }
 
@@ -169,11 +217,12 @@ function dispatch(r) {
   const windows = [];
   for (const { pid } of targets) {
     const chrome = Application(pid);
+    let position = 0;
     for (const win of chrome.windows()) {
       const mode = win.mode();
       if (!wiki && mode === "incognito") continue;
       if (mode !== "normal") return { error: "请打开 Chrome 普通窗口并关闭隐身窗口" };
-      windows.push({ pid, chrome, win });
+      windows.push({ pid, chrome, win, position: ++position });
     }
   }
   if (!windows.length) return { error: "请打开 Chrome 普通窗口" };
@@ -183,20 +232,41 @@ function dispatch(r) {
   // Completion reopens a URL, but must not migrate a prior approval to
   // another account when independent Chrome instances are running.
   const boundCompletion = r.site === "yunxiao" && r.op === "open" && r.allowOpen !== false && !r.background && targets.length > 1;
-  let match = findTab(windows, r.url);
+  const candidates = r.background && (windows.length > 1 || r.windowAnchor) ? [] : undefined;
+  let match = findTab(windows, r.url, candidates);
+  if (match && match.error) return match;
+  let choice;
+  if (candidates && (!match || r.windowAnchor)) {
+    choice = previewDestination(r, candidates);
+    if (!choice.target) return choice;
+    // A concurrent exact match may only be reused in the chosen window.
+    if (match && (windowKey(match) !== choice.key || !validDestination(choice, r.windowAnchor))) return changed;
+  }
   let opened = false;
   let previous;
+  let createdId;
   if (!match) {
     if (r.site === "link" && r.op === "open") return { error: "请先在 Chrome 普通窗口打开与输入完全一致的链接，再确认读取" };
     if (r.op !== "open" || r.allowOpen === false || boundCompletion) return changed;
-    if (windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
-    const { win, chrome } = windows[0];
+    if (!choice && windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
+    const { win, chrome } = choice ? choice.target : windows[0];
     const error = targetError(targets, win);
     if (error) return error;
     mark("open");
     if (r.background) previous = selection(win);
-    win.tabs.push(chrome.Tab({ url: r.url }));
+    if (choice && !validDestination(choice, r.windowAnchor)) return changed;
+    const created = chrome.Tab({ url: r.url });
+    win.tabs.push(created);
     opened = true;
+    // Some Chrome versions expose the created tab's ID before navigation.
+    // Restore once, without waiting for redirects or disturbing later clicks.
+    if (previous) {
+      try { createdId = created.id(); } catch (_) { /* Fall back to the verified URL below. */ }
+      if (Number.isSafeInteger(createdId) && createdId > 0) {
+        restoreSelection(previous, win, createdId);
+        previous = undefined;
+      } else createdId = undefined;
+    }
     match = findTab(windows, r.url);
     // Chrome can return the new tab while the URL still reads about:blank.
     // Wait only for the one navigation already requested.
@@ -215,11 +285,13 @@ function dispatch(r) {
   if (error) return error;
   const pid = match.pid;
   const tab = [pid, match.win.id(), match.tab.id()].join("/");
+  if (choice && !tab.startsWith(choice.key + "/")) return changed;
   if (!binding.test(tab) || match.tab.url() !== r.url) return changed;
   if (boundCompletion && r.previousTab !== tab) {
     return { error: "多开 Chrome 时需保留原授权的缺陷标签页，未更新云效" };
   }
-  if (previous) restoreSelection(previous, match);
+  if (createdId !== undefined && match.tab.id() !== createdId) return changed;
+  if (previous) restoreSelection(previous, match.win, match.tab.id());
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
   if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {

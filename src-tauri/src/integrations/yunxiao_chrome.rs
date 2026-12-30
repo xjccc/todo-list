@@ -288,7 +288,7 @@ impl<'a> Page<'a> {
 }
 
 pub fn preview(url: &str, day: &str) -> Result<Preview> {
-    preview_with(&invoke, url, day)
+    preview_with(&crate::browser::chrome::preview_driver(), url, day)
 }
 
 fn preview_with(driver: Driver, url: &str, day: &str) -> Result<Preview> {

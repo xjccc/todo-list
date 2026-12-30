@@ -19,6 +19,8 @@ function browser(options = {}) {
   const { pid = 770, count = 1, windows = [[url]] } = options;
   const events = [];
   const connections = [];
+  const stages = [];
+  const queries = { windows: 0, single: 0 };
   function runningApp({
     processIdentifier = pid, terminated = false, activationPolicy = 0,
     bundleIdentifier = "com.google.Chrome", instance = processIdentifier,
@@ -40,7 +42,11 @@ function browser(options = {}) {
   function makeTab(id, address) {
     return {
       id: () => id,
-      url: () => address,
+      get address() { return address; },
+      url() {
+        queries.single++;
+        return address;
+      },
       execute({ javascript }) {
         events.push("execute " + id);
         if (options.denied) throw Object.assign(new Error("private data"), { number: options.denied });
@@ -58,11 +64,21 @@ function browser(options = {}) {
     const id = (index + 1) * 100;
     const items = addresses.map((address, i) => makeTab(id + i + 1, address));
     const tabs = () => items;
+    tabs.url = () => {
+      queries.windows++;
+      if (options.queryError) throw Object.assign(new Error("private data"), { number: options.queryError });
+      return options.urls?.(queries.windows) ?? items.map(item => item.address);
+    };
     tabs.push = ({ url }) => {
       events.push("open " + id);
       for (let n = 0; n < (options.newTabs ?? 1); n++) items.push(makeTab(id + items.length + 1, url));
     };
-    return { activeTab: () => items[options.activeTab ?? 0], id: () => id, mode: () => options.incognito === index ? "incognito" : "normal", tabs };
+    return {
+      activeTab: () => items[options.activeTab ?? 0],
+      id: () => id,
+      mode: () => options.incognito === index || (options.privateAfter && queries.windows > 0) ? "incognito" : "normal",
+      tabs,
+    };
   });
   function send(request) {
     const stdin = typeof request === "string" ? request : JSON.stringify(request);
@@ -74,15 +90,19 @@ function browser(options = {}) {
       },
       delay: () => events.push("delay"),
       ObjC: { import() {}, unwrap: value => value === apps ? apps.records : value },
-      $: {
+      $: Object.assign(text => ({ dataUsingEncoding: () => text }), {
         NSUTF8StringEncoding: 4,
         NSWorkspace: { sharedWorkspace: { frontmostApplication: runningApp({ processIdentifier: options.front ?? pid }) } },
-        NSFileHandle: { fileHandleWithStandardInput: { readDataToEndOfFile: stdin } },
+        NSFileHandle: {
+          fileHandleWithStandardInput: { readDataToEndOfFile: stdin },
+          fileHandleWithStandardError: { writeData: line => stages.push(line.trim()) },
+        },
         NSString: { alloc: { initWithDataEncoding: (data, encoding) => encoding === 4 ? data : "" } },
         NSRunningApplication: {
           runningApplicationsWithBundleIdentifier(bundle) {
             assert.equal(bundle, "com.google.Chrome");
             if (options.discoveryError) throw new Error("private data");
+            if (options.afterEnumeration && queries.windows > 0) return options.afterEnumeration.map(runningApp);
             return apps;
           },
           runningApplicationWithProcessIdentifier(id) {
@@ -90,12 +110,12 @@ function browser(options = {}) {
             return runningApp(options.current);
           },
         },
-      },
+      }),
     });
     assert.doesNotMatch(output, /private data/);
     return JSON.parse(output);
   }
-  return { send, events, connections };
+  return { send, events, connections, stages, queries };
 }
 
 function rejected(request, options, expected = []) {
@@ -113,6 +133,76 @@ test("a single exact tab is reused even in a different normal window", () => {
   assert.deepEqual(send({ ...open, allowOpen: false }), { tab: target, opened: false });
   assert.deepEqual(send({ ...read, tab: target }), { tab: target, result: JSON.stringify({ title: "模拟表格" }) });
   assert.deepEqual(events, ["execute 201", "page 201"]);
+});
+
+test("large windows use one URL query each and verify only the bound tab", () => {
+  const { send, events, queries, stages } = browser({
+    windows: [Array(500).fill(other), [...Array(500).fill(other), url]],
+  });
+  const target = "770/200/701";
+  assert.equal(send({ ...read, tab: target }).tab, target);
+  assert.deepEqual(queries, { windows: 2, single: 2 });
+  assert.deepEqual(events, ["execute 701", "page 701"]);
+  assert.deepEqual(stages, ["input", "process", "windows", "tabs", "verify", "execute", "receipt"]);
+});
+
+test("failed, incomplete and stale URL snapshots never open or execute a neighboring tab", () => {
+  rejected(open, { windows: [[other]], privateAfter: true });
+  rejected(open, { windows: [[other]], afterEnumeration: [] });
+  for (const request of [open, read, write]) {
+    for (const snapshot of [[], [other], [url], [other, url], [url, null], "unexpected"]) {
+      rejected(request, { windows: [[url, other]], urls: () => snapshot });
+    }
+    rejected(request, { privateAfter: true });
+    rejected(request, { afterEnumeration: [] });
+    rejected(request, { afterEnumeration: [{}, { processIdentifier: 771 }] });
+    assert.match(rejected(request, { queryError: -1743 }), /自动化/);
+    assert.match(rejected(request, { queryError: -1712 }), /标签页/);
+  }
+});
+
+test("a new defect tab is opened only once while its URL is pending", () => {
+  const bug = "https://devops.aliyun.com/projex/project/my-p_1/bug/issue-1";
+  const many = Array(300).fill(other);
+  const { send, events, queries } = browser({
+    windows: [many],
+    urls: n => n === 2 ? [...many, "about:blank"] : undefined,
+  });
+  assert.deepEqual(send({ ...open, site: "yunxiao", url: bug }), { tab: "770/100/401", opened: true });
+  assert.deepEqual(queries, { windows: 3, single: 1 });
+  assert.deepEqual(events, ["open 100", "delay"]);
+});
+
+test("Spotlight links bind only the exact, already open HTTPS page and permit only reading", () => {
+  const address = "https://www.example.org/path?q=1&lang=zh#part";
+  const bind = { ...open, site: "link", url: address, allowOpen: false };
+  const preview = { ...read, site: "link", url: address };
+  const opts = { windows: [[address]] };
+  const { send, events } = browser(opts);
+  assert.deepEqual(send(bind), { tab, opened: false });
+  assert.equal(send(preview).tab, tab);
+  assert.deepEqual(events, ["execute 101", "page 101"]);
+  for (const request of [bind, preview]) {
+    for (const windows of [[[other]], [[address.split("#")[0]]], [[address.replace("q=1", "q=2")]], [[address], [address]]]) {
+      rejected(request, { windows });
+    }
+    rejected(request, { ...opts, incognito: 0 });
+    rejected(request, { ...opts, count: 2 });
+  }
+  rejected(preview, { ...opts, rendererURL: other }, ["execute 101"]);
+  rejected({ ...preview, tab: "770/100/102" }, opts);
+  rejected({ ...preview, tab: "770/200/201" }, opts);
+  for (const op of ["select", "write", "grid"]) rejected({ ...preview, op }, opts);
+  for (const allowOpen of [true, undefined, null]) rejected({ ...bind, allowOpen }, opts);
+  rejected({ ...bind, allowOpen: true }, { windows: [[other]] });
+  rejected({ ...preview, allowOpen: true }, opts);
+  for (const url of ["http://www.example.org/", "https://user@www.example.org/",
+    "https://www.example.org:8443/", "https://www.example.org/\n", "https://www.example.org/\\evil"]) {
+    const invalid = browser({ windows: [[url]] });
+    assert.ok(invalid.send({ ...bind, url }).error);
+    assert.ok(invalid.send({ ...preview, url }).error);
+    assert.deepEqual(invalid.connections, []);
+  }
 });
 
 test("only the initial preview may create a tab and never repeats the open", () => {

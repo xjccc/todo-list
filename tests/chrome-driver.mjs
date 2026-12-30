@@ -21,7 +21,9 @@ function browser(options = {}) {
   let front = options.front ?? 555;
   const connections = [];
   const dispatches = [];
+  const scripts = [];
   const legacyAllocations = [];
+  let legacyScriptCalls = 0;
   const stages = [];
   const queries = { windows: 0, single: 0 };
   const checked = new Set();
@@ -82,6 +84,7 @@ function browser(options = {}) {
   function makeWindow(addresses, index, owner) {
     const id = (index + 1) * 100;
     function checkWindow(key) {
+      if (options.probeCheckFailure && stages.at(-1) === "probeCheck") throw Error("private data");
       if (options.badWindow?.[index] === key) {
         throw Object.assign(new Error("private data"), { number: options.windowDenied ? -1743 : -1728 });
       }
@@ -153,7 +156,8 @@ function browser(options = {}) {
     function wrapTab(tab) {
       return {
         valueForKey: key => key === "URL" ? tab.url() : tab.id(),
-        executeJavascript: javascript => tab.execute({ javascript }),
+        // The native object may not expose this dynamically generated selector.
+        get executeJavascript() { legacyScriptCalls++; return undefined; },
       };
     }
     function wrapWindow(win) {
@@ -213,7 +217,7 @@ function browser(options = {}) {
   const nullDescriptor = { descriptorType: tag("null") };
   const type = typeCodeValue => ({ typeCodeValue });
   const enumeration = enumCodeValue => ({ enumCodeValue });
-  const string = stringValue => ({ stringValue });
+  const string = stringValue => ({ descriptorType: tag("utxt"), stringValue });
   function record(descriptorType = tag("reco"), fields = new Map()) {
     return {
       descriptorType,
@@ -229,8 +233,25 @@ function browser(options = {}) {
       [tag("seld"), string(String(id))], [tag("from"), parent],
     ]));
   }
-  function targetWindow(params, target) {
+  function selectedId(object, kind) {
+    assert.equal(object.descriptorType, tag("obj "));
+    assert.equal(object.fields.size, 4);
+    assert.equal(object.fields.get(tag("want")).typeCodeValue, tag(kind));
+    assert.equal(object.fields.get(tag("form")).enumCodeValue, tag("ID  "));
+    const selector = object.fields.get(tag("seld"));
+    assert.equal(selector.descriptorType, tag("utxt"));
+    assert.equal(typeof selector.stringValue, "string");
+    return selector.stringValue;
+  }
+  function targetWindow(window, target) {
     assert.ok(checked.has(target.pid));
+    const id = selectedId(window, "cwin");
+    assert.equal(window.fields.get(tag("from")), nullDescriptor);
+    const win = instances[target.pid - pid].find(item => String(item.id()) === id);
+    assert.equal(win.mode(), "normal");
+    return win;
+  }
+  function insertionWindow(params, target) {
     assert.equal(params.size, 2);
     assert.equal(params.has(tag("prdt")), false);
     assert.equal(params.get(tag("kocl")).typeCodeValue, tag("CrTb"));
@@ -238,16 +259,40 @@ function browser(options = {}) {
     assert.equal(insertion.descriptorType, tag("insl"));
     assert.equal(insertion.fields.size, 2);
     assert.equal(insertion.fields.get(tag("kpos")).enumCodeValue, tag("end "));
-    const window = insertion.fields.get(tag("kobj"));
-    assert.equal(window.descriptorType, tag("obj "));
-    assert.equal(window.fields.size, 4);
-    assert.equal(window.fields.get(tag("want")).typeCodeValue, tag("cwin"));
-    assert.equal(window.fields.get(tag("form")).enumCodeValue, tag("ID  "));
-    assert.equal(window.fields.get(tag("from")), nullDescriptor);
-    const id = window.fields.get(tag("seld")).stringValue;
-    const win = instances[target.pid - pid].find(item => String(item.id()) === id);
-    assert.equal(win.mode(), "normal");
-    return win;
+    return targetWindow(insertion.fields.get(tag("kobj")), target);
+  }
+  function scriptReply(params, target, failure) {
+    assert.equal(params.size, 2);
+    const direct = params.get(tag("----"));
+    const id = selectedId(direct, "CrTb");
+    const win = targetWindow(direct.fields.get(tag("from")), target);
+    const tab = win.tabs().find(item => String(item.id()) === id);
+    assert.ok(tab);
+    const source = params.get(tag("JvSc"));
+    assert.equal(source.descriptorType, tag("utxt"));
+    assert.equal(typeof source.stringValue, "string");
+    const phase = stages.at(-1);
+    scripts.push({ phase, binding: [target.pid, win.id(), id].join("/") });
+    if (options.scriptError) return {
+      paramDescriptorForKeyword: key => key === tag("errn") ? { int32Value: options.scriptError } : nil,
+    };
+    if (options.scriptFailure) {
+      failure[0] = { valueForKey: key => ({ stringValue: String(key === "code" ? options.scriptFailure : 0) }) };
+      return nil;
+    }
+    const value = tab.execute({ javascript: source.stringValue });
+    const fault = options.replyFaultAt === phase ? options.replyFault : null;
+    if (fault === "lost") return nil;
+    return {
+      paramDescriptorForKeyword(key) {
+        if (key !== tag("----") || fault === "missing") return nil;
+        if (fault === "boolean") return { descriptorType: tag("bool"), stringValue: "ready" };
+        if (fault === "empty") return string("");
+        if (fault === "invalid") return string(null);
+        if (fault === "throw") throw Error("private data");
+        return string(value);
+      },
+    };
   }
   function descriptors() {
     return {
@@ -258,11 +303,12 @@ function browser(options = {}) {
       descriptorWithString: string,
       descriptorWithProcessIdentifier(pid) {
         preparedPid = pid;
-        return { pid };
+        return options.missingAddress ? nil : { pid };
       },
       appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(cls, action, target, ret, txn) {
-        assert.equal(cls, tag("core"));
-        assert.equal(action, tag("crel"));
+        const script = cls === tag("CrSu");
+        if (!script) assert.equal(cls, tag("core"));
+        assert.equal(action, tag(script ? "ExJa" : "crel"));
         assert.equal(ret, -1);
         assert.equal(txn, 0);
         const params = new Map();
@@ -273,9 +319,10 @@ function browser(options = {}) {
           paramDescriptorForKeyword: key => params.get(key) ?? nil,
           sendEventWithOptionsTimeoutError(flags, timeout, failure) {
             assert.equal(flags, 0x13);
-            assert.equal(timeout, 8);
+            assert.equal(timeout, script ? 6 : 8);
             assert.equal(failure[0], nil);
-            const win = targetWindow(params, target);
+            if (script) return scriptReply(params, target, failure);
+            const win = insertionWindow(params, target);
             dispatches.push({ pid: target.pid, window: String(win.id()) });
             if (options.sendError) throw Object.assign(Error("private data"), { number: options.sendError });
             if (options.replyError) return {
@@ -355,10 +402,11 @@ function browser(options = {}) {
         },
       }),
     });
+    assert.equal(legacyScriptCalls, 0);
     assert.doesNotMatch(output, /private data/);
     return JSON.parse(output);
   }
-  return { send, events, connections, stages, queries, dispatches, legacyAllocations, get front() { return front; } };
+  return { send, events, connections, stages, queries, dispatches, scripts, legacyAllocations, get front() { return front; } };
 }
 
 function rejected(request, options, expected = []) {
@@ -901,7 +949,7 @@ test("a unique exact background page in a second Chrome process works without ac
     assert.equal(b.send(view).tab, target);
     assert.deepEqual(b.events, ["execute 202", "execute 202", "page 202", "execute 202", "page 202"]);
     assert.equal(b.stages.filter(s => s === "probe").length, 1);
-    assert.deepEqual(b.stages.slice(5, 12), ["input", "process", "windows", "tabs", "verify", "probe", "execute"]);
+    assert.deepEqual(b.stages.slice(5, 13), ["input", "process", "windows", "tabs", "verify", "probe", "probeCheck", "execute"]);
     assert.match(b.send({ ...view, tab: "770/200/202" }).error, /变化/);
     assert.equal(b.events.length, 5);
   }
@@ -980,6 +1028,95 @@ test("completion with concurrent Chrome instances requires the approved tab", ()
 
 const pinnedRead = { ...firstRead, pinnedPreview: true };
 const nineUnrelated = Array.from({ length: 9 }, (_, i) => "https://other.invalid/" + i);
+
+test("probe and page execution address the exact PID, window and tab even when all local IDs collide", () => {
+  const b = browser({ instances: [[[defect]], [[defect]]], textIds: true, alias: true });
+  const binding = "771/100/101";
+  const result = JSON.stringify({ title: "模拟表格" });
+  assert.deepEqual(b.send({ ...pinnedRead, tab: binding }), { tab: binding, result });
+  assert.deepEqual(b.scripts, [{ phase: "probe", binding }, { phase: "execute", binding }]);
+  assert.deepEqual(b.events, ["execute 101", "execute 101", "page 101"]);
+  // A pinned preview is not authorization to write through duplicate tabs.
+  assert.match(b.send({ ...boundWrite, tab: binding }).error, /多个/);
+  assert.equal(b.scripts.length, 2);
+  const single = browser({ windows: [[defect]] });
+  assert.deepEqual(single.send(pinnedRead), { tab, result });
+  assert.deepEqual(single.scripts, []);
+});
+
+test("PID replacement while building the script never reaches the new process", () => {
+  for (const input of [pinnedRead, { ...pinnedRead, probe: undefined }, boundWrite]) {
+    const b = browser({ instances: [[[defect]], []], relaunchDuringMake: true });
+    assert.match(b.send(input).error, /C11/);
+    assert.deepEqual(b.scripts, []);
+    assert.deepEqual(b.events, []);
+  }
+});
+
+test("an incomplete script event cannot reach any Chrome instance", () => {
+  for (const fault of [{ missingAddress: true }, { coercionFails: true }, { dropParam: "----" }, { dropParam: "JvSc" }]) {
+    const b = browser({ instances: [[[defect]], []], ...fault });
+    assert.match(b.send(pinnedRead).error, /C11/);
+    assert.deepEqual(b.scripts, []);
+    assert.deepEqual(b.events, []);
+  }
+});
+
+test("one native script failure exposes only a bounded code and the applicable setting", () => {
+  for (const source of ["scriptError", "scriptFailure"]) {
+    for (const [number, hint] of [
+      [12, /允许来自 Apple 事件的 JavaScript/], [13, /开发者工具策略/],
+      [-1743, /自动化/], [-1744, /自动化/], [-1712, /-1712/], [-1708, /-1708/],
+      [-1728, /-1728/], [-12345, /-12345/], [87654321, /C12/],
+    ]) {
+      const b = browser({ instances: [[[defect]], [[other]]], [source]: number });
+      const { error } = b.send(pinnedRead);
+      assert.match(error, hint);
+      if (number !== -1743 && number !== -1744) assert.match(error, /C12/);
+      if (number !== 12) assert.doesNotMatch(error, /允许来自 Apple 事件的 JavaScript/);
+      assert.doesNotMatch(error, /770|771|private|https|T-3|87654321/);
+      assert.deepEqual(b.scripts, [{ phase: "probe", binding: tab }]);
+      assert.deepEqual(b.events, []);
+    }
+  }
+});
+
+test("an unusable script reply never authorizes the adapter or a replay", () => {
+  for (const replyFault of ["missing", "empty", "boolean", "invalid", "throw"]) {
+    const b = browser({ instances: [[[defect]], []], replyFaultAt: "probe", replyFault });
+    const { error } = b.send(pinnedRead);
+    assert.match(error, /C13/);
+    assert.doesNotMatch(error, /权限|自动化|允许来自|private|https/);
+    assert.deepEqual(b.scripts, [{ phase: "probe", binding: tab }]);
+    assert.deepEqual(b.events, ["execute 101"]);
+  }
+  const after = browser({ instances: [[[defect]], []], probeCheckFailure: true });
+  assert.match(after.send(pinnedRead).error, /C14/);
+  assert.deepEqual(after.events, ["execute 101"]);
+  const stale = browser({ instances: [[[defect]], []], rendererURL: other });
+  assert.match(stale.send(pinnedRead).error, /变化/);
+  assert.deepEqual(stale.events, ["execute 101"]);
+});
+
+test("losing a native reply after execution never resends, including writes and navigation", () => {
+  const binding = "771/100/101";
+  for (const request of [pinnedRead, boundWrite]) {
+    const b = browser({
+      instances: [[[other]], [[defect]]], alias: true, replyFaultAt: "execute", replyFault: "lost",
+    });
+    assert.match(b.send({ ...request, tab: binding }).error, /C12/);
+    const phases = request.probe ? ["probe", "execute"] : ["execute"];
+    assert.deepEqual(b.scripts, phases.map(phase => ({ phase, binding })));
+    assert.deepEqual(b.events, [...phases.map(() => "execute 101"), "page 101"]);
+    assert.deepEqual(b.dispatches, []);
+  }
+  const b = browser({ instances: [[], [[workbench]]], replyFaultAt: "navigate", replyFault: "lost" });
+  const { error } = b.send(initial);
+  assert.match(error, /C09/);
+  assert.match(error, /C12/);
+  assert.deepEqual(b.scripts, [{ phase: "navigate", binding: "771/100/102" }]);
+  assert.deepEqual(b.events, ["open 100", "restore 1", "navigate 102"]);
+});
 
 test("one real detail among ten tabs is reused even if JXA aliases the same window twice", () => {
   for (const instances of [[[[defect,...nineUnrelated]], []], [[[workbench, ...nineUnrelated]], [[defect, ...nineUnrelated]]]]) {

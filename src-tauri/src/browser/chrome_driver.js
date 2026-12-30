@@ -153,7 +153,6 @@ function bridgeChrome(app) {
     return {
       id: () => field(raw, "id"),
       url: () => field(raw, "URL"),
-      execute: ({ javascript }) => checked(ObjC.unwrap(raw.executeJavascript(javascript)), raw),
     };
   }
   function wrapWindow(raw) {
@@ -184,55 +183,119 @@ function missingDescriptor(value) {
   return !value || (typeof value.isNil === "function" && value.isNil());
 }
 
-// A URL on "make" or a later AppleScript setURL can bring Chrome to the
-// foreground. Only request a native new tab at the end of the bound window.
-function makeChromeTabEvent(pid, windowId) {
-  const AE = $.NSAppleEventDescriptor;
-  function record(fields, type) {
-    const result = AE.recordDescriptor;
-    for (const key of Object.keys(fields)) {
-      if (missingDescriptor(fields[key])) throw new Error("Missing Apple event field");
-      result.setDescriptorForKeyword(fields[key], aeCode(key));
-    }
-    const typed = result.coerceToDescriptorType(aeCode(type));
-    if (missingDescriptor(typed)) throw new Error("Missing Apple event record");
-    return typed;
+function chromeRecord(fields, type) {
+  const result = $.NSAppleEventDescriptor.recordDescriptor;
+  for (const key of Object.keys(fields)) {
+    if (missingDescriptor(fields[key])) throw new Error("Missing Apple event field");
+    result.setDescriptorForKeyword(fields[key], aeCode(key));
   }
-  const win = record({
-    want: AE.descriptorWithTypeCode(chromeWindows),
+  const typed = result.coerceToDescriptorType(aeCode(type));
+  if (missingDescriptor(typed)) throw new Error("Missing Apple event record");
+  return typed;
+}
+
+function chromeObject(kind, id, container) {
+  const AE = $.NSAppleEventDescriptor;
+  return chromeRecord({
+    want: AE.descriptorWithTypeCode(kind),
     form: AE.descriptorWithEnumCode(aeCode("ID  ")),
-    seld: AE.descriptorWithString(chromeId(windowId)),
-    from: AE.nullDescriptor,
+    seld: AE.descriptorWithString(chromeId(id)),
+    from: container,
   }, "obj ");
-  const location = record({ kobj: win, kpos: AE.descriptorWithEnumCode(aeCode("end ")) }, "insl");
+}
+
+function chromeWindowObject(windowId) {
+  return chromeObject(chromeWindows, windowId, $.NSAppleEventDescriptor.nullDescriptor);
+}
+
+function chromeEvent(pid, suite, command, parameters) {
+  const AE = $.NSAppleEventDescriptor;
   const address = AE.descriptorWithProcessIdentifier(pid);
   if (missingDescriptor(address)) throw new Error("Missing Chrome address");
   const event = AE.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
-    aeCode("core"), aeCode("crel"), address, -1, 0);
-  event.setParamDescriptorForKeyword(AE.descriptorWithTypeCode(chromeTabs), aeCode("kocl"));
-  event.setParamDescriptorForKeyword(location, aeCode("insh"));
-  // Without a location Chrome could default to the front window.
-  for (const key of ["kocl", "insh"]) {
-    if (missingDescriptor(event.paramDescriptorForKeyword(aeCode(key)))) {
-      throw new Error("Incomplete tab event");
-    }
+    aeCode(suite), aeCode(command), address, -1, 0);
+  for (const key of Object.keys(parameters)) {
+    const code = aeCode(key);
+    if (missingDescriptor(parameters[key])) throw new Error("Missing Chrome parameter");
+    event.setParamDescriptorForKeyword(parameters[key], code);
+    if (missingDescriptor(event.paramDescriptorForKeyword(code))) throw new Error("Incomplete Chrome event");
   }
   return event;
 }
 
-// Exactly one send. A timeout or missing reply may mean Chrome has already
-// inserted the tab. Neither case permits a second make or a different PID.
-function sendChromeTabEvent(event, windowId) {
+// A URL on "make" or a later AppleScript setURL can bring Chrome to the
+// foreground. Only request a native new tab at the end of the bound window.
+function makeChromeTabEvent(pid, windowId) {
+  const AE = $.NSAppleEventDescriptor;
+  const position = AE.descriptorWithEnumCode(aeCode("end "));
+  return chromeEvent(pid, "core", "crel", {
+    kocl: AE.descriptorWithTypeCode(chromeTabs),
+    insh: chromeRecord({ kobj: chromeWindowObject(windowId), kpos: position }, "insl"),
+  });
+}
+
+// Chrome's scripting.sdef: execute (CrSu/ExJa) targets a tab specifier,
+// with a separate JvSc text parameter. Never resolve the current active tab.
+function makeChromeScriptEvent(pid, windowId, tabId, javascript) {
+  return chromeEvent(pid, "CrSu", "ExJa", {
+    "----": chromeObject(chromeTabs, tabId, chromeWindowObject(windowId)),
+    JvSc: $.NSAppleEventDescriptor.descriptorWithString(javascript),
+  });
+}
+
+function checkedChromeReply(reply) {
+  const error = reply.paramDescriptorForKeyword(aeCode("errn"));
+  if (!missingDescriptor(error) && error.int32Value !== 0) throw { number: error.int32Value };
+  return reply;
+}
+
+// One send only. A missing reply does not mean the command was not executed.
+function sendChromeEvent(event, timeout) {
   const failure = Ref();
   // kAEWaitReply | kAENeverInteract, without kAECanSwitchLayer.
-  const reply = event.sendEventWithOptionsTimeoutError(0x13, 8, failure);
+  const reply = event.sendEventWithOptionsTimeoutError(0x13, timeout, failure);
   if (missingDescriptor(reply)) {
     const error = failure[0];
     throw { number: missingDescriptor(error) ? 0 : processInteger(error, "code") };
   }
-  const error = reply.paramDescriptorForKeyword(aeCode("errn"));
-  if (!missingDescriptor(error) && error.int32Value !== 0) throw { number: error.int32Value };
-  const tab = reply.paramDescriptorForKeyword(aeCode("----"));
+  return checkedChromeReply(reply);
+}
+
+function chromeScriptText(reply) {
+  const result = reply.paramDescriptorForKeyword(aeCode("----"));
+  // The renderer contract is always text. Never coerce a number, boolean,
+  // missing value or object specifier into an apparently valid receipt.
+  if (missingDescriptor(result) ||
+      result.descriptorType !== $.NSAppleEventDescriptor.descriptorWithString("ready").descriptorType) {
+    throw new Error("Unexpected Chrome script reply");
+  }
+  return ObjC.unwrap(result.stringValue);
+}
+
+function executeTabScript(target, tabId, javascript) {
+  let failure = "C11";
+  try {
+    const event = target.pidBound ? makeChromeScriptEvent(target.pid, target.id, tabId, javascript) : null;
+    if (target.pidBound) {
+      // A PID alone is not an application identity across a Chrome restart.
+      const current = $.NSRunningApplication.runningApplicationWithProcessIdentifier(target.pid);
+      if (!current || !target.app.isEqual(current) || chromePID(current) !== target.pid) {
+        throw new Error("Chrome process changed");
+      }
+    }
+    failure = "C12";
+    const result = target.pidBound ? sendChromeEvent(event, 6) : target.tab.execute({ javascript });
+    failure = "C13";
+    const text = target.pidBound ? chromeScriptText(result) : result;
+    if (typeof text !== "string" || !text.length) throw new Error("Empty Chrome script reply");
+    return text;
+  } catch (err) {
+    throw { scriptFailure: failure, number: err && err.number };
+  }
+}
+
+function sendChromeTabEvent(event, windowId) {
+  const tab = sendChromeEvent(event, 8).paramDescriptorForKeyword(aeCode("----"));
   // Some successful replies omit a stable tab ID. Still require the unique
   // inventory addition and exact URL in the same window below.
   if (missingDescriptor(tab) || tab.descriptorType !== aeCode("obj ")) return null;
@@ -445,7 +508,7 @@ function navigatePreview(target, added, url, targets, tookFocus) {
     if (!isAppend(originalIds, ids, createdId) || !Number.isInteger(selected)
         || selected < 1 || selected >= ids.length) return unverifiedTab;
     if (tookFocus()) return focusChanged;
-    const result = tab.execute({ javascript });
+    const result = executeTabScript({ ...target, tab }, createdId, javascript);
     if (result === "loading") continue;
     if (result === "changed") return customPage;
     if (result !== "navigating") throw new Error("Unknown navigation result");
@@ -541,7 +604,7 @@ function scanIssue(step, err) {
 function inventory(targets, pinned, wiki, allowPartial) {
   const windows = [];
   let issue;
-  for (const { pid } of targets) {
+  for (const { pid, app } of targets) {
     if (pinned && !pinned.startsWith(pid + "/")) continue;
     let chrome, entries;
     try {
@@ -566,7 +629,7 @@ function inventory(targets, pinned, wiki, allowPartial) {
         if (seenWindows.has(id)) continue;
         seenWindows.add(id);
         if (pinned && !pinned.startsWith(pid + "/" + id + "/")) continue;
-        windows.push({ pid, id, chrome, win, pidBound: targets.length > 1, position: ++position });
+        windows.push({ pid, app, id, chrome, win, pidBound: targets.length > 1, position: ++position });
       } catch (err) {
         issue = scanIssue(step, err);
         if (!allowPartial && !pinned) return issue;
@@ -662,24 +725,46 @@ function dispatch(r) {
       || windows[0].win.id() !== match.win.id())) return changed;
 
   // Also check the committed URL inside the renderer, after Apple event delivery.
-  const javascript = "location.href === " + JSON.stringify(r.url) + " && (\n" + r.code + "\n)";
+  const [, windowId, tabId] = tab.split("/");
+  if (windowId !== match.id) return changed;
+  const exact = "location.href === " + JSON.stringify(r.url);
+  const javascript = exact + " ? (\n" + r.code + '\n) : "different-url"';
   const loading = r.site === "yunxiao" && r.op === "read"
     ? '("about:blank" === location.href || ' + JSON.stringify(nativeNewTabs)
       + '.includes(location.href)) ? JSON.stringify({wait:true}) : ' : "";
   if (r.probe) {
     mark("probe");
-    const probe = match.tab.execute({ javascript: loading + "location.href === " + JSON.stringify(r.url) + ' && "ready"' });
-    if (match.win.mode() !== "normal" || [pid, match.win.id(), match.tab.id()].join("/") !== tab || match.tab.url() !== r.url) return changed;
+    const probe = executeTabScript(match, tabId, loading + exact + ' ? "ready" : "different-url"');
+    mark("probeCheck");
+    if (targetError(targets, match.win) || tabKey(match) !== tab || match.tab.url() !== r.url) return changed;
     if (gainedFocus(front, pid)) return focusChanged;
     if (loading && probe === JSON.stringify({ wait: true })) return { tab, result: probe };
-    if (probe !== "ready") return changed;
+    if (probe === "different-url") return changed;
+    if (probe !== "ready") return { error: "Chrome 脚本检测回执无效，未读取页面（C13）" };
   }
   mark("execute");
-  const result = match.tab.execute({ javascript: loading + javascript });
+  const result = executeTabScript(match, tabId, loading + javascript);
   mark("receipt");
-  if (typeof result !== "string" || match.tab.url() !== r.url) return changed;
+  if (result === "different-url" || tabKey(match) !== tab || match.tab.url() !== r.url) return changed;
   if (gainedFocus(front, pid)) return focusChanged;
   return { tab, result };
+}
+
+// Only explicit Chrome script errors describe a profile preference (12) or
+// a DevTools restriction (13). Other failures do not imply missing consent.
+function scriptError(err) {
+  const code = err.scriptFailure;
+  const number = err.number;
+  const detail = Number.isInteger(number) && number !== 0 && Math.abs(number) <= 32767
+    ? "，错误 " + number : "";
+  const hint = "（" + (stage === "navigate" ? "C09 / " : "") + code + detail + "）";
+  if (code === "C11") return "Chrome 脚本请求准备失败，未发送" + hint;
+  if (code === "C13") return "Chrome 脚本回执无效，未重试" + hint;
+  if (number === 12) return "请在目标 Chrome 窗口的「显示 → 开发者」中开启「允许来自 Apple 事件的 JavaScript」" + hint;
+  if (number === 13) return "目标页面的 Chrome 开发者工具策略不允许执行脚本" + hint;
+  const action = stage === "probe" ? "脚本检测" : stage === "navigate" ? "新标签页跳转" : "页面脚本";
+  if (number === -1712) return "Chrome " + action + "超时，未重试" + hint;
+  return "Chrome " + action + "未能确认结果，未重试" + hint;
 }
 
 function run() {
@@ -708,18 +793,10 @@ function run() {
       return JSON.stringify({ error: "新标签页创建结果未确认，请先核对 Chrome，未重试（C07" + code + "）" });
     }
     if (stage === "confirm") return JSON.stringify({ error: "无法核对 Chrome 新标签页，未重试（C08）" });
-    if (stage === "navigate") {
-      if (err && err.number === 12) {
-        return JSON.stringify({ error: "新标签页未跳转，请在 Chrome「显示 → 开发者」中检查「允许来自 Apple 事件的 JavaScript」（C09）" });
-      }
-      if (err && err.number === 13) {
-        return JSON.stringify({ error: "Chrome 的开发者工具策略不允许脚本跳转，请在目标窗口核对浏览器设置（C09）" });
-      }
-      return JSON.stringify({ error: "Chrome 新标签页跳转未确认，请核对页面及「允许来自 Apple 事件的 JavaScript」，未重试（C09）" });
-    }
+    if (err && err.scriptFailure) return JSON.stringify({ error: scriptError(err) });
+    if (stage === "navigate") return JSON.stringify({ error: "Chrome 新标签页跳转未确认，未重试（C09）" });
+    if (stage === "probeCheck") return JSON.stringify({ error: "Chrome 脚本检测后无法核实原标签，已停止读取（C14）" });
     if (stage === "verify" || stage === "receipt") return JSON.stringify(changed);
-    if (stage === "probe") return JSON.stringify({ error: "Chrome 未通过脚本检测，请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」" });
-    if (stage === "execute" && r.probe) return JSON.stringify({ error: "Chrome 已通过脚本检测，但读取页面失败，请检查页面是否加载完成" });
-    return JSON.stringify({ error: "请核对 Chrome 页面及「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」权限" });
+    return JSON.stringify({ error: "无法核实 Chrome 页面状态，未重试" });
   }
 }

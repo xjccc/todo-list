@@ -35,9 +35,8 @@ fn timeout_message(stages: &[u8]) -> &'static str {
         Some("confirm") => "核对 Chrome 新标签页超时（C08），请检查已打开的页面，勿重复操作",
         Some("navigate") => "Chrome 新标签页跳转超时（C09），请核对页面，勿重复操作",
         Some("verify") => "核对 Chrome 目标标签页超时，请检查该页面是否仍然打开",
-        Some("probe") => {
-            "Chrome 未响应脚本检测。请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」及页面状态"
-        }
+        Some("probe") => "Chrome 脚本检测超时，未继续读取（C12）",
+        Some("probeCheck") => "脚本检测后核对原标签超时，未继续读取（C14）",
         Some("execute") => "Chrome 页面脚本响应超时，请等待目标页面加载完成后再试",
         Some("receipt") => "核对 Chrome 页面返回结果超时，请检查目标页面状态",
         _ => "启动 Chrome 自动化工具超时，请检查系统自动化工具状态",
@@ -209,8 +208,10 @@ fn timeout_hints_use_only_known_stages() {
     assert!(confirming.contains("C08") && confirming.contains("勿重复"));
     let navigating = timeout_message(b"confirm\nnavigate\n");
     assert!(navigating.contains("C09") && navigating.contains("勿重复"));
-    assert!(timeout_message(b"verify\nprobe\n").contains("JavaScript"));
-    let after_probe = timeout_message(b"verify\nprobe\nexecute\n");
+    let probe = timeout_message(b"verify\nprobe\n");
+    assert!(probe.contains("C12") && !probe.contains("权限") && !probe.contains("允许"));
+    assert!(timeout_message(b"probe\nprobeCheck\n").contains("C14"));
+    let after_probe = timeout_message(b"verify\nprobe\nprobeCheck\nexecute\n");
     assert!(after_probe.contains("脚本") && !after_probe.contains("权限"));
     assert!(!timeout_message(b"private data").contains("private"));
 }
@@ -418,6 +419,43 @@ function run() {
     throw new Error("Expected window by ID");
   if (!missingDescriptor(param("prdt")) || !missingDescriptor(param("data")))
     throw new Error("New tab must not carry navigation properties");
+
+  // Inspect native script events and synthetic replies without contacting Chrome.
+  const AE = $.NSAppleEventDescriptor;
+  const source = 'JSON.stringify({title:"待办"})';
+  const execute = makeChromeScriptEvent(pid, "101", "202", source);
+  const scriptAddress = execute.attributeDescriptorForKeyword(aeCode("addr"));
+  if (scriptAddress.descriptorType !== target.descriptorType || !scriptAddress.data.isEqualToData(target.data))
+    throw new Error("Wrong script process");
+  if (execute.eventClass !== aeCode("CrSu") || execute.eventID !== aeCode("ExJa") ||
+      ObjC.unwrap(execute.paramDescriptorForKeyword(aeCode("JvSc")).stringValue) !== source)
+    throw new Error("Wrong script command");
+  function verifyObject(object, kind, expected) {
+    const selected = field(object, "seld");
+    if (object.descriptorType !== aeCode("obj ") || field(object, "want").typeCodeValue !== aeCode(kind) ||
+        field(object, "form").enumCodeValue !== aeCode("ID  ") ||
+        selected.descriptorType !== AE.descriptorWithString(expected).descriptorType ||
+        ObjC.unwrap(selected.stringValue) !== expected) throw new Error("Unexpected object");
+    return field(object, "from");
+  }
+  const parent = verifyObject(execute.paramDescriptorForKeyword(aeCode("----")), "CrTb", "202");
+  if (verifyObject(parent, "cwin", "101").descriptorType !== aeCode("null"))
+    throw new Error("Unexpected script container");
+  const reply = AE.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
+    aeCode("aevt"), aeCode("ansr"), target, -1, 0);
+  const expected = JSON.stringify({title:"待办"});
+  reply.setParamDescriptorForKeyword(AE.descriptorWithString(expected), aeCode("----"));
+  if (chromeScriptText(checkedChromeReply(reply)) !== expected) throw new Error("Wrong script reply");
+  reply.setParamDescriptorForKeyword(AE.descriptorWithInt32(1), aeCode("----"));
+  let rejected = false;
+  try { chromeScriptText(checkedChromeReply(reply)); } catch (_) { rejected = true; }
+  if (!rejected) throw new Error("Non-text reply accepted");
+  for (const code of [12, 13, -1712]) {
+    reply.setParamDescriptorForKeyword(AE.descriptorWithInt32(code), aeCode("errn"));
+    let actual;
+    try { checkedChromeReply(reply); } catch (error) { actual = error.number; }
+    if (actual !== code) throw new Error("Wrong script error code");
+  }
   return "ok";
 }
 "#;

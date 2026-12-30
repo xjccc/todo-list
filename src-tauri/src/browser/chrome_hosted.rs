@@ -127,7 +127,7 @@ function run(argv) {
     step = "IDENTITY";
     const targets = [{ pid, app }];
     if (targetError(targets, win)) return step;
-    const destination = { pid, win, chrome, id, pidBound: true };
+    const destination = { pid, app, win, chrome, id, pidBound: true };
     const url = "about:blank#todo-preview";
     const inFront = () => app.isEqual($.NSWorkspace.sharedWorkspace.frontmostApplication);
     const wasInFront = inFront();
@@ -145,17 +145,20 @@ function run(argv) {
     step = "TAB_REUSE";
     const reused = findTab([destination], url);
     if (!reused || !reused.tab || tabKey(reused) !== tabKey(created) || win.activeTabIndex() !== 1) return step;
+    step = "TAB_PROBE";
+    const probe = executeTabScript(reused, after[1],
+      "location.href === " + JSON.stringify(url) + ' ? "ready" : "different-url"');
+    if (probe !== "ready" || tabKey(reused) !== tabKey(created) || reused.tab.url() !== url ||
+        win.activeTabIndex() !== 1 || (!wasInFront && inFront())) return step;
     return wasInFront ? "PASS_FOCUS_UNTESTED" : "PASS";
   } catch (error) {
     if (automationDenied(error)) return "SKIP_TCC";
     if (step === "TAB_CREATE" && stage === "make") return "TAB_MAKE";
     if (step === "TAB_CREATE" && stage === "insert") return "TAB_INSERT";
     if (step === "TAB_CREATE" && stage === "confirm") return "TAB_CONFIRM";
-    if (step === "TAB_CREATE" && stage === "navigate") {
-      // Chrome reports disabled Apple-event JavaScript / DevTools policies.
-      if (error.number === 12 || error.number === 13) return "SKIP_JS";
-      return "TAB_NAVIGATE";
-    }
+    // Only an explicit Chrome script error can indicate a disabled preference.
+    if (error.scriptFailure === "C12" && (error.number === 12 || error.number === 13)) return "SKIP_JS";
+    if (step === "TAB_CREATE" && stage === "navigate") return "TAB_NAVIGATE";
     return step;
   }
 }
@@ -184,7 +187,7 @@ function run(argv) {
             "IDENTITY" => "SKIP_UNAVAILABLE",
             stage @ ("BRIDGE" | "WINDOWS" | "MODE" | "WINDOW_ID" | "TABS" | "TAB_ID"
             | "TAB_URL" | "TAB_CREATE" | "TAB_MAKE" | "TAB_INSERT" | "TAB_CONFIRM"
-            | "TAB_FOCUS" | "TAB_NAVIGATE" | "TAB_RESTORE" | "TAB_REUSE") => {
+            | "TAB_FOCUS" | "TAB_NAVIGATE" | "TAB_RESTORE" | "TAB_REUSE" | "TAB_PROBE") => {
                 panic!("CHROME_{stage}")
             }
             _ => panic!("CHROME_OUTPUT"),

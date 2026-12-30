@@ -30,6 +30,9 @@ fn timeout_message(stages: &[u8]) -> &'static str {
         Some("windows") => "连接 Chrome 窗口超时，请检查系统自动化授权及待处理的授权弹窗",
         Some("tabs") => "获取 Chrome 标签页地址超时，请检查浏览器是否仍能正常操作",
         Some("open") => "确认新标签页超时，请先检查 Chrome 中已打开的页面",
+        Some("make") => "准备 Chrome 新标签页超时（C06），未发送新开请求",
+        Some("insert") => "发送 Chrome 新开请求超时（C07），请核对已打开的页面，勿重复操作",
+        Some("confirm") => "核对 Chrome 新标签页超时（C08），请检查已打开的页面，勿重复操作",
         Some("verify") => "核对 Chrome 目标标签页超时，请检查该页面是否仍然打开",
         Some("probe") => {
             "Chrome 未响应脚本检测。请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」及页面状态"
@@ -197,6 +200,12 @@ pub(crate) fn checked_reply(
 fn timeout_hints_use_only_known_stages() {
     assert!(timeout_message(b"input\nprocess\nwindows\n").contains("授权"));
     assert!(timeout_message(b"windows\ntabs\n").contains("标签页"));
+    let preparing = timeout_message(b"open\nmake\n");
+    assert!(preparing.contains("C06") && preparing.contains("未发送"));
+    let sending = timeout_message(b"open\nmake\ninsert\n");
+    assert!(sending.contains("C07") && sending.contains("勿重复"));
+    let confirming = timeout_message(b"open\nmake\ninsert\nconfirm\n");
+    assert!(confirming.contains("C08") && confirming.contains("勿重复"));
     assert!(timeout_message(b"verify\nprobe\n").contains("JavaScript"));
     let after_probe = timeout_message(b"verify\nprobe\nexecute\n");
     assert!(after_probe.contains("脚本") && !after_probe.contains("权限"));
@@ -371,6 +380,55 @@ function run() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn jxa_constructs_a_pid_bound_chrome_tab_event_without_sending_it() {
+    // Target osascript itself. Inspect the real Foundation descriptors even
+    // on machines without Chrome or an automation grant.
+    let (driver, _) = include_str!("chrome_driver.js")
+        .split_once("function run()")
+        .unwrap();
+    let check = r#"
+function run() {
+  const pid = processInteger($.NSProcessInfo.processInfo, "processIdentifier");
+  const url = "about:blank#todo-preview";
+  const event = makeChromeTabEvent(pid, "101", url);
+  const param = key => event.paramDescriptorForKeyword(aeCode(key));
+  const field = (record, key) => record.descriptorForKeyword(aeCode(key));
+  const address = event.attributeDescriptorForKeyword(aeCode("addr"));
+  const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
+  if (address.descriptorType !== target.descriptorType || !address.data.isEqualToData(target.data))
+    throw new Error("Wrong Chrome process address");
+  if (event.eventClass !== aeCode("core") || event.eventID !== aeCode("crel") ||
+      param("kocl").typeCodeValue !== chromeTabs)
+    throw new Error("Expected make tab");
+  const location = param("insh");
+  if (location.descriptorType !== aeCode("insl") || field(location, "kpos").enumCodeValue !== aeCode("end "))
+    throw new Error("Expected append position");
+  const win = field(location, "kobj");
+  const selector = field(win, "seld");
+  if (win.descriptorType !== aeCode("obj ") || field(win, "want").typeCodeValue !== chromeWindows ||
+      field(win, "from").descriptorType !== aeCode("null") || field(win, "form").enumCodeValue !== aeCode("ID  ") ||
+      selector.descriptorType !== $.NSAppleEventDescriptor.descriptorWithString("101").descriptorType ||
+      ObjC.unwrap(selector.stringValue) !== "101")
+    throw new Error("Expected window by ID");
+  if (ObjC.unwrap(field(param("prdt"), "URL ").stringValue) !== url)
+    throw new Error("Wrong tab URL");
+  return "ok";
+}
+"#;
+    let result = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &format!("{driver}{check}")])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
 }
 
 #[cfg(all(test, target_os = "macos"))]

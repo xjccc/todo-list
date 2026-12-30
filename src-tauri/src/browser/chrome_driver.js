@@ -120,8 +120,7 @@ function isYunxiao(address) {
 }
 
 // JXA's Application(pid) can resolve multiple PIDs to the same app. For
-// simultaneous instances use a separate, PID-addressed Scripting Bridge
-// connection throughout discovery, tab creation and script execution.
+// simultaneous instances bind discovery, tab creation and execution by PID.
 function processChrome(pid) {
   ObjC.import("ScriptingBridge");
   const app = $.SBApplication.alloc.initWithProcessIdentifier(pid);
@@ -162,10 +161,6 @@ function bridgeChrome(app) {
     const tabs = () => objects(collection()).map(wrapTab);
     tabs.url = () => list(collection(), "URL");
     tabs.id = () => list(collection(), "id");
-    tabs.push = tab => {
-      collection().addObject(tab.raw);
-      checked(true);
-    };
     return {
       tabs,
       id: () => field(raw, "id"),
@@ -176,11 +171,85 @@ function bridgeChrome(app) {
   }
   return {
     windows: () => objects(app.elementArrayWithCode(chromeWindows)).map(wrapWindow),
-    Tab({ url }) {
-      const raw = app.classForScriptingClass("tab").alloc.initWithProperties({ URL: url });
-      return { raw, id: () => field(raw, "id") };
-    },
   };
+}
+
+// Four-character Apple event codes include significant trailing spaces.
+function aeCode(name) {
+  return name.charCodeAt(0) * 0x1000000 + name.charCodeAt(1) * 0x10000
+    + name.charCodeAt(2) * 0x100 + name.charCodeAt(3);
+}
+
+function missingDescriptor(value) {
+  return !value || (typeof value.isNil === "function" && value.isNil());
+}
+
+// Chrome's scripting dictionary defines make (core/crel), tab (CrTb) and
+// URL (URL ). Describe the destination explicitly without allocating a
+// Scripting Bridge proxy for a tab which doesn't exist yet.
+function makeChromeTabEvent(pid, windowId, url) {
+  const AE = $.NSAppleEventDescriptor;
+  function record(fields, type) {
+    const result = AE.recordDescriptor;
+    for (const key of Object.keys(fields)) {
+      if (missingDescriptor(fields[key])) throw new Error("Missing Apple event field");
+      result.setDescriptorForKeyword(fields[key], aeCode(key));
+    }
+    if (!type) return result;
+    const typed = result.coerceToDescriptorType(aeCode(type));
+    if (missingDescriptor(typed)) throw new Error("Missing Apple event record");
+    return typed;
+  }
+  const win = record({
+    want: AE.descriptorWithTypeCode(chromeWindows),
+    form: AE.descriptorWithEnumCode(aeCode("ID  ")),
+    seld: AE.descriptorWithString(chromeId(windowId)),
+    from: AE.nullDescriptor,
+  }, "obj ");
+  const location = record({ kobj: win, kpos: AE.descriptorWithEnumCode(aeCode("end ")) }, "insl");
+  const properties = record({ "URL ": AE.descriptorWithString(url) });
+  const address = AE.descriptorWithProcessIdentifier(pid);
+  if (missingDescriptor(address)) throw new Error("Missing Chrome address");
+  const event = AE.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
+    aeCode("core"), aeCode("crel"), address, -1, 0);
+  event.setParamDescriptorForKeyword(AE.descriptorWithTypeCode(chromeTabs), aeCode("kocl"));
+  event.setParamDescriptorForKeyword(location, aeCode("insh"));
+  event.setParamDescriptorForKeyword(properties, aeCode("prdt"));
+  // Chrome treats location and properties as optional. Never send an event
+  // that might silently default to the front window or a blank tab.
+  for (const key of ["kocl", "insh", "prdt"]) {
+    if (missingDescriptor(event.paramDescriptorForKeyword(aeCode(key)))) {
+      throw new Error("Incomplete tab event");
+    }
+  }
+  return event;
+}
+
+// Exactly one send. A timeout or missing reply may mean Chrome has already
+// inserted the tab. Neither case permits a second make or a different PID.
+function sendChromeTabEvent(event, windowId) {
+  const failure = Ref();
+  // kAEWaitReply | kAENeverInteract, without kAECanSwitchLayer.
+  const reply = event.sendEventWithOptionsTimeoutError(0x13, 8, failure);
+  if (missingDescriptor(reply)) {
+    const error = failure[0];
+    throw { number: missingDescriptor(error) ? 0 : processInteger(error, "code") };
+  }
+  const error = reply.paramDescriptorForKeyword(aeCode("errn"));
+  if (!missingDescriptor(error) && error.int32Value !== 0) throw { number: error.int32Value };
+  const tab = reply.paramDescriptorForKeyword(aeCode("----"));
+  // Some successful replies omit a stable tab ID. Still require the unique
+  // inventory addition and exact URL in the same window below.
+  if (missingDescriptor(tab) || tab.descriptorType !== aeCode("obj ")) return null;
+  const field = (object, key) => object.descriptorForKeyword(aeCode(key));
+  if (field(tab, "form").enumCodeValue !== aeCode("ID  ")) return null;
+  const win = field(tab, "from");
+  if (field(tab, "want").typeCodeValue !== chromeTabs || field(win, "want").typeCodeValue !== chromeWindows
+      || field(win, "form").enumCodeValue !== aeCode("ID  ")
+      || chromeId(ObjC.unwrap(field(win, "seld").stringValue)) !== windowId) {
+    throw new Error("Unexpected Chrome tab");
+  }
+  return chromeId(ObjC.unwrap(field(tab, "seld").stringValue));
 }
 
 // Chrome declares text IDs. Some versions bridge them as numbers.
@@ -326,16 +395,16 @@ function restoreSelection(previous, win, createdId) {
     win.activeTabIndex = previous.index;
   } catch (err) {
     if (automationDenied(err)) throw err;
-    return { error: "Chrome 已新开标签页，未能恢复原选中标签，请核对当前页面" };
+    return { error: "Chrome 已新开标签页，未能恢复原选中标签，请核对当前页面（C08）" };
   }
 }
 
 // Chrome may not expose a new ID immediately. Require exactly one new
 // object in this window and never adopt a different matching URL.
-function openPreview(target, url) {
-  const { win, chrome } = target;
+function openPreview(target, url, targets) {
+  const { win, chrome, id, pid, pidBound } = target;
   const unconfirmed = { error: "无法核对 Chrome 原选中标签，未新开页面" };
-  let previous, created, before;
+  let previous, before;
   try {
     const ids = previewIds(win, 1);
     const index = win.activeTabIndex();
@@ -344,33 +413,41 @@ function openPreview(target, url) {
     const tabs = win.tabs();
     if (tabs.length !== ids.length || chromeId(tabs[index - 1].id()) !== ids[index - 1]) return unconfirmed;
     previous = { ids, index };
-    created = chrome.Tab({ url });
-    if (win.mode() !== "normal" || win.activeTabIndex() !== index) return unconfirmed;
   } catch (err) {
     if (automationDenied(err)) throw err;
-    if (previous && !created) return { error: "Chrome 无法准备新标签页，未打开详情" };
     return unconfirmed;
   }
-  win.tabs.push(created);
+  mark("make");
+  const created = pidBound ? makeChromeTabEvent(pid, id, url) : chrome.Tab({ url });
+  if (!created || targetError(targets, win) || chromeId(win.id()) !== id
+      || win.activeTabIndex() !== previous.index) return unconfirmed;
+  mark("insert");
   let newId;
-  try { newId = created.id(); } catch (err) {
-    if (automationDenied(err)) throw err;
-    // Verify by inventory below. Never issue another creation event.
+  if (pidBound) {
+    newId = sendChromeTabEvent(created, id);
+  } else {
+    win.tabs.push(created);
+    try { newId = created.id(); } catch (err) {
+      if (automationDenied(err)) throw err;
+      // Verify by inventory below. Never issue another creation event.
+    }
   }
+  mark("confirm");
+  const invalid = { error: "Chrome 新标签页或目标窗口已变化，请核对已打开的页面（C08）" };
   const known = newId == null || newId === "" || newId === 0 || newId === "0" ? null : chromeId(newId);
-  if (known && before.has(known)) return changed;
+  if (known && before.has(known)) return invalid;
   let tab;
   for (let attempt = 0; attempt <= 10; attempt++) {
     if (attempt) delay(0.15);
-    if (win.mode() !== "normal") return changed;
+    if (win.mode() !== "normal" || chromeId(win.id()) !== id) return invalid;
     if (!tab) {
       const after = previewIds(win);
       const added = after.filter(id => !before.has(id));
       if (after.length === before.size && added.length === 0) continue;
       if (after.length !== before.size + 1 || new Set(after).size !== after.length ||
-          added.length !== 1 || (known && known !== added[0])) return changed;
+          added.length !== 1 || (known && known !== added[0])) return invalid;
       tab = win.tabs()[after.indexOf(added[0])];
-      if (!tab || chromeId(tab.id()) !== added[0]) return changed;
+      if (!tab || chromeId(tab.id()) !== added[0]) return invalid;
       if (known) {
         const error = restoreSelection(previous, win, known);
         if (error) return error;
@@ -384,7 +461,7 @@ function openPreview(target, url) {
       return { ...target, tab };
     }
   }
-  return { error: "未能确认新标签页，请核对 Chrome 已打开的页面" };
+  return { error: "未能确认新标签页，请核对 Chrome 已打开的页面（C08）" };
 }
 
 function automationDenied(err) {
@@ -433,7 +510,7 @@ function inventory(targets, pinned, wiki, allowPartial) {
         if (seenWindows.has(id)) continue;
         seenWindows.add(id);
         if (pinned && !pinned.startsWith(pid + "/" + id + "/")) continue;
-        windows.push({ pid, chrome, win, position: ++position });
+        windows.push({ pid, id, chrome, win, pidBound: targets.length > 1, position: ++position });
       } catch (err) {
         issue = scanIssue(step, err);
         if (!allowPartial && !pinned) return issue;
@@ -491,7 +568,7 @@ function dispatch(r) {
     mark("open");
     if (choice && !validDestination(choice, r.windowAnchor)) return changed;
     if (r.background) {
-      match = openPreview(target, r.url);
+      match = openPreview(target, r.url, targets);
     } else {
       win.tabs.push(chrome.Tab({ url: r.url }));
       match = findTab(windows, r.url);
@@ -563,6 +640,13 @@ function run() {
     if (stage === "windows") return JSON.stringify({ error: "无法连接 Chrome 普通窗口，请核对系统自动化授权及浏览器状态" });
     if (stage === "tabs") return JSON.stringify({ error: "无法获取 Chrome 标签页地址，请检查窗口及标签页状态" });
     if (stage === "open") return JSON.stringify({ error: "无法确认新标签页，请先核对 Chrome 已打开的页面" });
+    if (stage === "make") return JSON.stringify({ error: "Chrome 无法准备新标签页，未发送创建请求（C06）" });
+    if (stage === "insert") {
+      const code = err && Number.isInteger(err.number) && err.number < 0 && err.number >= -32768
+        ? "，系统错误 " + err.number : "";
+      return JSON.stringify({ error: "新标签页创建结果未确认，请先核对 Chrome，未重试（C07" + code + "）" });
+    }
+    if (stage === "confirm") return JSON.stringify({ error: "无法核对 Chrome 新标签页，未重试（C08）" });
     if (stage === "verify" || stage === "receipt") return JSON.stringify(changed);
     if (stage === "probe") return JSON.stringify({ error: "Chrome 未通过脚本检测，请核对「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」" });
     if (stage === "execute" && r.probe) return JSON.stringify({ error: "Chrome 已通过脚本检测，但读取页面失败，请检查页面是否加载完成" });

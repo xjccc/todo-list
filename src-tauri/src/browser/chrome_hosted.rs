@@ -1,5 +1,5 @@
 //! Only exercise a blank temporary Chrome on a manually dispatched, hosted Mac.
-//! A missing automation grant is reported separately from a successful scan.
+//! A missing automation grant is reported separately from a successful append.
 #[test]
 fn isolated_chrome_bridge() {
     use crate::local_tool::{Failure, Scratch, exchange};
@@ -111,18 +111,47 @@ function run(argv) {
     step = "MODE";
     if (win.mode() !== "normal") return step;
     step = "WINDOW_ID";
-    chromeId(win.id());
+    const id = chromeId(win.id());
     step = "TABS";
     const tabs = win.tabs();
     if (tabs.length !== 1) return step;
     step = "TAB_ID";
-    const ids = win.tabs.id();
-    if (ids.length !== 1 || chromeId(ids[0]) !== chromeId(tabs[0].id())) return step;
+    const ids = previewIds(win, 1);
+    if (ids.length !== 1 || ids[0] !== chromeId(tabs[0].id()) || win.activeTabIndex() !== 1) return step;
     step = "TAB_URL";
     const urls = win.tabs.url();
     if (urls.length !== 1 || urls[0] !== "about:blank" || tabs[0].url() !== urls[0]) return step;
+
+    // Use the production PID-bound creation route against the isolated child
+    // only. Never route through Application(pid) or operate on another window.
+    step = "IDENTITY";
+    const targets = [{ pid, app }];
+    if (targetError(targets, win)) return step;
+    const destination = { pid, win, chrome, id, pidBound: true };
+    const url = "about:blank#todo-preview";
+    const inFront = () => app.isEqual($.NSWorkspace.sharedWorkspace.frontmostApplication);
+    const wasInFront = inFront();
+    step = "TAB_CREATE";
+    const created = openPreview(destination, url, targets);
+    if (created.error) return stage === "confirm" ? "TAB_CONFIRM" : step;
+    step = "TAB_CONFIRM";
+    const after = previewIds(win);
+    if (after.length !== 2 || after[0] !== ids[0] || after[1] === ids[0] ||
+        after[1] !== chromeId(created.tab.id()) || win.tabs()[0].url() !== urls[0] ||
+        created.tab.url() !== url || chromeId(win.id()) !== id || targetError(targets, win)) return step;
+    step = "TAB_RESTORE";
+    if (win.activeTabIndex() !== 1 || (!wasInFront && inFront())) return step;
+    step = "TAB_REUSE";
+    const reused = findTab([destination], url);
+    if (!reused || !reused.tab || tabKey(reused) !== tabKey(created) || win.activeTabIndex() !== 1) return step;
     return "PASS";
-  } catch (_) { return step; }
+  } catch (error) {
+    if (automationDenied(error)) return "SKIP_TCC";
+    if (step === "TAB_CREATE" && stage === "make") return "TAB_MAKE";
+    if (step === "TAB_CREATE" && stage === "insert") return "TAB_INSERT";
+    if (step === "TAB_CREATE" && stage === "confirm") return "TAB_CONFIRM";
+    return step;
+  }
 }
 "#;
     let mut jxa = Command::new("/usr/bin/osascript")
@@ -146,7 +175,8 @@ function run(argv) {
             "SKIP_PREFLIGHT" => "SKIP_PREFLIGHT",
             "IDENTITY" => "SKIP_UNAVAILABLE",
             stage @ ("BRIDGE" | "WINDOWS" | "MODE" | "WINDOW_ID" | "TABS" | "TAB_ID"
-            | "TAB_URL") => panic!("CHROME_{stage}"),
+            | "TAB_URL" | "TAB_CREATE" | "TAB_MAKE" | "TAB_INSERT" | "TAB_CONFIRM"
+            | "TAB_RESTORE" | "TAB_REUSE") => panic!("CHROME_{stage}"),
             _ => panic!("CHROME_OUTPUT"),
         },
         Err(Failure::Timeout) => panic!("CHROME_TIMEOUT"),

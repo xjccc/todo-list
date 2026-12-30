@@ -19,10 +19,13 @@ function browser(options = {}) {
   const { pid = 770, count = options.instances?.length ?? 1, windows = [[url]] } = options;
   const events = [];
   const connections = [];
+  const dispatches = [];
+  const legacyAllocations = [];
   const stages = [];
   const queries = { windows: 0, single: 0 };
   const checked = new Set();
   let observedTabs = false;
+  let preparedPid;
   function runningApp({
     processIdentifier = pid, terminated = false, activationPolicy = 0,
     bundleIdentifier = "com.google.Chrome", instance = processIdentifier,
@@ -141,10 +144,6 @@ function browser(options = {}) {
         if (options.idSelectorError) throw Object.assign(Error("private data"), { number: options.idSelectorError });
         return win.tabs.id();
       });
-      items.addObject = object => {
-        win.tabs.push(object);
-        object.valueForKey = () => object.id?.();
-      };
       return {
         elementArrayWithCode(code) {
           assert.equal(code, 0x43725462);
@@ -181,9 +180,104 @@ function browser(options = {}) {
         return array(() => instances[id - pid].map(wrapWindow));
       },
       classForScriptingClass(name) {
-        assert.equal(name, "tab");
-        if (fault === "prepare") throw Error("private data");
-        return {alloc:{initWithProperties: ({URL}) => ({url:URL})}};
+        legacyAllocations.push({ pid: id, name });
+        throw Error("private data");
+      },
+    };
+  }
+  // Validate the actual Apple event wire keys independently of the driver.
+  // A successful send modifies only the addressed PID/window's SB inventory.
+  const tag = name => [...name].reduce((n, ch) => n * 256 + ch.charCodeAt(0), 0);
+  const nil = { isNil: () => true };
+  const ref = () => ({ 0: nil });
+  const nullDescriptor = { descriptorType: tag("null") };
+  const type = typeCodeValue => ({ typeCodeValue });
+  const enumeration = enumCodeValue => ({ enumCodeValue });
+  const string = stringValue => ({ stringValue });
+  function record(descriptorType = tag("reco"), fields = new Map()) {
+    return {
+      descriptorType,
+      fields,
+      setDescriptorForKeyword: (value, key) => fields.set(key, value),
+      descriptorForKeyword: key => fields.get(key) ?? nil,
+      coerceToDescriptorType: target => options.coercionFails ? nil : record(target, fields),
+    };
+  }
+  function objectId(kind, id, parent) {
+    return record(tag("obj "), new Map([
+      [tag("want"), type(tag(kind))], [tag("form"), enumeration(tag("ID  "))],
+      [tag("seld"), string(String(id))], [tag("from"), parent],
+    ]));
+  }
+  function targetWindow(params, target, url) {
+    assert.ok(checked.has(target.pid));
+    assert.equal(params.size, 3);
+    assert.equal(params.get(tag("kocl")).typeCodeValue, tag("CrTb"));
+    const properties = params.get(tag("prdt"));
+    assert.equal(properties.descriptorType, tag("reco"));
+    assert.equal(properties.fields.size, 1);
+    assert.equal(properties.fields.get(tag("URL ")).stringValue, url);
+    const insertion = params.get(tag("insh"));
+    assert.equal(insertion.descriptorType, tag("insl"));
+    assert.equal(insertion.fields.size, 2);
+    assert.equal(insertion.fields.get(tag("kpos")).enumCodeValue, tag("end "));
+    const window = insertion.fields.get(tag("kobj"));
+    assert.equal(window.descriptorType, tag("obj "));
+    assert.equal(window.fields.size, 4);
+    assert.equal(window.fields.get(tag("want")).typeCodeValue, tag("cwin"));
+    assert.equal(window.fields.get(tag("form")).enumCodeValue, tag("ID  "));
+    assert.equal(window.fields.get(tag("from")), nullDescriptor);
+    const id = window.fields.get(tag("seld")).stringValue;
+    const win = instances[target.pid - pid].find(item => String(item.id()) === id);
+    assert.equal(win.mode(), "normal");
+    return win;
+  }
+  function descriptors(request) {
+    return {
+      get recordDescriptor() { return record(); },
+      nullDescriptor,
+      descriptorWithTypeCode: type,
+      descriptorWithEnumCode: enumeration,
+      descriptorWithString: string,
+      descriptorWithProcessIdentifier(pid) {
+        preparedPid = pid;
+        return { pid };
+      },
+      appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(cls, action, target, ret, txn) {
+        assert.equal(cls, tag("core"));
+        assert.equal(action, tag("crel"));
+        assert.equal(ret, -1);
+        assert.equal(txn, 0);
+        const params = new Map();
+        return {
+          setParamDescriptorForKeyword(value, key) {
+            if (!options.dropParam || key !== tag(options.dropParam)) params.set(key, value);
+          },
+          paramDescriptorForKeyword: key => params.get(key) ?? nil,
+          sendEventWithOptionsTimeoutError(flags, timeout, failure) {
+            assert.equal(flags, 0x13);
+            assert.equal(timeout, 8);
+            assert.equal(failure[0], nil);
+            const win = targetWindow(params, target, request.url);
+            dispatches.push({ pid: target.pid, window: String(win.id()), url: request.url });
+            if (options.sendError) throw Object.assign(Error("private data"), { number: options.sendError });
+            if (options.replyError) return {
+              paramDescriptorForKeyword: key => key === tag("errn") ? { int32Value: options.replyError } : nil,
+            };
+            const tabId = Number(win.id()) + win.tabs().length + 1;
+            win.tabs.push({ url: request.url });
+            if (options.lostReply) return nil;
+            if (options.creationError) {
+              failure[0] = { valueForKey: key => ({ stringValue: String(key === "code" ? options.creationError : 0) }) };
+              return nil;
+            }
+            const parent = objectId("cwin", options.replyWindow ?? win.id(), nullDescriptor);
+            const tab = objectId("CrTb", options.creationOverride ?? tabId, parent);
+            return {
+              paramDescriptorForKeyword: key => key === tag("----") && !options.omitResult ? tab : nil,
+            };
+          },
+        };
       },
     };
   }
@@ -205,11 +299,13 @@ function browser(options = {}) {
         };
       },
       delay: () => events.push("delay"),
+      Ref: ref,
       ObjC: { import() {}, deepUnwrap: value => value, unwrap: value => value === apps ? apps.records : value },
       $: Object.assign(text => ({ dataUsingEncoding: () => text }), {
         NSUTF8StringEncoding: 4,
         NSSelectorFromString: name => name,
         NSNumber: { numberWithInt: value => value },
+        NSAppleEventDescriptor: descriptors(request),
         SBApplication: { alloc: { initWithProcessIdentifier: directChrome } },
         NSWorkspace: { sharedWorkspace: { frontmostApplication: runningApp({ processIdentifier: options.front ?? pid }) } },
         NSFileHandle: {
@@ -226,6 +322,9 @@ function browser(options = {}) {
           },
           runningApplicationWithProcessIdentifier(id) {
             checked.add(id);
+            if (options.relaunchDuringMake && id === preparedPid) {
+              return runningApp({ processIdentifier: id, instance: "replacement" });
+            }
             return runningApp({ processIdentifier: id, ...options.current, ...options.currentByPid?.[id] });
           },
         },
@@ -234,7 +333,7 @@ function browser(options = {}) {
     assert.doesNotMatch(output, /private data/);
     return JSON.parse(output);
   }
-  return { send, events, connections, stages, queries };
+  return { send, events, connections, stages, queries, dispatches, legacyAllocations };
 }
 
 function rejected(request, options, expected = []) {
@@ -504,6 +603,8 @@ test("a missing defect opens in the sole Yunxiao window and keeps the previous t
     assert.deepEqual(b.send(initial), { tab: target, opened: true });
     assert.deepEqual(b.send(initial), { tab: target, opened: false });
     assert.deepEqual(b.events, ["open " + target.split("/")[1], "restore 1"]);
+    assert.deepEqual(b.dispatches, options.instances ? [{ pid: 771, window: "100", url: defect }] : []);
+    assert.deepEqual(b.legacyAllocations, []);
     assert.equal(b.queries.windows, 4, "only the initial URL scan for each request");
     // Ordinary bug opens, completion and page scripts cannot use this route.
     rejected({ ...initial, background: undefined }, options);
@@ -527,10 +628,13 @@ test("ambiguous Yunxiao windows return only descriptive flags and bind the chose
   ]);
   assert.equal(b.queries.windows, 3, "reuse the initial URL snapshots");
   assert.deepEqual(b.events, []);
+  assert.deepEqual(b.dispatches, [], "dismissal without a choice must have no side effects");
   const chosen = { ...initial, windowAnchor: windows[1].anchor };
   assert.deepEqual(b.send(chosen), { tab: "771/100/104", opened: true });
   assert.deepEqual(b.send(chosen), { tab: "771/100/104", opened: false });
   assert.deepEqual(b.events, ["open 100", "restore 1"]);
+  assert.deepEqual(b.dispatches, [{ pid: 771, window: "100", url: defect }]);
+  assert.deepEqual(b.legacyAllocations, []);
 });
 
 test("the exact defect always wins unless a previous choice points elsewhere", () => {
@@ -736,14 +840,78 @@ test("one real detail among ten tabs is reused even if JXA aliases the same wind
   }
 });
 
-test("two aliases of a workbench open only once and follow the new text ID", () => {
-  const b = browser({instances:[[[workbench,...nineUnrelated]],[]], alias:true, createdId:true,textIds:true});
+test("two PIDs, one workbench and no exact tab use one PID-addressed make even when SB allocation throws", () => {
+  const b = browser({ instances: [[[workbench, ...nineUnrelated]], []], alias: true, textIds: true });
   const target = "770/100/111";
-  assert.deepEqual(b.send(initial), {tab:target,opened:true});
-  assert.deepEqual(b.events, ["open 100","restore 1"]);
-  assert.equal(b.send({...pinnedRead,tab:target}).tab,target);
-  assert.deepEqual(b.send(initial), {tab:target,opened:false});
-  assert.deepEqual(b.events, ["open 100","restore 1","execute 111","execute 111","page 111"]);
+  assert.deepEqual(b.send(initial), { tab: target, opened: true });
+  assert.deepEqual(b.events, ["open 100", "restore 1"]);
+  assert.equal(b.send({ ...pinnedRead, tab: target }).tab, target);
+  assert.deepEqual(b.send(initial), { tab: target, opened: false });
+  assert.deepEqual(b.events, ["open 100", "restore 1", "execute 111", "execute 111", "page 111"]);
+  assert.deepEqual(b.legacyAllocations, []);
+  assert.deepEqual(b.dispatches, [{ pid: 770, window: "100", url: defect }]);
+});
+
+test("a failed make descriptor never sends or falls back to scripting class allocation", () => {
+  for (const fault of [{ coercionFails: true }, { dropParam: "kocl" }, { dropParam: "insh" }, { dropParam: "prdt" }]) {
+    const b = browser({ instances: [[[workbench]], []], ...fault });
+    assert.match(b.send(initial).error, /C06/);
+    assert.deepEqual(b.dispatches, []);
+    assert.deepEqual(b.legacyAllocations, []);
+    assert.deepEqual(b.events, []);
+  }
+});
+
+test("a PID reused after preparing the event prevents dispatch", () => {
+  const b = browser({ instances: [[], [[workbench]]], relaunchDuringMake: true });
+  assert.match(b.send(initial).error, /未新开/);
+  assert.deepEqual(b.dispatches, []);
+  assert.deepEqual(b.events, []);
+});
+
+test("send exceptions, error replies and automation denials never repeat a make in any PID", () => {
+  for (const fault of ["sendError", "replyError"]) {
+    for (const number of [-1708, -1712, -1743, -1744]) {
+      const b = browser({ instances: [[], [[other], [workbench]]], [fault]: number });
+      const { error } = b.send(initial);
+      if (number === -1743 || number === -1744) assert.match(error, /隐私与安全性.*自动化/);
+      else assert.ok(error.includes("C07") && error.includes(String(number)), error);
+      assert.doesNotMatch(error, /770|771|private|https|T-3/);
+      assert.deepEqual(b.dispatches, [{ pid: 771, window: "200", url: defect }]);
+      assert.deepEqual(b.legacyAllocations, []);
+      assert.deepEqual(b.events, []);
+    }
+  }
+});
+
+test("a lost reply after insertion leaves exactly one tab for the next explicit request to reuse", () => {
+  for (const fault of [{ creationError: -1712 }, { lostReply: true }]) {
+    const b = browser({ instances: [[[workbench]], []], ...fault });
+    assert.match(b.send(initial).error, fault.lostReply ? /C07）/ : /C07.*-1712/);
+    assert.deepEqual(b.events, ["open 100"]);
+    assert.deepEqual(b.send(initial), { tab: "770/100/102", opened: false });
+    assert.deepEqual(b.dispatches, [{ pid: 770, window: "100", url: defect }]);
+    assert.deepEqual(b.events, ["open 100"]);
+  }
+});
+
+test("a make reply is checked against its window, new ID, unique addition and exact URL", () => {
+  const instances = [[[workbench]], []];
+  for (const [fault, expected] of [
+    [{ replyWindow: "200" }, /C07/], [{ creationOverride: "101" }, /C08/],
+    [{ creationOverride: "103" }, /C08/], [{ newTabs: 2 }, /C08/],
+    [{ newTabs: 0 }, /C08/], [{ openURL: other }, /C08/],
+    [{ omitResult: true, newTabs: 2 }, /C08/],
+  ]) {
+    const b = browser({ instances, ...fault });
+    assert.match(b.send(initial).error, expected, JSON.stringify(fault));
+    assert.deepEqual(b.dispatches, [{ pid: 770, window: "100", url: defect }]);
+    assert.deepEqual(b.events.filter(event => event !== "delay" && !event.startsWith("restore")), ["open 100"]);
+  }
+  const b = browser({ instances, omitResult: true });
+  assert.deepEqual(b.send(initial), { tab: "770/100/102", opened: true });
+  assert.deepEqual(b.events, ["open 100", "restore 1"]);
+  assert.equal(b.dispatches.length, 1);
 });
 
 test("a background open avoids dynamic activeTab and falls back only for unsupported bulk IDs", () => {
@@ -774,9 +942,11 @@ test("unverified or changing selection stops before creating a preview tab", () 
     { faults: { 771: "activeTabIndex" } }, { activeTab: -1 }, { activeTab: 2 },
     { selection: n => n === 1 ? 1 : 2 },
   ]) {
-    assert.match(rejected(initial, { instances, ...extra }), /未新开/);
+    const b = browser({ instances, ...extra });
+    assert.match(b.send(initial).error, /未新开/);
+    assert.deepEqual(b.dispatches, []);
+    assert.deepEqual(b.events, []);
   }
-  assert.match(rejected(initial, { instances, faults: { 771: "prepare" } }), /准备新标签/);
 });
 
 test("restoration checks all original positions and never repeats an uncertain open", () => {

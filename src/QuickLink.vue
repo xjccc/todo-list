@@ -50,7 +50,7 @@ async function read(via: "public" | "chrome", automatic = false) {
     const result = await readLink(props.raw, via);
     if (!active) return;
     page.value = result;
-    title.value = Array.from(result.title).slice(0, Math.max(0, room.value)).join("");
+    title.value = Array.from(result.title || props.url.hostname).slice(0, Math.max(0, room.value)).join("");
     date.value = time.value = "";
     showDeadline.value = false;
     if (!automatic) guard();
@@ -154,6 +154,7 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
         <div>
           <input type="text" aria-label="网页待办标题" v-model="title" :disabled="unavailable"
             :title="title" placeholder="输入待办标题" @keydown.enter.prevent="!$event.isComposing && !$event.repeat && add()"/>
+          <p v-if="!page.title && title === url.hostname" class="details">网页未提供标题，暂用域名，可修改</p>
           <p v-if="details" class="details" :title="details">{{ details }}</p>
           <p v-if="page.description || page.text" class="description" :title="page.description || page.text">{{ page.description || page.text }}</p>
         </div>

@@ -66,7 +66,7 @@ pub(super) fn from_chrome(raw: &str) -> Result<LinkPreview> {
     }
     let preview = serde_json::from_str(raw).map_err(|_| INVALID)?;
     let preview = normalize(preview);
-    if preview.title.is_empty() && preview.description.is_empty() && preview.text.is_empty() {
+    if !preview.has_content() {
         return Err("没有读取到标题或正文，请确认 Chrome 已加载目标详情页".into());
     }
     Ok(preview)
@@ -87,8 +87,8 @@ fn hidden_style(style: &str) -> bool {
     })
 }
 
-fn login_title(title: &str) -> bool {
-    let title = title.trim().to_ascii_lowercase();
+fn auth_title(title: &str) -> bool {
+    let title = clean(title, 360).to_ascii_lowercase();
     title
         .split(['|', '-', '–', '—', '·', '•', '｜'])
         .map(str::trim)
@@ -100,10 +100,22 @@ fn login_title(title: &str) -> bool {
                     | "请登录"
                     | "用户登录"
                     | "扫码登录"
+                    | "账号登录"
+                    | "验证码登录"
+                    | "验证码"
+                    | "短信验证码"
+                    | "身份验证"
+                    | "人机验证"
+                    | "请完成验证"
+                    | "captcha"
+                    | "security check"
+                    | "verify you are human"
+                    | "verification code"
                     | "sign in"
                     | "log in"
                     | "login"
-            ) || part.starts_with("sign in to ")
+            ) || part.ends_with("安全验证")
+                || part.starts_with("sign in to ")
                 || part.starts_with("log in to ")
                 || part.starts_with("请先登录")
         })
@@ -133,7 +145,8 @@ fn attribute(doc: &Document, selectors: &[&str], name: &str) -> String {
 
 // Parse detached HTML only. Scripts, including embedded state and hydration data,
 // are deliberately outside the set of sources used to populate a task.
-pub(super) fn extract(html: &str) -> LinkPreview {
+pub(super) fn extract(html: &str) -> Result<LinkPreview> {
+    const PROTECTED: &str = "页面含登录、验证或支付表单，未读取内容";
     let doc = Document::from(html);
     doc.select(
         "script, style, noscript, template, iframe, object, canvas, svg,
@@ -146,34 +159,55 @@ pub(super) fn extract(html: &str) -> LinkPreview {
             node.remove();
         }
     }
-    let sensitive = "input[type='password'], [autocomplete='current-password'],
-        [autocomplete='new-password'], [autocomplete='one-time-code'], [autocomplete^='cc-']";
-    if doc.select_single(sensitive).exists() || login_title(&doc.select_single("head title").text())
-    {
-        return LinkPreview::default();
+    let challenge = "[autocomplete~='one-time-code' i], [autocomplete*='cc-' i],
+        input[name='captcha' i], input[id='captcha' i], input[placeholder*='验证码']";
+    if doc.select_single(challenge).exists() {
+        return Err(PROTECTED.into());
     }
-    doc.select("form, input, textarea, select, button, output, [contenteditable]:not([contenteditable='false']),
-        [role='textbox'], [role='dialog'], [role='navigation'], [role='menu'], [role='toolbar'], nav, footer").remove();
-
+    let password = "input[type='password' i], [autocomplete~='current-password' i],
+        [autocomplete~='new-password' i]";
+    let has_password = doc.select_single(password).exists();
+    doc.select(
+        "form, input, textarea, select, button, output, [contenteditable]:not([contenteditable='false']),
+        dialog, [role='dialog'], [aria-modal='true'], [role='textbox'], [role='navigation'],
+        [role='menu'], [role='toolbar'], nav, footer",
+    ).remove();
     let meta = |selectors: &[&str]| attribute(&doc, selectors, "content");
     let mut title = meta(&[
-        "head meta[property='og:title']",
-        "head meta[name='twitter:title']",
+        "head meta[property='og:title' i]",
+        "head meta[name='twitter:title' i]",
     ]);
+    let head_title = first_text(&doc, &["head title"]);
+    if auth_title(&head_title) || auth_title(&title) || auth_title(&first_text(&doc, &["h1"])) {
+        return Err(PROTECTED.into());
+    }
+    let description = meta(&[
+        "head meta[property='og:description' i]",
+        "head meta[name='description' i]",
+        "head meta[name='twitter:description' i]",
+    ]);
+    // Static HTML cannot tell whether a password widget is hidden by a stylesheet.
+    // Retain only the anonymous response's head metadata, never any body fields.
+    if has_password {
+        let fields = normalize(LinkPreview {
+            title: if title.is_empty() { head_title } else { title },
+            description,
+            ..Default::default()
+        });
+        return fields
+            .has_content()
+            .then_some(fields)
+            .ok_or_else(|| PROTECTED.to_owned());
+    }
     if title.is_empty() {
         title = first_text(
             &doc,
             &["#activity-name, .js-issue-title", "h1", "head title"],
         );
+        if auth_title(&title) {
+            return Err(PROTECTED.into());
+        }
     }
-    if login_title(&title) {
-        return LinkPreview::default();
-    }
-    let description = meta(&[
-        "head meta[property='og:description']",
-        "head meta[name='description']",
-        "head meta[name='twitter:description']",
-    ]);
     let icon = attribute(
         &doc,
         &[
@@ -212,7 +246,7 @@ pub(super) fn extract(html: &str) -> LinkPreview {
     );
     let price = product_price(&doc);
     let text = page_text(&doc);
-    normalize(LinkPreview {
+    let preview = normalize(LinkPreview {
         title,
         description,
         text,
@@ -221,7 +255,11 @@ pub(super) fn extract(html: &str) -> LinkPreview {
         status,
         icon,
         image,
-    })
+    });
+    if !preview.has_content() {
+        return Err("网页没有可读的静态内容，请打开网页，加载后从 Chrome 读取".into());
+    }
+    Ok(preview)
 }
 
 fn product_price(doc: &Document) -> String {
@@ -254,7 +292,7 @@ fn page_text(doc: &Document) -> String {
         &[
             "#js_content, .rich_media_content, [itemprop='articleBody'], .docx-page-block, [data-block-type='page']",
             "[data-testid='issue-body'], .js-issue-body .comment-body",
-            "article",
+            "article, [role='article']",
         ],
     );
     if text.is_empty() {
@@ -273,9 +311,19 @@ fn page_text(doc: &Document) -> String {
 mod tests {
     use super::*;
 
+    fn parse_page(html: &str) -> LinkPreview {
+        extract(html).unwrap()
+    }
+
+    #[test]
+    fn an_empty_script_shell_is_not_an_authentication_error() {
+        let empty = extract("<div id='root'></div><script>document.title = 'loaded'</script>");
+        assert!(empty.err().unwrap().contains("静态内容"));
+    }
+
     #[test]
     fn reads_article_metadata_without_scripts_hidden_text_or_forms() {
-        let page = extract(
+        let page = parse_page(
             r#"
             <title>站点</title>
             <meta name=description content="旧摘要">
@@ -304,15 +352,58 @@ mod tests {
 
     #[test]
     fn supports_plain_homepages_without_inventing_a_task_or_status() {
-        let page =
-            extract("<title>网站首页</title><main><form><label>搜索</label><input></form></main>");
+        let page = parse_page(
+            "<title>网站首页</title><main><form><label>搜索</label><input></form></main>",
+        );
         assert_eq!(page.title, "网站首页");
         assert!(page.text.is_empty() && page.status.is_empty() && page.author.is_empty());
     }
 
     #[test]
+    fn opaque_login_widget_keeps_only_public_head_fields() {
+        let page = parse_page(
+            r#"<title>综合门户</title><meta name="Description" content="今日新闻">
+            <style>.popup { display: none }</style>
+            <div class="popup" role="dialog"><h1>登录</h1><input type="password"></div>
+            <article>个人信息</article><a id=js_name>账号</a>
+            <span itemprop=price>123</span><img itemprop=image src="/private">"#,
+        );
+        assert_eq!(page.title, "综合门户");
+        assert_eq!(page.description, "今日新闻");
+        assert!(page.text.is_empty() && page.author.is_empty());
+        assert!(page.price.is_empty() && page.image.is_empty());
+
+        let form = parse_page(
+            "<title>门户</title><form><h1>登录</h1><input type=password></form><article>私密</article>",
+        );
+        assert_eq!(form.title, "门户");
+        assert!(form.text.is_empty());
+
+        let hidden = parse_page(
+            "<title>新闻首页</title><form hidden><input type=password></form><article>公开新闻</article>",
+        );
+        assert_eq!(hidden.title, "新闻首页");
+        assert_eq!(hidden.text, "公开新闻");
+    }
+
+    #[test]
+    fn keeps_description_or_body_without_fabricating_a_title() {
+        let description = parse_page("<meta name=description content='网页简介'>");
+        assert_eq!(description.description, "网页简介");
+        assert!(description.title.is_empty());
+        let article = parse_page("<div role=article>正文内容</div>");
+        assert_eq!(article.text, "正文内容");
+        assert!(article.title.is_empty());
+        for page in [description, article] {
+            let chrome = from_chrome(&serde_json::to_string(&page).unwrap()).unwrap();
+            assert!(chrome.title.is_empty());
+            assert!(!chrome.text.is_empty() || !chrome.description.is_empty());
+        }
+    }
+
+    #[test]
     fn reads_only_declared_product_and_issue_fields() {
-        let product = extract(
+        let product = parse_page(
             r#"
             <meta property="og:image" content="images/one.png">
             <meta property="product:price:amount" content="19.90">
@@ -323,7 +414,7 @@ mod tests {
         assert_eq!(product.title, "杯子");
         assert_eq!(product.price, "19.90 CNY");
         assert_eq!(product.image, "images/one.png");
-        let issue = extract(
+        let issue = parse_page(
             r#"
             <h1 class="js-issue-title">修复预览</h1>
             <div class="gh-header-meta"><span class="State">Open</span></div>
@@ -342,11 +433,17 @@ mod tests {
         for login in [
             "<title>Sign in - Site</title>",
             "<title>Sign in to Example</title>",
+            "<title>网站安全验证</title><meta name=description content='验证信息'>",
+            "<title>验证中心</title><h1>验证码</h1><input type=password>",
+            "<title>账户</title><input autocomplete='section-test one-time-code'>",
+            "<title>账户</title><input name=captcha>",
             "<input type=password>",
             "<input autocomplete=one-time-code>",
         ] {
-            let page = extract(&format!("{login}<article>不应被收集</article>"));
-            assert!(page.title.is_empty() && page.text.is_empty());
+            let error = super::extract(&format!("{login}<article>不应被收集</article>"))
+                .err()
+                .unwrap();
+            assert!(error.contains("验证"), "{login}");
         }
         assert!(from_chrome("null").err().unwrap().contains("登录"));
         for raw in [
@@ -375,7 +472,7 @@ mod tests {
         assert_eq!(page.text.chars().count(), 3000);
         assert!(page.icon.is_empty() && page.image.is_empty());
         assert_eq!(
-            extract(&format!("<main><p>{long}</p></main>")).text,
+            parse_page(&format!("<main><p>{long}</p></main>")).text,
             page.text
         );
     }

@@ -15,6 +15,9 @@ function installLinkAdapter() {
     if (cmd === "open_task_link") { state.links.opens.push(args.url); return; }
     if (cmd !== "quick_link_preview") return saved(cmd, args);
     state.links.reads.push(args);
+    if (args.url.includes("digest.")) return {
+      title:"", description:"本周展览正在预约", text:"", author:"", status:"", price:"", icon:"", image:""
+    };
     if (args.url.includes("slow.")) await new Promise(resolve => { state.releaseLink = resolve; });
     if (args.url.includes("private.") && args.via === "public") throw "公开网页暂不可读";
     return {
@@ -109,6 +112,33 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await page.waitForFunction(() => window.quickFixture.hidden === 2);
   assert.equal(await page.evaluate(() => window.quickFixture.tasks[1].title), signed);
   assert.equal(await page.evaluate(() => window.quickFixture.calls.length),2);
+  await page.evaluate(() => window.quickFixture.emit("quick-entry-focus"));
+  await input.fill("https://digest.example.org");
+  await page.getByText("本周展览正在预约").waitFor();
+  await page.getByText(/暂用域名/).waitFor();
+  assert.equal(await title.inputValue(), "digest.example.org");
+  await title.fill("预约展览");
+  assert.equal(await page.getByText(/暂用域名/).count(), 0);
+  await button("AI 提取").click();
+  const excerpt = page.getByLabel("待发送的网页节选");
+  await excerpt.waitFor();
+  assert.equal(await excerpt.inputValue(), "本周展览正在预约");
+  const send = button("确认发送并提取");
+  await send.click({trial:true});
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await send.click({delay:700});
+  assert.equal((await state()).ai.length,1,"回焦时即使长按也不能发送 AI 请求");
+  await page.keyboard.press("Escape");
+  await title.waitFor();
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await button("仅添加链接").click();
+  assert.equal(await page.evaluate(() => window.quickFixture.calls.length),2,"回焦点击不写入待办");
   await page.close();
   console.log("PASS: isolated link preview, source retention, AI and Chrome approval", width);
 }

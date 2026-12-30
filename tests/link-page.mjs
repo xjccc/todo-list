@@ -63,11 +63,28 @@ try {
   assert.equal(doc.text, "文".repeat(3000));
   assert.equal((await preview("<title>主页</title><div>个人账号</div>")).text, "");
   assert.equal((await preview("<title>页面</title><main><p>首段</p><p>下一段</p></main>")).text, "首段 下一段");
+  const home = await preview([
+    "<title>综合门户</title><style>.popup { display:none }</style>",
+    '<div role="dialog" class="popup"><h1>登录</h1><input type="password"></div>',
+    '<div role="article">公开新闻</div>',
+  ].join(""));
+  assert.equal(home.title, "综合门户");
+  assert.equal(home.text, "公开新闻");
+  const description = await preview('<meta name="Description" content="网页简介">');
+  assert.equal(description.title, "");
+  assert.equal(description.description, "网页简介");
+  const article = await preview('<div role="article">正文内容</div>');
+  assert.equal(article.title, "");
+  assert.equal(article.text, "正文内容");
   const unicode = await preview("<h1>" + "🗓".repeat(161) + "</h1>");
   assert.equal(unicode.title, "🗓".repeat(160));
   for (const login of [
     '<input type="password">', '<input autocomplete="one-time-code">',
     "<title>登录 - 站点</title>", "<title>Sign in to Example</title>",
+    "<title>网站安全验证</title>", "<title>验证中心</title><h1>验证码</h1>",
+    "<title>账户</title><input autocomplete='section-test one-time-code'>",
+    "<title>账户</title><input name=captcha>",
+    "<title>账户信息</title><input type=password>",
   ]) {
     assert.equal(await preview(login + "<article>账号内容</article>"), null);
   }

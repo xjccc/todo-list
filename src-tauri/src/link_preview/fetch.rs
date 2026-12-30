@@ -1,4 +1,4 @@
-use super::{EMPTY, LinkPreview, extract, validate};
+use super::{LinkPreview, extract, validate};
 use crate::storage::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, Response, header, redirect};
@@ -40,7 +40,7 @@ fn public(ip: IpAddr) -> bool {
 }
 
 // Pin each validated destination, including redirects and images.
-async fn request(url: &Url) -> Result<Response> {
+async fn request(url: &Url, document: bool) -> Result<Response> {
     validate(url)?;
     let host = url.domain().ok_or(PRIVATE)?;
     let addresses: Vec<_> = lookup_host((host, 443))
@@ -59,11 +59,14 @@ async fn request(url: &Url) -> Result<Response> {
         .user_agent("TodoList (Link Preview)")
         .build()
         .map_err(|_| NETWORK)?;
-    client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|_| NETWORK.into())
+    let mut request = client.get(url.clone());
+    if document {
+        request = request
+            .header(header::ACCEPT, "text/html,application/xhtml+xml;q=0.9")
+            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.6")
+            .header(header::ACCEPT_ENCODING, "identity");
+    }
+    request.send().await.map_err(|_| NETWORK.into())
 }
 
 async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
@@ -86,7 +89,7 @@ async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
 async fn html(mut url: Url) -> Result<(Url, String)> {
     for _ in 0..=3 {
         url.set_fragment(None);
-        let response = request(&url).await?;
+        let response = request(&url, true).await?;
         if response.status().is_redirection() {
             url = response
                 .headers()
@@ -113,6 +116,9 @@ async fn html(mut url: Url) -> Result<(Url, String)> {
         let bytes = bounded(response, 1_048_576).await?;
         let text =
             String::from_utf8(bytes).map_err(|_| "网页编码无法识别，请尝试从 Chrome 读取")?;
+        if text.trim().is_empty() {
+            return Err("网站返回了空白页面，请打开网页后从 Chrome 读取".into());
+        }
         return Ok((url, text));
     }
     Err("网页跳转次数过多".into())
@@ -155,7 +161,7 @@ async fn picture(base: &Url, path: &str, limit: usize) -> String {
         if base.origin() != url.origin() || base == &url {
             return None;
         }
-        let response = request(&url).await.ok()?;
+        let response = request(&url, false).await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -174,10 +180,7 @@ pub(super) async fn preview(url: Url) -> Result<LinkPreview> {
         .map_err(|_| "公开网页读取超时，可直接保留链接")??;
     let mut page = tokio::task::spawn_blocking(move || extract::extract(&text))
         .await
-        .map_err(|_| EMPTY)?;
-    if page.title.is_empty() {
-        return Err(EMPTY.into());
-    }
+        .map_err(|_| "网页解析中断，可从 Chrome 读取")??;
     let icon = if page.icon.is_empty() {
         "/favicon.ico"
     } else {

@@ -4,22 +4,29 @@
   const mask = [
     "script, style, noscript, template, iframe, object, canvas, svg",
     "[hidden], [inert], [aria-hidden='true'], .hidden, .d-none, .sr-only, .visually-hidden, [data-private]",
-    "details:not([open]), dialog:not([open])",
+    "details:not([open]), dialog, [aria-modal='true']",
     "form, input, textarea, select, button, output, [contenteditable]:not([contenteditable='false'])",
     "[role='textbox'], [role='dialog'], [role='navigation'], [role='menu'], [role='toolbar'], nav, footer",
   ].join(", ");
-  const sensitive = "input[type='password'], [autocomplete='current-password'], [autocomplete='new-password'], [autocomplete='one-time-code'], [autocomplete^='cc-']";
-  const login = value => value.split(/[|｜\-–—·•]/u)
-    .some(part => /^(?:(登录|登陆|请登录|用户登录|扫码登录|sign in|log in|login)$|sign in to |log in to |请先登录)/iu.test(part.trim()));
+  const sensitive = [
+    "input[type='password' i], [autocomplete~='current-password' i], [autocomplete~='new-password' i]",
+    "[autocomplete~='one-time-code' i], [autocomplete*='cc-' i]",
+    "input[name='captcha' i], input[id='captcha' i], input[placeholder*='验证码']",
+  ].join(", ");
   const hidden = el => !el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-  if (login(document.title) || Array.prototype.some.call(document.querySelectorAll(sensitive), el => !hidden(el))) {
-    return "null";
-  }
-
   const clean = (value, limit) => Array.from(value.slice(0, limit * 4)
     .replace(/[\u200b\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufeff]/gu, "")
     .replace(/[\s\u0000-\u001f\u007f-\u009f]+/gu, " ").trim())
     .slice(0, limit).join("").trim();
+  const authTitle = value => clean(value, 360).split(/[|｜\-–—·•]/u)
+    .map(part => part.trim())
+    .some(part => /^(登录|登陆|请登录|用户登录|扫码登录|账号登录|验证码登录|验证码|短信验证码|身份验证|人机验证|请完成验证)$/u.test(part)
+      || /^(sign in|log in|login|captcha|security check|verify you are human|verification code)$/iu.test(part)
+      || /安全验证$|^(sign in to |log in to |请先登录)/iu.test(part));
+  // Metadata on an authenticated tab is not necessarily public.
+  if (authTitle(document.title) || Array.prototype.some.call(document.querySelectorAll(sensitive), el => !hidden(el))) {
+    return "null";
+  }
   const attr = (name, ...selectors) => {
     for (const selector of selectors) {
       const el = document.querySelector(selector);
@@ -59,13 +66,14 @@
     }
     return "";
   };
-  const title = clean(meta("head meta[property='og:title']", "head meta[name='twitter:title']")
-    || read("#activity-name, .js-issue-title", 160) || read("h1", 160) || document.title, 160);
-  if (login(title)) return "null";
+  const heading = read("h1", 160);
+  const title = clean(meta("head meta[property='og:title' i]", "head meta[name='twitter:title' i]")
+    || read("#activity-name, .js-issue-title", 160) || heading || document.title, 160);
+  if (authTitle(heading) || authTitle(title)) return "null";
 
   let content = read("#js_content, .rich_media_content, [itemprop='articleBody'], .docx-page-block, [data-block-type='page']", 3000, true)
     || read("[data-testid='issue-body'], .js-issue-body .comment-body", 3000, true)
-    || read("article", 3000, true);
+    || read("article, [role='article']", 3000, true);
   if (!content) {
     const paragraphs = document.querySelectorAll("main p, [role='main'] p");
     for (let i = 0; i < Math.min(30, paragraphs.length) && content.length < 3000; i++) {
@@ -81,7 +89,7 @@
   const currency = meta("head meta[property='product:price:currency']", "head meta[property='og:price:currency']", "[itemprop='priceCurrency']");
   return JSON.stringify({
     title,
-    description: clean(meta("head meta[property='og:description']", "head meta[name='description']", "head meta[name='twitter:description']"), 360),
+    description: clean(meta("head meta[property='og:description' i]", "head meta[name='description' i]", "head meta[name='twitter:description' i]"), 360),
     text: clean(content, 3000),
     author: clean(author, 100),
     price: clean(price && currency && !price.includes(currency) ? price + " " + currency : price, 60),

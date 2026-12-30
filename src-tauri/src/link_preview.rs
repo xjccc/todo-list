@@ -29,7 +29,11 @@ pub(crate) enum Channel {
 }
 
 const INVALID: &str = "请使用完整的 HTTPS 公网域名链接";
-const EMPTY: &str = "没有读到网页标题，页面可能需要登录或加载后才能查看";
+impl LinkPreview {
+    fn has_content(&self) -> bool {
+        !self.title.is_empty() || !self.description.is_empty() || !self.text.is_empty()
+    }
+}
 
 fn parse(raw: &str) -> Result<Url> {
     browser::validate_url(raw)?;
@@ -85,7 +89,7 @@ fn read_tab(url: &Url, driver: chrome::Driver<'_>) -> Result<LinkPreview> {
         }),
     )?
     .result
-    .ok_or(EMPTY)?;
+    .ok_or("Chrome 未返回页面内容，请核对标签页")?;
     let mut page = extract::from_chrome(&result)?;
     // Do not issue secondary requests for a signed-in page.
     page.icon.clear();
@@ -103,18 +107,14 @@ pub(crate) async fn quick_link_preview(
         return Err("请从快速录入读取链接".into());
     }
     let url = parse(&url)?;
-    let page = match via {
-        Channel::Public => fetch::preview(url).await?,
+    match via {
+        Channel::Public => fetch::preview(url).await,
         Channel::Chrome => {
             tokio::task::spawn_blocking(move || read_tab(&url, &chrome::preview_driver()))
                 .await
-                .map_err(|_| "Chrome 读取中断")??
+                .map_err(|_| "Chrome 读取中断")?
         }
-    };
-    if page.title.trim().is_empty() {
-        return Err(EMPTY.into());
     }
-    Ok(page)
 }
 
 #[tauri::command]

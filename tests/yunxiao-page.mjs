@@ -299,6 +299,86 @@ try {
   const nestedTitle = markup().replace("TEST-123 验收示例", 'TEST-123 <span class="workitem-title">验收示例</span>');
   await render(nestedTitle);
   assert.deepEqual(await invoke(), snapshot);
+  // The full-page toolbar renders the serial in two spans styled like titles.
+  const badge = `<div class="workItemTitle--root"><span class="workitemIcon"></span><span class="workItemTitle--caption">`
+    + '<span class="workItemTitle--prefix">TE</span><span class="workItemTitle--suffix">ST-123</span>'
+    + '<button hidden>复制编号</button></span></div>';
+  const fullPage = markup().replace('<main data-workitem-id="task">', '<div class="workitemDetailWrapper">')
+    .replace('<h1>TEST-123 验收示例</h1>', `<div class="pageToolbar">${badge}</div>
+      <div class="workitemDetailContent"><span class="workItemTitle--input">
+        <textarea placeholder="请输入标题">验收示例</textarea></span></div>`)
+    .replace('</main>', '</div>');
+  await render(fullPage);
+  assert.deepEqual(await invoke(), snapshot);
+  await page.locator("textarea").evaluate(el => { el.value = "已更新"; });
+  assert.deepEqual(await invoke(), {...snapshot, title:"已更新"});
+  await untouched(date(snapshot), "CHANGED");
+  await render(fullPage.replace("ST-123", "ST-456"));
+  await untouched(date(snapshot), "CHANGED");
+  for (const incomplete of [
+    fullPage.replace(/<textarea.*?<\/textarea>/, ""),
+    fullPage.replace('class="workitemDetailContent"', 'class="workitemDetailWrapper workitemDetailContent"'),
+    fullPage.replace('placeholder="请输入标题"', ""),
+  ]) {
+    await render(incomplete);
+    await untouched({}, "NOT_FOUND");
+    await untouched(date(snapshot), "NOT_FOUND");
+  }
+  await render(fullPage.replace(badge, badge + badge));
+  assert.deepEqual(await invoke(), snapshot);
+  await conflict(fullPage.replace(badge, badge + badge.replace("ST-123", "ST-456")), "NUMBER");
+  await conflict(fullPage.replace(badge, badge + '<span class="workitem-title">另一个标题</span>'), "TITLE");
+  await conflict(fullPage.replace('class="pageToolbar"', 'class="unrelated"'), "TITLE");
+  await conflict(fullPage.replace(badge, '<span class="workitem-title">TEST-123</span>'), "TITLE");
+  await conflict(fullPage.replace(badge, badge.replace('<div class=', '<div aria-label="缺陷标题" class=')), "TITLE");
+  await conflict(fullPage.replace(badge, badge.replace("ST-123", "ST-123 附加文字")), "TITLE");
+  await render(fullPage.replace(badge, badge.replace('<span class="workItemTitle--suffix"', '<span data-workitem-id="other" class="workItemTitle--suffix"')));
+  await untouched({}, "CHANGED");
+  await untouched(date(snapshot), "CHANGED");
+  // A repeated heading must agree with the title, not with its toolbar.
+  const toolbar = '<div class="workitem-title-actions"><button>复制链接</button><button>更多</button></div>';
+  const richTitle = `<header class="workitem-title-wrapper">${heading}${toolbar}</header>`;
+  const relatedLink = '<a href="/projex/project/demo/bug/another"><span class="workitem-number">OTHER-9</span>'
+    + '<span class="workitem-title">关联缺陷</span></a>';
+  for (const body of [
+    inside(richTitle),
+    inside(toolbar),
+    inside('<div class="workitem-title">验收示例<button>更多</button></div>'),
+    inside('<span class="workitem-title-icon"></span>'),
+    inside('<span class="workitem-title" hidden>旧标题</span>'),
+    inside(relatedLink),
+    inside(heading + relatedLink),
+    inside('<span aria-label="缺陷标题">验收示例</span>' + toolbar),
+    markup().replace("<h1>TEST-123 验收示例</h1>", richTitle),
+  ]) {
+    await render(body);
+    assert.deepEqual(await invoke(), snapshot);
+    assert.deepEqual(await invoke(), snapshot);
+    assert.deepEqual(await events(), []);
+  }
+  await conflict(inside(richTitle.replace("验收示例", "另一标题")), "TITLE");
+  await conflict(inside(richTitle.replace("TEST-123", "OTHER-9")), "NUMBER");
+  await conflict(inside(richTitle.replace(toolbar, "<span>另一段正文</span>")), "TITLE");
+  await conflict(inside('<span aria-label="缺陷标题">不同标题</span>' + toolbar), "TITLE");
+  await conflict(inside('<span class="workitem-title">不同标题</span>' + toolbar), "TITLE");
+  for (const content of [
+    '<button>不同标题</button>',
+    '验收示例<button aria-label="缺陷标题">不同标题</button>',
+    '验收示例<button>不同标题</button>',
+    '<input hidden value="验收示例"><button>不同标题</button>',
+    '<span style="display:none">验收示例</span><button>不同标题</button>',
+  ]) {
+    await conflict(inside(`<div class="workitem-title">${content}</div>`), "TITLE");
+  }
+  await render(inside(`<div class="workitem-title">${relatedLink}</div>`));
+  await untouched({}, "CHANGED");
+  await untouched(date(snapshot), "CHANGED");
+  await conflict(inside('<a href="' + url + '" class="workitem-title">不同标题</a>'), "TITLE");
+  await conflict(inside('<a href="/unknown" class="workitem-title">不同标题</a>'), "TITLE");
+  await conflict(inside('<div class="workitem-title"><input value="验收示例"><input value="验收示例"></div>' + toolbar), "TITLE_INPUT");
+  await render(inside(richTitle.replace("<button>", '<button data-workitem-id="other">')));
+  await untouched({}, "CHANGED");
+  await untouched(date(snapshot), "CHANGED");
   await conflict(nestedTitle.replace("</main>", '<span class="workitem-number">OTHER-9</span></main>'), "NUMBER");
   await conflict(markup() + markup(), "DETAIL");
   await conflict(inside('<div><span>事项类型</span><span>需求</span></div>'), "TYPE");

@@ -9,7 +9,8 @@ function yunxiaoPage(r) {
     check(list.length === 1, list.length ? "AMBIGUOUS" : code);
     return list[0];
   };
-  const caption = el => (el.innerText || "").replace(/\s+/g, " ").trim();
+  const normalized = text => text.replace(/\s+/g, " ").trim();
+  const caption = el => normalized(el.innerText || "");
   const compact = text => text.replace(/[\s*＊：:]/g, "");
   const plain = el => el.matches('input[type=text],input:not([type]),textarea') ? el.value.trim() : caption(el);
   const panels = '[role=dialog],dialog[open],.ant-modal,.next-dialog,[aria-modal=true]';
@@ -155,26 +156,87 @@ function yunxiaoPage(r) {
     const others = outer(all(document, panels).filter(p => !p.contains(type)));
     const belongs = el => el.closest(itemSelector) === owner && !el.closest(foreign)
       && !el.closest(activity) && !others.some(p => p.contains(el));
-    return { detail, others, belongs };
+    return { detail, others, belongs, type };
   }
 
-  function metadata(detail, belongs) {
-    const elements = css => outer([...detail.querySelectorAll(css)].filter(el => belongs(el) && visible(el))).map(checkedBox);
-    const titles = elements('[aria-label="缺陷标题"],[aria-label="工作项标题"],[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]');
+  const bugURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/bug\/[\w-]{1,128}$/;
+  function otherBugLink(el) {
+    const href = el.closest("a[href]")?.href;
+    return typeof href === "string" && bugURL.test(href) && href !== r.url;
+  }
+
+  function metadata(detail, belongs, type) {
+    const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
+    const explicit = '[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
+    const styled = '[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i]';
+    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
+    const semantic = [explicit, editor, serial].join(",");
+    const content = semantic + "," + styled;
+    function elements(css) {
+      const matches = [...detail.querySelectorAll(css)].filter(el => belongs(el) && visible(el) && !otherBugLink(el));
+      return outer(matches).map(el => {
+        // Ignore a separate related-item link. Never flatten one into a title.
+        check(!all(el, "a[href]").some(otherBugLink), "CHANGED");
+        return checkedBox(el);
+      });
+    }
+    // A class substring also matches action bars and icons. A button can
+    // itself be a title, so limit exclusions to known non-title controls.
+    const isAction = el => el.matches("button,[role=button]") && !el.matches(content) && !el.querySelector(content)
+      && /^(?:更多|更多操作|复制链接|复制编号|复制标题|编辑标题)?$/.test(caption(el));
+    function decoration(el) {
+      return /(?:work-?item-?title|workitem-subject)[-_]+(?:actions?|toolbar|icon)(?:$|[\s_-])/i.test(el.className)
+        && !el.matches(semantic) && !el.querySelector(content)
+        && [...el.childNodes].every(node => node.nodeType === Node.TEXT_NODE
+          ? !node.textContent.trim() : node.nodeType === Node.ELEMENT_NODE && (isAction(node) || node.matches("svg,[role=img]")));
+    }
+    const numbers = elements(serial);
+    const titles = elements(explicit + "," + styled).filter(el => !decoration(el));
+    // Separate siblings can provide the serial, text and actions even
+    // without whitespace. Unknown siblings must still participate.
+    function displayTitle(el) {
+      const extras = [...el.children].filter(node => numbers.includes(node) || isAction(node) || decoration(node));
+      if (!extras.length) return plain(el);
+      const parts = [...el.childNodes].filter(node => {
+        if (node.nodeType === Node.TEXT_NODE) return node.textContent.trim();
+        return node.nodeType === Node.ELEMENT_NODE && !extras.includes(node);
+      });
+      if (parts.length !== 1) return plain(el);
+      const part = parts[0];
+      if (part.nodeType === Node.TEXT_NODE) return normalized(part.textContent);
+      return belongs(part) && visible(part) ? caption(part) : plain(el);
+    }
     const prefix = /^(#\d+|[A-Za-z0-9_-]+-\d+)\s+(.+)$/;
     const headings = elements('h1,[role=heading][aria-level="1"]');
     // Check a separate numbered heading against the detail title. Generic
     // page headings are a fallback only when there is no specific title.
     const sources = titles.length ? titles.concat(headings.filter(el => prefix.test(plain(el))
       && !titles.some(title => title.contains(el) || el.contains(title)))) : headings;
-    const numbers = elements('[aria-label="工作项编号"],[aria-label="缺陷编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]');
     // A sticky header can repeat the same text. Collapse only identical
     // metadata, never two editors or two independent detail containers.
-    const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
     const inputs = sources.flatMap(el => el.matches(editor) ? [el] : all(el, editor).filter(belongs));
     const input = unique(inputs, "TITLE_INPUT");
-    const texts = sources.map(el => plain(input && el.contains(input) ? input : el));
+    // The detail toolbar splits a serial across adjacent title-styled spans.
+    // Require the complete visible text and a separate editor in this detail.
+    function isToolbarNumber(el) {
+      if (!el.closest('[class*="pageToolbar"]') || !el.matches(styled)
+          || el.matches(semantic) || el.querySelector(semantic) || el.closest("a,button,[role=button]")) return false;
+      const parts = all(el, 'span[class*="workItemTitle"]').filter(node => !node.children.length && caption(node));
+      if (parts.length !== 2 || parts[0].parentElement !== parts[1].parentElement
+          || !parts.every(belongs) || parts.map(caption).join("") !== caption(el)
+          || !/^[A-Za-z0-9_-]+-\d+$/.test(caption(el))) return false;
+      const scope = '[class*="workitemDetailWrapper"]';
+      const wrapper = type.closest(scope);
+      check(wrapper && el.closest(scope) === wrapper && input?.matches(explicit)
+        && input.closest(scope) === wrapper && input.closest('[class*="workitemDetailContent"]'), "NOT_FOUND");
+      return true;
+    }
     const identifiers = numbers.map(caption);
+    const texts = [];
+    for (const el of sources) {
+      if (isToolbarNumber(el)) identifiers.push(caption(el));
+      else texts.push(input && el.contains(input) ? plain(input) : displayTitle(el));
+    }
     // The number may sit outside a nested title span in the same heading.
     for (const text of [...texts, ...headings.map(plain)]) {
       const match = prefix.exec(text);
@@ -187,14 +249,14 @@ function yunxiaoPage(r) {
   }
 
   function inspect() {
-    const { detail, others, belongs } = findDetail();
+    const { detail, others, belongs, type } = findDetail();
     const locate = (key, names) => checkedBox(unique(fieldCandidates(detail, names, belongs), key));
     const status = locate("STATUS", ["状态","工作项状态"]);
     check(status, "NOT_FOUND");
     const selected = status.matches("select") ? status : unique(all(status, "select").filter(belongs), "STATUS_CONTROL");
     const state = selected ? selected.selectedOptions[0]?.label.trim() : plain(status);
     check(state && state.length <= 128, "NOT_FOUND");
-    const { title, number } = metadata(detail, belongs);
+    const { title, number } = metadata(detail, belongs, type);
     const plannedStart = locate("START", ["计划开始时间","计划开始日期","计划开始"]);
     const plannedFinish = locate("FINISH", ["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
     const start = dateValue(plannedStart), finish = dateValue(plannedFinish);
@@ -369,8 +431,7 @@ function yunxiaoPage(r) {
   }
 
   function run() {
-    check(window === window.top && location.href === r.url
-      && /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/bug\/[\w-]{1,128}$/.test(r.url), "CHANGED");
+    check(window === window.top && location.href === r.url && bugURL.test(r.url), "CHANGED");
     const [project, , item] = r.url.split("/").slice(-3);
     foreign = `[data-workitem-id]:not([data-workitem-id="${item}"]),`
       + `[data-work-item-id]:not([data-work-item-id="${item}"]),`

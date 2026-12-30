@@ -540,6 +540,70 @@ fn a_selection_never_follows_a_replacement_or_opens_a_duplicate() {
 }
 
 #[test]
+fn ambiguous_preview_reports_only_the_known_field_once() {
+    for (field, label) in [
+        ("DETAIL", "多个缺陷详情"),
+        ("TYPE", "多个工作项类型字段"),
+        ("STATUS", "多个状态字段"),
+        ("STATUS_CONTROL", "多个选择框"),
+        ("TITLE", "多个缺陷标题"),
+        ("TITLE_INPUT", "多个标题输入框"),
+        ("NUMBER", "多个缺陷编号"),
+        ("START", "多个计划开始日期字段"),
+        ("FINISH", "多个计划完成日期字段"),
+        ("EFFORT", "多个实际工时字段"),
+    ] {
+        let b = Browser::new();
+        *b.state.borrow_mut() = json!({
+            "error":"AMBIGUOUS","field":field,"count":2,"message":"不应显示的原文"
+        });
+        let calls = Cell::new(0);
+        let result = ready(&|request| {
+            calls.set(calls.get() + 1);
+            b.send(request)
+        });
+        let Err(message) = result else {
+            panic!("ambiguous {field} must stop preview");
+        };
+        assert!(message.starts_with("已复用原标签。"));
+        assert!(message.contains(label), "{field}: {message}");
+        assert!(!message.contains("不应显示的原文"));
+        assert_eq!(calls.get(), 2, "one open and one read");
+        assert!(b.phases.borrow().is_empty());
+    }
+}
+
+#[test]
+fn unknown_or_write_ambiguity_keeps_the_generic_message() {
+    for response in [
+        json!({"error":"AMBIGUOUS"}),
+        json!({"error":"AMBIGUOUS","field":"TITLE\n不应显示的原文"}),
+        json!({"error":"AMBIGUOUS","field":["STATUS"]}),
+    ] {
+        let b = Browser::new();
+        *b.state.borrow_mut() = response;
+        assert_eq!(
+            b.preview().err(),
+            Some(format!("已复用原标签。{AMBIGUOUS}"))
+        );
+    }
+    let page = Page {
+        driver: &|request| {
+            assert_eq!(request["op"], "write");
+            Ok(Reply {
+                tab: "1/2/3".into(),
+                opened: false,
+                result: Some(json!({"error":"AMBIGUOUS","field":"STATUS","count":2}).to_string()),
+                error: None,
+            })
+        },
+        url: URL,
+        tab: "1/2/3".into(),
+    };
+    assert_eq!(page.call(json!({"op":"status"})).unwrap_err(), AMBIGUOUS);
+}
+
+#[test]
 fn failure_after_tab_resolution_reports_origin_once() {
     for (opened, label) in [(false, "已复用原标签"), (true, "本次新开标签")] {
         let calls = std::cell::Cell::new(0);

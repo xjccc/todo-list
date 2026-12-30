@@ -17,6 +17,7 @@ const CHANGED: &str = "云效账号、缺陷或页面内容已变化，请重新
 const INVALID: &str = "无法核对云效页面返回的字段，请检查缺陷详情";
 const LOADING: &str = "未找到完整的云效缺陷，请在 Chrome 登录并打开该缺陷详情后重试";
 const BUSY: &str = "云效页面有弹窗或控件不可用，请检查页面";
+const AMBIGUOUS: &str = "云效页面有多个匹配项，无法唯一确定目标";
 const DUPLICATE_TAB: &str =
     "已读取所选标签。若要授权联动，请仅保留目标账号的同地址详情，再重新读取。";
 const PARTIAL_SCAN: &str = "部分 Chrome 窗口无法核对，未授权联动。";
@@ -185,6 +186,23 @@ fn pause() {
     std::thread::sleep(std::time::Duration::from_millis(300));
 }
 
+// The page is untrusted. Only translate known read targets, never echo page text.
+fn ambiguous_read(response: &Value) -> &'static str {
+    match response["field"].as_str() {
+        Some("DETAIL") => "云效页面匹配到多个缺陷详情，无法确定目标",
+        Some("TYPE") => "云效详情中有多个工作项类型字段",
+        Some("STATUS") => "云效详情中有多个状态字段",
+        Some("STATUS_CONTROL") => "云效详情的状态字段中有多个选择框",
+        Some("TITLE") => "云效详情中有多个缺陷标题",
+        Some("TITLE_INPUT") => "云效详情中有多个标题输入框",
+        Some("NUMBER") => "云效详情中有多个缺陷编号",
+        Some("START") => "云效详情中有多个计划开始日期字段",
+        Some("FINISH") => "云效详情中有多个计划完成日期字段",
+        Some("EFFORT") => "云效详情中有多个实际工时字段",
+        _ => AMBIGUOUS,
+    }
+}
+
 struct Page<'a> {
     driver: Driver<'a>,
     url: &'a str,
@@ -230,7 +248,8 @@ impl<'a> Page<'a> {
             let reason = match code.as_str() {
                 Some("LOGIN_REQUIRED") => "请先在 Chrome 登录云效并打开缺陷详情",
                 Some("NOT_FOUND") if op == "read" => return Ok(json!({"wait":true})),
-                Some("AMBIGUOUS") => "云效页面有多个匹配项，无法唯一确定目标",
+                Some("AMBIGUOUS") if op == "read" => ambiguous_read(&response),
+                Some("AMBIGUOUS") => AMBIGUOUS,
                 Some("CHANGED") => CHANGED,
                 Some("BLOCKED") => BUSY,
                 Some("STATUS_UNSUPPORTED") => "未找到可用的目标状态，请核对工作流",

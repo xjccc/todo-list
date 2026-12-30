@@ -227,8 +227,94 @@ try {
   await untouched({}, "LOGIN_REQUIRED");
   await render(markup() + '<div hidden><span>状态</span><span>待确认</span></div>');
   assert.deepEqual(await invoke(),snapshot);
-  await render(markup().replace("</main>",'<div><span>状态</span><span>待确认</span></div></main>'));
-  await untouched({}, "AMBIGUOUS");
+  // A page can show the project list, a detail and its related items together.
+  // Bind to the item in the URL before deciding whether a field is duplicated.
+  const related = `<article data-workitem-id="other"><div><span>工作项类型</span><span>缺陷</span></div>
+    <span class="workitem-title">其他缺陷</span><span class="workitem-number">OTHER-7</span>
+    <div><span>状态</span><select id="other-state"><option>新建</option></select></div>
+    <div><span>计划开始时间</span><input type=date id="other-start"></div>
+    <span title="实际工时：3h">实际工时 3h</span></article>`;
+  const inside = html => markup().replace("</main>", html + "</main>");
+  await render(related + inside(related.replaceAll("other", "nested")));
+  assert.deepEqual(await invoke(), snapshot);
+  assert.deepEqual(await invoke(), snapshot);
+  assert.deepEqual(await events(), []);
+  assert.deepEqual(await invoke(date(snapshot)),sent);
+  assert.deepEqual(await invoke(status(dated,"处理中")),sent);
+  assert.deepEqual(await invoke(), active);
+  assert.equal(await page.locator("#nested-start").inputValue(),"");
+  assert.equal(await page.locator("#nested-state").inputValue(),"新建");
+  await render(inside('<section data-workitem-id="other"><input aria-label="计划完成时间" type=date></section>')
+    .replace('计划完成时间</span>', '其他日期</span>'));
+  assert.equal((await invoke()).blocked, "DATES");
+  await untouched(date(snapshot), "CHANGED");
+
+  // A matching wrapper is not proof that its descendants belong to the item.
+  for (const wrong of ['data-workitem-id="other"', 'data-work-item-id="other"', 'data-project-id="other"']) {
+    for (const body of [
+      markup().replace('<input type="date">',`<input type="date" ${wrong}>`),
+      markup(`<button ${wrong}>再次打开</button>`),
+      markup().replace('TEST-123 验收示例', `<b ${wrong}>TEST-123 验收示例</b>`),
+    ]) {
+      await render(body + related);
+      await untouched({}, "CHANGED");
+      await untouched(date(snapshot), "CHANGED");
+      await untouched(status(snapshot,"处理中"), "CHANGED");
+    }
+  }
+  await render(markup().replace('data-workitem-id="task"', 'data-workitem-id="task" data-work-item-id="other"'));
+  await untouched({}, "CHANGED");
+  await render(markup().replace('<span>工作项类型', '<span data-workitem-id="other">工作项类型'));
+  await untouched({}, "NOT_FOUND");
+  for (const linked of [true,false]) {
+    await render(linked ? custom : custom.replace('aria-controls="options"',''));
+    assert.deepEqual(await invoke(status(snapshot,"处理中")),{next:"statusOption"});
+    await page.evaluate(() => document.body.insertAdjacentHTML("beforeend",
+      '<div data-workitem-id="other"><div role="listbox" id="options"><div role="option">处理中</div></div></div>'));
+    await untouched(status(snapshot,"处理中","statusOption"),"CHANGED");
+  }
+
+  const quoted = '<span class="workitem-title">历史标题</span><span class="workitem-number">OLD-1</span>';
+  await render(inside(`<div class="description">${quoted}</div><div role="log">${quoted}</div>`));
+  assert.deepEqual(await invoke(),snapshot);
+  const heading = '<span class="workitem-number">TEST-123</span><span class="workitem-title">验收示例</span>';
+  await render(inside(heading + heading));
+  assert.deepEqual(await invoke(),snapshot);
+  await render(inside(heading + '<span class="workitem-title">TEST-123 验收示例</span>')
+    .replace("data-workitem-id=", "data-work-item-id="));
+  assert.deepEqual(await invoke(),snapshot);
+  await render(inside('<div data-workitem-id="other"><span aria-label="当前账号：成员乙"></span></div>')
+    .replace("当前账号：成员甲","头像"));
+  assert.equal((await invoke()).blocked, "ACCOUNT");
+  await untouched(date(snapshot),"CHANGED");
+  assert.deepEqual(await events(),[]);
+
+  async function conflict(body, field, count = 2) {
+    await render(body);
+    const result = await invoke();
+    assert.deepEqual(result, {error:"AMBIGUOUS",field,count});
+    await untouched(date(snapshot), "AMBIGUOUS");
+    assert.deepEqual(await events(),[]);
+  }
+  const nestedTitle = markup().replace("TEST-123 验收示例", 'TEST-123 <span class="workitem-title">验收示例</span>');
+  await render(nestedTitle);
+  assert.deepEqual(await invoke(), snapshot);
+  await conflict(nestedTitle.replace("</main>", '<span class="workitem-number">OTHER-9</span></main>'), "NUMBER");
+  await conflict(markup() + markup(), "DETAIL");
+  await conflict(inside('<div><span>事项类型</span><span>需求</span></div>'), "TYPE");
+  await conflict(inside('<div><span>状态</span><span>待确认</span></div>'), "STATUS");
+  await conflict(inside('<div><span>状态</span>' + native + '</div>'), "STATUS");
+  await conflict(markup(native + native), "STATUS_CONTROL");
+  await conflict(inside('<h1>其他缺陷</h1>'), "TITLE");
+  await conflict(inside('<div class="workitem-title">TEST-123 不同标题</div>'), "TITLE");
+  await conflict(inside('<div class="workitem-title"><input value="验收示例"><input value="验收示例"></div>'), "TITLE_INPUT");
+  await conflict(inside('<span class="workitem-number">OTHER-9</span>'.repeat(2)), "NUMBER");
+  await conflict(inside('<div class="workitem-title">OTHER-9 另一项</div>'), "NUMBER");
+  await conflict(inside(heading + '<span class="workitem-number">OTHER-1</span>'), "NUMBER");
+  await conflict(inside('<input aria-label="计划开始" type=date>'), "START");
+  await conflict(inside('<input aria-label="计划完成" type=date>'), "FINISH");
+  await conflict(inside('<span>实际工时</span><span>0h</span>'), "EFFORT");
+  await conflict(inside(Array.from({length:103}, (_,i) => `<h1>其他标题${i}</h1>`).join('')), "TITLE",99);
   await render(markup().replace('id="task"','id="other"'));
   await untouched({}, "CHANGED");
   await render(markup().replace("当前账号：成员甲","当前账号：成员乙"));

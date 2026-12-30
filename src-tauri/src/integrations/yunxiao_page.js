@@ -20,7 +20,9 @@ function yunxiaoPage(r) {
   const enabled = el => !el.matches(":disabled") && !el.closest('[aria-disabled=true],[aria-readonly=true],.disabled,.ant-picker-cell-disabled,.ant-select-item-option-disabled,.is-disabled');
   const ready = el => check(el && el.isConnected && visible(el) && enabled(el) && !el.closest('a[href]'));
   const labels = 'label,dt,th,td,div,span,p,strong,b,[role=rowheader]';
-  const ignored = 'nav,[contenteditable=true],.comment,.description,[role=log]';
+  const itemSelector = "[data-workitem-id],[data-work-item-id]";
+  const activity = 'nav,.comment,.description,[role=log]';
+  const ignored = activity + ',[contenteditable=true]';
   const outsideActivity = css => `:is(${css}):not(:is(${ignored}),:is(${ignored}) *)`;
   function sibling(el) {
     let next = el.nextElementSibling;
@@ -31,8 +33,8 @@ function yunxiaoPage(r) {
   // Only consume the value paired with a visible field name. Do not match
   // unrelated text elsewhere in the description or activity feed.
   let labelCandidates;
-  function field(root, names, exclude = []) {
-    const eligible = el => !exclude.some(p => p.contains(el)) && !el.closest(ignored);
+  function fieldCandidates(root, names, belongs) {
+    const eligible = el => !el.closest(ignored) && belongs(el);
     // One label scan per synchronous snapshot, never shared across reads or edits.
     labelCandidates ??= [...document.querySelectorAll(outsideActivity(labels))]
       .filter(el => el.childElementCount <= 2 && el.textContent.length < 30)
@@ -43,20 +45,24 @@ function yunxiaoPage(r) {
       && !el.closest('[role=heading],.ant-modal-title,.next-dialog-header') && names.includes(compact(caption(el))));
     const values = [];
     for (let { el } of matches) {
-      if (el.matches("label[for]") && el.control && root.contains(el.control) && eligible(el.control) && visible(el.control)) {
-        values.push(el.control);
+      const container = el.closest(itemSelector + ",[data-project-id]");
+      const paired = value => eligible(value) && value.closest(itemSelector + ",[data-project-id]") === container;
+      if (el.matches("label[for]")) {
+        if (el.control && root.contains(el.control) && paired(el.control) && visible(el.control)) values.push(el.control);
         continue;
       }
       while (el.parentElement && el.parentElement !== root && !sibling(el)
         && names.includes(compact(caption(el.parentElement)))) el = el.parentElement;
       const sib = sibling(el);
-      if (sib && eligible(sib) && !sib.matches("label,dt,th") && !names.includes(compact(caption(sib)))) values.push(sib);
+      if (sib && paired(sib) && !sib.matches("label,dt,th") && !names.includes(compact(caption(sib)))) values.push(sib);
     }
     const named = [...root.querySelectorAll("input[aria-label],select[aria-label],[role=combobox][aria-label]")]
       .filter(el => names.includes(compact(el.getAttribute("aria-label"))) && eligible(el) && visible(el));
-    const result = outer([...new Set([...values, ...named])]);
-    check(result.length < 2, "AMBIGUOUS");
-    return result[0];
+    return outer([...new Set([...values, ...named])]);
+  }
+
+  function field(root, names) {
+    return onlyOrNone(fieldCandidates(root, names, () => true));
   }
 
   function account() {
@@ -69,8 +75,8 @@ function yunxiaoPage(r) {
     const selector = [explicit, bar + ' :is([class*=user-name i],[class*=userName i],[class*=account-name i])',
       bar + ' ' + profile + ':is([title],[aria-label],img[alt])', bar + ' ' + profile + ' img[alt]'].join(",");
     for (const el of all(document, selector)) {
-      if (el.closest('.comment,.description,[contenteditable=true],[class*=assignee i],[class*=owner i]')) continue;
-      if (!el.matches(explicit) && el.closest('article,main,[role=dialog],[data-workitem-id]')) continue;
+      if (el.closest(foreign) || el.closest('.comment,.description,[role=log],[contenteditable=true],[class*=assignee i],[class*=owner i]')) continue;
+      if (!el.matches(explicit) && el.closest('article,main,[role=dialog],' + itemSelector)) continue;
       const label = el.getAttribute("aria-label");
       const text = [label,el.title].find(s => /^(?:当前用户|当前账号|登录账号)/.test(s))
         || (el.matches("img") ? el.alt : el.title || label || caption(el));
@@ -94,7 +100,7 @@ function yunxiaoPage(r) {
     if (text === "" && !values.length && !/^(?:请选择日期|选择日期)$/.test(box.title)) return;
     return /^(?:|[-—]+|未设置|暂无|请选择日期|选择日期|请选择)$/.test(text) ? null : iso(text);
   }
-  function totalMinutes(box, root, exclude) {
+  function totalMinutes(box, root, belongs) {
     const totals = new Set();
     const sources = box ? [caption(box), box.title, box.getAttribute("aria-label")] : [];
     const candidates = outsideActivity('span,div,p,[title^="实际工时"],[aria-label^="实际工时"]');
@@ -102,7 +108,7 @@ function yunxiaoPage(r) {
       const text = el.childElementCount < 3 && el.textContent.length < 32 && /^\s*实际(?:工时)?\s*[:：]?\s*\d/.test(el.textContent);
       const title = /^实际工时/.test(el.title);
       const label = /^实际工时/.test(el.getAttribute("aria-label"));
-      if (!(text || title || label) || exclude.some(panel => panel.contains(el)) || !visible(el)) continue;
+      if (!(text || title || label) || !belongs(el) || !visible(el) || el.querySelector(foreign)) continue;
       if (text) sources.push(caption(el));
       if (title) sources.push(el.title);
       if (label) sources.push(el.getAttribute("aria-label"));
@@ -117,39 +123,85 @@ function yunxiaoPage(r) {
     return null;
   }
 
-  function inspect() {
-    const dialogs = all(document, panels);
-    const types = ["工作项类型", "事项类型"];
-    const type = field(document.body, types);
+  // Never return labels, identifiers, DOM fragments or page-provided errors.
+  let ambiguity;
+  function unique(candidates, field) {
+    if (candidates.length > 1) {
+      if (r.op === "read") ambiguity = { field, count: Math.min(candidates.length, 99) };
+      throw "AMBIGUOUS";
+    }
+    return candidates[0];
+  }
+
+  // Built only from the two validated URL components. A field wrapper may
+  // itself contain another item's control, even when the label is in scope.
+  let foreign;
+  function checkedBox(el) {
+    if (el) check(!el.closest(foreign) && !el.querySelector(foreign + "," + activity), "CHANGED");
+    return el;
+  }
+  const detailRoot = el => el.closest(panels + "," + itemSelector + ",article,main") || document.body;
+
+  function findDetail() {
+    // Resolve ownership before counting matches. The list behind a detail
+    // and a related item inside it can both have their own type and status.
+    const types = fieldCandidates(document.body, ["工作项类型","事项类型"], () => true);
+    const exact = types.filter(el => el.closest(itemSelector) && !el.closest(foreign));
+    const candidates = exact.length ? exact : types;
+    const detail = unique([...new Set(candidates.map(detailRoot))], "DETAIL");
+    const type = checkedBox(unique(candidates, "TYPE"));
     check(type && caption(type) === "缺陷", "NOT_FOUND");
-    const detail = type.closest('[role=dialog],dialog,.ant-modal,.next-dialog,[data-workitem-id],article,main') || document.body;
-    const others = outer(dialogs.filter(p => !p.contains(type)));
-    const inDetail = el => !others.some(p => p.contains(el));
-    const [project, , item] = r.url.split("/").slice(-3);
-    const id = type.closest("[data-workitem-id]")?.getAttribute("data-workitem-id");
-    const projectId = type.closest("[data-project-id]")?.getAttribute("data-project-id");
-    check((!id || id === item) && (!projectId || projectId === project), "CHANGED");
-    const locate = names => field(detail, names, others);
-    const status = locate(["状态","工作项状态"]);
+    const owner = type.closest(itemSelector);
+    const others = outer(all(document, panels).filter(p => !p.contains(type)));
+    const belongs = el => el.closest(itemSelector) === owner && !el.closest(foreign)
+      && !el.closest(activity) && !others.some(p => p.contains(el));
+    return { detail, others, belongs };
+  }
+
+  function metadata(detail, belongs) {
+    const elements = css => outer([...detail.querySelectorAll(css)].filter(el => belongs(el) && visible(el))).map(checkedBox);
+    const titles = elements('[aria-label="缺陷标题"],[aria-label="工作项标题"],[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]');
+    const prefix = /^(#\d+|[A-Za-z0-9_-]+-\d+)\s+(.+)$/;
+    const headings = elements('h1,[role=heading][aria-level="1"]');
+    // Check a separate numbered heading against the detail title. Generic
+    // page headings are a fallback only when there is no specific title.
+    const sources = titles.length ? titles.concat(headings.filter(el => prefix.test(plain(el))
+      && !titles.some(title => title.contains(el) || el.contains(title)))) : headings;
+    const numbers = elements('[aria-label="工作项编号"],[aria-label="缺陷编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]');
+    // A sticky header can repeat the same text. Collapse only identical
+    // metadata, never two editors or two independent detail containers.
+    const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
+    const inputs = sources.flatMap(el => el.matches(editor) ? [el] : all(el, editor).filter(belongs));
+    const input = unique(inputs, "TITLE_INPUT");
+    const texts = sources.map(el => plain(input && el.contains(input) ? input : el));
+    const identifiers = numbers.map(caption);
+    // The number may sit outside a nested title span in the same heading.
+    for (const text of [...texts, ...headings.map(plain)]) {
+      const match = prefix.exec(text);
+      if (match) identifiers.push(match[1]);
+    }
+    const number = unique([...new Set(identifiers)], "NUMBER") || "";
+    const title = unique([...new Set(texts.map(text => text.replace(prefix, "$2")))], "TITLE");
+    check(title && title.length <= 2000 && number.length <= 128, "NOT_FOUND");
+    return { title, number };
+  }
+
+  function inspect() {
+    const { detail, others, belongs } = findDetail();
+    const locate = (key, names) => checkedBox(unique(fieldCandidates(detail, names, belongs), key));
+    const status = locate("STATUS", ["状态","工作项状态"]);
     check(status, "NOT_FOUND");
-    const selected = status.matches("select") ? status : onlyOrNone(all(status, "select"));
+    const selected = status.matches("select") ? status : unique(all(status, "select").filter(belongs), "STATUS_CONTROL");
     const state = selected ? selected.selectedOptions[0]?.label.trim() : plain(status);
     check(state && state.length <= 128, "NOT_FOUND");
-    const titles = outer(all(detail, '[aria-label="缺陷标题"],[aria-label="工作项标题"],[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]').filter(inDetail));
-    const heading = only(titles.length ? titles : all(detail, 'h1,[role=heading][aria-level="1"]').filter(inDetail));
-    const numbers = outer(all(detail, '[aria-label="工作项编号"],[aria-label="缺陷编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]').filter(inDetail));
-    const raw = plain(onlyOrNone(all(heading, 'input[type=text],input:not([type]),textarea,[contenteditable=true]')) || heading);
-    const prefix = /^(#\d+|[A-Za-z0-9_-]+-\d+)\s+(.+)$/.exec(raw);
-    const number = numbers.length ? caption(only(numbers)) : prefix?.[1] || "";
-    const title = prefix && prefix[1] === number ? prefix[2] : raw;
-    check(title && title.length <= 2000 && number.length <= 128, "NOT_FOUND");
-    const plannedStart = locate(["计划开始时间","计划开始日期","计划开始"]);
-    const plannedFinish = locate(["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
+    const { title, number } = metadata(detail, belongs);
+    const plannedStart = locate("START", ["计划开始时间","计划开始日期","计划开始"]);
+    const plannedFinish = locate("FINISH", ["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
     const start = dateValue(plannedStart), finish = dateValue(plannedFinish);
-    const effort = locate(["实际工时"]);
+    const effort = locate("EFFORT", ["实际工时"]);
     const current = {
       title, number, status: state, plannedStart: start ?? null, plannedFinish: finish ?? null,
-      account: account(), effortMinutes: totalMinutes(effort, detail, others), stamp: String(performance.timeOrigin),
+      account: account(), effortMinutes: totalMinutes(effort, detail, belongs), stamp: String(performance.timeOrigin),
     };
     if (!current.account) current.blocked = "ACCOUNT";
     else if (start === undefined || finish === undefined) current.blocked = "DATES";
@@ -161,7 +213,7 @@ function yunxiaoPage(r) {
   }
 
   function ensureHit(el) {
-    ready(el);
+    ready(checkedBox(el));
     const rect = el.getBoundingClientRect();
     if (rect.y < 0 || rect.bottom > innerHeight || rect.x < 0 || rect.right > innerWidth) {
       el.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
@@ -284,7 +336,7 @@ function yunxiaoPage(r) {
     }
     check(["effortForm","effortSubmit"].includes(r.phase), "INVALID");
     if (!ctx.others.length) return { wait: true };
-    const dialog = only(ctx.others);
+    const dialog = checkedBox(only(ctx.others));
     const named = dialog.getAttribute("aria-label") || all(dialog, 'h1,h2,h3,h4,[role=heading],.ant-modal-title,.next-dialog-header').map(caption).join("");
     check(/^(?:登记(?:实际)?工时|实际工时登记|工时登记)$/.test(named), "EFFORT_UNSUPPORTED");
     const date = field(dialog, ["日期","登记日期","工作日期","工时日期"]);
@@ -319,6 +371,10 @@ function yunxiaoPage(r) {
   function run() {
     check(window === window.top && location.href === r.url
       && /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/bug\/[\w-]{1,128}$/.test(r.url), "CHANGED");
+    const [project, , item] = r.url.split("/").slice(-3);
+    foreign = `[data-workitem-id]:not([data-workitem-id="${item}"]),`
+      + `[data-work-item-id]:not([data-work-item-id="${item}"]),`
+      + `[data-project-id]:not([data-project-id="${project}"])`;
     if (document.readyState === "loading" || !document.body) return { wait: true };
     check(!all(document, 'input[type=password],form[action*="login"]').length, "LOGIN_REQUIRED");
     const ctx = inspect();
@@ -339,6 +395,7 @@ function yunxiaoPage(r) {
   try {
     return JSON.stringify(run());
   } catch (code) {
+    if (code === "AMBIGUOUS" && ambiguity) return JSON.stringify({ error: code, ...ambiguity });
     const safe = ["AMBIGUOUS","LOGIN_REQUIRED","NOT_FOUND","CHANGED","BLOCKED","INVALID",
       "STATUS_UNSUPPORTED","DATE_UNSUPPORTED","EFFORT_UNSUPPORTED"];
     return JSON.stringify({ error: safe.includes(code) ? code : "UNAVAILABLE" });

@@ -65,6 +65,11 @@ function browser(options = {}) {
   }
   function makeWindow(addresses, index) {
     const id = (index + 1) * 100;
+    function checkWindow(key) {
+      if (options.badWindow?.[index] === key) {
+        throw Object.assign(new Error("private data"), { number: options.windowDenied ? -1743 : -1728 });
+      }
+    }
     const items = addresses.map((address, i) => makeTab(id + i + 1, address));
     let active = options.activeTab ?? 0;
     const tabs = () => items;
@@ -90,8 +95,11 @@ function browser(options = {}) {
         events.push("restore " + value);
         active = value - 1;
       },
-      id: () => chromeId(id),
-      mode: () => options.incognito === index || (options.privateAfter && observedTabs) ? "incognito" : "normal",
+      id: () => { checkWindow("id"); return chromeId(id); },
+      mode() {
+        checkWindow("mode");
+        return options.incognito === index || (options.privateAfter && observedTabs) ? "incognito" : "normal";
+      },
       tabs,
     };
   }
@@ -102,6 +110,9 @@ function browser(options = {}) {
   function directChrome(id) {
     connections.push(id);
     assert.ok(checked.has(id));
+    const fault = options.faults?.[id];
+    if (fault === "nil") return { isNil: () => true };
+    if (fault === "init") throw Error("private data");
     function array(get, selector) {
       return {
         get get() { return get(); },
@@ -116,6 +127,7 @@ function browser(options = {}) {
     }
     function wrapWindow(win) {
       const items = array(() => win.tabs().map(wrapTab), key => {
+        if (fault === "tabs") throw Error("private data");
         if (key === "URL") return win.tabs.url();
         assert.equal(key, "id");
         return win.tabs.id();
@@ -125,8 +137,18 @@ function browser(options = {}) {
         object.valueForKey = () => object.id?.();
       };
       return {
-        tabs: items,
-        valueForKey: key => key === "activeTabIndex" ? { stringValue: String(win.activeTabIndex()) } : win[key](),
+        elementArrayWithCode(code) {
+          assert.equal(code, 0x43725462);
+          return items;
+        },
+        get tabs() {
+          if (fault === "dynamic") throw Error("private data");
+          return items;
+        },
+        valueForKey(key) {
+          if (fault === key) throw Error("private data");
+          return key === "activeTabIndex" ? { stringValue: String(win.activeTabIndex()) } : win[key]();
+        },
         setValueForKey(value, key) { assert.equal(key, "activeTabIndex"); win.activeTabIndex = value; },
         get activeTab() { return wrapTab(win.activeTab()); },
       };
@@ -136,6 +158,13 @@ function browser(options = {}) {
         ? {isNil: () => false, valueForKey: key => ({stringValue: String(key === "code" ? options.bridgeError : 0)})}
         : {isNil: () => true},
       get windows() {
+        if (fault === "dynamic") throw Error("private data");
+        return this.elementArrayWithCode(0x6377696e);
+      },
+      elementArrayWithCode(code) {
+        assert.equal(code, 0x6377696e);
+        if (fault === "windows" || fault === "denied")
+          throw Object.assign(new Error("private data"), {number: fault === "denied" ? -1743 : -1728});
         if (options.windowsError) throw Object.assign(new Error("private data"), { number: options.windowsError });
         return array(() => instances[id - pid].map(wrapWindow));
       },
@@ -754,5 +783,73 @@ test("a repeated native window ID is counted once in its process; uncertainty ca
     rejected(request,{windows:[[other],[defect]]});
     rejected(request,{windows:[[defect]],privateAfter:true});
     rejected(request,{windows:[[defect]],afterEnumeration:[]});
+  }
+});
+
+test("an inaccessible sibling can never select a page, create a tab, or authorize a write", () => {
+  for (const fault of ["nil", "init", "windows", "mode", "id", "tabs"]) {
+    for (const pid of [770, 771]) {
+      const instances = [[[workbench]], [[workbench]]];
+      const owner = pid === 771 ? 770 : 771;
+      const anchor = owner + "/100/101";
+      instances[owner - 770][0] = [defect, ...nineUnrelated];
+      const opts = { instances, alias:true, textIds:true, faults:{[pid]:fault} };
+      const b = browser(opts);
+      const first = b.send(initial);
+      assert.ok(first.result, JSON.stringify(first));
+      assert.deepEqual(JSON.parse(first.result), {partial:true, windows:[
+        {anchor, position:1, tabs:10, tabIndex:1, active:true, project:true}
+      ]});
+      assert.deepEqual(b.events,[]);
+      assert.deepEqual(b.send({...initial,tabAnchor:anchor}),{tab:anchor,opened:false});
+      assert.equal(b.send({...pinnedRead,tab:anchor}).tab,anchor);
+      assert.deepEqual(b.events,["execute 101","execute 101","page 101"]);
+      rejected({...boundWrite,tab:anchor},opts);
+      rejected({...initial, windowAnchor:anchor},opts);
+      rejected({...initial, background:undefined,previousTab:anchor},opts);
+      rejected(initial,{...opts,instances:[[[workbench]],[[workbench]]]});
+    }
+  }
+});
+
+test("privacy denials are explicit and inaccessible windows emit a safe stage only", () => {
+  const opts={instances:[[[defect]],[[workbench]]]};
+  for(const req of [initial,{op:"check"},boundWrite]) {
+    assert.match(rejected(req,{...opts,faults:{771:"denied"}}),/自动化/);
+  }
+  for(const [fault,stage] of [["init","C01"],["nil","C01"],["windows","C02"],["mode","C03"],["id","C04"],["tabs","C05"]]){
+    const error = rejected(initial,{...opts,faults:{770:fault,771:fault}});
+    assert.ok(error.includes(stage), error);
+    assert.doesNotMatch(error,/770|771|private|https|TEST-/);
+  }
+});
+
+test("PID-specific inventory does not depend on dynamic window and tab getters", () => {
+  const b=browser({instances:[[[other]],[[defect,...nineUnrelated]]],faults:{770:"dynamic",771:"dynamic"},alias:true});
+  assert.deepEqual(b.send(initial),{tab:"771/100/101",opened:false});
+  assert.equal(b.send({...pinnedRead,tab:"771/100/101"}).tab,"771/100/101");
+  assert.deepEqual(b.events,["execute 101","execute 101","page 101"]);
+});
+
+test("an unreadable neighbor cannot block a pinned tab in the same process", () => {
+  for (const key of ["mode", "id"]) {
+    for (const index of [0, 1]) {
+      const windows = [[defect], [defect]];
+      const options = { windows, badWindow: { [index]: key } };
+      const b = browser(options);
+      const anchor = index === 0 ? "770/200/201" : "770/100/101";
+      const result = b.send(initial);
+      assert.ok(result.result, JSON.stringify(result));
+      const prompt = JSON.parse(result.result);
+      assert.equal(prompt.partial, true);
+      assert.deepEqual(prompt.windows.map(w => w.anchor), [anchor]);
+      assert.equal(prompt.windows[0].position, 2 - index);
+      assert.deepEqual(b.events, []);
+      assert.deepEqual(b.send({ ...initial, tabAnchor: anchor }), { tab: anchor, opened: false });
+      assert.equal(b.send({ ...pinnedRead, tab: anchor }).tab, anchor);
+      rejected({ ...boundWrite, tab: anchor }, options);
+      rejected({ ...initial, tabAnchor: anchor }, { windows, badWindow: { [1 - index]: key } });
+      assert.match(rejected(initial, { ...options, windowDenied: true }), /隐私与安全性/);
+    }
   }
 });

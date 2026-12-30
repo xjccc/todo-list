@@ -54,7 +54,7 @@ export function isBugLink(value: unknown): value is BugLink {
 
 function isPreview(value: unknown, via: BugVia): value is BugPreview {
   if (!value || typeof value !== "object" || !("via" in value) || value.via !== via || !("token" in value)) return false;
-  if ("windows" in value || "requestId" in value) return false;
+  if ("windows" in value || "requestId" in value || "partial" in value) return false;
   if ("opened" in value && (via !== "chrome" || typeof value.opened !== "boolean")) return false;
   const blocked = "blocked" in value ? value.blocked : null;
   const account = "account" in value ? value.account : null;
@@ -85,6 +85,7 @@ interface ChromeWindow {
 export interface WindowPrompt {
   requestId: number;
   windows: ChromeWindow[];
+  partial?: boolean;
 }
 
 export interface WindowChoice {
@@ -108,10 +109,13 @@ function isChromeWindow(item: unknown): item is ChromeWindow {
 function isWindowPrompt(value: unknown): value is WindowPrompt {
   if (!value || typeof value !== "object" || "token" in value || "via" in value || "opened" in value
       || !("requestId" in value) || !positive(value.requestId) || !("windows" in value)) return false;
+  const partial = "partial" in value ? value.partial : false;
   const options = value.windows;
-  if (!Array.isArray(options) || options.length < 2 || options.length > 64 || !options.every(isChromeWindow)) return false;
-  // A prompt chooses either an existing tab or a destination for a new one.
+  if (typeof partial !== "boolean" || !Array.isArray(options) || options.length < (partial ? 1 : 2)
+      || options.length > 64 || !options.every(isChromeWindow)) return false;
+  // Incomplete scans may only offer verified tabs, never a destination for a new one.
   const choosingTab = options[0].tabIndex !== undefined;
+  if (partial && !choosingTab) return false;
   const seen = new Map<string, { tabs: number; active: boolean; indices: Set<number> }>();
   for (const item of options) {
     if ((item.tabIndex !== undefined) !== choosingTab) return false;

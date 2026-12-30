@@ -352,12 +352,64 @@ fn a_selected_duplicate_is_read_only_and_keeps_existing_blockers() -> Result<()>
 }
 
 #[test]
+fn one_match_after_a_partial_scan_still_requires_explicit_read_only_confirmation() -> Result<()> {
+    let mut picker = windows::Picker::default();
+    let (revision, _) = picker.begin(URL, None)?;
+    let list = |request: Value| {
+        assert_eq!(request["op"], "open");
+        Ok(Reply {
+            tab: String::new(),
+            opened: false,
+            error: None,
+            result: Some(json!({"partial":true,"windows":[
+                {"anchor":"1/2/3","position":1,"tabs":10,"tabIndex":4,"active":false,"project":true}
+            ]}).to_string()),
+        })
+    };
+    let PreviewResult::Choose(options) = preview_with(&list, URL, DAY, None)? else {
+        panic!("a partial scan must prompt before reading");
+    };
+    let prompt = json!(picker.present(revision, URL, options)?);
+    assert_eq!(prompt["partial"], true);
+    assert_eq!(prompt["windows"][0]["tabIndex"], 4);
+    assert!(prompt["windows"][0].get("anchor").is_none());
+    let choice = || serde_json::from_value(json!({"requestId":revision, "index":0})).unwrap();
+    let (_, anchor) = picker.begin(URL, Some(choice()))?;
+    assert!(picker.begin(URL, Some(choice())).is_err());
+    let b = Browser::new();
+    let selected = |request: Value| {
+        assert!(request.get("windowAnchor").is_none());
+        if request["op"] == "open" {
+            assert_eq!(request["tabAnchor"], "1/2/3");
+        } else {
+            assert_eq!(request["op"], "read");
+            assert_eq!(request["tab"], "1/2/3");
+        }
+        b.send(request)
+    };
+    let PreviewResult::Ready { preview, opened } =
+        preview_with(&selected, URL, DAY, anchor.as_ref())?
+    else {
+        panic!("expected a read-only preview");
+    };
+    assert!(!opened);
+    assert_eq!(
+        preview.blocked,
+        Some("部分 Chrome 窗口无法核对，未授权联动。")
+    );
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_selection_never_follows_a_replacement_or_opens_a_duplicate() {
     for (choice, opened) in [
         (windows::Anchor::Window("1/5/3".into()), false),
         (windows::Anchor::Window("7/2/3".into()), true),
         (windows::Anchor::Tab("1/2/4".into()), false),
         (windows::Anchor::Tab("1/2/3".into()), true),
+        (windows::Anchor::PartialTab("1/2/4".into()), false),
+        (windows::Anchor::PartialTab("1/2/3".into()), true),
     ] {
         let driver = |request: Value| {
             assert_eq!(request["op"], "open", "must stop before reading a page");

@@ -14,6 +14,12 @@ const selected = ref(-1);
 const retainLink = ref(false);
 const multipleInstances = computed(() => windows.value?.windows.some(win => win.instance !== 1));
 const choosingTab = computed(() => windows.value?.windows[0].tabIndex !== undefined);
+const soleMatch = computed(() => windows.value?.partial && windows.value.windows.length === 1
+  ? windows.value.windows[0] : undefined);
+const choiceTitle = computed(() => {
+  if (windows.value?.partial) return "请选择一个已匹配的标签";
+  return choosingTab.value ? "多个标签打开了同一缺陷，请选择一个" : "多个窗口已打开云效，请选择一个";
+});
 const panel = ref<HTMLElement>();
 const reading = ref(false);
 const error = ref("");
@@ -66,9 +72,11 @@ function visibilityChanged() {
 async function read(event?: MouseEvent) {
   if (unavailable.value || preview.value?.token || (event && event.detail > 1)) return;
   const prompt = windows.value;
-  // Only the dedicated button can submit a window choice, never Enter in the URL field.
-  if (prompt && (!event?.isTrusted || !visible() || !prompt.windows[selected.value])) return;
-  const choice = prompt ? { requestId: prompt.requestId, index: selected.value, existingTab: choosingTab.value } : undefined;
+  const index = soleMatch.value ? 0 : selected.value;
+  // Partial scans require an explicit primary click, even for one verified match.
+  if (prompt && (!event?.isTrusted || !visible() || !prompt.windows[index]
+      || (prompt.partial && (event.button !== 0 || event.detail !== 1)))) return;
+  const choice = prompt ? { requestId: prompt.requestId, index, existingTab: choosingTab.value } : undefined;
   // On macOS the first click can reach a visible window before WebKit
   // reports focus. Only an explicit Chrome preview click gets this exception.
   const firstClick = props.canUseChrome && via.value === "chrome"
@@ -180,14 +188,19 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       </p>
     </template>
     <template v-else-if="windows">
-      <label for="yunxiao-window">{{ choosingTab ? "多个标签打开了同一缺陷，请选择一个" : "多个窗口已打开云效，请选择一个" }}</label>
-      <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
-        <option disabled :value="-1">{{ choosingTab ? "选择已有标签" : "选择 Chrome 窗口" }}</option>
-        <option v-for="(win, index) in windows.windows" :key="index" :value="index">
-          {{ choiceLabel(win) }}
-        </option>
-      </select>
-      <p v-if="choosingTab">只预览所选标签，不会新开页面或更新云效。请核对云效账号。</p>
+      <strong v-if="windows.partial" role="status" class="overwrite">部分 Chrome 窗口无法核对</strong>
+      <div v-if="soleMatch">{{ choiceLabel(soleMatch) }}</div>
+      <template v-else>
+        <label for="yunxiao-window">{{ choiceTitle }}</label>
+        <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
+          <option disabled :value="-1">{{ choosingTab ? "选择已有标签" : "选择 Chrome 窗口" }}</option>
+          <option v-for="(win, index) in windows.windows" :key="index" :value="index">
+            {{ choiceLabel(win) }}
+          </option>
+        </select>
+      </template>
+      <p v-if="windows.partial">只读已匹配的标签，不会新开页面或更新云效。</p>
+      <p v-else-if="choosingTab">只预览所选标签，不会新开页面或更新云效。请核对云效账号。</p>
       <p v-else>将在所选窗口后台打开缺陷详情。读取后请核对云效账号。</p>
     </template>
     <template v-else-if="needsConnection">
@@ -206,7 +219,7 @@ defineExpose({ read, access, discard, retainLink, choosingWindow: computed(() =>
       :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
     <div v-if="windows" class="choices">
       <button type="button" :disabled="unavailable" @click="discard(); guard()">取消选择</button>
-      <button type="button" class="primary" :disabled="unavailable || selected < 0" @click="read">{{ choosingTab ? "读取所选标签" : "在所选窗口读取" }}</button>
+      <button type="button" class="primary" :disabled="unavailable || (!soleMatch && selected < 0)" @click="read">{{ choosingTab ? "读取所选标签" : "在所选窗口读取" }}</button>
     </div>
     <div v-else class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>

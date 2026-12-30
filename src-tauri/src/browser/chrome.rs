@@ -329,6 +329,7 @@ fn jxa_bridges_chrome_ids_indices_and_errors_without_sending_apple_events() {
 function run() {
   ObjC.import("ScriptingBridge");
   if (!$.SBApplication.instancesRespondToSelector($.NSSelectorFromString("initWithProcessIdentifier:")) ||
+      !$.SBObject.instancesRespondToSelector($.NSSelectorFromString("elementArrayWithCode:")) ||
       !$.SBElementArray.instancesRespondToSelector($.NSSelectorFromString("arrayByApplyingSelector:")))
     throw new Error("Missing process bridge");
   const nil = $.NSDictionary.dictionary.objectForKey("absent");
@@ -339,11 +340,18 @@ function run() {
       if (key === "id") return $("101");
       throw new Error("Unexpected key");
     },
-    tabs: { arrayByApplyingSelector: () => $.NSArray.arrayWithObject($("102")) }
+    elementArrayWithCode(code) {
+      if (code !== chromeTabs) throw new Error("Unexpected tab code");
+      return { arrayByApplyingSelector: () => $.NSArray.arrayWithObject($("102")) };
+    }
   };
-  const app = {lastError: nil, windows: { get: $.NSArray.array }};
+  const windows = { get: $.NSArray.array };
+  const app = {lastError: nil, elementArrayWithCode(code) {
+    if (code !== chromeWindows) throw new Error("Unexpected window code");
+    return windows;
+  }};
   if (bridgeChrome(app).windows().length !== 0) throw new Error("Expected an empty window list");
-  app.windows.get = [raw];
+  windows.get = [raw];
   const target = bridgeChrome(app);
   const window = target.windows()[0];
   if (chromeId(window.id()) !== "101" || window.activeTabIndex() !== 1 || window.tabs.id()[0] !== "102")
@@ -364,3 +372,7 @@ function run() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "chrome_hosted.rs"]
+mod hosted;

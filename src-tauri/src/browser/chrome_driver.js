@@ -124,8 +124,15 @@ function isYunxiao(address) {
 // connection throughout discovery, tab creation and script execution.
 function processChrome(pid) {
   ObjC.import("ScriptingBridge");
-  return bridgeChrome($.SBApplication.alloc.initWithProcessIdentifier(pid));
+  const app = $.SBApplication.alloc.initWithProcessIdentifier(pid);
+  if (!app || (typeof app.isNil === "function" && app.isNil())) throw new Error("No Chrome process");
+  return bridgeChrome(app);
 }
+
+// Chrome's scripting dictionary codes for window (cwin) and tab (CrTb).
+// Access the native collections directly, without JXA's dynamic getters.
+const chromeWindows = 0x6377696e;
+const chromeTabs = 0x43725462;
 
 function bridgeChrome(app) {
   function checked(value, owner = app) {
@@ -151,11 +158,12 @@ function bridgeChrome(app) {
     };
   }
   function wrapWindow(raw) {
-    const tabs = () => objects(raw.tabs).map(wrapTab);
-    tabs.url = () => list(raw.tabs, "URL");
-    tabs.id = () => list(raw.tabs, "id");
+    const collection = () => raw.elementArrayWithCode(chromeTabs);
+    const tabs = () => objects(collection()).map(wrapTab);
+    tabs.url = () => list(collection(), "URL");
+    tabs.id = () => list(collection(), "id");
     tabs.push = tab => {
-      raw.tabs.addObject(tab.raw);
+      collection().addObject(tab.raw);
       checked(true);
     };
     return {
@@ -168,7 +176,7 @@ function bridgeChrome(app) {
     };
   }
   return {
-    windows: () => objects(app.windows).map(wrapWindow),
+    windows: () => objects(app.elementArrayWithCode(chromeWindows)).map(wrapWindow),
     Tab({ url }) {
       const raw = app.classForScriptingClass("tab").alloc.initWithProperties({ URL: url });
       return { raw, id: () => field(raw, "id") };
@@ -205,20 +213,28 @@ function boundTab(windows, anchor) {
 }
 
 // Neither URLs nor titles leave the driver as part of a choice.
-function findTab(windows, url, candidates) {
+function findTab(windows, url, candidates, allowPartial = false, issue) {
   const matches = [];
   for (const target of windows) {
     const { win } = target;
-    if (win.mode() !== "normal") return changed;
-    const urls = win.tabs.url();
-    const tabs = win.tabs();
+    let urls, tabs;
+    try {
+      if (win.mode() !== "normal") return changed;
+      urls = win.tabs.url();
+      tabs = win.tabs();
+    } catch (err) {
+      issue = scanIssue("C05", err);
+      if (!allowPartial) return issue;
+      continue;
+    }
     if (!Array.isArray(urls) || urls.length !== tabs.length || !urls.every(u => typeof u === "string")) return changed;
     if (candidates && urls.some(isYunxiao)) candidates.push({ target, tabs, urls });
     for (let i = urls.indexOf(url); i >= 0; i = urls.indexOf(url, i + 1)) {
       matches.push({ ...target, tab: tabs[i], tabIndex: i + 1, tabs: tabs.length });
     }
   }
-  if (matches.length <= 1) return matches[0];
+  if (!matches.length) return issue;
+  if (matches.length === 1 && !issue) return matches[0];
   if (!candidates) return { error: "Chrome 中有多个相同链接，请仅在目标账号保留一个同地址标签页" };
   const rows = [];
   const visited = new Set();
@@ -232,6 +248,7 @@ function findTab(windows, url, candidates) {
       active: match.win.activeTabIndex() === match.tabIndex, project: true,
     });
   }
+  if (issue) return { result: JSON.stringify({ windows: rows, partial: true }) };
   return rows.length === 1 ? matches[0] : { result: JSON.stringify({ windows: rows }) };
 }
 
@@ -334,6 +351,65 @@ function openPreview(target, url) {
   return { error: "未能确认新标签页，请核对 Chrome 已打开的页面" };
 }
 
+function automationDenied(err) {
+  return err && (err.number === -1743 || err.number === -1744);
+}
+
+// One inaccessible instance does not invalidate an explicitly confirmed,
+// already-open preview in another. Never infer uniqueness from a partial scan.
+function scanIssue(step, err) {
+  if (automationDenied(err)) throw err;
+  const messages = {
+    C01: "无法连接 Chrome 进程",
+    C02: "无法读取 Chrome 窗口列表",
+    C03: "无法核实 Chrome 窗口类型",
+    C04: "无法核实 Chrome 窗口编号",
+    C05: "无法读取 Chrome 标签页列表",
+  };
+  return { error: messages[step] + "（" + step + "），请核对浏览器状态和系统自动化授权" };
+}
+
+function inventory(targets, pinned, wiki, allowPartial) {
+  const windows = [];
+  let issue;
+  for (const { pid } of targets) {
+    if (pinned && !pinned.startsWith(pid + "/")) continue;
+    let chrome, entries;
+    try {
+      chrome = targets.length > 1 ? processChrome(pid) : Application(pid);
+      entries = chrome.windows();
+      if (!Array.isArray(entries)) throw new Error("Invalid Chrome windows");
+    } catch (err) {
+      issue = scanIssue(chrome ? "C02" : "C01", err);
+      if (!allowPartial) return issue;
+      continue;
+    }
+    let position = 0;
+    const seenWindows = new Set();
+    for (const win of entries) {
+      let step = "C03";
+      try {
+        const mode = win.mode();
+        if (!wiki && mode === "incognito") continue;
+        if (mode !== "normal") return { error: "请打开 Chrome 普通窗口并关闭隐身窗口" };
+        step = "C04";
+        const id = chromeId(win.id());
+        if (seenWindows.has(id)) continue;
+        seenWindows.add(id);
+        if (pinned && !pinned.startsWith(pid + "/" + id + "/")) continue;
+        windows.push({ pid, chrome, win, position: ++position });
+      } catch (err) {
+        issue = scanIssue(step, err);
+        if (!allowPartial && !pinned) return issue;
+        // Keep the displayed ordinal even if a preceding window is unavailable.
+        position++;
+      }
+    }
+  }
+  if (!windows.length) return issue || (pinned ? changed : { error: "请打开 Chrome 普通窗口" });
+  return { windows, issue };
+}
+
 function dispatch(r) {
   mark("process");
   const discovery = chromeProcess();
@@ -345,25 +421,11 @@ function dispatch(r) {
   if (wiki && targets.length !== 1) return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
   if (r.tab && !targets.some(target => r.tab.startsWith(target.pid + "/"))) return changed;
   mark("windows");
-  const windows = [];
   const pinned = r.pinnedPreview ? r.tab : r.tabAnchor;
-  for (const { pid } of targets) {
-    if (pinned && !pinned.startsWith(pid + "/")) continue;
-    const chrome = targets.length > 1 ? processChrome(pid) : Application(pid);
-    let position = 0;
-    const seenWindows = new Set();
-    for (const win of chrome.windows()) {
-      const mode = win.mode();
-      if (!wiki && mode === "incognito") continue;
-      if (mode !== "normal") return { error: "请打开 Chrome 普通窗口并关闭隐身窗口" };
-      // IDs are unique only within one Chrome instance.
-      const id = chromeId(win.id());
-      if (seenWindows.has(id)) continue;
-      seenWindows.add(id);
-      windows.push({ pid, chrome, win, position: ++position });
-    }
-  }
-  if (!windows.length) return pinned ? changed : { error: "请打开 Chrome 普通窗口" };
+  const allowPartial = r.background && !pinned && !r.windowAnchor;
+  const scan = inventory(targets, pinned, wiki, allowPartial);
+  if (scan.error) return scan;
+  const { windows, issue } = scan;
   if (r.op === "check") return { result: "ready" };
 
   mark("tabs");
@@ -371,7 +433,7 @@ function dispatch(r) {
   // another account when independent Chrome instances are running.
   const boundCompletion = r.site === "yunxiao" && r.op === "open" && r.allowOpen !== false && !r.background && targets.length > 1;
   const candidates = r.background && !pinned ? [] : undefined;
-  let match = pinned ? boundTab(windows, pinned) : findTab(windows, r.url, candidates);
+  let match = pinned ? boundTab(windows, pinned) : findTab(windows, r.url, candidates, allowPartial, issue);
   if (match && match.error) return match;
   if (match && match.result) return r.windowAnchor ? changed : match;
   let choice;
@@ -459,7 +521,7 @@ function run() {
     return JSON.stringify(dispatch(r));
   } catch (err) {
     // Apple event errors can contain page contents. Never echo them or retry.
-    if (err.number === -1743 || err.number === -1744) {
+    if (automationDenied(err)) {
       return JSON.stringify({ error: "请在系统设置 → 隐私与安全性 → 自动化中允许控制 Google Chrome" });
     }
     if (stage === "windows") return JSON.stringify({ error: "无法连接 Chrome 普通窗口，请核对系统自动化授权及浏览器状态" });

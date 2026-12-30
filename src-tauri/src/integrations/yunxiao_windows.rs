@@ -12,6 +12,8 @@ const INVALID: &str = "无法核对云效窗口，请在目标窗口打开原链
 #[serde(deny_unknown_fields)]
 pub struct Candidates {
     windows: Vec<Candidate>,
+    #[serde(default)]
+    partial: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,6 +48,7 @@ fn tab_index<'de, D: serde::Deserializer<'de>>(
 pub enum Anchor {
     Window(String),
     Tab(String),
+    PartialTab(String),
 }
 
 impl Candidates {
@@ -54,11 +57,13 @@ impl Candidates {
             return Err(INVALID.into());
         }
         let mut result: Self = serde_json::from_str(text).map_err(|_| INVALID)?;
-        if !(2..=64).contains(&result.windows.len()) {
+        let minimum = if result.partial { 1 } else { 2 };
+        if !(minimum..=64).contains(&result.windows.len()) {
             return Err(INVALID.into());
         }
         let mut instances = HashMap::new();
-        let selecting_tab = result.windows[0].tab_index.is_some();
+        // A partial scan cannot establish a safe destination for a new tab.
+        let selecting_tab = result.partial || result.windows[0].tab_index.is_some();
         let mut windows = HashMap::new();
         let mut positions = HashMap::new();
         let mut anchors = HashSet::new();
@@ -114,6 +119,8 @@ pub struct Choice {
 pub struct Prompt {
     request_id: u32,
     windows: Vec<Candidate>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
 }
 
 struct Pending {
@@ -166,6 +173,7 @@ impl Picker {
                 .map(|win| {
                     let id = std::mem::take(&mut win.anchor);
                     match win.tab_index {
+                        Some(_) if candidates.partial => Anchor::PartialTab(id),
                         Some(_) => Anchor::Tab(id),
                         None => Anchor::Window(id),
                     }
@@ -175,6 +183,7 @@ impl Picker {
         Ok(Prompt {
             request_id: revision,
             windows: candidates.windows,
+            partial: candidates.partial,
         })
     }
 }
@@ -200,11 +209,49 @@ mod tests {
     }
 
     #[test]
+    fn partial_scans_allow_only_one_to_sixty_four_existing_tabs() {
+        let matches = |count: usize| {
+            (1..=count)
+                .map(|n| {
+                    json!({
+                        "anchor":format!("71/22/{n}"), "position":1, "tabs":65,
+                        "tabIndex":n, "active":false, "project":true
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        for count in [0, 1, 2, 64, 65] {
+            for partial in [true, false] {
+                let response = json!({"windows":matches(count), "partial":partial});
+                let expected = (2..=64).contains(&count) || (partial && count == 1);
+                assert_eq!(Candidates::parse(&response.to_string()).is_ok(), expected);
+            }
+        }
+        assert!(Candidates::parse(&json!({"windows":matches(1)}).to_string()).is_err());
+        for flag in [json!(1), json!("true"), json!(null)] {
+            let response = json!({"windows":matches(2), "partial":flag});
+            assert!(Candidates::parse(&response.to_string()).is_err());
+        }
+        let mut destinations: serde_json::Value = serde_json::from_str(&windows()).unwrap();
+        destinations["partial"] = json!(true);
+        assert!(Candidates::parse(&destinations.to_string()).is_err());
+        destinations["windows"][0]["tabIndex"] = json!(1);
+        assert!(Candidates::parse(&destinations.to_string()).is_err());
+        assert!(
+            serde_json::from_value::<Choice>(json!({
+                "requestId":1, "index":0, "partial":false
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn same_window_tabs_keep_their_display_positions_and_hide_private_ids() -> Result<()> {
         let mut picker = Picker::default();
         let (id, _) = picker.begin("now", None)?;
         let prompt = picker.present(id, "now", Candidates::parse(&tabs().to_string())?)?;
         let visible = json!(prompt);
+        assert!(visible.get("partial").is_none());
         assert_eq!(visible["windows"][1]["instance"], 1);
         assert_eq!(visible["windows"][1]["tabIndex"], 10);
         assert!(!visible.to_string().contains("anchor"));

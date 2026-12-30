@@ -14,7 +14,8 @@ function installWindowPrompt() {
     if (command === "quick_yunxiao_preview") {
       bugs.requests.push(structuredClone(args));
       if (!args.windowChoice) return structuredClone(bugs.prompt);
-      if (args.windowChoice.requestId !== 7 || args.windowChoice.index !== 1) throw "窗口选择不匹配";
+      const expected = bugs.prompt.windows.length === 1 ? 0 : 1;
+      if (args.windowChoice.requestId !== 7 || args.windowChoice.index !== expected) throw "窗口选择不匹配";
     }
     return invoke(command, args);
   };
@@ -135,6 +136,62 @@ export async function checkWindowChoice(browser, base, fixture, width) {
     const { bugs, calls } = window.quickFixture;
     return [bugs.requests.length, bugs.reads.length, bugs.starts.length, bugs.ai.length, calls.length];
   }), [7 + badPreviews.length * 2 + invalid.length, 3 + badPreviews.length, 0, 0, 0]);
+
+  const warning = page.getByText("部分 Chrome 窗口无法核对", { exact: true });
+  for (const options of [[current], [tab, current]]) {
+    const single = options.length === 1;
+    const url = request.url + "P" + options.length;
+    const before = (await requests()).length;
+    await input.fill(url);
+    await page.evaluate(windows => {
+      const bugs = window.quickFixture.bugs;
+      bugs.prompt = { requestId: 7, partial: true, windows };
+      bugs.override = { opened: false, token: "", blocked: "部分窗口无法核对。" };
+    }, options);
+    if (single) {
+      await read.click();
+      await warning.waitFor();
+      await page.clock.fastForward(900);
+      assert.equal(await page.locator("#yunxiao-window").count(), 0);
+      await page.getByText(/窗口 1.*标签 7.*当前/).waitFor();
+      assert.ok(await useTab.isEnabled());
+    } else {
+      await selectSecond(useTab);
+      await warning.waitFor();
+    }
+    assert.equal(await page.getByText(/多个标签打开了同一缺陷/).count(), 0);
+    assert.equal(await approve.count(), 0);
+    await checkLayout(single ? "partial-single" : "partial-multi");
+    await input.press("Enter");
+    await useTab.press("Enter");
+    await useTab.evaluate(el => el.click());
+    assert.equal((await requests()).length, before + 1, "只允许显式点击已匹配的标签");
+    await useTab.click();
+    await page.getByText("已复用原标签").waitFor();
+    assert.deepEqual((await requests()).slice(before), [
+      { ...request, url }, { ...request, url, windowChoice: { requestId: 7, index: single ? 0 : 1 } },
+    ]);
+    assert.equal(await approve.count(), 0);
+  }
+
+  const invalidPartial = [
+    { windows: [current] }, { partial: true, windows: [] }, { partial: true, windows: [win] },
+    { partial: true, windows: [win, { ...win, position: 2 }] }, { partial: true, windows: [tab, win] },
+    { partial: "true", windows: [tab, current] }, { partial: true, windows: [{ ...tab, tabIndex: 0 }] },
+  ];
+  for (const [i, value] of invalidPartial.entries()) {
+    await input.fill(request.url + "Q" + i);
+    await page.evaluate(prompt => { window.quickFixture.bugs.prompt = { requestId: 7, ...prompt }; }, value);
+    await read.click();
+    await page.getByRole("alert").filter({ hasText: "信息不完整" }).waitFor();
+    assert.equal(await useTab.count(), 0);
+    assert.equal(await useWindow.count(), 0);
+    assert.equal(await approve.count(), 0);
+  }
+  assert.deepEqual(await page.evaluate(() => {
+    const { bugs, calls } = window.quickFixture;
+    return [bugs.starts.length, bugs.ai.length, calls.length];
+  }), [0, 0, 0]);
   await page.close();
-  console.log("PASS: explicit Chrome window choice, same-window tabs, preview source, cancellation and stale selections", width);
+  console.log("PASS: explicit Chrome window choice, same-window tabs, partial single/multiple read-only confirmation and stale selections", width);
 }

@@ -19,6 +19,7 @@ const LOADING: &str = "未找到完整的云效缺陷，请在 Chrome 登录并�
 const BUSY: &str = "云效页面有弹窗或控件不可用，请检查页面";
 const DUPLICATE_TAB: &str =
     "已读取所选标签。若要授权联动，请仅保留目标账号的同地址详情，再重新读取。";
+const PARTIAL_SCAN: &str = "部分 Chrome 窗口无法核对，未授权联动。";
 
 #[path = "yunxiao_windows.rs"]
 pub mod windows;
@@ -312,7 +313,7 @@ fn preview_with(
     let (project_id, id) = parse_bug_url(url)?;
     let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
     let selected_tab = match anchor {
-        Some(windows::Anchor::Tab(id)) => {
+        Some(windows::Anchor::Tab(id) | windows::Anchor::PartialTab(id)) => {
             args["tabAnchor"] = json!(id);
             Some(id.as_str())
         }
@@ -365,9 +366,12 @@ fn preview_with(
     if blocked.is_none() {
         plan.validate(url)?;
     }
-    // Selecting a duplicate is permission to inspect it, not to mint a
-    // write approval while there are multiple possible accounts.
-    let blocked = blocked.or(selected_tab.is_some().then_some(DUPLICATE_TAB));
+    // A selected tab is read-only when uniqueness could not be established.
+    let blocked = blocked.or(match anchor {
+        Some(windows::Anchor::PartialTab(_)) => Some(PARTIAL_SCAN),
+        Some(windows::Anchor::Tab(_)) => Some(DUPLICATE_TAB),
+        Some(windows::Anchor::Window(_)) | None => None,
+    });
     Ok(PreviewResult::Ready {
         preview: Box::new(Preview {
             plan,

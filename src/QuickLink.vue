@@ -150,7 +150,7 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
       <p>Chrome 菜单「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
       <div class="actions">
         <button type="button" :disabled="!!waiting" @click="back">返回</button>
-        <button type="button" :disabled="unavailable" @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
+        <button type="button" data-chrome-check :disabled="unavailable" @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
         <button type="button" class="primary" :disabled="unavailable" @click="read('chrome')">确认读取</button>
       </div>
     </template>

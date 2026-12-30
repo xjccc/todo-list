@@ -125,8 +125,20 @@ export async function checkQuickLink(browser, base, fixture, width) {
   assert.equal((await state()).reads.length,3);
   assert.equal(await input.inputValue(),signed);
   await page.evaluate(() => { window.quickFixture.holdCheck = true; });
+  await button("检测权限").click({trial:true});
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    Object.defineProperty(document,"hasFocus",{value:()=>false,configurable:true});
+  });
+  await button("确认读取").click();
+  assert.equal((await state()).reads.length,3,"回焦时仍不能启动网页读取");
   await button("检测权限").click();
   await page.getByText(/正在检测自动化/).waitFor();
+  await page.evaluate(() => {
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForTimeout(650);
   assert.ok(await button("确认读取").isDisabled());
   await page.keyboard.press("Escape");
   await button("从 Chrome 读取").waitFor();
@@ -137,7 +149,10 @@ export async function checkQuickLink(browser, base, fixture, width) {
     window.quickFixture.finishCheck();
   });
   assert.equal(await page.getByText(/系统自动化可用/).count(),0,"离开后忽略旧检测结果");
-  await button("检测权限").click();
+  await button("检测权限").click({trial:true});
+  await button("检测权限").evaluate(el => el.click());
+  assert.equal(await page.evaluate(() => window.quickFixture.checks),1,"合成点击不能检测权限");
+  await button("检测权限").press("Space");
   await page.getByText(/系统自动化可用/).waitFor();
   assert.equal((await state()).reads.length,3,"检测窗口权限不应执行网页脚本");
   assert.equal(await page.evaluate(() => window.quickFixture.checks),2);

@@ -215,10 +215,16 @@ function protectActions(event: Event) {
   // The channel switch is local. The preview component independently verifies
   // a visible, trusted primary click and never grants write permission here.
   if (click && (!button || button.matches("[data-chrome-preview], .bug .segments button"))) return;
-  if (!activationOnly() && !(click && event.detail > 0 && activationPress)) return;
+  const checking = click && button?.hasAttribute("data-chrome-check");
+  if (checking) {
+    // A read-only window check can start on the first click back from Settings.
+    const keyboard = event.detail === 0 && document.hasFocus();
+    if (event.isTrusted && event.button === 0 && (event.detail === 1 || keyboard)
+        && document.visibilityState === "visible" && !document.hidden) return;
+  } else if (!activationOnly() && !(click && event.detail > 0 && activationPress)) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  notice.value = focusNotice;
+  if (!checking) notice.value = focusNotice;
 }
 function onQuickPointerDown(event: PointerEvent) {
   activationPress = activationOnly();

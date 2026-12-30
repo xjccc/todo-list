@@ -271,6 +271,7 @@ async function checkChromeFirstClick(browser) {
   const input = frame.getByRole("combobox");
   const button = name => frame.getByRole("button", { name, exact: true });
   const read = button("读取云效缺陷");
+  const check = button("检测权限");
   const url = "https://devops.aliyun.com/projex/project/acme_1/bug/BMS-218";
   const reads = () => input.evaluate(() => window.quickFixture.bugs.reads);
   await input.fill(url);
@@ -283,6 +284,17 @@ async function checkChromeFirstClick(browser) {
   });
   await page.getByRole("button", { name: "移出焦点" }).click();
   assert.equal(await input.evaluate(() => document.hasFocus()), false);
+  await check.evaluate(node => node.click());
+  await input.evaluate(() => { Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" }); });
+  await check.click();
+  await input.evaluate(() => { delete document.visibilityState; });
+  assert.equal(await input.evaluate(() => window.quickFixture.checks ?? 0), 0);
+  await check.click();
+  await frame.getByText(/系统自动化可用/).waitFor();
+  assert.equal(await input.evaluate(() => window.quickFixture.checks), 1);
+  assert.deepEqual(await reads(), [], "失焦首击检测只检查权限");
+  await page.clock.fastForward(1000);
+  await page.getByRole("button", { name: "移出焦点" }).click();
   await read.click();
   assert.deepEqual(await input.evaluate(() => window.quickFixture.firstClick), [true, false, "visible"]);
   assert.deepEqual(await reads(), [{ url, via: "chrome" }]);

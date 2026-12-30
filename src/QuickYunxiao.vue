@@ -116,7 +116,7 @@ defineExpose({ read, access, hasPreview: computed(() => !!preview.value), error 
   <section ref="panel" tabindex="-1" aria-label="云效缺陷" class="bug" @pointerdown.capture="locked && guard()">
     <header v-if="canUseChrome">
       <strong>{{ preview?.account ? '云效账号 · ' + preview.account : '云效缺陷' }}</strong>
-      <button v-if="via==='chrome' && !preview" type="button" class="check-access" :disabled="unavailable"
+      <button v-if="via==='chrome' && !preview" type="button" data-chrome-check class="check-access" :disabled="unavailable"
         @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
       <div class="segments" role="group" aria-label="云效访问方式">
         <button type="button" :aria-pressed="via==='chrome'" :disabled="unavailable" @click="switchVia('chrome')">Chrome</button>

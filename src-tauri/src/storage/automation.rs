@@ -413,10 +413,28 @@ impl Store {
 
     pub fn recover_actions(&mut self) -> Result<()> {
         let tx = db(self.connection.transaction())?;
-        db(tx.execute_batch("DELETE FROM flow_grants; UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
-            WHERE status='running';
-            UPDATE automation_runs SET status='queued',force_confirm=1 WHERE status IN ('approved','queued');
-            UPDATE automation_runs SET force_confirm=1 WHERE status='watching';"))?;
+        // The IPC decision binds (id, detail). Replace unsent cards by the same
+        // occurrence and step with a fresh AUTOINCREMENT id, even for identical
+        // previews. Reinspect fills and Chrome tables to rebuild session-local
+        // input and grid offers without inferring permissions from display text.
+        db(tx.execute_batch(
+            "DELETE FROM flow_grants;
+             DELETE FROM input_approvals;
+             DELETE FROM grid_approvals;
+             UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
+             WHERE status='running';
+             UPDATE automation_runs SET force_confirm=1 WHERE status IN ('queued','watching');
+             INSERT OR REPLACE INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,
+                 step_index,status,detail,output,force_confirm,stopped,next_poll)
+             SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index,
+                 CASE WHEN status='approved' OR EXISTS(
+                     SELECT 1 FROM automation_rules r WHERE r.id=a.rule_id
+                     AND (json_extract(r.config,'$.steps['||a.step_index||'].kind')='appFill'
+                       OR json_extract(r.config,'$.steps['||a.step_index||'].via')='chrome')
+                 ) THEN 'queued' ELSE 'pending' END,
+                 detail,output,1,stopped,next_poll
+             FROM automation_runs a WHERE status IN ('approved','pending') AND stopped=0 ORDER BY id;",
+        ))?;
         db(tx.commit())
     }
 

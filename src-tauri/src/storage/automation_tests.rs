@@ -362,7 +362,7 @@ fn preview_must_match_the_saved_task_and_a_stopped_finish_cannot_complete_it() {
 #[test]
 fn reopen_a_real_v6_database_reconfirms_authorized_but_unsent_work() {
     let path = crate::storage::tests::fresh_path();
-    {
+    let old_id = {
         let mut store = Store::open(&path).unwrap();
         let mut rule = fixture(&mut store);
         rule.steps[0].confirm = true;
@@ -373,7 +373,8 @@ fn reopen_a_real_v6_database_reconfirms_authorized_but_unsent_work() {
         let pending = work(&store);
         assert!(!store.authorize(&pending, "preview", START).unwrap());
         store.decide(pending.run.id, true).unwrap();
-    }
+        pending.run.id
+    };
     {
         let mut store = Store::open(&path).unwrap();
         store.recover_actions().unwrap();
@@ -384,6 +385,12 @@ fn reopen_a_real_v6_database_reconfirms_authorized_but_unsent_work() {
         assert!(!store.authorize(&queued, "preview", DUE).unwrap());
         assert_eq!(store.pending_actions().unwrap(), 1);
         assert_eq!(store.automations().unwrap().runs.len(), 1);
+        assert!(store.decide_checked(old_id, true, "preview").is_err());
+        assert!(store.decide_checked(old_id, false, "preview").is_err());
+        store
+            .decide_checked(queued.run.id, true, "preview")
+            .unwrap();
+        assert!(store.authorize(&work(&store), "preview", DUE).unwrap());
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -821,6 +828,31 @@ fn click() -> Step {
 }
 
 #[test]
+fn pending_fill_rechecks_foreground_availability_after_recovery() -> Result<()> {
+    for available in [true, false] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let old = offer_input(&mut store, true);
+        store.recover_actions()?;
+        assert_eq!(store.pending_actions()?, 0);
+        let id = offer_input(&mut store, available);
+        assert_ne!(id, old);
+        assert!(store.decide_foreground(old, INPUT_DETAIL).is_err());
+        assert!(store.decide_checked(old, true, INPUT_DETAIL).is_err());
+        if available {
+            store.decide_foreground(id, INPUT_DETAIL)?;
+            let approved = work(&store);
+            assert!(approved.foreground);
+            assert!(store.authorize_with_input(&approved, INPUT_DETAIL, START, true)?);
+        } else {
+            assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+            assert_eq!(store.pending_actions()?, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn returning_to_todo_only_makes_a_fresh_desktop_preview_possible() -> Result<()> {
     let (mut store, rule) = fresh();
     let saved = finish_fill(&mut store, rule, true, click());
@@ -1074,6 +1106,57 @@ fn enabling_does_not_replay_events_from_a_disabled_interval() {
     store.update_plugins(initial, enabled).unwrap();
     assert!(store.next_work().unwrap().is_none());
     assert_eq!(store.automations().unwrap().runs[0].status, "skipped");
+}
+
+#[test]
+fn pending_grid_reopens_at_the_table_step_and_requires_a_fresh_offer() -> Result<()> {
+    let path = crate::storage::tests::fresh_path();
+    let reply = r#"[["本周工作","示例","测试中","复核",""]]"#;
+    let old = {
+        let mut store = Store::open(&path)?;
+        let mut rule = fixture(&mut store);
+        let initial = Plugins::read(&store)?;
+        store.update_plugins(
+            initial,
+            Plugins {
+                session: true,
+                feishu: true,
+                ..initial
+            },
+        )?;
+        rule.steps = crate::automation_language::parse("新建 Codex 会话「整理」日期「2026-12-28」，用 Chrome 填写飞书表格「https://example.feishu.cn/wiki/parent」页面「{{周日}}-周报」标题「成员」")?.steps;
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let first = work(&store);
+        assert!(!store.authorize(&first, "session", START)?);
+        store.decide(first.run.id, true)?;
+        let approved = work(&store);
+        assert!(store.authorize(&approved, "session", START)?);
+        store.succeed_session(&approved, reply, "session-test-001")?;
+        let grid = work(&store);
+        assert!(!store.authorize_grid(&grid, "grid", START)?);
+        grid.run.id
+    };
+    {
+        let mut store = Store::open(&path)?;
+        store.recover_actions()?;
+        let grid = work(&store);
+        assert_eq!(grid.run.step_index, 1);
+        assert_eq!(grid.previous, reply);
+        assert!(grid.force_confirm);
+        assert!(!store.authorize_grid(&grid, "grid", DUE)?);
+        assert!(store.decide_checked(old, true, "grid").is_err());
+        assert!(store.check_grid(grid.run.id).is_err());
+        store.decide_checked(grid.run.id, true, "grid")?;
+        let approved = work(&store);
+        assert!(store.authorize_grid(&approved, "grid", DUE)?);
+        store.check_grid(grid.run.id)?;
+        store.succeed(&approved, "done")?;
+        assert!(store.check_grid(grid.run.id).is_err());
+        assert_eq!(store.automations()?.runs.len(), 2);
+    }
+    std::fs::remove_file(path).unwrap();
+    Ok(())
 }
 
 #[test]

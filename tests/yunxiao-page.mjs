@@ -299,6 +299,33 @@ try {
   const nestedTitle = markup().replace("TEST-123 验收示例", 'TEST-123 <span class="workitem-title">验收示例</span>');
   await render(nestedTitle);
   assert.deepEqual(await invoke(), snapshot);
+  const editableHeading = nestedTitle.replace('class="workitem-title"', 'class="workitem-title" contenteditable="true"');
+  await render(editableHeading);
+  const beforeRenumber = await invoke();
+  assert.deepEqual(beforeRenumber, snapshot);
+  await page.locator("h1").evaluate(el => { el.firstChild.textContent = "OTHER-9 "; });
+  await untouched(date(beforeRenumber), "CHANGED");
+  await untouched(status(beforeRenumber, "处理中"), "CHANGED");
+  assert.deepEqual(await events(), []);
+  assert.equal(await page.locator("#start input").inputValue(), "");
+  await conflict(editableHeading.replace("</main>", '<span class="workitem-number">OTHER-9</span></main>'), "NUMBER");
+  await conflict(editableHeading.replace("TEST-123 ", "<b>OTHER-9</b> TEST-123 "), "NUMBER");
+  for (const title of ["HTTP-404 页面打不开", "#123 回归", "TEST-123 这是标题"]) {
+    await render(editableHeading.replace("验收示例", title));
+    assert.deepEqual(await invoke(), {...snapshot, title});
+  }
+  await render(editableHeading.replace("验收示例", '<span class="workitem-number">HTTP-404</span> 页面打不开'));
+  assert.deepEqual(await invoke(), {...snapshot, title:"HTTP-404 页面打不开"});
+  const decoratedHeading = editableHeading
+    .replace("TEST-123 ", '<i hidden>OTHER-1</i><b>TEST-123</b><i style="display:none">OTHER-2</i>')
+    .replace("</h1>", "<span>OTHER-3</span></h1>")
+    .replace("</main>", '<div class="workitemDetailWrapper"><h1>OTHER-4 关联项</h1></div></main>');
+  await render(decoratedHeading);
+  assert.deepEqual(await invoke(), snapshot);
+  await render(editableHeading.replace("TEST-123 ", '<span aria-hidden="true">TEST-123</span>'));
+  assert.deepEqual(await invoke(), {...snapshot, number:""});
+  await render(editableHeading.replace("TEST-123 ", "<b>#123</b> ").replace("验收示例", "HTTP-404 页面打不开"));
+  assert.deepEqual(await invoke(), {...snapshot, number:"#123", title:"HTTP-404 页面打不开"});
   // The full-page toolbar renders the serial in two spans styled like titles.
   const badge = `<div class="workItemTitle--root"><span class="workitemIcon"></span><span class="workItemTitle--caption">`
     + '<span class="workItemTitle--prefix">TE</span><span class="workItemTitle--suffix">ST-123</span>'

@@ -236,18 +236,36 @@ function yunxiaoPage(r) {
       check(wrapper && input?.matches(explicit) && input.closest('[class*="workitemDetailContent"]'), "NOT_FOUND");
       return true;
     }
-    const identifiers = numbers.map(caption);
+    const identifiers = numbers.filter(el => !input?.contains(el)).map(caption);
     const texts = [];
     for (const el of sources) {
       if (isToolbarNumber(el)) identifiers.push(caption(el));
       else if (!input || !el.contains(input)) texts.push(displayTitle(el));
     }
+    // A heading may have a serial outside a nested editor. Inspect only
+    // visible text before the editor, never its value or trailing controls.
+    function collectBeforeEditor(heading) {
+      if (heading === input) return;
+      const walker = document.createTreeWalker(heading, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node && node !== input; node = walker.nextNode()) {
+        if (node.nodeType !== Node.TEXT_NODE) continue;
+        const parent = node.parentElement;
+        if (!belongs(parent) || !visible(parent) || parent.closest(action + "," + editor)) continue;
+        for (const token of normalized(node.textContent).split(" ")) {
+          if (/^(?:#\d+|[A-Za-z0-9_-]+-\d+)$/.test(token)) identifiers.push(token);
+        }
+      }
+    }
+    const separateHeadings = [];
+    for (const heading of headings) {
+      if (input && heading.contains(input)) collectBeforeEditor(heading);
+      else separateHeadings.push(plain(heading));
+    }
     // With a separate serial, even a matching prefix is literal editor text.
     // Older layouts combine the number and title in the editor itself.
     const editorTitle = input && identifiers.length ? plain(input) : null;
     if (input && editorTitle === null) texts.push(plain(input));
-    const separateHeadings = headings.filter(el => !input || !el.contains(input));
-    for (const text of [...texts, ...separateHeadings.map(plain)]) {
+    for (const text of [...texts, ...separateHeadings]) {
       const match = prefix.exec(text);
       if (match) identifiers.push(match[1]);
     }

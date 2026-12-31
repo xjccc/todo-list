@@ -70,7 +70,7 @@ const openingQuick = ref(false);
 const quickError = ref("");
 const parkBlocked = computed(() => busy.value || locked.value || form.value?.generating);
 const quickBlocked = computed(() => parkBlocked.value || openingQuick.value || !!deleting.value || discarding.value);
-const restoreBlocked = computed(() => busy.value || locked.value || dirty.value || !!deleting.value || discarding.value);
+const restoreBlocked = computed(() => blocked.value || dirty.value || !!deleting.value || discarding.value);
 const tableCopies = computed(() => {
   const copies = new Map<number, { groups: SectionCopy[]; layout: string }>();
   if (!state.value || tab.value !== "runs") return copies;

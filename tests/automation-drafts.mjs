@@ -29,6 +29,10 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
         return;
       }
       if (cmd.startsWith("quick_yunxiao_") || ["quick_entry_submit", "save_shortcut"].includes(cmd)) f.unexpected.push(cmd);
+      if (cmd === "automation_list" && f.failNextList) {
+        f.failNextList = false;
+        throw "列表读取失败";
+      }
       if (cmd === "automation_save" && args.rule.id === rule.id) {
         f.attempt = structuredClone(args);
         if (args.expected?.name !== f.rules[0].name) throw "操作已更改，请重新核对";
@@ -162,10 +166,17 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   assert.equal(await modal.getByLabel("操作名称").inputValue(), "未保存操作");
   await button("预览操作").click();
   await modal.getByText(/已就绪/).first().waitFor();
-  await page.evaluate(() => { window.automationFixture.rules[0].name = "其他窗口的修改"; });
+  await page.evaluate(() => {
+    window.automationFixture.rules[0].name = "其他窗口的修改";
+    window.automationFixture.failNextList = true;
+  });
   await advance(park);
+  await modal.getByText("读取失败，请刷新后再操作。").waitFor();
+  assert.equal(await restore.isDisabled(), true, "keep the draft parked while saving is blocked");
+  await advance(button("刷新执行中心"));
   await modal.getByText("其他窗口的修改").waitFor();
   await advance(restore);
+  assert.equal(await name.inputValue(), "未保存操作");
   assert.equal(await button("保存并启用").count(), 0, "a stale review cannot save");
   await advance(button("预览操作"));
   await button("保存并启用").click();

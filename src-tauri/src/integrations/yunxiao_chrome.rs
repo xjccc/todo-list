@@ -86,14 +86,14 @@ impl Snapshot {
         Ok(s)
     }
 
-    fn blocker(&self, dates_only: bool) -> Option<&'static str> {
+    fn blocker(&self) -> Option<&'static str> {
         match self.blocked.as_deref() {
             Some("ACCOUNT") => Some("无法核对当前账号，请在 Chrome 中确认登录并显示账号名称"),
             Some("DATES") => Some("无法识别两个计划日期，请展开基础字段后重新读取"),
             Some("READ_ONLY") => Some("状态或计划日期为只读，请核对项目权限"),
             Some(_) => Some(BUSY),
-            None if self.account.is_empty() && !(dates_only && self.account_unavailable) => {
-                Some("未识别到当前登录账号，不能授权工时联动")
+            None if self.account.is_empty() => {
+                Some("未识别到当前登录账号，请在 Chrome 中确认登录并显示账号名称")
             }
             None if self.status == DONE => Some("该缺陷已完成，无法开始联动"),
             None => None,
@@ -133,9 +133,8 @@ impl Approval {
             || self.item.status == DONE
             || self.account_hash.len() != 64
             || !self.account_hash.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.account_unavailable != (self.account_hash == account_digest(""))
-            || (self.account_unavailable
-                && (!self.dates_only || !valid_text(&self.item.number, 128)))
+            || self.account_unavailable
+            || self.account_hash == account_digest("")
             || self
                 .planned_start
                 .iter()
@@ -164,10 +163,7 @@ impl Approval {
     }
 
     fn matches(&self, s: &Snapshot, finishing: bool) -> bool {
-        s.blocker(self.dates_only).is_none()
-            && self.account_unavailable == s.account_unavailable
-            // Without a name, even completion must stay on the original document.
-            && (!self.account_unavailable || s.stamp == self.stamp)
+        s.blocker().is_none()
             && self.item.title == s.title
             && self.item.number == s.number
             && self.account_hash == account_digest(&s.account)
@@ -410,7 +406,7 @@ fn preview_with(
         };
         format!("{origin}。{reason}")
     })?;
-    let blocked = s.blocker(paste);
+    let blocked = s.blocker();
     let plan = Approval {
         item: Item {
             id,
@@ -544,16 +540,13 @@ fn apply_with(
         }
     })();
     let updated = outcome.is_ok();
-    let mut message = outcome.unwrap_or_else(|e| {
+    let message = outcome.unwrap_or_else(|e| {
         if plan.dates_only {
             format!("{e}。请核对云效状态和日期，勿重复操作。")
         } else {
             format!("{e}。请核对云效状态、日期和工时，勿重复操作。")
         }
     });
-    if plan.account_unavailable {
-        message.push_str("（Chrome 未显示账号名）");
-    }
     Ok(BugReceipt {
         updated,
         effort_id: None,

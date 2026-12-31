@@ -488,7 +488,7 @@ function yunxiaoPage(r) {
       if (ctx.others.length) ctx.current.blocked = "BLOCKED";
       return ctx.current;
     }
-    check(!ctx.current.accountUnavailable || r.op === "date" || r.op === "status", "CHANGED");
+    check(!ctx.current.accountUnavailable, "CHANGED");
     check(r.expected && !r.expected.blocked && !ctx.current.blocked
       && Object.keys(ctx.current).every(k => ctx.current[k] === r.expected[k]), "CHANGED");
     if (r.op !== "effort" || !r.phase) check(!ctx.others.length);

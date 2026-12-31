@@ -155,7 +155,18 @@ async function checkMainBugPaste(browser, base) {
   assert.equal(await page.getByText(/校验后台读取/).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), [], "失效的预览不得启动联动");
 
-  await page.evaluate(() => { window.todoFixture.bugOverride = { account: "", accountUnavailable: true }; });
+  await page.evaluate(() => { window.todoFixture.bugOverride = {
+    account: "", accountUnavailable: true, token: "", blocked: "未识别到当前登录账号",
+  }; });
+  await input.selectText();
+  await input.press("ControlOrMeta+v");
+  await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+  await page.evaluate(() => window.todoFixture.finishPreview());
+  await page.getByRole("alert").filter({ hasText: /仅可预览。未识别到当前登录账号/ }).waitFor();
+  assert.equal(await input.inputValue(), url);
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), []);
+  await page.evaluate(() => { delete window.todoFixture.bugOverride; });
+  await input.fill("");
   await input.selectText();
   await input.press("ControlOrMeta+v");
   await page.waitForFunction(() => !!window.todoFixture.finishPreview);
@@ -174,9 +185,8 @@ async function checkMainBugPaste(browser, base) {
   assert.deepEqual(await page.evaluate(() => {
     const state = window.todoFixture;
     return [state.bugPreviews, state.linkHandoffs, state.directLinkCalls, state.recognitions, state.calls];
-  }), [Array(3).fill({ url }), [], [], [], []]);
-  await page.getByText(/账号名未显示。已建待办，状态和日期等待同步/).waitFor();
-  await page.evaluate(() => { delete window.todoFixture.bugOverride; });
+  }), [Array(4).fill({ url }), [], [], [], []]);
+  await page.getByText(/已复用原标签。已建待办，状态和日期等待同步/).waitFor();
   for (const [failure, message] of [["YUNXIAO_REJECTED: 预览已失效", /预览已失效/], ["模拟回执丢失", /未确认/]]) {
     await input.fill("");
     const before = await page.evaluate(reason => {

@@ -421,7 +421,8 @@ try {
   await render(fullPage.replace("当前账号：成员甲", "头像").replace("</header>", '<form action="/login"><input type="password"></form></header>'));
   await untouched({}, "LOGIN_REQUIRED");
   await render(fullPage.replace("当前账号：成员甲", "头像"));
-  assert.deepEqual(await invoke(date(unnamed)), sent);
+  await untouched(date(unnamed), "CHANGED");
+  await untouched(status(unnamed, "处理中"), "CHANGED");
   await render(fullPage.replace("当前账号：成员甲", "头像"));
   await untouched(date(snapshot), "CHANGED");
   for (const incomplete of [

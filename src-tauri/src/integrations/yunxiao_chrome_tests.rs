@@ -629,7 +629,7 @@ fn failure_after_tab_resolution_reports_origin_once() {
 }
 
 #[test]
-fn unnamed_paste_records_state_without_reopening_or_logging_effort() -> Result<()> {
+fn unnamed_paste_preserves_read_only_preview_and_rejects_legacy_jobs() -> Result<()> {
     let b = Browser::new();
     b.state.borrow_mut()["account"] = json!("");
     b.state.borrow_mut()["accountUnavailable"] = json!(true);
@@ -638,33 +638,14 @@ fn unnamed_paste_records_state_without_reopening_or_logging_effort() -> Result<(
     else {
         panic!("expected preview")
     };
-    assert!(preview.blocked.is_none());
-    let stored = serde_json::to_value(preview.plan).unwrap();
-    assert_eq!(stored["accountUnavailable"], true);
-    assert_eq!(stored["datesOnly"], true);
-    let mut plan: Approval = serde_json::from_value(stored).unwrap();
-    plan.dates_only = false;
+    assert!(preview.blocked.is_some());
+    assert_eq!(preview.plan.item.number, "BUG-1");
+    let mut plan = preview.plan;
+    assert!(b.run(&plan, None).is_err());
+    assert!(b.run(&plan, Some(("2026-12-30", 90))).is_err());
+    plan.account_unavailable = false;
     assert!(plan.validate(URL).is_err());
-    plan.dates_only = true;
-    assert!(b.run(&plan, None)?.message.contains("未显示账号名"));
-    b.phases.borrow_mut().clear();
-    let finish = Some(("2026-12-30", 90));
-    b.state.borrow_mut()["stamp"] = json!("123");
-    assert!(b.run(&plan, finish).is_err());
-    b.state.borrow_mut()["stamp"] = json!(plan.stamp);
-    b.state.borrow_mut()["account"] = json!("测试用户");
-    b.state
-        .borrow_mut()
-        .as_object_mut()
-        .unwrap()
-        .remove("accountUnavailable");
-    assert!(b.run(&plan, finish).is_err());
     assert!(b.phases.borrow().is_empty());
-    b.state.borrow_mut()["account"] = json!("");
-    b.state.borrow_mut()["accountUnavailable"] = json!(true);
-    assert!(b.run(&plan, finish)?.updated);
-    assert_eq!(b.state.borrow()["effortMinutes"], 60);
-    assert_eq!(b.state.borrow()["status"], DONE);
     Ok(())
 }
 

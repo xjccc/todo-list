@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_chrome_paste_keeps_account_state_in_the_queued_plan() -> Result<()> {
+    fn unnamed_chrome_paste_cannot_issue_an_approval_even_without_a_blocker() -> Result<()> {
         use sha2::{Digest, Sha256};
         let (mut store, api) = setup()?;
         let day = &api.date;
@@ -523,13 +523,8 @@ mod tests {
             account: String::new(),
             blocked: None,
         };
-        let token = store.issue_browser_bug(URL, &preview)?;
-        store.start_bug(&token, "op", "task", day, chrome::REVISION)?;
-        let job = store.claim_bug()?.unwrap();
-        let saved: chrome::Approval = serde_json::from_str(&job.preview).unwrap();
-        saved.validate(URL)?;
-        assert!(saved.account_unavailable);
-        assert!(!job.preview.contains("\"account\""));
+        assert!(store.issue_browser_bug(URL, &preview).is_err());
+        assert!(store.claim_bug()?.is_none());
         Ok(())
     }
 

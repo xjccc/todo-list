@@ -121,8 +121,7 @@ async function read(event?: MouseEvent, fromPaste = false) {
     } else if (link && !value.blocked) {
       if (props.disabled || props.day !== localDay()) throw "日期或输入状态已变化，本次未联动。";
       retainLink.value = false;
-      const source = value.number + (value.opened ? " · 本次新开标签" : " · 已复用原标签")
-        + (value.accountUnavailable ? " · 账号名未显示" : "");
+      const source = value.number + (value.opened ? " · 本次新开标签" : " · 已复用原标签");
       emit("start", props.url, value.token, props.day, source);
     } else {
       preview.value = value;

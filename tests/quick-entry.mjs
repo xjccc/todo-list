@@ -313,6 +313,7 @@ async function checkChromePaste(browser) {
 
   const invalid = [{ opened: false, token: "invalid" }, { opened: false, account: " " },
     { opened: false, account: "" }, { opened: false, accountUnavailable: true },
+    { opened: false, account: "", accountUnavailable: true },
     { opened: false, account: "", accountUnavailable: "true" },
     { opened: false, plannedFinish: "2027-02-29" }, {}];
   for (const override of invalid) {
@@ -323,11 +324,19 @@ async function checkChromePaste(browser) {
     assert.equal(await input.inputValue(), url);
   }
   assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "预览信息无效时不得联动");
+  await input.fill("");
+  await page.evaluate(() => {
+    window.quickFixture.bugs.override = { opened: false, account: "", accountUnavailable: true, token: "", blocked: "账号名未显示" };
+  });
+  await paste(url);
+  await page.getByRole("alert").filter({ hasText: /仅可预览。账号名未显示/ }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "加入并授权本次联动" }).count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "账号名未显示时只能预览");
   await input.fill("选中整条草稿后粘贴");
-  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: false, account: "", accountUnavailable: true }; });
+  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: false }; });
   await paste(url);
   await page.waitForFunction(() => window.quickFixture.bugs.starts.length > 0);
-  await page.getByText(/账号名未显示。已建待办，状态和日期等待同步/).waitFor();
+  await page.getByText(/已复用原标签。已建待办，状态和日期等待同步/).waitFor();
   const starts = await page.evaluate(() => window.quickFixture.bugs.starts);
   const { id, operationId } = starts[0];
   assert.match(id, /^[a-f0-9]{32}$/);
@@ -342,7 +351,7 @@ async function checkChromePaste(browser) {
   await paste(url + "\n第二项");
   const batch = page.getByRole("dialog", { name: "批量添加" });
   await batch.waitFor();
-  assert.deepEqual(await reads(), Array(2 + invalid.length).fill(request));
+  assert.deepEqual(await reads(), Array(3 + invalid.length).fill(request));
   assert.deepEqual(await page.evaluate(() => {
     const { bugs, calls } = window.quickFixture;
     return [bugs.starts, bugs.ai, calls];

@@ -555,7 +555,7 @@ function keys(event:KeyboardEvent){
   if(event.key==="Enter"&&event.repeat){event.preventDefault();return;}
   if(event.key==="Escape"){
     event.preventDefault();
-    if (linkPanel.value?.escape()) return;
+    if (showLink.value && linkPanel.value?.escape()) return;
     if(edit.value&&!busy.value&&!pending.value)backToSearch();else void close();
     return;
   }
@@ -649,8 +649,9 @@ onBeforeUnmount(()=>{
         </button>
       </div>
     </form>
-    <QuickLink v-if="showLink && linkUrl" ref="linkPanel" :key="draft.trim()" :url="linkUrl" :raw="draft.trim()"
-      :can-use-chrome="canUseChrome" :disabled="busy || retryLocked" @add="addLink"/>
+    <!-- The batch dialog temporarily covers the editable web draft. -->
+    <QuickLink v-if="linkUrl && (showLink || batchText)" v-show="showLink" ref="linkPanel" :key="draft.trim()" :url="linkUrl" :raw="draft.trim()"
+      :can-use-chrome="canUseChrome" :disabled="busy || retryLocked || !!batchText" @add="addLink"/>
     <QuickYunxiao v-if="showBug" ref="bugPanel" :key="bugUrl" :url="bugUrl" :day="today"
       :via="bugVia" @update:via="bugVia=$event;issue=''" :can-use-chrome="canUseChrome"
       :disabled="busy || retryLocked" @read="issue=''" @plain="add()" @start="linkBug" @connect="configureYunxiao"/>

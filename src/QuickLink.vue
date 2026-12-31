@@ -28,25 +28,25 @@ const unavailable = computed(() => props.disabled || checking.value || !!waiting
 const length = computed(() => Array.from(props.raw).length);
 const room = computed(() => 2000 - length.value - 2);
 const validTitle = computed(() => !!title.value.trim() && Array.from(title.value.trim()).length <= room.value);
-let timer: number | undefined;
 let active = true;
 
 onMounted(() => {
   if (!autoPreview(props.url)) return;
-  // A confirmed correction may mount this card while the click guard is active.
-  function schedulePreview() {
+  // Pause the debounce under the click guard or batch dialog. Never re-read an edited card.
+  const stop = watch(() => props.disabled, (disabled, _, onCleanup) => {
+    if (disabled) return;
     waiting.value = "准备读取公开网页…";
-    timer = window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      stop();
       if (!active || props.disabled || document.hidden) { waiting.value = ""; return; }
       void read("public", true);
     }, 550);
-  }
-  if (props.disabled) watch(() => props.disabled, schedulePreview, { once: true });
-  else schedulePreview();
+    onCleanup(() => window.clearTimeout(timer));
+  }, { immediate: true });
 });
 // The parent keys this component by exact input. Never apply a late result
 // to a new link or submit an automatic write.
-onBeforeUnmount(() => { active = false; window.clearTimeout(timer); });
+onBeforeUnmount(() => { active = false; });
 
 async function read(via: "public" | "chrome", automatic = false) {
   resetAccess();

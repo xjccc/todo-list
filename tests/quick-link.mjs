@@ -38,6 +38,17 @@ export async function checkQuickLink(browser, base, fixture, width) {
   const button = name => page.getByRole("button",{name,exact:true});
   const state = () => page.evaluate(() => window.quickFixture.links);
   const title = page.getByLabel("网页待办标题");
+  async function cancelBatch() {
+    await input.focus();
+    await input.evaluate(el => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "第一项\n第二项");
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    const dialog = page.getByRole("dialog", { name: "批量添加" });
+    await dialog.getByRole("button", { name: "取消" }).click();
+    assert.ok(await input.evaluate(el => el === document.activeElement));
+  }
   const url = "https://www.baidu.com";
   const handoff = value => page.evaluate(raw => window.quickFixture.onLink.onmessage(raw), value);
   const bug = "https://devops.aliyun.com/projex/project/example/bug/BMS-1";
@@ -85,6 +96,14 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await button("添加待办").click();
   assert.equal(await page.evaluate(() => window.quickFixture.calls.length),0);
   await time.fill("13:30");
+  await title.fill("复核网页资料");
+  await cancelBatch();
+  assert.equal(await input.inputValue(), url);
+  assert.equal(await title.inputValue(), "复核网页资料");
+  assert.equal(await date.inputValue(), "2027-01-06");
+  assert.equal(await time.inputValue(), "13:30");
+  assert.equal((await state()).reads.length, 2, "取消批量粘贴不应重新读取网页");
+  assert.equal(await page.evaluate(() => window.quickFixture.calls.length), 0);
   await button("打开网页").click();
   assert.deepEqual((await state()).opens, [url]);
   await button("AI 提取").click();
@@ -94,6 +113,8 @@ export async function checkQuickLink(browser, base, fixture, width) {
   assert.deepEqual((await state()).ai, []);
   await button("AI 提取").click();
   await page.getByLabel("待发送的网页节选").fill("只发送\n这段正文");
+  await cancelBatch();
+  assert.equal(await page.getByLabel("待发送的网页节选").inputValue(), "只发送\n这段正文");
   assert.deepEqual((await state()).ai, []);
   await button("确认发送并提取").click();
   await title.waitFor();

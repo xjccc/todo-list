@@ -208,23 +208,24 @@ impl Bug {
     }
 
     fn date(&self, id: &str) -> Result<Option<String>> {
-        let mut found = self
-            .custom_field_values
-            .iter()
-            .flatten()
-            .filter(|v| v.field_id == id);
-        let Some(entry) = found.next() else {
-            return Ok(None);
-        };
-        let values = entry.values.as_deref().unwrap_or_default();
-        if found.next().is_some() || values.len() > 1 {
+        let entry = unique(
+            self.custom_field_values
+                .iter()
+                .flatten()
+                .filter(|v| v.field_id == id),
+            "云效计划日期字段缺失或重复，请先核对",
+        )?;
+        // Only an explicit empty array or empty display/ID pair proves the date is unset.
+        let values = entry
+            .values
+            .as_deref()
+            .ok_or("云效计划日期值缺失，请先核对")?;
+        if values.len() > 1 {
             return Err("云效计划日期有多个值，请先核对".into());
         }
         let Some(value) = values.first() else {
             return Ok(None);
         };
-        // An unset field can be returned as one explicitly empty display/ID pair.
-        // A missing or opaque value alone does not prove the date is empty.
         if value.display_value.as_deref() == Some("") && value.identifier.as_deref() == Some("") {
             return Ok(None);
         }
@@ -554,11 +555,22 @@ mod tests {
         })
     }
 
+    fn open() -> Value {
+        item(
+            "open",
+            "待处理",
+            json!([{"fieldId":"plan-a","values":[]},{"fieldId":"plan-b","values":[]}]),
+        )
+    }
+
     fn active() -> Value {
         item(
             "doing",
             "处理中",
-            json!([{"fieldId":"plan-a","values":[{"displayValue":"2026-12-28"}]}]),
+            json!([
+                {"fieldId":"plan-a","values":[{"displayValue":"2026-12-28"}]},
+                {"fieldId":"plan-b","values":[]}
+            ]),
         )
     }
 
@@ -636,15 +648,7 @@ mod tests {
         }
         assert!(preview(done(), workflow(), fields(), BugAction::Finish).is_err());
         assert!(preview(done(), workflow(), fields(), BugAction::Start).is_err());
-        assert!(
-            preview(
-                item("open", "待处理", json!([])),
-                workflow(),
-                fields(),
-                BugAction::Finish
-            )
-            .is_err()
-        );
+        assert!(preview(open(), workflow(), fields(), BugAction::Finish).is_err());
     }
 
     #[test]
@@ -684,6 +688,24 @@ mod tests {
                 })
                 .await;
             assert!(reply.is_err());
+        }
+    }
+
+    #[test]
+    fn missing_or_null_dates_cannot_be_approved_as_unset() {
+        let mut missing = open();
+        missing.as_object_mut().unwrap().remove("customFieldValues");
+        assert!(preview(missing, workflow(), fields(), BugAction::Start).is_err());
+        for dates in [
+            Value::Null,
+            json!([]),
+            json!([{"fieldId":"plan-b","values":[]}]),
+            json!([{"fieldId":"plan-a","values":[]}]),
+            json!([{"fieldId":"plan-a","values":[]},{"fieldId":"plan-b"}]),
+            json!([{"fieldId":"plan-a","values":null},{"fieldId":"plan-b","values":[]}]),
+        ] {
+            let bug = item("open", "待处理", dates);
+            assert!(preview(bug, workflow(), fields(), BugAction::Start).is_err());
         }
     }
 
@@ -759,13 +781,10 @@ mod tests {
 
     #[tokio::test]
     async fn start_resolves_dynamic_fields_and_requires_readback_before_success() {
-        let before = item("open", "待处理", json!([]));
+        let before = open();
         let plan = preview(before.clone(), workflow(), fields(), BugAction::Start).unwrap();
-        let after = item(
-            "doing",
-            "处理中",
-            json!([{"fieldId":"plan-a","values":[{"displayValue":DAY}]}]),
-        );
+        let mut after = active();
+        after["customFieldValues"][0]["values"][0]["displayValue"] = json!(DAY);
         let (reply, calls) = exercise(
             &plan,
             before,
@@ -841,9 +860,9 @@ mod tests {
             {"fieldId":"plan-b","values":[{"displayValue":"2026-12-31"}]}
         ]);
         let mut finished = done();
-        finished["customFieldValues"] = json!([{"fieldId":"plan-b","values":[{"identifier":DAY}]}]);
+        finished["customFieldValues"][0]["values"] = json!([]);
         for (action, before, after) in [
-            (BugAction::Start, item("open", "待处理", json!([])), started),
+            (BugAction::Start, open(), started),
             (BugAction::Finish, active(), finished),
         ] {
             let plan = preview(before.clone(), workflow(), fields(), action).unwrap();
@@ -860,6 +879,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_dates_stop_before_update_or_effort_even_when_previously_unset() {
+        let mut before = active();
+        before["customFieldValues"][0]["values"] = json!([]);
+        let plan = preview(before.clone(), workflow(), fields(), BugAction::Finish).unwrap();
+        let mut incomplete = before.clone();
+        incomplete["customFieldValues"][1]["values"] = Value::Null;
+        let (reply, calls) = exercise(&plan, incomplete, vec![]).await;
+        assert!(reply.is_err() && calls.iter().all(|c| c.0 == Method::GET));
+
+        let mut after = done();
+        after["customFieldValues"].as_array_mut().unwrap().remove(0);
+        let (reply, calls) = exercise(
+            &plan,
+            before,
+            vec![Ok(vec![]), Ok(after.to_string().into_bytes())],
+        )
+        .await;
+        let receipt = reply.unwrap();
+        assert!(!receipt.updated && receipt.effort_id.is_none());
+        assert_eq!(calls.len(), 5);
+        assert!(calls.iter().all(|c| c.0 != Method::POST));
+    }
+
+    #[tokio::test]
     async fn stale_preview_refuses_before_writing() {
         let plan = preview(active(), workflow(), fields(), BugAction::Finish).unwrap();
         let mut changed = active();
@@ -871,13 +914,7 @@ mod tests {
 
     #[tokio::test]
     async fn binding_survives_start_but_not_a_different_connection_or_field() {
-        let start = preview(
-            item("open", "待处理", json!([])),
-            workflow(),
-            fields(),
-            BugAction::Start,
-        )
-        .unwrap();
+        let start = preview(open(), workflow(), fields(), BugAction::Start).unwrap();
         let mut finish = preview(active(), workflow(), fields(), BugAction::Finish).unwrap();
         assert!(finish.same_binding(&start));
         let mut renamed = finish.clone();

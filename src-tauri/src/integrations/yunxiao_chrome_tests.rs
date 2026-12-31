@@ -705,3 +705,58 @@ fn unnamed_paste_rejects_missing_marker_conflict_and_incomplete_scan() -> Result
     assert!(b.phases.borrow().is_empty());
     Ok(())
 }
+
+#[test]
+fn loading_waits_for_account_name_before_approving_paste() -> Result<()> {
+    let b = Browser::new();
+    let reads = Cell::new(0);
+    let driver = |request: Value| {
+        let reading = request["op"] == "read";
+        let mut reply = b.send(request)?;
+        if reading {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                let mut early = b.state.borrow().clone();
+                early["account"] = json!("");
+                early["accountUnavailable"] = json!(true);
+                reply.result = Some(early.to_string());
+            }
+        }
+        Ok(reply)
+    };
+    let PreviewResult::Ready { preview, .. } = preview_with(&driver, URL, DAY, None, true)? else {
+        panic!("expected preview");
+    };
+    assert_eq!(reads.get(), 2);
+    assert_eq!(preview.account, "测试用户");
+    assert!(!preview.plan.account_unavailable);
+    assert_eq!(preview.plan.account_hash, account_digest("测试用户"));
+    assert!(b.phases.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn account_wait_is_bounded_and_only_for_loading() -> Result<()> {
+    let b = Browser::new();
+    b.state.borrow_mut()["account"] = json!("");
+    b.state.borrow_mut()["accountUnavailable"] = json!(true);
+    let reads = Cell::new(0);
+    let driver = |request: Value| {
+        assert_eq!(request["op"], "read");
+        reads.set(reads.get() + 1);
+        b.send(request)
+    };
+    let page = Page {
+        driver: &driver,
+        tab: "1/2/3".into(),
+        url: URL,
+    };
+    assert!(page.read(true)?.account_unavailable);
+    assert_eq!(reads.replace(0), 6);
+    assert!(page.read(false)?.account_unavailable);
+    assert_eq!(reads.replace(0), 1);
+    b.state.borrow_mut()["blocked"] = json!("READ_ONLY");
+    assert_eq!(page.read(true)?.blocked.as_deref(), Some("READ_ONLY"));
+    assert_eq!(reads.get(), 1);
+    Ok(())
+}

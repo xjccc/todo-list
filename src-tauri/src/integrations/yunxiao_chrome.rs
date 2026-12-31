@@ -276,10 +276,12 @@ impl<'a> Page<'a> {
             if response != json!({"wait":true}) {
                 let snapshot = Snapshot::parse(response)?;
                 // Profile and date widgets often mount after the heading.
-                if !loading
-                    || attempt >= 5
-                    || !matches!(snapshot.blocked.as_deref(), Some("ACCOUNT" | "DATES"))
-                {
+                let pending = match snapshot.blocked.as_deref() {
+                    Some("ACCOUNT" | "DATES") => true,
+                    None => snapshot.account_unavailable,
+                    Some(_) => false,
+                };
+                if !loading || attempt >= 5 || !pending {
                     return Ok(snapshot);
                 }
             }

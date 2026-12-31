@@ -98,23 +98,99 @@ fn mentions_link(description: &str, link: &str) -> bool {
     let Ok(destination) = url::Url::parse(link) else {
         return false;
     };
-    description
-        .split(|c: char| c.is_whitespace() || "，。；：！？、（）「」《》“”<>`\"".contains(c))
-        .filter_map(|word| {
-            // A Markdown label can itself be a different URL. Only its destination counts.
-            if let Some((_, target)) = word.split_once("](") {
-                return url::Url::parse(target.strip_suffix(')')?).ok();
+    let mut labels = markdown_labels(description).into_iter().peekable();
+    let separator = |c: char| c.is_whitespace() || "，。；：！？、（）「」《》“”<>`\"".contains(c);
+    let mut offset = 0;
+    let mut skip_until = 0;
+    for word in description.split_inclusive(separator) {
+        let base = offset;
+        offset += word.len();
+        let word = word.trim_end_matches(separator);
+        let lower = word.to_ascii_lowercase();
+        for (start, _) in lower.match_indices("https://") {
+            let index = base + start;
+            if index < skip_until {
+                continue;
             }
-            let start = word.to_ascii_lowercase().find("https://")?;
+            while labels.peek().is_some_and(|label| label.end <= index) {
+                labels.next();
+            }
+            if labels.peek().is_some_and(|label| label.contains(&index)) {
+                continue;
+            }
             let candidate = &word[start..];
-            let raw = if word[..start].ends_with('(') {
+            let raw = if word[..start].ends_with("](") {
+                let Some((target, consumed)) = inline_destination(&description[index..]) else {
+                    break;
+                };
+                skip_until = index + consumed;
+                target
+            } else if word[..start].ends_with('(') {
                 candidate.strip_suffix(')').unwrap_or(candidate)
             } else {
                 candidate
             };
-            url::Url::parse(raw).ok()
-        })
-        .any(|provided| provided == destination)
+            if url::Url::parse(raw).is_ok_and(|provided| provided == destination) {
+                return true;
+            }
+            // Later URLs in the same token may be nested redirect parameters.
+            break;
+        }
+    }
+    false
+}
+
+// Stop at the matching Markdown delimiter, preserving parentheses in the path.
+fn inline_destination(text: &str) -> Option<(&str, usize)> {
+    let mut depth = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some((&text[..i], i + 1)),
+            ')' => depth -= 1,
+            c if c.is_whitespace() => {
+                // A Markdown title is descriptive text, never another destination.
+                let title = text[i..].trim_start();
+                let tail = match title.chars().next()? {
+                    ')' => title,
+                    quote @ ('"' | '\'' | '(') => {
+                        let close = if quote == '(' { ')' } else { quote };
+                        title[1..].split_once(close)?.1.trim_start()
+                    }
+                    _ => return None,
+                };
+                return (depth == 0 && tail.starts_with(')'))
+                    .then_some((&text[..i], text.len() - tail.len() + 1));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// Track label positions without rewriting the original URL or its query.
+fn markdown_labels(description: &str) -> Vec<std::ops::Range<usize>> {
+    let mut labels = Vec::new();
+    let mut brackets = Vec::new();
+    let mut chars = description.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == '[' {
+            brackets.push(i);
+        } else if c == ']'
+            && let Some(start) = brackets.pop()
+        {
+            while labels
+                .last()
+                .is_some_and(|label: &std::ops::Range<usize>| label.start > start)
+            {
+                labels.pop();
+            }
+            labels.push(start..i);
+        }
+    }
+    labels
 }
 
 pub fn parse(raw: &str) -> Result<Draft> {
@@ -321,6 +397,32 @@ fn ai_templates_stay_unbound_and_use_only_the_requested_destination() {
         link.check_template("打开[https://example.org/task](https://other.org/task)")
             .is_err()
     );
+}
+
+#[test]
+fn ai_template_only_counts_urls_outside_markdown_labels() {
+    let titled = r#"打开[项目](https://example.org/task "说明 https://other.org/ 旧地址")"#;
+    assert!(mentions_link(titled, "https://example.org/task"));
+    assert!(!mentions_link(titled, "https://other.org/"));
+    for path in ["task", "a(b)c"] {
+        let url = format!("https://example.org/{path}");
+        let description = format!("打开[项目]({url}).");
+        assert!(mentions_link(&description, &url));
+        assert!(!mentions_link(&description, &format!("{url}).")));
+    }
+    let raw = "https://example.org/?next=[https://other.org/]";
+    assert!(mentions_link(raw, raw));
+    assert!(!mentions_link(raw, "https://example.org/?next=[]"));
+    assert!(!mentions_link(raw, "https://other.org/"));
+    for description in [
+        "打开[旧地址 https://example.org/task 已迁移](https://other.org/task)",
+        "打开[旧地址 https://example.org/task 已迁移][新地址]\n\n[新地址]: https://other.org/task",
+        "打开[旧地址 https://example.org/task 已迁移]\n\n[旧地址 https://example.org/task 已迁移]: https://other.org/task",
+        r"打开[旧地址 https://example.org/task [说明] \]](https://other.org/task)",
+    ] {
+        assert!(!mentions_link(description, "https://example.org/task"));
+        assert!(mentions_link(description, "https://other.org/task"));
+    }
 }
 
 #[test]

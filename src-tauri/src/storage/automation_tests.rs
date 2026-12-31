@@ -255,6 +255,39 @@ fn cloud_completion_is_terminal_and_requires_explicit_status() {
 }
 
 #[test]
+fn automatic_finish_fails_without_completing_a_linked_bug_or_repeating_the_task() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.workitem_id = "item".into();
+    rule.require_status = "已完成".into();
+    rule.steps = vec![serde_json::from_str(r#"{"kind":"finish","confirm":false}"#).unwrap()];
+    store.change_rule(None, Some(&rule), "rev")?;
+    store.queue_due(START)?;
+    let finish = work(&store);
+    assert!(store.authorize(&finish, "validated", START)?);
+    // The link can become active after the worker reads the task.
+    db(store.connection.execute(
+        r#"INSERT INTO bug_links(task_id,operation_id,url,revision,preview,started,status)
+           VALUES('local','op','https://example.org/bug','v1','{"item":{"id":"bug","title":"测试"}}',1,'处理中')"#,
+        [],
+    ))?;
+    store.complete_linked(&finish)?;
+    store.complete_linked(&finish)?;
+    let listing = store.automations()?;
+    assert_eq!(listing.runs.len(), 1);
+    let run = &listing.runs[0];
+    assert_eq!(run.status, "failed");
+    assert_eq!(
+        run.detail,
+        "validated\n该待办关联云效缺陷，请手动勾选完成，或先解除关联"
+    );
+    assert!(run.output.is_empty());
+    assert_eq!(store.tasks()?, vec![finish.task]);
+    assert_eq!(listing.links[0].status, "处理中");
+    assert!(store.next_work()?.is_none());
+    Ok(())
+}
+
+#[test]
 fn config_checks_destination_approval_and_overflow() {
     let (mut s, mut rule) = fresh();
     let mut broken = rule.clone();
@@ -778,6 +811,31 @@ fn foreground_input_cannot_downgrade_after_change_or_loss_of_consent() {
 }
 
 #[test]
+fn pending_fill_rechecks_foreground_availability_after_recovery() -> Result<()> {
+    for available in [true, false] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let old = offer_input(&mut store, true);
+        store.recover_actions()?;
+        assert_eq!(store.pending_actions()?, 0);
+        let id = offer_input(&mut store, available);
+        assert_ne!(id, old);
+        assert!(store.decide_foreground(old, INPUT_DETAIL).is_err());
+        assert!(store.decide_checked(old, true, INPUT_DETAIL).is_err());
+        if available {
+            store.decide_foreground(id, INPUT_DETAIL)?;
+            let approved = work(&store);
+            assert!(approved.foreground);
+            assert!(store.authorize_with_input(&approved, INPUT_DETAIL, START, true)?);
+        } else {
+            assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+            assert_eq!(store.pending_actions()?, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn foreground_input_is_never_resumed_after_reopening_v6() {
     let path = crate::storage::tests::fresh_path();
     {
@@ -825,31 +883,6 @@ fn click() -> Step {
         "kind":"appClick","app":"编辑器","target":"#check","confirm":true
     }))
     .unwrap()
-}
-
-#[test]
-fn pending_fill_rechecks_foreground_availability_after_recovery() -> Result<()> {
-    for available in [true, false] {
-        let (mut store, rule) = fresh();
-        queue_inputs(&mut store, rule);
-        let old = offer_input(&mut store, true);
-        store.recover_actions()?;
-        assert_eq!(store.pending_actions()?, 0);
-        let id = offer_input(&mut store, available);
-        assert_ne!(id, old);
-        assert!(store.decide_foreground(old, INPUT_DETAIL).is_err());
-        assert!(store.decide_checked(old, true, INPUT_DETAIL).is_err());
-        if available {
-            store.decide_foreground(id, INPUT_DETAIL)?;
-            let approved = work(&store);
-            assert!(approved.foreground);
-            assert!(store.authorize_with_input(&approved, INPUT_DETAIL, START, true)?);
-        } else {
-            assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
-            assert_eq!(store.pending_actions()?, 1);
-        }
-    }
-    Ok(())
 }
 
 #[test]

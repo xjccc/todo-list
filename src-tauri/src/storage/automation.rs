@@ -735,6 +735,15 @@ impl Store {
         let current = task_matches(&tx, &work.task)?;
         db(tx.execute("UPDATE automation_runs SET status='cancelled',detail=detail||char(10)||'任务或规则已变更，未完成待办'
             WHERE id=?1 AND status='running' AND (stopped=1 OR NOT ?2)",params![work.run.id,current]))?;
+        if super::bug_links::automatic_completion_blocked(&tx, &work.task.id)? {
+            db(tx.execute(
+                "UPDATE automation_runs SET status='failed',
+                    detail=detail||char(10)||'该待办关联云效缺陷，请手动勾选完成，或先解除关联'
+                 WHERE id=?1 AND status='running' AND stopped=0",
+                [work.run.id],
+            ))?;
+            return db(tx.commit());
+        }
         let changed = db(tx.execute(
             "UPDATE automation_runs SET status='succeeded',output='已按云效状态完成待办'
             WHERE id=?1 AND status='running' AND stopped=0",

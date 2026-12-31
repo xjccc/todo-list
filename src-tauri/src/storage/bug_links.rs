@@ -57,6 +57,20 @@ fn pending_hash(
     }
 }
 
+// The completion trigger schedules remote writes. A local automation step
+// cannot grant the user's manual completion of a linked defect.
+pub(super) fn automatic_completion_blocked(
+    tx: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> Result<bool> {
+    db(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bug_links WHERE task_id=?1 AND finished IS NULL
+         AND status IN ('等待开始','正在开始','处理中'))",
+        [task],
+        |row| row.get(0),
+    ))
+}
+
 impl Store {
     pub fn init_bug_links(&self) -> Result<()> {
         db(self.connection.execute_batch(

@@ -99,8 +99,15 @@ impl Store {
                 UPDATE bug_links SET status='已停止',
                     detail='已撤销完成，后续不再同步。已发出的请求无法撤回，请核对云效。'
                 WHERE task_id=NEW.id AND status IN ('等待开始','正在开始','等待完成','正在完成');
-             END;
-             UPDATE bug_links SET status='待核对',
+             END;",
+        ))?;
+        self.recover_bug_jobs()
+    }
+
+    // Only call between jobs on the single dispatcher, never during a remote request.
+    pub(crate) fn recover_bug_jobs(&self) -> Result<()> {
+        db(self.connection.execute_batch(
+            "UPDATE bug_links SET status='待核对',
                 detail='上次同步中断，请核对云效状态、计划日期和工时，勿重复操作。'
              WHERE status IN ('正在开始','正在完成');",
         ))
@@ -696,6 +703,34 @@ mod tests {
                     .iter()
                     .all(|link| link.status == "已停止")
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_local_receipt_is_recovered_without_replaying_the_remote_job() -> Result<()> {
+        for finishing in [false, true] {
+            let (mut store, day) = linked()?;
+            let mut job = store.claim_bug()?.unwrap();
+            if finishing {
+                store.record_bug(&job, Ok(receipt(None)))?;
+                complete(&mut store, "complete", &day, true)?;
+                job = store.claim_bug()?.unwrap();
+            }
+            db(store.connection.execute_batch(
+                "CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE ON bug_links
+                BEGIN SELECT RAISE(ABORT, 'mock disk failure'); END;",
+            ))?;
+            assert!(
+                store
+                    .record_bug(&job, Ok(receipt(finishing.then_some("effort"))))
+                    .is_err()
+            );
+            assert!(store.recover_bug_jobs().is_err());
+            db(store.connection.execute_batch("DROP TRIGGER fail_receipt;"))?;
+            store.recover_bug_jobs()?;
+            assert_eq!(store.bug_links()?[0].status, "待核对");
+            assert!(store.claim_bug()?.is_none());
         }
         Ok(())
     }

@@ -206,6 +206,7 @@ pub fn start(app: &AppHandle) {
         let database = app.state::<Database>();
         let requests = app.state::<Requests>();
         let mut initialized = false;
+        let mut recover_bugs = false;
         let mut alert_count = 0;
         loop {
             // The watch version also detects leaving and returning during a
@@ -213,6 +214,10 @@ pub fn start(app: &AppHandle) {
             let focused = *focus.borrow_and_update();
             let still_focused = || focused && matches!(focus.has_changed(), Ok(false));
             let work = database.with(|s| {
+                if recover_bugs {
+                    s.recover_bug_jobs()?;
+                    recover_bugs = false;
+                }
                 if !initialized {
                     s.recover_actions()?;
                     initialized = true;
@@ -243,11 +248,10 @@ pub fn start(app: &AppHandle) {
                 Ok(None) => {
                     // The same dispatcher owns all writes. Never hold a SQLite
                     // transaction during a cloud request or delay a granted step.
-                    if matches!(
-                        crate::storage::bug_links::process(&database).await,
-                        Ok(true)
-                    ) {
-                        continue;
+                    match crate::storage::bug_links::process(&database).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => recover_bugs = true,
                     }
                     if let Ok(count) = database.with(|s| attention_count(s)) {
                         if count > alert_count

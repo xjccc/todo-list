@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { checkChecklistIme } from "./checklist-ime.mjs";
 import { alarmLabel, reminderHint, sceneIcon, suggestedLead } from "../src/intent.ts";
 import { advanceTime, countdown, focusedTasks, unfinished } from "../src/tasks.ts";
 
@@ -279,6 +280,19 @@ async function exercise(material,colorScheme,width) {
   // A reminder can check a step while the main window still has edits.
   const dialog=page.getByRole("dialog",{name:"安排任务"});
   const step=page.getByLabel("准备事项 1",{exact:true});
+  await click("查看安排：出发");
+  const beforeChecklist=await writes();
+  for (const checklistWidth of [320,540]) {
+    await page.setViewportSize({width:checklistWidth,height:460});
+    await checkChecklistIme(page,dialog,"schedule-"+colorScheme+"-"+checklistWidth);
+  }
+  await page.setViewportSize({width,height:460});
+  await click("添加步骤");
+  await step.fill("取消前未保存的准备事项");
+  await click("取消");
+  await dialog.waitFor({state:"detached"});
+  assert.equal(await writes(),beforeChecklist,"cancel checklist edits must not write");
+  assert.equal((await data()).find(t=>t.title==="出发").schedule.checklist,undefined);
   await click("查看安排：出发");
   await click("添加步骤");
   await step.fill("带证件");

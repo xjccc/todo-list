@@ -90,8 +90,9 @@ fn frame(driver: &impl Driver, app: &str, expected: &Window) -> Result<Frame> {
 
 // Bind the focused control for a key press even if another element in this
 // window has exactly the same title. Never forward input to a password field.
-fn bind_input(node: &Node, digest: &mut Sha256, pointer: bool) -> Result<()> {
-    if node.hidden() {
+fn bind_input(node: &Node, digest: &mut Sha256, pointer: bool, hidden_parent: bool) -> Result<()> {
+    let hidden = hidden_parent || node.hidden();
+    if pointer && hidden {
         return Ok(());
     }
     if node.sensitive() {
@@ -102,10 +103,14 @@ fn bind_input(node: &Node, digest: &mut Sha256, pointer: bool) -> Result<()> {
     if pointer {
         digest.update(serde_json::to_vec(&node.bounds).map_err(|_| CHANGED)?);
     } else {
-        digest.update([u8::from(node.states.iter().any(|s| s == "focused"))]);
+        let focused = node.states.iter().any(|s| s == "focused");
+        if hidden && focused {
+            return Err("键盘焦点位于不可见控件，请先核对目标".into());
+        }
+        digest.update([u8::from(focused)]);
     }
     for child in &node.children {
-        bind_input(child, digest, pointer)?;
+        bind_input(child, digest, pointer, hidden)?;
     }
     Ok(())
 }
@@ -132,7 +137,12 @@ fn prepare(driver: &impl Driver, step: &Step, action: &Action) -> Result<Plan> {
     let owner = if action.input() {
         let view = capture(driver, &step.app).map_err(|p| p.detail)?;
         digest.update(approval::stamp(&view, step.kind, false)?);
-        bind_input(&view.snapshot.tree, &mut digest, action.point().is_some())?;
+        bind_input(
+            &view.snapshot.tree,
+            &mut digest,
+            action.point().is_some(),
+            false,
+        )?;
         view.owner
     } else {
         resolve(driver, step.kind, &step.app)?

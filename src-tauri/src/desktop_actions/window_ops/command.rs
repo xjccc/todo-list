@@ -159,6 +159,7 @@ impl Action {
             let active = prepare(driver, step, self).map_err(Blocked)?;
             if active.detail != approved
                 || !active.window.is_some_and(|w| w.is_focused == Some(true))
+                || (matches!(self, Self::Key(..)) && !frontmost(driver, window).map_err(Blocked)?)
             {
                 return Err(Blocked(
                     "激活后窗口、焦点或内容已变化，未发送后续输入".into(),

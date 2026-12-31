@@ -10,6 +10,7 @@ struct Desktop {
     focused: Cell<bool>,
     blocked_point: bool,
     scoped_focus: bool,
+    lost_focus_after_activation: bool,
     response: Value,
     writes: RefCell<Vec<Vec<String>>>,
 }
@@ -26,6 +27,7 @@ impl Desktop {
             focused: Cell::new(false),
             blocked_point: false,
             scoped_focus: false,
+            lost_focus_after_activation: false,
             response: Value::Null,
             writes: RefCell::new(vec![]),
         }
@@ -90,6 +92,12 @@ impl Driver for Desktop {
                 let mut list = vec![self.info()];
                 if self.scoped_focus && args.len() > 1 {
                     list[0]["is_focused"] = json!(true);
+                }
+                if self.lost_focus_after_activation && self.focused.get() && args.len() == 1 {
+                    list[0]["is_focused"] = json!(false);
+                    let mut other = self.info();
+                    other["id"] = json!("w-6");
+                    list.push(other);
                 }
                 if self.blocked_point && args.len() == 1 {
                     let mut cover = self.info();
@@ -344,6 +352,63 @@ fn mac_pointer_receipt_binds_coordinates_and_does_not_use_foreground_fallback() 
             driver.writes.into_inner(),
             [["mouse-click", "--window-id", "w-5", "--window-xy", "12,24"]]
         );
+    }
+}
+
+#[test]
+fn foreground_key_requires_global_focus_after_activation() {
+    let mut driver = Desktop::new();
+    driver.lost_focus_after_activation = true;
+    let s = step(Kind::AppForegroundPress, "Enter");
+    let approved = preview(&driver, &s).unwrap();
+    assert!(matches!(
+        perform(&driver, &s, &approved),
+        Err(DispatchError::Blocked(_))
+    ));
+    let events = driver.writes.into_inner();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0][0], "focus-window");
+}
+
+#[test]
+fn invisible_keyboard_target_cannot_inherit_approval() {
+    for kind in [Kind::AppPress, Kind::AppForegroundPress] {
+        let mut driver = Desktop::new();
+        driver.focused.set(kind == Kind::AppPress);
+        let s = step(kind, "Enter");
+        let approved = preview(&driver, &s).unwrap();
+        driver.tree["children"][0] = json!({"role":"group","states":["offscreen"],"children":[
+            {"role":"button","name":"确认","states":["focused"]}
+        ]});
+        assert!(preview(&driver, &s).is_err());
+        assert!(matches!(
+            perform(&driver, &s, &approved),
+            Err(DispatchError::Blocked(_))
+        ));
+        assert!(driver.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn offscreen_secure_inputs_block_keys_even_under_an_offscreen_parent() {
+    for kind in [Kind::AppPress, Kind::AppForegroundPress] {
+        for field in [
+            json!({"role":"textfield","states":["offscreen","focused","secure"]}),
+            json!({"role":"group","states":["offscreen"],"children":[
+                {"role":"textfield","subrole":"AXSecureTextField","states":["focused"]}
+            ]}),
+        ] {
+            let mut driver = Desktop::new();
+            driver.focused.set(kind == Kind::AppPress);
+            let s = step(kind, "Enter");
+            let approved = preview(&driver, &s).unwrap();
+            driver.tree["children"].as_array_mut().unwrap().push(field);
+            assert!(preview(&driver, &s).is_err());
+            assert!(
+                matches!(perform(&driver, &s, &approved), Err(DispatchError::Blocked(reason)) if reason.contains("安全输入框"))
+            );
+            assert!(driver.writes.borrow().is_empty());
+        }
     }
 }
 

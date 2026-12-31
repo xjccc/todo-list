@@ -300,6 +300,43 @@ try {
   await render(nestedTitle);
   assert.deepEqual(await invoke(), snapshot);
   const editableHeading = nestedTitle.replace('class="workitem-title"', 'class="workitem-title" contenteditable="true"');
+  // Each of the seven boundaries can split independently without changing the rendered serial.
+  const headingLocator = page.locator("h1");
+  assert.equal(snapshot.number.length, 8);
+  for (let mask = 0; mask < 128; mask++) {
+    await render(editableHeading);
+    const parts = await headingLocator.evaluate((el, bits) => {
+      const before = el.innerText;
+      for (let i = 7; i > 0; i--) {
+        if (bits & (1 << (i - 1))) el.firstChild.splitText(i);
+      }
+      return { unchanged: before === el.innerText, count: el.childNodes.length };
+    }, mask);
+    assert.ok(parts.unchanged);
+    const original = await invoke();
+    assert.deepEqual(original, snapshot, `split mask ${mask}`);
+    await headingLocator.evaluate(el => el.firstChild.replaceData(0, 1, "X"));
+    assert.equal((await invoke()).number, "XEST-123");
+    await untouched(date(original), "CHANGED");
+    await untouched(status(original, "处理中"), "CHANGED");
+    assert.deepEqual(await events(), []);
+    assert.equal(await headingLocator.evaluate(el => el.childNodes.length), parts.count);
+  }
+  const explicitNumber = '<span class="workitem-number">TE<b>ST-123</b></span>';
+  for (const display of [
+    explicitNumber,
+    'TE<span>ST</span>-<b>123</b>',
+    'TE<i hidden>OTHER-9</i>ST-123 <button>OTHER-8</button>',
+    'TE<span aria-hidden="true">OTHER-9</span>ST-123',
+  ]) {
+    await render(editableHeading.replace("TEST-123", display));
+    assert.deepEqual(await invoke(), snapshot);
+  }
+  await conflict(editableHeading.replace("TEST-123", explicitNumber + "OTHER-9"), "NUMBER");
+  for (const display of ["TEST-123<br>OTHER-9", "TEST-123<button></button>OTHER-9",
+    '<span style="display:block">TEST-123</span>OTHER-9']) {
+    await conflict(editableHeading.replace("TEST-123", display), "NUMBER");
+  }
   await render(editableHeading);
   const beforeRenumber = await invoke();
   assert.deepEqual(beforeRenumber, snapshot);

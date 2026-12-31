@@ -246,14 +246,28 @@ function yunxiaoPage(r) {
     // visible text before the editor, never its value or trailing controls.
     function collectBeforeEditor(heading) {
       if (heading === input) return;
+      // Text node boundaries have no visual meaning. Keep inline fragments
+      // together, but never join across controls or an already counted serial.
+      let text = "";
+      let previousBlock = heading;
+      const excluded = [action, editor, serial].join(",");
       const walker = document.createTreeWalker(heading, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node && node !== input; node = walker.nextNode()) {
-        if (node.nodeType !== Node.TEXT_NODE) continue;
-        const parent = node.parentElement;
-        if (!belongs(parent) || !visible(parent) || parent.closest(action + "," + editor)) continue;
-        for (const token of normalized(node.textContent).split(" ")) {
-          if (/^(?:#\d+|[A-Za-z0-9_-]+-\d+)$/.test(token)) identifiers.push(token);
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          if (node.matches("br," + excluded) && visible(node)) text += " ";
+          continue;
         }
+        const parent = node.parentElement;
+        if (!visible(parent)) continue;
+        if (!belongs(parent) || parent.closest(excluded)) continue;
+        let block = parent;
+        while (block !== heading && getComputedStyle(block).display === "inline") block = block.parentElement;
+        if (block !== previousBlock) text += " ";
+        previousBlock = block;
+        text += node.data;
+      }
+      for (const token of normalized(text).split(" ")) {
+        if (/^(?:#\d+|[A-Za-z0-9_-]+-\d+)$/.test(token)) identifiers.push(token);
       }
     }
     const separateHeadings = [];

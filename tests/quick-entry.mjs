@@ -357,6 +357,23 @@ async function checkChromePaste(browser) {
     return [bugs.starts, bugs.ai, calls];
   }), [starts, [], []]);
   await batch.getByRole("button", { name: "取消" }).click();
+  const beforeReject = (await reads()).length;
+  await page.clock.pauseAt(new Date("2026-12-29T03:05:00Z"));
+  await page.evaluate(() => { window.quickFixture.bugs.reject = true; });
+  await paste(url);
+  await page.getByRole("alert").filter({ hasText: /预览已失效/ }).waitFor();
+  assert.ok(await page.getByRole("button", { name: "读取云效缺陷" }).isDisabled());
+  await input.press("Enter");
+  await page.evaluate(() => { window.quickFixture.bugs.override.token = "c".repeat(32); });
+  const nextUrl = url.replace("218", "219");
+  await paste(nextUrl);
+  await page.clock.fastForward(1000);
+  assert.deepEqual((await reads()).slice(beforeReject), [request, { ...request, url: nextUrl }]);
+  const tokens = await page.evaluate(() => window.quickFixture.bugs.starts.map(item => item.token));
+  assert.deepEqual(tokens.slice(starts.length), ["b".repeat(32), "c".repeat(32)],
+    "拒绝后 600ms 内全选粘贴新地址应联动一次，不能重试旧地址");
+  assert.equal(await input.inputValue(), "");
+  await page.clock.resume();
   for (const [failure, message] of [["reject", /预览已失效/], ["loseReply", /未确认/]]) {
     await input.fill("");
     await page.evaluate(key => { window.quickFixture.bugs[key] = true; }, failure);

@@ -384,6 +384,8 @@ function paste(event: ClipboardEvent) {
     const url = takeBugPaste(event);
     if (!url) return;
     cancelEarlyEnter();
+    // A trusted full-link paste is a fresh gesture, even during the post-rejection click guard.
+    retryLocked.value = false;
     draft.value = url;
     void nextTick(() => {
       if (!closed && showBug.value) bugPanel.value?.readPaste(url);

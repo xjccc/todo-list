@@ -54,7 +54,8 @@ impl Layout {
             {
                 return Err("生成结果的分区、列数或首列项目名与目标表不匹配".into());
             }
-            if !keys.insert((&row[0], &row[1])) {
+            let key = date(&row[1]).map_or_else(|| row[1].clone(), |day| day.to_string());
+            if !keys.insert((&row[0], key)) {
                 return Err("相同分区内的首列项目名重复，请合并后再核对".into());
             }
             if row[1..].iter().any(|s| {
@@ -240,15 +241,16 @@ fn matches(cell: &Value, expected: &str) -> bool {
     if value.as_deref() == Some(expected) {
         return true;
     }
-    let Some(day) = date(expected) else {
-        return false;
-    };
+    date(expected).is_some_and(|day| matches_day(cell, value.as_deref(), day))
+}
+
+fn matches_day(cell: &Value, text: Option<&str>, day: Date) -> bool {
     // Sheets may turn date strings into whole-day serials since 1899-12-30.
     if let Some(serial) = cell.as_f64() {
         let epoch = Date::from_calendar_date(1899, Month::December, 30).unwrap();
         return serial == (day - epoch).whole_days() as f64;
     }
-    value.as_deref().and_then(date) == Some(day)
+    text.and_then(date) == Some(day)
 }
 
 fn cell_address(s: &str) -> Option<(usize, usize)> {
@@ -389,8 +391,14 @@ impl Sheet {
             let mut free = (first_free..end).filter(|&i| !self.merged[i]);
             for row in request.rows.iter().filter(|r| r[0] == *name) {
                 let cells = &row[1..];
-                let mut existing = (start..end)
-                    .filter(|&i| label(&self.cells[i][1]).is_some_and(|v| v.trim() == cells[0]));
+                let day = date(&cells[0]);
+                let mut existing = (start..end).filter(|&i| {
+                    let key = &self.cells[i][1];
+                    let text = label(key);
+                    let trimmed = text.as_deref().map(str::trim);
+                    trimmed == Some(cells[0].as_str())
+                        || day.is_some_and(|d| matches_day(key, trimmed, d))
+                });
                 if let Some(i) = existing.next() {
                     if existing.next().is_some()
                         || !self.cells[i][1..]

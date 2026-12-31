@@ -181,6 +181,43 @@ fn paginated_wiki_exact_heading_batch_skip_formula_merged_and_duplicates() {
 }
 
 #[test]
+fn first_column_dates_match_on_rerun_and_stop_on_conflicts() {
+    let api = server();
+    let rows = r#"[["交付","2027-01-03","通过","当前事项",""]]"#;
+    let plan = || prepare(&api, URL, PAGE, MEMBER, LAYOUT, rows);
+    for key in [json!(46390), json!("2027/1/3"), json!("2027年1月3日")] {
+        api.data.borrow_mut()[1] = json!(["交付", key, "通过", "当前事项", null]);
+        let again = plan().unwrap();
+        assert!(again.writes.is_empty());
+        commit(&api, again).unwrap();
+        api.data.borrow_mut()[1][3] = json!("不同事项");
+        assert!(plan().is_err());
+    }
+    api.data.borrow_mut()[1][3] = json!("当前事项");
+    api.data.borrow_mut()[2] = json!([null, 46390, "通过", "当前事项", null]);
+    assert!(plan().is_err());
+    assert_eq!(api.write_count.get(), 0);
+}
+
+#[test]
+fn chrome_date_keys_are_unique_within_each_section() {
+    let layout = "日期|事项\n交付|跟进";
+    let rows = r#"[["交付","2027-01-03","甲"],["跟进","2027/1/3","乙"]]"#;
+    assert!(from_rows(URL, PAGE, MEMBER, layout, &rows.replace("跟进", "交付")).is_err());
+    let request = from_rows(URL, PAGE, MEMBER, layout, rows).unwrap();
+    let cells: Vec<Vec<String>> = serde_json::from_value(json!([
+        ["", "日期", "事项"],
+        ["交付", "2027/1/3", "甲"],
+        ["", "", ""],
+        ["跟进", "", ""]
+    ]))
+    .unwrap();
+    let (writes, _) = grid::Sheet::page_plan(&request, &cells).unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].index, 3);
+}
+
+#[test]
 fn direct_spreadsheet_requires_exact_title_and_visible_tab() {
     let url = "https://example.feishu.cn/sheets/book";
     let mut api = server();

@@ -47,11 +47,31 @@ fn readback_diagnosis_never_retries_or_uses_the_field_value() {
 }
 
 #[test]
-fn focus_cannot_send_text_but_typing_may_have_done_so() {
-    let error = failure("focus", "delivered_unverified", "unsafe", json!({}));
-    assert!(matches!(error, DispatchError::Blocked(reason) if reason.contains("未发送正文")));
-    assert!(matches!(decode::<Value>("focus", false, b"invalid"),
-        Err(DispatchError::Blocked(reason)) if reason.contains("未发送正文")));
+fn standalone_focus_requires_positive_evidence_of_non_delivery_to_report_blocked() {
+    for error in [
+        failure("focus", "delivered_unverified", "unsafe", json!({})),
+        failure("focus", "delivery_uncertain", "unsafe", json!({})),
+        failure(
+            "focus",
+            "not_delivered",
+            "safe",
+            json!({"physical_delivery_started":true}),
+        ),
+        decode::<Value>("focus", false, b"invalid").unwrap_err(),
+        super::uncertain("focus", super::TIMEOUT.into()),
+    ] {
+        assert!(
+            matches!(error, DispatchError::Uncertain(reason) if reason.contains("勿重复") && !reason.contains("正文") && !reason.contains("private"))
+        );
+    }
+    assert!(
+        matches!(failure("focus", "not_delivered", "safe", json!({})),
+        DispatchError::Blocked(reason) if reason.contains("聚焦指令未发出"))
+    );
+}
+
+#[test]
+fn typing_requires_consistent_non_delivery_evidence() {
     let refused = failure("type", "not_delivered", "safe", json!({}));
     assert!(
         matches!(refused, DispatchError::Blocked(reason) if reason.contains("后台插入指令未发出"))

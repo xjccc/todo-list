@@ -7,6 +7,9 @@ struct Keyboard {
     initial: Fixture,
     focused: Fixture,
     active: Cell<bool>,
+    global: Option<Value>,
+    after_wait: Cell<bool>,
+    lose_focus_after_wait: bool,
     empty: Value,
     focus: Value,
     typed: Value,
@@ -35,6 +38,9 @@ impl Keyboard {
             initial,
             focused,
             active: Cell::new(false),
+            global: None,
+            after_wait: Cell::new(false),
+            lose_focus_after_wait: false,
             empty: json!({"found":true,"predicate":"value","observed":{
                 "matched":true,"value_present":true,"value_chars":0,"expected_chars":0
             }}),
@@ -63,6 +69,16 @@ impl Driver for Keyboard {
             assert_eq!(input, None);
         }
         let data = match args[0] {
+            "list-windows" if args.len() == 1 => {
+                assert!(self.active.get());
+                if self.lose_focus_after_wait && self.after_wait.get() {
+                    self.initial.windows.clone()
+                } else {
+                    self.global
+                        .clone()
+                        .unwrap_or_else(|| self.focused.windows.clone())
+                }
+            }
             "wait" => {
                 let reference = if self.active.get() {
                     "@new:e5"
@@ -90,6 +106,7 @@ impl Driver for Keyboard {
                     .entry("ref")
                     .or_insert(json!(reference));
                 if self.active.get() {
+                    self.after_wait.set(true);
                     self.focused.live.clone().unwrap_or(check)
                 } else {
                     check
@@ -225,6 +242,50 @@ fn foreground_rechecks_focus_target_and_live_contents_before_typing() {
         assert!(driver.active.get());
         assert_eq!(driver.sent.get(), 0);
     }
+}
+
+#[test]
+fn foreground_needs_the_approved_window_to_have_unique_global_focus_until_typing() {
+    for change in ["other", "ambiguous", "instance", "missing", "late"] {
+        let mut driver = Keyboard::new("写作");
+        let mut target = driver.focused.windows[0].clone();
+        let mut other = target.clone();
+        other["id"] = json!("w-42");
+        driver.global = match change {
+            "other" => {
+                target["is_focused"] = json!(false);
+                Some(json!([target, other]))
+            }
+            "ambiguous" => Some(json!([target, other])),
+            "instance" => {
+                target["process_instance"] = json!("new");
+                Some(json!([target]))
+            }
+            "missing" => Some(json!([other])),
+            "late" => {
+                driver.lose_focus_after_wait = true;
+                None
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            matches!(driver.input(TEXT), Err(DispatchError::Blocked(_))),
+            "{change}"
+        );
+        assert!(driver.active.get());
+        assert_eq!(driver.sent.get(), 0);
+    }
+}
+
+#[test]
+fn lost_focus_receipt_stops_before_the_text_is_sent() {
+    let mut driver = Keyboard::new("写作");
+    driver.focus = Value::Null;
+    assert!(
+        matches!(driver.input(TEXT), Err(DispatchError::Blocked(reason)) if reason.contains("未发送正文"))
+    );
+    assert!(driver.active.get());
+    assert_eq!(driver.sent.get(), 0);
 }
 
 #[test]

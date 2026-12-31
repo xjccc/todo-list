@@ -174,8 +174,14 @@ pub(super) fn perform(
     let message = match step.kind {
         Kind::AppClear if input::empty(driver, &control) => "已核对文本框为空",
         Kind::AppFocus if verified => "已聚焦控件",
-        Kind::AppClear | Kind::AppFocus => {
-            return Err(Uncertain("无法核实清空或聚焦结果，请核对应用".into()));
+        Kind::AppFocus if receipt.disposition.pair() == ("not_delivered", "safe") => {
+            return Err(Blocked("组件未投递聚焦操作，请核对目标".into()));
+        }
+        Kind::AppFocus => {
+            return Err(Uncertain("无法核实聚焦结果，请核对应用，勿重复操作".into()));
+        }
+        Kind::AppClear => {
+            return Err(Uncertain("无法核实清空结果，请核对应用".into()));
         }
         Kind::AppSelect | Kind::AppMenuSelect if verified => "组件已核实选择结果",
         Kind::AppSelect | Kind::AppMenuSelect

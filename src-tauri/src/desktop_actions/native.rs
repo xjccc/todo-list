@@ -228,7 +228,7 @@ impl Error {
             "uncheck" => "取消勾选",
             "expand" => "展开",
             "collapse" => "收起",
-            "focus" => return focus_failure(self.reason(command, headed)),
+            "focus" => "聚焦",
             _ => return DispatchError::Blocked(self.reason(command, headed).into()),
         };
         let reason = self.reason(command, headed);
@@ -251,14 +251,11 @@ impl Error {
     }
 }
 
-// Focus can move the cursor, but its process never receives the user's text.
-fn focus_failure(reason: &str) -> DispatchError {
-    DispatchError::Blocked(format!("未能确认控件已聚焦，未发送正文\n{reason}"))
-}
-
 fn uncertain(command: &str, reason: String) -> DispatchError {
     if command == "focus" {
-        focus_failure(&reason)
+        DispatchError::Uncertain(format!(
+            "无法确定聚焦指令是否送达，请核对，勿重复操作\n{reason}"
+        ))
     } else {
         DispatchError::Uncertain(reason)
     }

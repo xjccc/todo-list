@@ -203,8 +203,9 @@ pub(super) fn write_mode(
             live_focus(driver, &initial.control).map_err(Blocked)?;
             (fresh, original)
         } else {
-            let focus: input::WriteReceipt =
-                driver.invoke(&["focus", &initial.control.reference], None)?;
+            let focus: input::WriteReceipt = driver
+                .invoke(&["focus", &initial.control.reference], None)
+                .map_err(|e| Blocked(format!("未能确认控件已聚焦，未发送正文\n{}", e.message())))?;
             if !focus.focus_sent() {
                 return Err(Blocked(
                     "应用内聚焦未核实，未发送正文（FOCUS_UNVERIFIED）".into(),

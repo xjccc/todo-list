@@ -2,8 +2,9 @@
 use super::{
     Control,
     DispatchError::{Blocked, Uncertain},
-    Driver, Kind, Receipt, Step,
+    Driver, Kind, Receipt, Step, discovery,
     focused_value::{self, Field},
+    front_window::FrontWindow,
     native::Reply,
 };
 use serde::Deserialize;
@@ -34,7 +35,9 @@ pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str
             "无法确认目标仍是可聚焦的空文本框，未发送正文".into(),
         ));
     }
-    let focus: Receipt = driver.invoke(&["focus", &field.control.reference, "--headed"], None)?;
+    let focus: Receipt = driver
+        .invoke(&["focus", &field.control.reference, "--headed"], None)
+        .map_err(|e| Blocked(format!("未能确认控件已聚焦，未发送正文\n{}", e.message())))?;
     if focus.action != "focus"
         || !matches!(
             focus.disposition.pair(),
@@ -46,6 +49,14 @@ pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str
 
     // Focusing can navigate, auto-fill, or replace the field. Re-resolve the
     // approved window, document and target before handing off any text.
+    let owner = discovery::resolve(driver, &step.app).map_err(|e| Blocked(e.detail))?;
+    let target = &owner.window;
+    let front = FrontWindow::read(driver, target).map_err(Blocked)?;
+    if !front.is_target(target) || target.is_focused != Some(true) {
+        return Err(Blocked(
+            "目标窗口未在前台，未发送正文（FRONT_WINDOW_CHANGED）".into(),
+        ));
+    }
     let fresh = field.after_focus(driver, step, false).map_err(Blocked)?;
     if !fresh.field_focused || !fresh.window_focused {
         return Err(Blocked(
@@ -60,6 +71,9 @@ pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str
             "无法确认目标仍是可聚焦的空文本框，未发送正文".into(),
         ));
     }
+    // The live empty-field check can wait while another window takes focus.
+    discovery::verify(driver, &step.app, &owner).map_err(Blocked)?;
+    front.recheck(driver, target).map_err(Blocked)?;
     // 1.4.1's default echo pacing may resend a missing suffix. Fixed interval
     // delivers each keystroke once and rechecks the target for each unit.
     let typed: TypingReceipt = driver.invoke(

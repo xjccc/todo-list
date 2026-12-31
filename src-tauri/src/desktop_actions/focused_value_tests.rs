@@ -172,6 +172,9 @@ impl Driver for WebField {
             "focus" => {
                 assert_eq!(args, ["focus", "@s123:e2"]);
                 assert!(!self.focused.replace(true));
+                if self.change == "lost-focus" {
+                    return Err(DispatchError::Uncertain("模拟聚焦回执丢失".into()));
+                }
                 let mut receipt = self.receipt(
                     "focus",
                     if self.change == "wrong-focus" {
@@ -247,6 +250,7 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
         "late",
         "delayed",
         "wrong-focus",
+        "lost-focus",
         "blur",
         "wrong-value",
         "partial",
@@ -260,6 +264,9 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
         assert!(preview.foreground_available && !d.focused.get() && !d.sent.get());
         let result = focused_value::write(&d, &step, TEXT, &preview.detail);
         match change {
+            "lost-focus" => assert!(
+                matches!(result, Err(DispatchError::Blocked(reason)) if reason.contains("未发送正文"))
+            ),
             "none" | "delayed" => assert!(matches!(result, Ok(Outcome::Done(_)))),
             "partial" | "wrong-value" => assert!(
                 matches!(result, Err(DispatchError::Uncertain(_))),

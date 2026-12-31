@@ -98,6 +98,33 @@ impl Driver for Flow {
 }
 
 #[test]
+fn flow_click_cannot_follow_a_label_to_another_button() {
+    let mut d = Fixture::new("看板");
+    let steps = [
+        d.step(Kind::AppCheck, "草稿"),
+        d.step(Kind::AppClick, "核对"),
+    ];
+    let buttons = d.snapshot["tree"]["children"].as_array_mut().unwrap();
+    buttons[0]["name"] = json!("核对");
+    buttons[0]["native_id"] = json!({"kind":"automation_id","value":"first"});
+    buttons.push(json!({"role":"button","name":"核对","ref_id":"@s123:e4",
+        "native_id":{"kind":"automation_id","value":"second"}}));
+    let plan = prepare_scope(&d, &steps[0], "", 0, &steps, None)
+        .unwrap()
+        .plan
+        .unwrap();
+    let next = |d: &Fixture| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    assert!(next(&d).is_ok());
+
+    let buttons = &mut d.snapshot["tree"]["children"];
+    buttons[0]["available_actions"] = json!([]);
+    buttons[4]["available_actions"] = json!(["Click"]);
+    assert_eq!(locate(&d, &steps[1]).unwrap().1.reference, "@s123:e4");
+    assert!(next(&d).err().unwrap().contains("FLOW_CONTEXT_CHANGED"));
+    assert!(d.writes.borrow().is_empty());
+}
+
+#[test]
 fn control_routes_keep_physical_input_explicit_and_using_exact_refs() {
     for (sentence, expected) in [
         ("双击「保存」", vec!["double-click", "@s123:e1", "--headed"]),

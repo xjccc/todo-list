@@ -545,6 +545,67 @@ fn batch_requires_the_real_control_label_and_stops_before_sensitive_actions() {
 }
 
 #[test]
+fn batch_rejects_sensitive_native_ids_even_when_targeted_by_ordinary_names() {
+    for id in [
+        "快速转账",
+        "确认付款",
+        "移除",
+        "立即购买",
+        "审批",
+        "授权",
+        "验证码",
+        "TransferNow",
+    ] {
+        let mut d = form("核对");
+        d.app.snapshot["tree"]["children"][0]["children"][1]["native_id"]["value"] = json!(id);
+        for target in ["核对".to_owned(), format!("#{id}")] {
+            let mut steps = sequence(&d);
+            steps[1].target = target;
+            assert!(locate(&d, &steps[1]).is_ok());
+            assert!(offered(&d, &steps).plan.is_none(), "{id}");
+        }
+        assert!(d.app.writes.borrow().is_empty() && !d.focused.get());
+    }
+    let mut d = form("核对");
+    d.app.snapshot["tree"]["children"][0]["children"][0]["native_id"]["value"] = json!("转账金额");
+    assert!(offered(&d, &sequence(&d)).plan.is_none());
+}
+
+#[test]
+fn batch_rejects_a_reused_ref_before_reading_back_the_field() {
+    let mut d = form("核对");
+    let steps = sequence(&d);
+    let plan = offered(&d, &steps).plan.unwrap();
+    d.app.snapshot["tree"]["children"][1]["children"][0]["ref_id"] = json!("@s123:e2");
+    let preview = offered(&d, &steps);
+    assert!(!preview.background_available && preview.plan.is_none());
+    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    assert!(result.err().unwrap().contains("FLOW_FIELD_CHANGED"));
+    assert!(!d.focused.get() && !d.sent.get());
+}
+
+#[test]
+fn batch_stops_before_reading_a_different_field_with_the_same_name() {
+    let mut d = form("核对");
+    let steps = sequence(&d);
+    d.app.snapshot["tree"]["children"][0]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "role":"textfield","name":"待办验收框","ref_id":"@s123:e4",
+            "native_id":{"kind":"ax_dom_identifier","value":"other"}
+        }));
+    let plan = offered(&d, &steps).plan.unwrap();
+    let fields = &mut d.app.snapshot["tree"]["children"][0]["children"];
+    fields[2]["available_actions"] = fields[0]["available_actions"].take();
+    fields[0]["available_actions"] = json!([]);
+    assert_eq!(locate(&d, &steps[0]).unwrap().1.reference, "@s123:e4");
+    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    assert!(result.err().unwrap().contains("FLOW_CONTEXT_CHANGED"));
+    assert!(!d.focused.get() && !d.sent.get());
+}
+
+#[test]
 fn batch_checks_the_document_and_exact_value_again_after_form_feedback() {
     let mut d = form("核对");
     let steps = sequence(&d);

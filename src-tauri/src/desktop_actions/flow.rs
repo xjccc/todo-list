@@ -22,19 +22,25 @@ struct ValueAtStep {
     expected: String,
 }
 
-fn find<'a>(node: &'a Node, reference: &str) -> Option<&'a Node> {
-    if node.ref_id.as_deref() == Some(reference) {
-        return Some(node);
+fn unique_ref<'a>(root: &'a Node, reference: &str) -> Option<&'a Node> {
+    let mut nodes = vec![root];
+    let mut found = None;
+    while let Some(node) = nodes.pop() {
+        if node.ref_id.as_deref() == Some(reference) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(node);
+        }
+        nodes.extend(&node.children);
     }
-    node.children
-        .iter()
-        .find_map(|child| find(child, reference))
+    found
 }
 
 // Match the entire live label, not an ID, a substring or a model-supplied
 // risk flag. Unknown commands and composite actions require their own card.
-fn ordinary_button(name: &str) -> bool {
-    matches!(
+fn ordinary_button(name: &str, id: &str) -> bool {
+    if !matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "核对"
             | "核对验收码"
@@ -54,11 +60,22 @@ fn ordinary_button(name: &str) -> bool {
             | "filter"
             | "preview"
             | "refresh"
-    )
+    ) || !ordinary_text(id)
+    {
+        return false;
+    }
+    let id = id.to_ascii_lowercase();
+    ![
+        "send", "publish", "submit", "delete", "pay", "remove", "confirm", "purchase", "approve",
+        "发送", "删除", "提交", "发布", "移除", "确认", "购买", "下单", "批准", "审批", "同意",
+        "授权",
+    ]
+    .iter()
+    .any(|word| id.contains(word))
 }
 
 fn identified<'a>(view: &'a Capture, kind: Kind, control: &Control) -> Option<&'a Node> {
-    let node = find(&view.snapshot.tree, &control.reference)?;
+    let node = unique_ref(&view.snapshot.tree, &control.reference)?;
     let selector = node.native_id.as_ref()?.selector()?;
     let resolved = view.target(kind, &selector).ok()?;
     (resolved.reference == control.reference).then_some(node)
@@ -79,6 +96,15 @@ fn ordinary_text(text: &str) -> bool {
         "验证码",
         "令牌",
         "支付",
+        "转账",
+        "转帐",
+        "汇款",
+        "付款",
+        "收款",
+        "退款",
+        "提现",
+        "银行卡",
+        "信用卡",
         "密钥",
         "收件人",
         "password",
@@ -88,6 +114,7 @@ fn ordinary_text(text: &str) -> bool {
         "recipient",
         "passcode",
         "credit card",
+        "transfer",
     ]
     .iter()
     .any(|word| lower.contains(word))
@@ -136,17 +163,8 @@ fn label(view: &Capture, step: &Step) -> Option<String> {
         Kind::AppClick if control.role == "button" => {
             let node = identified(view, step.kind, &control)?;
             let name = node.name.as_deref()?;
-            if !ordinary_button(name) || !ordinary_text(target) {
-                return None;
-            }
-            let id = node.native_id.as_ref()?.value.to_ascii_lowercase();
-            if [
-                "send", "publish", "submit", "delete", "pay", "transfer", "remove", "confirm",
-                "purchase", "approve", "发送", "支付", "删除", "提交", "发布",
-            ]
-            .iter()
-            .any(|word| id.contains(word))
-            {
+            let id = &node.native_id.as_ref()?.value;
+            if !ordinary_button(name, id) || !ordinary_text(target) {
                 return None;
             }
             Some(format!("点击「{name}」 · {target}"))
@@ -246,7 +264,9 @@ impl Plan {
         for check in &self.checks {
             let field = view
                 .target(check.kind, &check.target)
-                .map_err(|_| "原输入框已变化，未继续（FLOW_FIELD_CHANGED）")?;
+                .ok()
+                .filter(|field| identified(view, check.kind, field).is_some())
+                .ok_or("原输入框已变化，未继续（FLOW_FIELD_CHANGED）")?;
             if read_property::<String>(driver, &field, "value").as_ref() != Ok(&check.expected) {
                 return Err("已核对的内容变化或无法回读，未继续（FLOW_VALUE_CHANGED）".into());
             }

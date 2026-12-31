@@ -188,6 +188,18 @@ impl Node {
         ])
         .to_string();
         hash.update(&token);
+        // AppCheck alone cannot distinguish two same-name controls trading
+        // actions. Bind eligibility to each identified node, never its transient ref.
+        let flow = live.is_some()
+            || outer
+                .as_ref()
+                .is_some_and(|scope| scope.layout == Layout::Flow);
+        if flow && self.native_id.is_some() {
+            hash.update(
+                [Kind::AppFill, Kind::AppRequire, Kind::AppClick]
+                    .map(|action| u8::from(self.eligible(action))),
+            );
+        }
         let toolbar = toolbar || self.role == "toolbar";
         if let Some(scope) = outer.as_deref_mut() {
             scope.observe(self, &states, toolbar, &token);

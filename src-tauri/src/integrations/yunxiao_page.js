@@ -22,6 +22,7 @@ function yunxiaoPage(r) {
   const ready = el => check(el && el.isConnected && visible(el) && enabled(el) && !el.closest('a[href]'));
   const labels = 'label,dt,th,td,div,span,p,strong,b,[role=rowheader]';
   const itemSelector = "[data-workitem-id],[data-work-item-id]";
+  const detailWrapper = '[class*="workitemDetailWrapper"]';
   const activity = 'nav,.comment,.description,[role=log]';
   const ignored = activity + ',[contenteditable=true]';
   const outsideActivity = css => `:is(${css}):not(:is(${ignored}),:is(${ignored}) *)`;
@@ -47,7 +48,9 @@ function yunxiaoPage(r) {
     const values = [];
     for (let { el } of matches) {
       const container = el.closest(itemSelector + ",[data-project-id]");
-      const paired = value => eligible(value) && value.closest(itemSelector + ",[data-project-id]") === container;
+      const wrapper = el.closest(detailWrapper);
+      const paired = value => eligible(value) && value.closest(itemSelector + ",[data-project-id]") === container
+        && value.closest(detailWrapper) === wrapper;
       if (el.matches("label[for]")) {
         if (el.control && root.contains(el.control) && paired(el.control) && visible(el.control)) values.push(el.control);
         continue;
@@ -142,10 +145,10 @@ function yunxiaoPage(r) {
   // itself contain another item's control, even when the label is in scope.
   let foreign;
   function checkedBox(el) {
-    if (el) check(!el.closest(foreign) && !el.querySelector(foreign + "," + activity), "CHANGED");
+    if (el) check(!el.closest(foreign) && !el.querySelector(foreign + "," + activity + "," + detailWrapper), "CHANGED");
     return el;
   }
-  const detailRoot = el => el.closest(panels + "," + itemSelector + ",article,main") || document.body;
+  const detailRoot = el => el.closest(panels + "," + itemSelector + "," + detailWrapper + ",article,main") || document.body;
 
   function findDetail() {
     // Resolve ownership before counting matches. The list behind a detail
@@ -157,10 +160,11 @@ function yunxiaoPage(r) {
     const type = checkedBox(unique(candidates, "TYPE"));
     check(type && caption(type) === "缺陷", "NOT_FOUND");
     const owner = type.closest(itemSelector);
+    const wrapper = type.closest(detailWrapper);
     const others = outer(all(document, panels).filter(p => !p.contains(type)));
-    const belongs = el => el.closest(itemSelector) === owner && !el.closest(foreign)
-      && !el.closest(activity) && !others.some(p => p.contains(el));
-    return { detail, others, belongs, type };
+    const belongs = el => el.closest(itemSelector) === owner && el.closest(detailWrapper) === wrapper
+      && !el.closest(foreign) && !el.closest(activity) && !others.some(p => p.contains(el));
+    return { detail, others, belongs, wrapper };
   }
 
   const bugURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/bug\/[\w-]{1,128}$/;
@@ -169,7 +173,7 @@ function yunxiaoPage(r) {
     return typeof href === "string" && bugURL.test(href) && href !== r.url;
   }
 
-  function metadata(detail, belongs, type) {
+  function metadata(detail, belongs, wrapper) {
     const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
     const explicit = '[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
     const styled = '[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i]';
@@ -229,10 +233,7 @@ function yunxiaoPage(r) {
       if (parts.length !== 2 || parts[0].parentElement !== parts[1].parentElement
           || !parts.every(belongs) || parts.map(caption).join("") !== caption(el)
           || !/^[A-Za-z0-9_-]+-\d+$/.test(caption(el))) return false;
-      const scope = '[class*="workitemDetailWrapper"]';
-      const wrapper = type.closest(scope);
-      check(wrapper && el.closest(scope) === wrapper && input?.matches(explicit)
-        && input.closest(scope) === wrapper && input.closest('[class*="workitemDetailContent"]'), "NOT_FOUND");
+      check(wrapper && input?.matches(explicit) && input.closest('[class*="workitemDetailContent"]'), "NOT_FOUND");
       return true;
     }
     const identifiers = numbers.map(caption);
@@ -253,14 +254,14 @@ function yunxiaoPage(r) {
   }
 
   function inspect() {
-    const { detail, others, belongs, type } = findDetail();
+    const { detail, others, belongs, wrapper } = findDetail();
     const locate = (key, names) => checkedBox(unique(fieldCandidates(detail, names, belongs), key));
     const status = locate("STATUS", ["状态","工作项状态"]);
     check(status, "NOT_FOUND");
     const selected = status.matches("select") ? status : unique(all(status, "select").filter(belongs), "STATUS_CONTROL");
     const state = selected ? selected.selectedOptions[0]?.label.trim() : plain(status);
     check(state && state.length <= 128, "NOT_FOUND");
-    const { title, number } = metadata(detail, belongs, type);
+    const { title, number } = metadata(detail, belongs, wrapper);
     const plannedStart = locate("START", ["计划开始时间","计划开始日期","计划开始"]);
     const plannedFinish = locate("FINISH", ["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
     const start = dateValue(plannedStart), finish = dateValue(plannedFinish);

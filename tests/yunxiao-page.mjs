@@ -308,6 +308,21 @@ try {
       <div class="workitemDetailContent"><span class="workItemTitle--input">
         <textarea placeholder="请输入标题">验收示例</textarea></span></div>`)
     .replace('</main>', '</div>');
+  // A complete row can have a valid label and control but belong to another detail.
+  for (const placement of ["sibling", "nested"]) {
+    await render(fullPage);
+    await page.evaluate(where => {
+      const root = document.querySelector(".workitemDetailWrapper");
+      const other = document.createElement("div");
+      other.className = "workitemDetailWrapper";
+      if (where === "nested") root.append(other);
+      else root.after(other);
+      other.append(document.querySelector("#start").parentElement);
+    }, placement);
+    await untouched(date(snapshot), "CHANGED");
+    assert.equal(await page.locator("#start input").inputValue(), "", placement);
+    assert.equal((await invoke()).blocked, "DATES", placement);
+  }
   await render(fullPage);
   assert.deepEqual(await invoke(), snapshot);
   await page.locator("textarea").evaluate(el => { el.value = "已更新"; });

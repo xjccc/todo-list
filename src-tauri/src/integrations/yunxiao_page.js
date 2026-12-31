@@ -240,15 +240,21 @@ function yunxiaoPage(r) {
     const texts = [];
     for (const el of sources) {
       if (isToolbarNumber(el)) identifiers.push(caption(el));
-      else texts.push(input && el.contains(input) ? plain(input) : displayTitle(el));
+      else if (!input || !el.contains(input)) texts.push(displayTitle(el));
     }
-    // The number may sit outside a nested title span in the same heading.
-    for (const text of [...texts, ...headings.map(plain)]) {
+    // With a separate serial, even a matching prefix is literal editor text.
+    // Older layouts combine the number and title in the editor itself.
+    const editorTitle = input && identifiers.length ? plain(input) : null;
+    if (input && editorTitle === null) texts.push(plain(input));
+    const separateHeadings = headings.filter(el => !input || !el.contains(input));
+    for (const text of [...texts, ...separateHeadings.map(plain)]) {
       const match = prefix.exec(text);
       if (match) identifiers.push(match[1]);
     }
     const number = unique([...new Set(identifiers)], "NUMBER") || "";
-    const title = unique([...new Set(texts.map(text => text.replace(prefix, "$2")))], "TITLE");
+    const values = texts.map(text => text.replace(prefix, "$2"));
+    if (editorTitle !== null) values.push(editorTitle);
+    const title = unique([...new Set(values)], "TITLE");
     check(title && title.length <= 2000 && number.length <= 128, "NOT_FOUND");
     return { title, number };
   }

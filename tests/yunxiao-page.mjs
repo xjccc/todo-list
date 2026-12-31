@@ -323,6 +323,12 @@ try {
     assert.equal(await page.locator("#start input").inputValue(), "", placement);
     assert.equal((await invoke()).blocked, "DATES", placement);
   }
+  for (const title of ["HTTP-404 页面打不开", "#123 回归", "TEST-123 这是标题"]) {
+    await render(fullPage);
+    await page.locator("textarea").evaluate((el, text) => { el.value = text; }, title);
+    assert.deepEqual(await invoke(), {...snapshot, title});
+    await untouched(date(snapshot), "CHANGED");
+  }
   await render(fullPage);
   assert.deepEqual(await invoke(), snapshot);
   await page.locator("textarea").evaluate(el => { el.value = "已更新"; });

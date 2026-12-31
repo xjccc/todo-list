@@ -627,7 +627,7 @@ impl Store {
     ) -> Result<bool> {
         let run = &work.run;
         let approved = run.status == "approved";
-        let late = run.scheduled_at.as_str() < now && run.step_index == 0;
+        let late = !approved && run.step_index == 0 && run.scheduled_at.as_str() < now;
         let confirmation = work.force_confirm || work.step().confirm || late;
         let fill = work.step().kind == Kind::AppFill && work.step().confirm;
         let available = fill && foreground_available;
@@ -661,16 +661,18 @@ impl Store {
         let new_status = if dispatch { "running" } else { "pending" };
         let tx = db(self.connection.transaction())?;
         let count = db(tx.execute(
-            "UPDATE automation_runs SET status=?1,next_poll=NULL,
+            "UPDATE automation_runs SET status=?1,next_poll=NULL,force_confirm=force_confirm OR ?7,
                 detail=CASE WHEN ?5 THEN ?2||char(10)||'本次已确认前台输入' ELSE ?2 END
-             WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6",
+             WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6 AND force_confirm=?8",
             params![
                 new_status,
                 summary.as_deref().unwrap_or(detail),
                 run.id,
                 run.status,
                 work.foreground,
-                run.detail
+                run.detail,
+                late,
+                work.force_confirm
             ],
         ))?;
         if count == 1

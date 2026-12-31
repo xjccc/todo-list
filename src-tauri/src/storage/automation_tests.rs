@@ -101,6 +101,28 @@ fn missed_due_and_edited_confirmation_require_new_consent() {
 }
 
 #[test]
+fn a_late_first_claim_forces_confirmation_for_followups() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.steps.push(rule.steps[0].clone());
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_due(START)?;
+    let first = work(&store);
+    assert!(!first.force_confirm);
+    assert!(!store.authorize(&first, "first", DUE)?);
+    store.decide_checked(first.run.id, true, "first")?;
+    let approved = work(&store);
+    assert!(approved.force_confirm);
+    assert!(store.authorize(&approved, "first", DUE)?);
+    store.succeed(&approved, "done")?;
+    let next = work(&store);
+    assert_eq!(next.run.step_index, 1);
+    assert!(next.force_confirm);
+    assert!(!store.authorize(&next, "second", DUE)?);
+    assert_eq!(store.pending_actions()?, 1);
+    Ok(())
+}
+
+#[test]
 fn manual_at_due_consumes_the_same_slot_and_offset_edit_rearms_unsent_step() {
     let (mut s, rule) = fresh();
     s.change_rule(None, Some(&rule), "").unwrap();

@@ -25,8 +25,9 @@
   function locate(title, heading, writing) {
     const labels = [...document.querySelectorAll(headings)].filter(visible);
     const main = labels.filter(h => level(h) === 1);
-    if (title && document.title !== title && !document.title.startsWith(title + " - 飞书")
-        && !(main.length === 1 && caption(main[0]) === title)) {
+    const genericTitle = ["", "文档", "飞书", "飞书云文档"].includes(document.title);
+    const titleMatches = [title, title + " - 飞书", title + " - 飞书云文档"].includes(document.title);
+    if (title && !titleMatches && !(genericTitle && main.length === 1 && caption(main[0]) === title)) {
       require(!writing, "CHANGED");
       const anchor = unique([...document.querySelectorAll("a[href]")].filter(a => visible(a) && caption(a) === title));
       const link = new URL(anchor.href);

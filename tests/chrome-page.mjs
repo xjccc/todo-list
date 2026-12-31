@@ -90,8 +90,18 @@ try {
   await render("<h1>" + title + "</h1>" + form.replace("<th></th>", ""), "文档");
   assert.deepEqual((await invoke()).cells, before.cells);
   await noWrite({ url: url + "#other" }, "CHANGED");
-  await render(form, title + " - 副本");
+  for (const suffix of ["", " - 飞书"]) {
+    await render(form, title + suffix);
+    assert.deepEqual((await invoke()).cells, before.cells);
+  }
+  for (const suffix of [" - 副本", " - 飞书备份", " - 飞书云文档 - 副本"]) {
+    await render(form, title + suffix);
+    await noWrite({}, "NOT_FOUND");
+    await noWrite({ writes, expected }, "CHANGED");
+  }
+  await render("<h1>" + title + "</h1>" + form, title + " - 飞书备份 - 飞书云文档");
   await noWrite({}, "NOT_FOUND");
+  await noWrite({ writes, expected }, "CHANGED");
   const link = `<a href="/wiki/child">${title}</a>`;
   await render(link, "目录");
   assert.deepEqual(await invoke(), { link: "https://report.invalid/wiki/child" });

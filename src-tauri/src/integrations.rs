@@ -1,7 +1,7 @@
 //! Only the main window can manage connections. The scheduler receives an
 //! immutable credential snapshot, never a URL or token supplied by a rule.
 use crate::storage::Result;
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
@@ -260,7 +260,7 @@ impl Connections {
             .post(https(&self.0.webhook)?)
             .json(&json!({"text":text}));
         // A generic webhook has no common application-level receipt.
-        send(request).await.map(|_| ())
+        check_status(&send_request(request).await?)
     }
 }
 
@@ -311,18 +311,29 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| "自动化服务响应格式异常，请核对结果".into())
 }
 
-async fn send(request: RequestBuilder) -> Result<Vec<u8>> {
+async fn send_request(request: RequestBuilder) -> Result<Response> {
     // reqwest errors can include full webhook URLs; never return them or the
     // vendor's raw response to the UI, history or logs.
-    let mut response = request
+    request
         .send()
         .await
-        .map_err(|_| "连接失败或超时，请核对结果")?;
+        .map_err(|_| "连接失败或超时，请核对结果".into())
+}
+
+fn check_status(response: &Response) -> Result<()> {
     match response.status().as_u16() {
-        200..=299 => {}
-        401 | 403 => return Err("认证失败或权限不足，请检查自动化连接".into()),
-        status => return Err(format!("自动化服务返回 HTTP {status}，请核对结果")),
+        200..=299 => Ok(()),
+        401 | 403 => Err("认证失败或权限不足，请检查自动化连接".into()),
+        status => Err(format!("自动化服务返回 HTTP {status}，请核对结果")),
     }
+}
+
+async fn send(request: RequestBuilder) -> Result<Vec<u8>> {
+    read_receipt(send_request(request).await?).await
+}
+
+async fn read_receipt(mut response: Response) -> Result<Vec<u8>> {
+    check_status(&response)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "响应中断，请核对结果")? {
         if bytes.len().saturating_add(chunk.len()) > 1024 * 1024 {

@@ -125,3 +125,36 @@ fn wecom_requires_an_explicit_success_code_and_ignores_server_text() {
         );
     }
 }
+
+#[tokio::test]
+async fn webhook_accepts_large_success_bodies_but_receipts_remain_bounded() {
+    let response: Response = tauri::http::Response::builder()
+        .status(202)
+        .body(vec![0u8; 1024 * 1024 + 1])
+        .unwrap()
+        .into();
+    check_status(&response).unwrap();
+    assert!(
+        read_receipt(response)
+            .await
+            .unwrap_err()
+            .contains("大小限制")
+    );
+}
+
+#[test]
+fn webhook_rejects_redirects_and_http_errors_without_echoing_the_body() {
+    for (status, hint) in [
+        (302, "HTTP 302"),
+        (401, "认证"),
+        (403, "权限"),
+        (503, "HTTP 503"),
+    ] {
+        let response = tauri::http::Response::builder()
+            .status(status)
+            .body("private")
+            .unwrap();
+        let error = check_status(&response.into()).unwrap_err();
+        assert!(error.contains(hint) && !error.contains("private"));
+    }
+}

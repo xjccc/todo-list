@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { parseEntry } from "./quickDeadline";
+import { batchListSources } from "./batchList";
 import { localDay, operationId, shortDateLabel, validDeadline, type NewTask } from "./tasks";
 import UiIcon from "./UiIcon.vue";
 
@@ -11,21 +12,48 @@ const now = new Date();
 const today = localDay(now);
 const lines = props.text.split(/[\r\n]+/).map(line => line.trim()).filter(Boolean);
 const tooMany = lines.length > 50;
-const rows = ref((tooMany ? [] : lines).map((original, key) => {
-  const parsed = parseEntry(original, now);
+const listSources = tooMany ? null : batchListSources(lines);
+const listMode = ref(false);
+
+function previewValues(source: string) {
+  const parsed = parseEntry(source, now);
   return {
-    key,
-    original,
-    title: parsed?.title ?? original,
+    title: parsed?.title ?? source,
     dueDate: parsed?.dueDate ?? today,
     dueTime: parsed?.dueTime ?? "",
     minutes: parsed?.remindBefore ?? ("" as const),
     parsed: !!parsed,
-    expanded: false,
   };
-}));
+}
+
+const rows = ref((tooMany ? [] : lines).map((original, key) => ({
+  key,
+  original,
+  ...previewValues(original),
+  titleEdited: false,
+  timingEdited: false,
+  expanded: false,
+})));
 
 type BatchRow = typeof rows.value[number];
+
+function toggleListRecognition() {
+  if (props.busy || props.pending || !listSources) return;
+  const nextMode = !listMode.value;
+  for (const row of rows.value) {
+    const values = previewValues(nextMode ? listSources[row.key] : row.original);
+    if (!row.titleEdited) row.title = values.title;
+    // Date, time and lead are an interdependent group. Never overwrite a
+    // manual change or a deliberately cleared field when switching previews.
+    if (!row.timingEdited) {
+      row.dueDate = values.dueDate;
+      row.dueTime = values.dueTime;
+      row.minutes = values.minutes;
+    }
+    if (!row.titleEdited || !row.timingEdited) row.parsed = values.parsed;
+  }
+  listMode.value = nextMode;
+}
 
 function toggleTiming(row: BatchRow) {
   // Native controls may have an incomplete value even when v-model looks empty.
@@ -39,7 +67,8 @@ function toggleTiming(row: BatchRow) {
   row.expanded = !row.expanded;
 }
 
-function clearDependencies(event: Event, row: BatchRow) {
+function editTiming(event: Event, row: BatchRow) {
+  row.timingEdited = true;
   const field = event.target;
   if (!(field instanceof HTMLInputElement) || field.value || field.validity.badInput) return;
   if (field.type === "date") row.dueTime = "";
@@ -47,6 +76,7 @@ function clearDependencies(event: Event, row: BatchRow) {
 }
 
 function restoreText(row: BatchRow) {
+  row.titleEdited = row.timingEdited = true;
   row.title = row.original;
   row.dueDate = today;
   row.dueTime = "";
@@ -98,12 +128,18 @@ onMounted(() => { if (!props.pending) dialog.value?.showModal(); });
       <span class="batch-icon"><UiIcon name="rows" :size="19" /></span>
       <h2 id="batch-title">批量添加</h2>
     </header>
+    <div v-if="listSources" class="list-recognition">
+      <button type="button" :disabled="busy || pending" @click="toggleListRecognition">
+        {{ listMode ? '撤销清单识别' : '按清单识别' }}
+      </button>
+      <span role="status">{{ listMode ? '已识别，手工修改保留' : '检测到清单格式，手工修改不覆盖' }}</span>
+    </div>
     <div v-if="rows.length" class="batch-list">
       <section v-for="(row,index) in rows" :key="row.key" :aria-label="'待办 ' + (index+1)">
         <div class="title-line">
           <span class="index">{{ index+1 }}</span>
           <input :id="'batch-title-' + row.key" v-model="row.title" :aria-label="'第 ' + (index+1) + ' 项标题'"
-            required :disabled="busy" placeholder="待办标题">
+            required :disabled="busy" placeholder="待办标题" @input="row.titleEdited = true">
           <button class="summary" :disabled="busy" :aria-expanded="row.expanded"
             :aria-controls="row.expanded ? 'timing-' + row.key : undefined"
             :title="row.expanded ? '收起时间设置' : '调整日期、时间和提醒'" @click="toggleTiming(row)">
@@ -122,14 +158,14 @@ onMounted(() => { if (!props.pending) dialog.value?.showModal(); });
           <div class="timing">
             <input v-model="row.dueDate" type="date" min="0001-01-01" max="9999-12-31"
               :aria-label="'第 ' + (index+1) + ' 项日期'" :disabled="busy"
-              @input="clearDependencies($event,row)">
+              @input="editTiming($event,row)">
             <input v-model="row.dueTime" type="time" :disabled="busy || !row.dueDate"
-              :aria-label="'第 ' + (index+1) + ' 项时间'" @input="clearDependencies($event,row)">
+              :aria-label="'第 ' + (index+1) + ' 项时间'" @input="editTiming($event,row)">
           </div>
           <div v-if="row.parsed || row.dueTime" class="options">
             <label v-if="row.dueTime" class="muted">提前
               <input v-model="row.minutes" type="number" min="1" max="10080" step="1" placeholder="0"
-                :aria-label="'第 ' + (index+1) + ' 项提前分钟'" :disabled="busy">
+                :aria-label="'第 ' + (index+1) + ' 项提前分钟'" :disabled="busy" @input="row.timingEdited = true">
               分钟
             </label>
             <button v-if="row.parsed" :disabled="busy" :title="row.original" @click="restoreText(row)">保留原文</button>
@@ -166,6 +202,12 @@ header { gap:10px; padding-inline:3px; }
 .batch-icon,.remove { display:grid; place-items:center; flex:none; width:32px; height:32px; border-radius:11px; }
 .batch-icon { color:var(--brand-ink); background:var(--brand-soft); }
 h2 { font-size:16px; margin:0; }
+.list-recognition { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; flex:none; }
+.list-recognition button {
+  padding:4px 8px; font-size:13px; color:var(--brand-ink);
+  background:var(--brand-soft); border-radius:10px;
+}
+.list-recognition span { font-size:12px; color:var(--muted); }
 .batch-list {
   container-type:inline-size;
   min-height:60px;

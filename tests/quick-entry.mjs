@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
+import { verifyBatchList } from "./batch-list-ui.mjs";
 import { validCalendarDate, validClockTime } from "../src/tasks.ts";
 import { parseQuickDeadline, parseEntry } from "../src/quickDeadline.ts";
 for(const valid of ["0001-01-01","9999-12-31","2000-02-29","2024-02-29"]) {
@@ -799,5 +800,17 @@ try{
     assert.equal(await page.evaluate(()=>window.quickFixture.tasks.length),beforeBatch+4);
     await page.close();
     console.log("Quick-entry "+scheme+" "+width+"px PASS: theme, contrast, IME, search, editing, date/time, lead preview, batch correction, draft preservation and exact retry.");
+  }
+  for(const colorScheme of ["light","dark"])for(const width of [320,540]){
+    const page=await browser.newPage({viewport:{width,height:width===540?112:108},timezoneId:"Asia/Shanghai",colorScheme});
+    const errors=[];
+    page.on("pageerror",error=>errors.push(error.message));
+    await page.route("**/*",route=>route.request().url().startsWith("http://127.0.0.1:")?route.continue():route.abort());
+    await page.clock.setFixedTime(new Date("2026-12-31T15:58:00Z"));
+    await page.addInitScript(fixture);
+    await page.goto(base);
+    await verifyBatchList(page,"quick");
+    assert.deepEqual(errors,[]);
+    await page.close();
   }
 }finally{await browser?.close();server.kill();}

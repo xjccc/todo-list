@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { verifyBatchList } from "./batch-list-ui.mjs";
 import { alarmLabel, reminderHint, sceneIcon, suggestedLead } from "../src/intent.ts";
 import { advanceTime, countdown, focusedTasks, unfinished } from "../src/tasks.ts";
 
@@ -337,6 +338,18 @@ try {
   browser = await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE || undefined});
   await exercise("liquidGlass","light",360);
   await exercise("mica","dark",320);
+  for (const colorScheme of ["light","dark"]) for (const width of [320,540]) {
+    const page = await browser.newPage({viewport:{width,height:460},timezoneId:"Asia/Shanghai",colorScheme});
+    const errors=[];
+    page.on("pageerror",error=>errors.push(error.message));
+    await page.route("**/*",route=>route.request().url().startsWith("http://127.0.0.1:")?route.continue():route.abort());
+    await page.clock.setFixedTime(new Date("2026-12-31T15:58:00Z"));
+    await page.addInitScript(installDesktopFixture,{tasks:[],material:colorScheme==="light"?"liquidGlass":"mica"});
+    await page.goto(server.resolvedUrls.local[0]);
+    await verifyBatchList(page,"main");
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
 } finally {
   await browser?.close();
   await server.close();

@@ -208,6 +208,10 @@ export function installDesktopFixture(data = []) {
           const payload = JSON.parse(JSON.stringify(args));
           const { operationId, operation, day } = payload;
           state.calls.push(structuredClone(payload));
+          if (state.rejectBatch && operation.type === "createBatch") {
+            state.rejectBatch = false;
+            throw "BATCH_REJECTED: 本次没有保存";
+          }
           if(state.rejectAi && operation.type==="applyAi") throw "AI_PLAN_REJECTED: 预览中的任务已发生变化，请重新生成方案";
           if (!state.receipts.has(operationId)) {
             const task = state.tasks.find(({ id }) => id === operation.id);

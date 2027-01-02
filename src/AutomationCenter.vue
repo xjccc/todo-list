@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
 import { desktopStep } from "./desktopSteps";
+import { commandDraft } from "./commandDraft";
 import { actions, automation, backgroundIssue, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
   yunxiaoEditFieldLabel, yunxiaoEditIssue, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
@@ -28,7 +29,7 @@ import UiIcon from "./UiIcon.vue";
 const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue"));
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const AutomationTransfer = defineAsyncComponent(() => import("./AutomationTransfer.vue"));
-const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string }>();
+const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string; initialCommand?: string }>();
 const emit = defineEmits<{ close: []; resumedLogin: [id: number]; historyDeleted: [] }>();
 const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
 const historyPanel = ref<InstanceType<typeof AutomationHistory>>();
@@ -44,7 +45,7 @@ const plugins = shallowRef<Plugins>();
 const readingPlugins = ref(false);
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接", plugins: "插件" };
 type Tab = keyof typeof tabs;
-const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId || props.initialPrompt !== undefined ? "rules" : "runs");
+const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId || props.initialCommand || props.initialPrompt !== undefined ? "rules" : "runs");
 type Edit = { executionId?: string; initial: Rule; expected: Rule | null; compose: boolean; draft?: DraftFields; canBind: boolean };
 const editor = shallowRef<Edit>();
 const form = ref<InstanceType<typeof AutomationEditor>>();
@@ -655,7 +656,17 @@ async function copy(text: string) {
 async function initialize() {
   await load(true);
   if (editor.value || tab.value !== "rules") return;
-  if (props.initialPrompt !== undefined && state.value) create(undefined, props.initialPrompt);
+  if (props.initialCommand) {
+    const draft = commandDraft(props.initialCommand);
+    if (!draft) {
+      issue.value = "无法识别这条指令，请从推荐列表中重新选择。";
+      return;
+    }
+    const fields = draft.prompt === undefined ? undefined : { prompt: draft.prompt, replacing: false, direction: 0, minutes: 30 };
+    edit(null, draft.rule, !!fields, fields, true);
+    dirty.value = true;
+    guard();
+  } else if (props.initialPrompt !== undefined && state.value) create(undefined, props.initialPrompt);
   else if (props.taskId && state.value && !rules.value.length) create();
 }
 function onDialogKeydown(event: KeyboardEvent) {

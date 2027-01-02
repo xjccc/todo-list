@@ -122,6 +122,7 @@ pub enum TrayAction {
     Show,
     Settings,
     Connections,
+    Automation { command: String },
     Mode { mode: ViewMode },
 }
 
@@ -129,6 +130,7 @@ pub enum TrayAction {
 pub struct MenuIntent {
     tray: Mutex<Option<TrayAction>>,
     connections: AtomicBool,
+    automation: Mutex<Option<String>>,
 }
 
 impl MenuIntent {
@@ -140,6 +142,33 @@ impl MenuIntent {
         }
     }
 
+    // Only the quick window's hide lease can produce a draft. A separate
+    // slot keeps a subsequent tray selection from replacing typed content.
+    pub fn check_command(&self, command: &str) -> Result<()> {
+        let name = command.split_once(' ').map_or(command, |(name, _)| name);
+        if !matches!(
+            name,
+            "/周报" | "/云效" | "/填表" | "/整理" | "/监控" | "/后台" | "/自定义"
+        ) || command.chars().count() > 2000
+            || command.chars().any(char::is_control)
+        {
+            return Err("请核对指令和参数，最多 2000 字".into());
+        }
+        if self
+            .automation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Err("上条指令仍在等待，请先完成主窗口的操作".into());
+        }
+        Ok(())
+    }
+
+    pub fn send_command(&self, command: String) {
+        *self.automation.lock().unwrap_or_else(|e| e.into_inner()) = Some(command);
+    }
+
     // An open execution center can handle a connection request without
     // consuming a tray action that must wait for the dialog to close.
     fn take(&self, connections_only: bool) -> Option<TrayAction> {
@@ -148,6 +177,9 @@ impl MenuIntent {
         }
         if connections_only {
             return None;
+        }
+        if let Some(command) = self.automation.lock().ok()?.take() {
+            return Some(TrayAction::Automation { command });
         }
         self.tray.lock().ok()?.take()
     }
@@ -404,6 +436,37 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_drafts_wait_for_the_editor_and_never_replace_another_intent() {
+        let intent = MenuIntent::default();
+        for invalid in [
+            "/云效/目录",
+            "打开",
+            "/整理 内容\n别的",
+            "/其他",
+            "/自定义\u{0}",
+        ] {
+            assert!(intent.check_command(invalid).is_err());
+        }
+        assert!(
+            intent
+                .check_command(&format!("/整理 {}", "中".repeat(1997)))
+                .is_err()
+        );
+        let text = "/后台 在「日历」检查「日程」";
+        assert!(intent.check_command(text).is_ok());
+        intent.send_command(text.into());
+        intent.request(TrayAction::Settings);
+        assert!(intent.take(true).is_none());
+        assert!(intent.check_command("/周报").is_err());
+        assert!(
+            matches!(intent.take(false), Some(TrayAction::Automation { command }) if command == text)
+        );
+        assert!(matches!(intent.take(false), Some(TrayAction::Settings)));
+        assert!(intent.check_command("/周报").is_ok());
+        assert!(intent.take(false).is_none());
+    }
 
     #[test]
     fn quick_connection_request_does_not_replace_or_consume_tray_navigation() {

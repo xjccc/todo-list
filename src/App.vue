@@ -18,6 +18,8 @@ import DailyPicks from "./DailyPicks.vue";
 import SmartStrip from "./SmartStrip.vue";
 import ReminderCenter from "./ReminderCenter.vue";
 import AutomationCenter from "./AutomationCenter.vue";
+import SlashCommands from "./SlashCommands.vue";
+import { handleSlashPaste, parseSlashCommand, useSlashCommands } from "./slashCommands";
 import { automation } from "./automation";
 import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
 import { useActionResults } from "./actionResults";
@@ -70,6 +72,15 @@ const view = ref<ListView>("all");
 const center = ref(false);
 const automationTask = ref<string | null>(null);
 const automationPrompt = ref<string>();
+const automationCommand = ref<string>();
+const waitingCommand = ref<string>();
+function openCommand(command: string) {
+  if (locked.value || composing.value || automationTask.value !== null || aiPanel.value || settingsPanel.value
+    || hasRowEdits.value || smart.reviewing || document.querySelector("dialog[open]") || !parseSlashCommand(command)) return false;
+  automationCommand.value = command;
+  openAutomation();
+  return true;
+}
 function draftWebOperation(prompt: string) {
   if (locked.value || automationTask.value !== null) return;
   automationPrompt.value = prompt;
@@ -100,6 +111,7 @@ async function checkPendingActions() {
 watch(automationTask, id => {
   if (id !== null) return;
   automationPrompt.value = undefined;
+  automationCommand.value = undefined;
   initialConnections.value = false;
   void checkPendingActions();
 });
@@ -149,10 +161,15 @@ watch(draft, value => {
   if (!value.trim()) customDeadline.value = null;
 }, { flush: "sync" });
 const composing = ref(false);
+const slash = useSlashCommands(draft, command => {
+  if (!openCommand(command)) return;
+  smart.suspend();
+  draft.value = "";
+});
 const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.value + "T" + now.value),
-  () => !linkInput.value && !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
+  () => !/^[/／]/.test(draft.value.trimStart()) && !linkInput.value && !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
     !center.value && automationTask.value === null && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
-const parsed = computed(() => linkInput.value ? null : smart.entry);
+const parsed = computed(() => slash.open || linkInput.value ? null : smart.entry);
 const duplicate = computed(() => smart.needsBoundaryReview ? undefined : duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
 const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
   dueDate: parsed.value ? parsed.value.dueDate : today.value,
@@ -232,7 +249,7 @@ function setRowEditing(id: string, prepare: PrepareTitleEdit | null) {
   else rowEdits.value.delete(id);
 }
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
-const hasDraft = computed(() => center.value || automationTask.value !== null || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
+const hasDraft = computed(() => !!waitingCommand.value || center.value || automationTask.value !== null || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
 let updatePolling=false;
 let initialUpdateCheck=false;
@@ -336,12 +353,23 @@ const overdueTasks = computed(() => prefs.value.display.focus === "upcoming"
 const highlights = computed(() => tasks.value.filter(t => !t.completed && t.schedule?.focusDate === today.value));
 const waitingTasks = computed(() => unfinished(tasks.value, today.value, "waiting", now.value));
 let menuPoll = false;
+// A quick-entry handoff can race an editor opening. Keep the command in
+// memory until a new editor can take it, never replacing a current draft.
 async function checkMenu() {
-  if (!available || menuPoll || locked.value || showSnapshots.value || hasRowEdits.value || aiPanel.value || previewId.value
+  if (!available || menuPoll || composing.value || smart.reviewing || locked.value || showSnapshots.value || hasRowEdits.value || aiPanel.value || previewId.value
     || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]:not(.actions-center)")) return;
   menuPoll = true;
   try {
-    const action = await desktop.menuIntent(!!document.querySelector("dialog.actions-center[open]"));
+    const action = waitingCommand.value ? null : await desktop.menuIntent(automationTask.value !== null);
+    if (action?.type === "automation") {
+      if (typeof action.command === "string" && parseSlashCommand(action.command)) waitingCommand.value = action.command;
+      else issue.value = "快速录入指令无效，请重新输入。";
+    }
+    if (waitingCommand.value) {
+      if (!settingsPanel.value && automationTask.value === null && await idle.expand() && openCommand(waitingCommand.value))
+        waitingCommand.value = undefined;
+      return;
+    }
     if (!action || !await idle.expand()) return;
     menu.value = false;
     if (action.type === "connections") {
@@ -891,11 +919,21 @@ function completeWithTitleEdit(expected: Task, completed: boolean, activation?: 
   }
 }
 
+function draftKey(event: KeyboardEvent) {
+  if (isCompositionKey(event, composing.value)) return;
+  if (!locked.value && slash.keydown(event)) return;
+  if (event.key === "Enter") create(event);
+}
+
 function create(event?: KeyboardEvent, merge?: Task) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
   if (!draft.value.trim() || locked.value || smart.busy || smart.reviewing) return;
   if (event?.repeat || bugPanel.value?.reading || bugPanel.value?.choosingWindow) return;
+  if (slash.open) {
+    slash.choose();
+    return;
+  }
   refreshDay();
   if (smart.needsBoundaryReview && previewEntry.value) {
     smart.inspect(previewEntry.value);
@@ -927,6 +965,7 @@ function create(event?: KeyboardEvent, merge?: Task) {
 
 function pasteTasks(event: ClipboardEvent) {
   if (locked.value || composing.value) return;
+  if (handleSlashPaste(event)) return;
   const text = getBatchPaste(event);
   if (text) {
     issue.value = "";
@@ -1358,16 +1397,19 @@ async function confirmRestore() {
         <button aria-label="收起操作结果" @click="dismissResults"><UiIcon name="x" :size="14"/></button>
       </div>
       <section class="new-task" aria-label="添加待办">
-        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy || bugPanel?.reading || bugPanel?.choosingWindow" @click="draft.trim() ? create() : focusInput()">
+        <button class="plus" :class="{ ready: draft.trim() }" :aria-label="slash.open ? '选择指令' : '添加新任务'" :title="slash.open ? '选择指令 (Enter)' : '添加待办 (Enter)'" :disabled="locked || smart.busy || bugPanel?.reading || bugPanel?.choosingWindow" @click="draft.trim() ? create() : focusInput()">
           <UiIcon :name="draft.trim() ? 'arrow-return' : 'plus'" :size="18" />
         </button>
-        <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked && !savingBug" :readonly="savingBug"
-          @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
+        <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办，或输入 / 选择指令" maxlength="2000" :disabled="locked && !savingBug" :readonly="savingBug"
+          :role="slash.open ? 'combobox' : undefined" :aria-expanded="slash.open || undefined"
+          :aria-controls="slash.open ? slash.listId : undefined" :aria-activedescendant="slash.open ? slash.activeId : undefined"
+          @keydown="draftKey" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
           :disabled="locked" label="新任务日期" draft @change="smart.suspend(); chosenLead=undefined; customDeadline = $event" />
         <QuickYunxiao v-if="pastedBug && !composing && !batchText && !savingBug" ref="bugPanel" :key="pastedBug" :url="pastedBug"
           inline can-use-chrome via="chrome" :day="today" :disabled="locked || openingLink" @start="linkPastedBug"/>
-        <div v-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed link-preview">
+        <SlashCommands v-if="slash.open && !composing" :slash="slash" :disabled="locked"/>
+        <div v-else-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed link-preview">
           <UiIcon name="link" :size="16" />
           <template v-if="draftLink">
             <span v-if="draftType">云效{{ draftType }}</span>
@@ -1393,7 +1435,7 @@ async function confirmRestore() {
           </button>
           <button :disabled="locked" @click="keepOriginal=true; chosenLead=undefined; customDeadline=null; focusInput()">保留原文</button>
         </div>
-        <SmartStrip v-if="draft.trim() && !composing && !linkInput" :smart="smart" :duplicate="duplicate" :today="today"
+        <SmartStrip v-if="draft.trim() && !composing && !linkInput && !slash.open" :smart="smart" :duplicate="duplicate" :today="today"
           :disabled="locked" :preview="previewEntry" @apply="editEntry" @merge="create(undefined,$event)" @focus="focusInput"/>
       </section>
       <DailyPicks v-if="smart.prefs?.dailyPlan && !draft.trim() && view!=='waiting'" :tasks="tasks"
@@ -1435,7 +1477,7 @@ async function confirmRestore() {
     </template>
 
     <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
-      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed" @history-deleted="clearHistoryResults"/>
+      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-command="automationCommand" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed" @history-deleted="clearHistoryResults"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"
@@ -1595,6 +1637,8 @@ async function confirmRestore() {
 .plus .ui-icon { stroke-width: 2.25; }
 .new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 14px; caret-color: var(--focus); }
 .new-task > button:focus-visible { outline-offset: 0; }
+.new-task:has(.slash-commands) { max-height: min(66vh, 340px); }
+.new-task .slash-commands { max-height: min(calc(66vh - 46px), 292px); }
 .new-task:has(.bug) { max-height: min(58vh, 278px); }
 @supports selector(:has(*)) {
   .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 32%, transparent); }

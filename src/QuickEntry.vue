@@ -17,6 +17,8 @@ import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, val
 import { hasTimedDeadline } from "./reminderStatus";
 import QuickTimes from "./QuickTimes.vue";
 import QuickLink from "./QuickLink.vue";
+import SlashCommands from "./SlashCommands.vue";
+import { handleSlashPaste, isSlashInput, useSlashCommands } from "./slashCommands";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
 import QuickYunxiao from "./QuickYunxiao.vue";
 import { isBugUrl, takeBugPaste, startBug, yunxiaoType, type BugStart, type BugVia } from "./yunxiao";
@@ -55,6 +57,11 @@ const editFields = {
 const showingResults=computed(()=>!edit.value&&!pending.value&&!composing.value&&matches.value.length>0);
 const selectedTask=computed(()=>showingResults.value?matches.value[selected.value]:undefined);
 const batchText = ref("");
+const slash = useSlashCommands(draft, command => {
+  if (busy.value || retryLocked.value || composing.value || edit.value || pending.value || batchText.value) return;
+  void close(command);
+});
+const showCommands = computed(() => slash.open && !composing.value && !edit.value && !pending.value && !batchText.value);
 const clock = shallowRef(new Date());
 const today = computed(() => localDay(clock.value));
 const now = computed(() => localTime(clock.value));
@@ -72,8 +79,9 @@ function applyCorrection() {
 }
 const keepOriginal = ref(false);
 const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
-  ()=>creating.value && !looksLikeLink(draft.value) && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
-const detected = computed(()=>bugUrl.value || linkUrl.value || linkHint.value ? null : smart.entry);
+  ()=>creating.value && !looksLikeLink(draft.value) && !/^[/／]/.test(draft.value.trimStart()) &&
+    !manual.value && !chosenLead.value && !busy.value && !batchText.value);
+const detected = computed(()=>slash.open || bugUrl.value || linkUrl.value || linkHint.value ? null : smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
 const searchTitle = computed(() => smart.needsBoundaryReview ? draft.value.trim() : newTitle.value);
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
@@ -161,6 +169,7 @@ const reminderOff = computed(() => {
 });
 const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing || notice.value === heldLink) return 366;
+  if (slash.open) return Math.min(366, 114 + 34 * slash.items.length + (issue.value || notice.value ? 72 : 0));
   if (pending.value?.kind === "bug" && issue.value) return 186;
   if (!creating.value && notice.value && !edit.value) return 166;
   if (showLink.value) {
@@ -266,7 +275,7 @@ function resetSearch(){
 async function search(){
   resetSearch();
   const query=searchTitle.value, sequence=querySequence;
-  if(!query||bugUrl.value||linkUrl.value||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
+  if(!query||slash.open||bugUrl.value||linkUrl.value||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
     await new Promise(resolve=>setTimeout(resolve,100));
@@ -288,15 +297,15 @@ watch(draft, (value, previous) => {
   chosenLead.value = undefined;
   keepOriginal.value = false;
   notice.value = "";
-  if (!pending.value && (isBugUrl(previous.trim()) || webLink(previous.trim()))) issue.value = "";
-  if (bugUrl.value || linkUrl.value) manual.value = null;
+  if (!pending.value && (isSlashInput(previous) || isBugUrl(previous.trim()) || webLink(previous.trim()))) issue.value = "";
+  if (slash.open || bugUrl.value || linkUrl.value) manual.value = null;
   if (!value.trim()) {
     manual.value = null;
     if (issue.value === dateError || issue.value === timeError) issue.value = "";
   }
   void search();
 }, {flush:"sync"});
-watch(searchTitle, () => {
+watch([searchTitle, () => slash.open], () => {
   cancelEarlyEnter();
   if (creating.value && !composing.value) void search();
 }, {flush:"sync"});
@@ -317,6 +326,7 @@ function backToSearch(){
 function activate(){
   if(busy.value)return;
   if(pending.value){if (!retryLocked.value) void write();return;}
+  if (slash.open) { slash.choose(); return; }
   if (showLink.value) { linkPanel.value?.add(); return; }
   if (showBug.value) { void bugPanel.value?.read(); return; }
   if(searching.value||searchIssue.value||composing.value||smart.busy)return;
@@ -363,13 +373,14 @@ async function configureYunxiao() {
     busy.value = false;
   }
 }
-async function close(){
+async function close(automationCommand?: string){
   smart.suspend();
   cancelEarlyEnter();
   if(busy.value){notice.value="正在保存，请稍候。";return;}
   busy.value=true;
   try{
-    await shortcutApi.hide(pending.value!==null);
+    if (automationCommand) await shortcutApi.quickAutomation(automationCommand);
+    else await shortcutApi.hide(pending.value!==null);
     // An uncertain write is not a fresh request. Closing may hide it but
     // reopening retains the same operation receipt for a safe retry.
     if (!pending.value) {
@@ -387,8 +398,9 @@ async function close(){
   finally{busy.value=false;}
 }
 function paste(event: ClipboardEvent) {
-  const text = getBatchPaste(event);
   if (busy.value || pending.value || composing.value || edit.value || batchText.value) return;
+  if (handleSlashPaste(event)) return;
+  const text = getBatchPaste(event);
   if (!text) {
     if (bugVia.value !== "chrome") return;
     const pasted = takeBugPaste(event);
@@ -432,7 +444,7 @@ function addBatch(items: NewTask[]) {
   return submitNew({ operationId: operationId(), day: localDay(), items });
 }
 async function add(merge?: Task){
-  if(busy.value||composing.value||pending.value||batchText.value||smart.busy||smart.reviewing)return;
+  if(slash.open||busy.value||composing.value||pending.value||batchText.value||smart.busy||smart.reviewing)return;
   clock.value = new Date();
   const { dueDate, dueTime } = newDeadline.value;
   if (manual.value && !validateFields(dueDate, dueTime)) return;
@@ -568,6 +580,7 @@ async function write(){
 function keys(event:KeyboardEvent){
   if(isCompositionKey(event,composing.value))return;
   if(event.key==="Enter"&&event.repeat){event.preventDefault();return;}
+  if (event.target === input.value && showCommands.value && slash.keydown(event)) return;
   if(event.key==="Escape"){
     event.preventDefault();
     if (showLink.value && linkPanel.value?.escape()) return;
@@ -634,13 +647,13 @@ onBeforeUnmount(()=>{
     <form v-if="!edit" id="quick-create" class="entry" novalidate @submit.prevent="searchIssue?add():activate()">
       <span class="entry-icon" title="拖动快速录入窗口"><UiIcon name="check-square" :size="21" /></span>
       <input id="quick-title" ref="input" v-model="draft" class="title-input" role="combobox" aria-label="今天要做什么？"
-        :readonly="busy||!!pending" autocomplete="off" :placeholder="stacked ? '添加或搜索待办' : '添加待办，或搜索已有任务'"
-        aria-autocomplete="list" :aria-busy="searching" :aria-expanded="showingResults"
-        :aria-controls="showingResults?'quick-results':undefined"
-        :aria-activedescendant="showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
+        :readonly="busy||!!pending" autocomplete="off" :placeholder="stacked ? '待办或 / 指令' : '添加或搜索待办，输入 / 查看指令'"
+        aria-autocomplete="list" :aria-busy="searching" :aria-expanded="showCommands || showingResults"
+        :aria-controls="showCommands ? slash.listId : showingResults?'quick-results':undefined"
+        :aria-activedescendant="showCommands ? slash.activeId : showingResults?'quick-option-'+selected:undefined" aria-describedby="quick-info"
         @paste="paste" @blur="cancelEarlyEnter" @compositionstart="composing=true;resetSearch()" @compositionend="composing=false;search()" />
       <div class="hint">
-        <button v-if="creating && !manual && !detected && !composing && !showBug && !showLink" type="button" class="time-toggle"
+        <button v-if="creating && !manual && !detected && !composing && !showBug && !showLink && !slash.open" type="button" class="time-toggle"
           aria-label="设置时间" title="设置新待办的时间，默认为今天" @click="setDeadline">
           <UiIcon name="calendar" :size="17" /><span v-if="!stacked">今天</span>
         </button>
@@ -650,7 +663,10 @@ onBeforeUnmount(()=>{
         <span v-if="showingResults && !stacked" class="directions" aria-hidden="true" title="上下键选择">
           <UiIcon name="arrow-up" :size="14" /><UiIcon name="arrow-down" :size="14" />
         </span>
-        <button v-if="!showBug && !showLink" ref="submitButton" type="submit" class="submit" :class="{ retry: pending, primary: !pending }"
+        <button v-if="showCommands" type="submit" class="submit primary" :disabled="busy || retryLocked" aria-label="预览所选指令">
+          {{ busy ? "打开中…" : "预览" }}<UiIcon name="arrow-return" :size="15" />
+        </button>
+        <button v-else-if="!showBug && !showLink" ref="submitButton" type="submit" class="submit" :class="{ retry: pending, primary: !pending }"
           :disabled="busy||composing||retryLocked||(!pending&&(!draft.trim()||searching||smart.busy))"
           :aria-label="busy?'保存中…':pending?'重试原待办':selectedTask?'编辑待办':'新建待办'"
           :title="selectedTask ? '回车编辑所选待办' : pending ? '重试原待办' : searchIssue ? '添加待办' : '回车添加待办'">
@@ -659,11 +675,12 @@ onBeforeUnmount(()=>{
             {{ selectedTask ? '编辑' : '添加' }}<UiIcon v-if="!searchIssue" name="arrow-return" :size="15" />
           </template>
         </button>
-        <button class="close" type="button" :disabled="busy" aria-label="关闭快速输入" title="关闭快速输入 (Esc)" @click="close">
+        <button class="close" type="button" :disabled="busy" aria-label="关闭快速输入" title="关闭快速输入 (Esc)" @click="close()">
           <UiIcon name="x" :size="18" />
         </button>
       </div>
     </form>
+    <SlashCommands v-if="showCommands" :slash="slash" :disabled="busy || retryLocked" />
     <!-- The batch dialog temporarily covers the editable web draft. -->
     <QuickLink v-if="linkUrl && (showLink || batchText)" v-show="showLink" ref="linkPanel" :key="draft.trim()" :url="linkUrl" :raw="draft.trim()"
       :can-use-chrome="canUseChrome" :disabled="busy || retryLocked || !!batchText" @add="addLink"/>
@@ -703,7 +720,7 @@ onBeforeUnmount(()=>{
       </template>
       <template v-else>请核对链接，使用完整的 https:// 地址。</template>
     </div>
-    <SmartStrip v-else-if="creating && !composing && !batchText && !showBug && !showLink" :smart="smart" :today="today" :disabled="busy"
+    <SmartStrip v-else-if="creating && !composing && !batchText && !showBug && !showLink && !slash.open" :smart="smart" :today="today" :disabled="busy"
       :duplicate="duplicate" :preview="previewEntry" @apply="editEntry" @merge="add" @focus="focusInput"/>
     <form v-if="edit" id="quick-editor" class="editor" aria-label="编辑待办" novalidate @submit.prevent="saveEdit">
       <div class="editor-title">
@@ -769,7 +786,7 @@ onBeforeUnmount(()=>{
       <UiIcon name="bell" :size="16" />到期提醒未开启
     </p>
     <p v-else id="quick-info" class="sr-only" role="status">
-      {{searching?"搜索中…":edit?"仅保存后生效":showingResults?"上下键选择，Enter 打开所选项":"新建默认今天"}}
+      {{searching?"搜索中…":edit?"仅保存后生效":showCommands||showingResults?"上下键选择，Enter 打开所选项":"新建默认今天"}}
     </p>
     <div v-if="edit" class="edit-actions">
       <button type="button" :class="{ retry: conflict }" :disabled="busy||!!pending" @click="backToSearch"><UiIcon name="chevron-left" :size="16" />返回搜索</button>

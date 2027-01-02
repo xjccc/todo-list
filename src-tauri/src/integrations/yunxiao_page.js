@@ -70,6 +70,10 @@ function yunxiaoPage(r, noteTarget) {
   }
 
   function checkLogin() {
+    check(!all(document, panels).some(dialog =>
+      /登录态已过期|登录已过期|登录会话已过期/.test(caption(dialog))
+      && all(dialog, 'button,[role=button]').some(button => caption(button) === "重新登录")
+    ), "LOGIN_REQUIRED");
     check(!all(document, 'input[type=password],form[action*="login"]').length, "LOGIN_REQUIRED");
     const bar = ':is(header,[role=banner],nav,[class*=topbar i],[class*=top-bar i],[class*=global-header i])';
     const explicit = '[aria-label^="当前用户"],[aria-label^="当前账号"],[title^="当前账号"],[title^="当前用户"],[aria-label^="登录账号"]';
@@ -158,7 +162,8 @@ function yunxiaoPage(r, noteTarget) {
     const candidates = exact.length ? exact : types;
     const detail = unique([...new Set(candidates.map(detailRoot))], "DETAIL");
     const type = checkedBox(unique(candidates, "TYPE"));
-    check(type && caption(type) === (isTask ? "任务" : "缺陷"), "NOT_FOUND");
+    check(type && (isRequirement ? ["需求", "产品类需求"].includes(caption(type))
+      : caption(type) === (isTask ? "任务" : "缺陷")), "NOT_FOUND");
     const owner = type.closest(itemSelector);
     const wrapper = type.closest(detailWrapper);
     const others = outer(all(document, panels).filter(p => !p.contains(type)));
@@ -167,8 +172,10 @@ function yunxiaoPage(r, noteTarget) {
     return { detail, others, belongs, wrapper };
   }
 
-  const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/(?:bug|task)\/[\w-]{1,128}$/;
-  const isTask = typeof r.url === "string" && r.url.split("/").at(-2) === "task";
+  const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/(?:bug|task|req)\/[\w-]{1,128}$/;
+  const category = typeof r.url === "string" && r.url.split("/").at(-2);
+  const isTask = category === "task";
+  const isRequirement = category === "req";
   const single = Object.hasOwn(r, "singleField") && r.singleField === true;
   const activeStatuses = isTask ? ["进行中", "处理中"] : ["处理中"];
   function otherItemLink(el) {
@@ -178,9 +185,9 @@ function yunxiaoPage(r, noteTarget) {
 
   function metadata(detail, belongs, wrapper) {
     const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
-    const explicit = '[aria-label="任务标题"],[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
+    const explicit = '[aria-label="需求标题"],[aria-label="任务标题"],[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
     const styled = '[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i]';
-    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[aria-label="任务编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
+    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[aria-label="需求编号"],[aria-label="任务编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
     const semantic = [explicit, editor, serial].join(",");
     const content = semantic + "," + styled;
     function elements(css) {
@@ -380,18 +387,109 @@ function yunxiaoPage(r, noteTarget) {
   function nativeStatusValue(el, status) {
     check(!el.multiple && el.size <= 1, "STATUS_UNSUPPORTED");
     const option = only([...el.options].filter(o => o.label.trim() === status), "STATUS_UNSUPPORTED");
-    check(usableOption(el, option));
+    check(usableOption(el, option), isTask && !single ? "STATUS_UNSUPPORTED" : "BLOCKED");
     return option.value;
   }
+  // Resolve one trigger inside the already verified status field, never a
+  // matching word in another work item, description or activity feed.
+  function taskControls(box) {
+    const controls = box.matches(action) ? [box] : all(box, action);
+    if (controls.length) return controls;
+    return outer([box, ...all(box, "div,span")].filter(el =>
+      getComputedStyle(el).cursor === "pointer" && caption(el) === caption(box)));
+  }
+  function taskTrigger(ctx, controls) {
+    if (controls.length !== 1) return;
+    const trigger = controls[0];
+    if (caption(trigger) !== ctx.current.status || !enabled(trigger)
+      || trigger.closest('a[href],.next-disabled,[contenteditable=true]')
+      || (trigger.matches('button:not([type=button])') && trigger.form)
+      || all(trigger, 'a[href],button,input,[role=button]').length) return;
+    return trigger;
+  }
   function taskStart(ctx) {
-    // A closed custom menu exposes no verifiable options. Never open it to probe.
     const el = ctx.selected;
-    if (!el || el.multiple || el.size > 1) return;
-    const active = activeStatuses.includes(ctx.current.status);
-    const targets = active ? ["已完成"] : activeStatuses;
-    const choices = [...el.options].filter(o => targets.includes(o.label.trim()));
-    if (choices.length !== 1 || !usableOption(el, choices[0])) return;
-    return active ? ctx.current.status : choices[0].label.trim();
+    const current = ctx.current.status;
+    if (!el) {
+      const controls = taskControls(ctx.status);
+      // A plain active label plus an existing start date needs no write.
+      // Do not treat a disabled or ambiguous control as a plain label.
+      if (!controls.length && r.op === "read" && ctx.current.plannedStart && activeStatuses.includes(current)
+        && ctx.status.matches("span,div,td,dd")
+        && !ctx.status.closest('a,.next-disabled')
+        && !ctx.status.querySelector('a,input,select,textarea,[role],[aria-disabled],[aria-readonly],.next-disabled')) return current;
+      const trigger = taskTrigger(ctx, controls);
+      if (!trigger || (!r.phase && trigger.matches('[aria-expanded=true]'))) return;
+      // A preview must not open a menu. This is the intended transition,
+      // not proof that the entry exists; check it on the authorized edit.
+      if (activeStatuses.includes(current)) return current;
+      return current === "待处理" ? "处理中" : undefined;
+    }
+    if (el.multiple || el.size > 1) return;
+    if (activeStatuses.includes(current)) return current;
+    const choices = [...el.options].filter(o => activeStatuses.includes(o.label.trim()));
+    if (choices.length === 1 && usableOption(el, choices[0])) return choices[0].label.trim();
+  }
+
+  function taskOption(ctx, trigger, menu, target) {
+    check(!menu.closest(ignored + ',aside,[role=navigation]') && !menu.contains(trigger));
+    check(!menu.closest(detailWrapper + ',' + itemSelector) || detailRoot(menu) === detailRoot(ctx.status), "CHANGED");
+    // A detached, unlabelled popup may belong to another control. Only
+    // accept it if the bound trigger expanded or it is a Yunxiao status menu.
+    if (!ctx.status.contains(menu) && !trigger.hasAttribute("aria-controls")
+      && !trigger.matches('[aria-expanded=true]')) {
+      check(trigger.matches('.next-menu-btn[aria-haspopup=true]') && menu.querySelector(".projex-color-tag-workitemStatus"), "CHANGED");
+    }
+    const targets = target === "已完成" ? [target] : activeStatuses;
+    const tag = item => onlyOrNone(all(item, ".projex-color-tag-workitemStatus")) || item;
+    const label = item => caption(tag(item));
+    const options = all(menu, '[role=option],[role=menuitem],.next-menu-item,.ant-select-item-option,li,button');
+    const item = only(outer(options.filter(el => targets.includes(label(el)))), "STATUS_UNSUPPORTED");
+    check(label(item) === target, "STATUS_UNSUPPORTED");
+    checkedBox(item);
+    check(!item.closest('.next-disabled,.next-menu-item-disabled,' + ignored)
+      && !item.querySelector('button,a[href],input,[role=button],[role=option],[role=menuitem]'));
+    check(!item.closest("button:not([type=button])")?.form && !tag(item).closest(".next-disabled"));
+    ready(tag(item));
+    ensureHit(item);
+    return item;
+  }
+
+  const taskMenu = Symbol.for("todo-list.yunxiao.taskMenu");
+  function taskMenuStep(ctx, target) {
+    const trigger = taskTrigger(ctx, taskControls(ctx.status));
+    check(trigger, "STATUS_UNSUPPORTED");
+    const checking = r.op === "date";
+    const phase = checking ? "checkStatus" : "statusOption";
+    const key = JSON.stringify([phase, target, r.field, r.date, ctx.current]);
+    if (!r.phase) {
+      check(!popup(ctx.status, menus));
+      click(trigger);
+      trigger[taskMenu] = key;
+      return { next:phase };
+    }
+    if (checking && r.phase === "dateReady") {
+      check(trigger[taskMenu] === "closed:" + key, "CHANGED");
+      if (trigger.matches('[aria-expanded=true]') || popups(menus).length) return { wait:true };
+      delete trigger[taskMenu];
+      return;
+    }
+    check(r.phase === phase && trigger[taskMenu] === key, "CHANGED");
+    ready(trigger);
+    check(!trigger.matches('[aria-expanded=false]'), "CHANGED");
+    const menu = popup(ctx.status, menus);
+    if (!menu) return { wait:true };
+    const item = taskOption(ctx, trigger, menu, target);
+    delete trigger[taskMenu];
+    if (!checking) {
+      click(item);
+      return { sent:true };
+    }
+    // Before changing a date, verify the subsequent transition without
+    // selecting it. Re-open and recheck the live options at status commit.
+    click(trigger);
+    trigger[taskMenu] = "closed:" + key;
+    return { next:"dateReady" };
   }
   const pendingStatus = Symbol.for("todo-list.yunxiao.pendingStatus");
   function singleStatusMenu(box) {
@@ -417,9 +515,19 @@ function yunxiaoPage(r, noteTarget) {
       return tag && caption(tag) === r.status;
     });
     const item = only(items, "STATUS_UNSUPPORTED");
-    check(!item.closest(".next-disabled,.next-menu-item-disabled") && !item.querySelector('button,a[href],input,[role=button]'));
+    check(!item.closest(".next-disabled,.next-menu-item-disabled") && !item.querySelector('button,a[href],input,[role=option],[role=menuitem]'));
+    const button = onlyOrNone([...item.querySelectorAll('[role=button]')]);
+    if (button) {
+      // Product requirements render the status tag as the sole button in
+      // its list item. Never delegate to another nested control.
+      check(isRequirement && trigger.matches('[aria-expanded=true]') && menu.matches('[role=listbox]')
+        && button.matches('.projex-color-tag-workitemStatus[aria-disabled=false]')
+        && !button.closest('.next-disabled,[aria-disabled=true]') && caption(item) === r.status
+        && caption(button) === r.status && !button.hasAttribute('aria-haspopup'));
+      ready(item);
+    }
     delete trigger[pendingStatus];
-    click(item);
+    click(button || item);
     return { sent: true };
   }
   function statusChange(ctx) {
@@ -435,6 +543,7 @@ function yunxiaoPage(r, noteTarget) {
       check(!r.phase, "STATUS_UNSUPPORTED");
       set(ctx.selected, nativeStatusValue(ctx.selected, r.status));
     } else {
+      if (isTask) return taskMenuStep(ctx, r.status);
       if (!r.phase) return open(ctx.status, "statusOption");
       check(r.phase === "statusOption", "INVALID");
       const menu = popup(ctx.status, menus);
@@ -465,9 +574,25 @@ function yunxiaoPage(r, noteTarget) {
     }
     // A native select exposes its workflow before we change the first field.
     if (r.requiredStatus && ctx.selected) nativeStatusValue(ctx.selected, r.requiredStatus);
+    const transition = r.field === "plannedFinish" || !activeStatuses.includes(ctx.current.status);
+    if (isTask && !single && !ctx.selected && transition && r.phase !== "dateOption") {
+      check(r.requiredStatus, "STATUS_UNSUPPORTED");
+      const step = taskMenuStep(ctx, r.requiredStatus);
+      if (step) return step;
+    } else {
+      check(r.phase !== "dateReady", "CHANGED");
+    }
     const box = ctx[r.field];
-    if (!r.phase) {
+    if (!r.phase || r.phase === "dateReady") {
       const native = nativeDate(box);
+      if (!native && isRequirement) {
+        const trigger = onlyOrNone(all(box, '.next-date-picker .next-date-picker-trigger[aria-haspopup=true]'));
+        if (trigger) {
+          check(trigger.matches('[aria-expanded=false]') && !popup(box, calendars));
+          click(trigger);
+          return { next:"dateOption" };
+        }
+      }
       if (!native) return open(box, "dateOption");
       set(native, r.date);
     } else {
@@ -488,7 +613,8 @@ function yunxiaoPage(r, noteTarget) {
         return monthLabel && Number(caption(el)) === day && !/prev|next-month|outside|other-month/.test(el.className);
       }), "DATE_UNSUPPORTED");
       check(enabled(cell));
-      click(onlyOrNone(all(cell, 'button,[role=button]')) || cell);
+      const dayLabel = isRequirement && cell.matches("td.next-calendar-cell") && onlyOrNone(all(cell,":scope > .next-calendar-date"));
+      click(onlyOrNone(all(cell, 'button,[role=button]')) || dayLabel || cell);
     }
     return { sent: true };
   }
@@ -577,6 +703,7 @@ function yunxiaoPage(r, noteTarget) {
 
   function run() {
     check(window === window.top && location.href === r.url && workItemURL.test(r.url), "CHANGED");
+    check(!isRequirement || (!r.preview && (r.op === "read" || single)), "INVALID");
     const [project, , item] = r.url.split("/").slice(-3);
     foreign = `[data-workitem-id]:not([data-workitem-id="${item}"]),`
       + `[data-work-item-id]:not([data-work-item-id="${item}"]),`
@@ -593,7 +720,8 @@ function yunxiaoPage(r, noteTarget) {
       if (ctx.others.length) ctx.current.blocked = "BLOCKED";
       if (r.preview && isTask && !ctx.current.blocked && ctx.current.status !== "已完成") {
         const start = taskStart(ctx);
-        if (start) ctx.current.taskStart = start;
+        if (ctx.current.status === "已取消") ctx.current.blocked = "TASK_CANCELLED";
+        else if (start) ctx.current.taskStart = start;
         else ctx.current.blocked = "TASK_STATUS";
       }
       return ctx.current;

@@ -27,6 +27,7 @@ export async function exerciseWeeklyPreview(page, modal, button, fits) {
   await page.evaluate(() => Object.assign(window.automationFixture.plugins, { session: true, feishu: true }));
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
+  await modal.getByText("更多示例与模板").click();
   await button("飞书周报").click();
   const channel = modal.getByRole("combobox", { name: "写入方式" });
   if (await channel.getAttribute("value") !== "chrome") {

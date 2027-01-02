@@ -34,6 +34,22 @@ pub(crate) fn validate(url: &str, heading: &str, text: &str) -> Result<()> {
     paragraphs(text).map(drop)
 }
 
+pub(super) fn validate_url(url: &str) -> Result<()> {
+    address(url, "").map(drop)
+}
+
+pub(super) fn linked_document<'a>(
+    api: &impl Api,
+    url: &'a str,
+) -> Result<(&'a str, String, String)> {
+    let link = address(url, "")?;
+    if link.kind != "docx" {
+        return Err("请使用新版飞书文档的直接链接".into());
+    }
+    let doc = Document::read(api, &link)?;
+    Ok((link.host, doc.id, doc.title))
+}
+
 fn address<'a>(url: &'a str, heading: &str) -> Result<Address<'a>> {
     let error = "请粘贴飞书知识库或新版文档的完整 HTTPS 纯链接，不带参数和锚点";
     let source = url.strip_prefix("https://").ok_or(error)?;

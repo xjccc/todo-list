@@ -1,5 +1,5 @@
 //! Bind a single append or comment to one visible editor and one approval.
-use super::{CHANGED, Driver, INVALID, PAGE, Page, Snapshot, invoke, pause, send};
+use super::{CHANGED, Driver, INVALID, PAGE, Page, Snapshot, pause, send};
 use crate::{automation_plan::Step, storage::Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -29,10 +29,11 @@ impl Plan {
         let result: Value = serde_json::from_str(&data).map_err(|_| INVALID)?;
         if let Some(error) = result.get("error") {
             return Err(match error.as_str() {
+                Some("login") if matches!(phase, "open" | "read") => super::LOGIN_REQUIRED,
                 Some("draft") => "云效编辑器已有草稿或内容已变化，请先核对原文",
                 Some("ambiguous") => "无法唯一定位当前工作项的编辑器或提交按钮",
                 Some("rich") => "原文含复杂富文本，无法核对追加位置",
-                Some("caret") => "无法核实描述末尾的插入位置",
+                Some("caret") => "无法核实描述的插入位置",
                 _ => CHANGED,
             }
             .into());
@@ -47,8 +48,8 @@ impl Plan {
     }
 }
 
-pub(crate) fn preview(step: &Step, allow_open: bool) -> Result<Plan> {
-    inspect(&invoke, step, allow_open)
+pub(crate) fn preview(step: &Step, driver: Driver) -> Result<Plan> {
+    inspect(driver, step, false)
 }
 fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
     step.validate_yunxiao()?;
@@ -60,7 +61,7 @@ fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
         json!({"site":"yunxiao","op":"open","url":step.url,"allowOpen":allow_open}),
     )?;
     let page = Page::from_reply(driver, &step.url, reply);
-    let item = page.read(true)?;
+    let item = page.read_before_edit(true)?;
     if item.blocked.is_some() {
         return Err(item.blocker().unwrap_or(INVALID).into());
     }
@@ -83,6 +84,13 @@ fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
             "已有 {} 条动态，将公开提交一条评论，可能通知相关人员",
             rows.len()
         )
+    } else if step.url.rsplit('/').nth(1) == Some("req")
+        && (plan.before == "目标：" || plan.before.starts_with("目标：\n"))
+        && step.text.starts_with("目标：")
+        && step.text.chars().count() > 3
+        && !step.text.contains(['\n', '\r'])
+    {
+        "填入原描述的空白目标行，保留其余段落".into()
     } else {
         format!("保留原描述 {} 字，追加到末尾", plan.before.chars().count())
     };
@@ -95,9 +103,14 @@ fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
     Ok(plan)
 }
 
-pub(crate) fn apply(plan: Plan, guard: impl Fn() -> Result<()>) -> Result<String> {
-    commit(&invoke, plan, guard)
-        .map_err(|err| format!("{err}。请核对云效原文、草稿和提交结果，勿重复操作"))
+pub(crate) fn apply(plan: Plan, driver: Driver, guard: impl Fn() -> Result<()>) -> Result<String> {
+    commit(driver, plan, guard).map_err(|err| {
+        if err == super::LOGIN_REQUIRED {
+            err
+        } else {
+            format!("{err}。请核对云效原文、草稿和提交结果，勿重复操作")
+        }
+    })
 }
 fn commit(driver: Driver, plan: Plan, guard: impl Fn() -> Result<()>) -> Result<String> {
     for phase in ["open", "insert", "submit", "verify", "verify"] {

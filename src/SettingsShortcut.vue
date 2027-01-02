@@ -161,7 +161,7 @@ async function save() {
           <button v-else-if="dirty" type="button" :disabled="busy" @click="restoreSaved">还原已保存</button>
         </div>
         <p v-show="!recording || !issue" id="shortcut-hint" class="muted">
-          {{ recording ? "支持空格、字母（Q 除外）或 F6–F12。" : "仅在应用运行时有效，录入不调用 AI。" }}
+          {{ recording ? "支持空格、字母（Q 除外）或 F6–F12。" : "快捷键仅在应用运行时有效。录入默认在本机处理。开启自动发送后，符合条件的输入（包括搜索词）可能发给 AI 服务商。" }}
         </p>
         <p id="shortcut-status" class="muted" role="status">
           {{ status.active ? '已登记 ' + status.modifier + ' + ' + status.config.key : '未登记' }}<span v-if="dirty"> · 尚未保存</span>
@@ -184,38 +184,38 @@ async function save() {
 <style scoped>
 .shortcut-settings { display: flex; flex-direction: column; flex: 1; gap: 9px; min-width: 0; }
 .shortcut-settings .shortcut-switch { gap: 9px; align-items: center; padding: 7px 1px; font-size: 14px; font-weight: 500; }
-.shortcut-switch svg { color: var(--brand-ink); }
+.shortcut-switch svg { color: var(--muted); }
 .shortcut-switch span { flex: 1; }
 .shortcut-settings .recorder {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 9px;
-  padding: 12px; min-height: 56px; border-radius: 11px;
+  padding: 10px; min-height: 50px; border-radius: var(--radius-group);
   border: 1px solid var(--hairline); background: var(--field);
 }
 .shortcut-settings .recorder:hover:enabled, .shortcut-links button:hover:enabled { background: var(--hover); }
 .shortcut-settings .recorder[aria-pressed="true"] {
   justify-content: center; color: var(--brand-ink); border-color: var(--focus); background: var(--brand-soft);
-  box-shadow: inset 0 0 0 1px var(--focus); font-size: 16px; font-weight: 550;
+  box-shadow: inset 0 0 0 1px var(--focus); font-size: 14px; font-weight: 550;
 }
 .keycaps { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; }
 .example { gap: 9px; font-size: 12px; }
 .example .keycaps { flex-wrap: nowrap; }
 .shortcut-settings kbd {
-  display: inline-block; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px;
-  background: var(--subtle); box-shadow: 0 1px 1px rgb(10 28 37 / .12); font-family: inherit; font-size: 13px; line-height: 1.15; font-weight: 550;
+  display: inline-block; padding: 4px 6px; border: 1px solid var(--outline); border-radius: var(--radius-control);
+  background: var(--surface); box-shadow: var(--control-shadow); font-family: inherit; font-size: 13px; line-height: 1.15; font-weight: 550;
 }
 .edit-label { display: flex; align-items: center; gap: 5px; color: var(--brand-ink); font-size: 13px; }
 .shortcut-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
 .shortcut-links button { display: flex; align-items: center; gap: 5px; padding: 3px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
-.shortcut-settings p { margin: 0; overflow-wrap: anywhere; line-height: 1.55; }
-#shortcut-status { font-variant-numeric: tabular-nums; color: var(--brand-ink); }
+.shortcut-settings p { margin: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
+#shortcut-status { font-variant-numeric: tabular-nums; color: var(--text); }
 .shortcut-settings .shortcut-alert {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px; font-size: 12px;
-  border-radius: 10px; color: var(--warning); background: var(--warning-surface);
+  border-radius: var(--radius-group); color: var(--warning); background: var(--warning-surface);
 }
 .recording { gap: 8px; }
 .recording .shortcut-alert { order: 1; }
 .recording .shortcut-links, .recording p.muted, .recording .primary { order: 2; }
-.save-shortcut { min-height: 38px; width: 100%; font-size: 15px; border-radius: 11px; }
+.save-shortcut { min-height: 34px; width: 100%; font-size: 13px; }
 @media (max-width: 340px) {
   .example { gap: 5px; }
   .example kbd { padding-inline: 4px; font-size: 12px; }

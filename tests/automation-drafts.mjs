@@ -44,6 +44,8 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await button("自定义操作…").click();
   await button("编辑").click();
   await modal.getByLabel("操作名称").fill("未保存操作");
+  const background = modal.getByRole("checkbox", { name: "仅后台操作", exact: true });
+  assert.equal(await background.isChecked(), false, "an existing rule keeps its original execution mode");
   const name = modal.getByLabel("操作名称");
   const dragCount = () => page.evaluate(() => window.todoFixture.dragCount ?? 0);
   const drag = async (x, y) => {
@@ -141,6 +143,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
     steps: [{ kind: "draft", text: "模板正文" }],
   }));
   await advance(button("继续编辑"));
+  assert.ok(await background.isChecked(), "an imported template starts a new background-only draft");
   assert.equal(await park.count(), 0, "another editor cannot overwrite the parked draft");
   await advance(button("预览操作"));
   await advance(button("保存模板"));
@@ -165,6 +168,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), prompt);
   await button("返回编辑").click();
   assert.equal(await modal.getByLabel("操作名称").inputValue(), "未保存操作");
+  assert.equal(await background.isChecked(), false, "the restored draft keeps its own execution mode");
   await button("预览操作").click();
   await modal.getByText(/已就绪/).first().waitFor();
   await page.evaluate(() => {

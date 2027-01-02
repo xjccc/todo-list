@@ -141,6 +141,32 @@ fn fill_resolves_a_new_ref_and_pipes_only_rendered_text() {
 }
 
 #[test]
+fn default_native_replacement_uses_only_the_bound_value_api() {
+    for app in ["写作", "Editor.exe"] {
+        let d = Fixture::new(app);
+        let step = d.step(Kind::AppFill, "#title");
+        let preview = prepare_preview(&d, &step, "正文").unwrap();
+        assert_eq!(preview.fill, Some(FillMethod::Replace));
+        assert!(matches!(
+            execute(&d, &step, "正文", &preview, false),
+            Ok(Outcome::Done(_))
+        ));
+        assert_eq!(
+            &*d.writes.borrow(),
+            &[(
+                vec!["set-value".into(), "@s123:e2".into(), "--stdin".into()],
+                Some("正文".into())
+            )]
+        );
+        assert!(d.commands.borrow().iter().all(|args| {
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--headed" | "focus" | "focus-window"))
+        }));
+    }
+}
+
+#[test]
 fn check_is_read_only_click_reports_delivery_and_unknown_is_not_retried() {
     let mut d = Fixture::new("写作");
     let check = d.step(Kind::AppCheck, "草稿");

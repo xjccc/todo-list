@@ -13,6 +13,7 @@ pub const START: &str = "处理中";
 pub const DONE: &str = "已完成";
 const PAGE: &str = include_str!("yunxiao_page.js");
 const CHANGED: &str = "云效工作项或页面内容已变化，请重新核对";
+pub(crate) const LOGIN_REQUIRED: &str = "YUNXIAO_LOGIN_REQUIRED";
 const INVALID: &str = "无法核对云效页面返回的字段，请检查工作项详情";
 const LOADING: &str = "未找到匹配链接类型的完整云效工作项，请在 Chrome 登录并打开对应详情后重试";
 const BUSY: &str = "云效页面有弹窗或控件不可用，无法操作";
@@ -83,6 +84,7 @@ impl Snapshot {
         match self.blocked.as_deref() {
             Some("DATES") => Some("无法识别两个计划日期，请展开基础字段后重新读取"),
             Some("READ_ONLY") => Some("状态或计划日期为只读，无法操作"),
+            Some("TASK_CANCELLED") => Some("该任务已取消，无法开始联动"),
             Some("TASK_STATUS") => Some("无法唯一确认可用的任务状态选项，请在云效核对工作流"),
             Some(_) => Some(BUSY),
             None if self.status == DONE => Some("该工作项已完成，无法开始联动"),
@@ -299,13 +301,6 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn reopen(driver: Driver<'a>, url: &'a str, previous_tab: &str) -> Result<Self> {
-        parse_bug_url(url)?;
-        let args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true,"previousTab":previous_tab});
-        let reply = send(driver, args)?;
-        Ok(Self::from_reply(driver, url, reply))
-    }
-
     fn from_reply(driver: Driver<'a>, url: &'a str, reply: Reply) -> Self {
         if reply.opened {
             pause();
@@ -335,6 +330,13 @@ impl<'a> Page<'a> {
         let response: Value = serde_json::from_str(&data).map_err(|_| INVALID)?;
         if let Some(code) = response.get("error") {
             let reason = match code.as_str() {
+                Some("LOGIN_REQUIRED")
+                    if args["manualEdit"] == true
+                        || (args["singleField"] == true
+                            && matches!(args["op"].as_str(), Some("status" | "date"))) =>
+                {
+                    LOGIN_REQUIRED
+                }
                 Some("LOGIN_REQUIRED") => "请先在 Chrome 登录云效并打开工作项详情",
                 Some("NOT_FOUND") if op == "read" => return Ok(json!({"wait":true})),
                 Some("AMBIGUOUS") if op == "read" => ambiguous_read(&response),
@@ -349,6 +351,10 @@ impl<'a> Page<'a> {
             return Err(reason.into());
         }
         Ok(response)
+    }
+
+    fn read_before_edit(&self, loading: bool) -> Result<Snapshot> {
+        self.read_with(loading, json!({"op":"read","manualEdit":true}))
     }
 
     fn read(&self, loading: bool) -> Result<Snapshot> {
@@ -379,7 +385,7 @@ impl<'a> Page<'a> {
         guard: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         args["expected"] = json!(before);
-        let phases: &[&str] = match args["op"].as_str() {
+        let mut phases: &[&str] = match args["op"].as_str() {
             Some("date") => &["dateOption"],
             Some("status") => &["statusOption"],
             Some("effort") => &["effortForm", "effortSubmit"],
@@ -390,10 +396,22 @@ impl<'a> Page<'a> {
             guard()?;
             let response = self.call(args.clone())?;
             if response == json!({"sent":true}) {
-                if args["op"] == "effort" && stage != phases.len() {
+                if (args["op"] == "effort" && stage != phases.len())
+                    || args["phase"] == "checkStatus"
+                {
                     return Err(INVALID.into());
                 }
                 return Ok(());
+            }
+            // A custom task menu must attest to the requested transition
+            // before the date picker can open. Native selects need no probe.
+            if stage == 0
+                && args["op"] == "date"
+                && args["requiredStatus"].is_string()
+                && is_task_url(self.url)
+                && response == json!({"next":"checkStatus"})
+            {
+                phases = &["checkStatus", "dateReady", "dateOption"];
             }
             if let Some(next) = phases
                 .get(stage)
@@ -470,7 +488,7 @@ fn preview_bound(
     browser: BrowserTarget,
 ) -> Result<PreviewResult> {
     let (project_id, id) = parse_bug_url(url)?;
-    let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
+    let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":false});
     let selected_tab = match anchor {
         Some(windows::Anchor::Tab(id) | windows::Anchor::PartialTab(id)) => {
             args["tabAnchor"] = json!(id);
@@ -489,32 +507,16 @@ fn preview_bound(
         }
         return windows::Candidates::parse(text).map(PreviewResult::Choose);
     }
-    let reply = checked_reply(reply, selected_tab, selected_tab.is_some())?;
+    let reply = checked_reply(reply, selected_tab, true)?;
     if let Some(windows::Anchor::Window(id)) = anchor
         && id.rsplit_once('/').map(|v| v.0) != reply.tab.rsplit_once('/').map(|v| v.0)
     {
         return Err(CHANGED.into());
     }
-    let opened = reply.opened;
-    // A new tab's visible URL may commit before the extension renderer leaves.
-    // Only this preview can wait for the transition, never a later edit.
-    let read_preview = |mut input: Value| {
-        if opened && input["op"] == "read" {
-            input["newTabPreview"] = json!(true);
-        }
-        driver(input)
-    };
-    let page = Page::from_reply(&read_preview, url, reply);
+    let page = Page::from_reply(driver, url, reply);
     let s = page
         .read_with(true, json!({"op":"read","preview":true}))
-        .map_err(|reason| {
-            let origin = if opened {
-                "本次新开标签"
-            } else {
-                "已复用原标签"
-            };
-            format!("{origin}。{reason}")
-        })?;
+        .map_err(|reason| format!("已复用原标签。{reason}"))?;
     let blocked = s.blocker();
     let workflow = match (is_task_url(url), s.task_start.as_deref()) {
         (false, None) => Workflow::Bug,
@@ -555,7 +557,7 @@ fn preview_bound(
     }
     Ok(PreviewResult::Ready {
         preview: Box::new(Preview { plan, blocked }),
-        opened,
+        opened: false,
     })
 }
 
@@ -612,15 +614,12 @@ fn apply_bound(
         (plan.effective_start(), plan.start_status(), "plannedStart")
     };
     let worklog = finish.filter(|_| logs_work);
-    // Worklog permission never extends a paste beyond its original tab.
-    let page = if finish.is_some() && !plan.dates_only {
-        Page::reopen(driver, url, &plan.tab)?
-    } else {
-        Page {
-            driver,
-            url,
-            tab: plan.tab.clone(),
-        }
+    // Even an approved worklog may only use the original, inactive tab.
+    // Never follow a matching URL into a new tab, profile or window.
+    let page = Page {
+        driver,
+        url,
+        tab: plan.tab.clone(),
     };
     let mut current = if plan.workflow.is_task() {
         page.read_with(finish.is_some(), json!({"op":"read","preview":true}))?

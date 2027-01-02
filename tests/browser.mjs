@@ -111,6 +111,77 @@ function contrastCheck(page, behind) {
   }, behind);
 }
 
+async function testNarrowList() {
+  const page = await browser.newPage({viewport:{width:320,height:460},timezoneId:"Asia/Shanghai"});
+  const tasks = Array.from({length:124}, (_, i) => ({
+    id:String(i), title:i ? "准备周会材料" : "确认印刷样张", priority:i ? "normal" : "high",
+    dueDate:"2026-12-21", dueTime:"16:00", completed:false, createdOrder:i + 1,
+  }));
+  await page.addInitScript(installDesktopFixture, tasks);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await page.goto(base);
+  await settled(page);
+  for (const width of [320, 360, 320]) {
+    await page.setViewportSize({width,height:460});
+    for (const name of ["全部 124", "今天 124", "跟进 0"]) {
+      const tab = page.getByRole("button",{ name, exact:true });
+      assert.ok(await tab.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const count = el.querySelector("span").getBoundingClientRect();
+        return el.scrollWidth <= el.clientWidth && count.left >= box.left && count.right <= box.right;
+      }), name);
+    }
+    assert.ok(await page.locator('[data-task-id="0"]').evaluate(row => {
+      const title = row.querySelector(".task-title").getBoundingClientRect();
+      const date = row.querySelector(".date-button").getBoundingClientRect();
+      const star = row.querySelector(".star-task").getBoundingClientRect();
+      return title.height < 32 && title.bottom <= date.top && title.right <= star.left &&
+        date.right <= row.getBoundingClientRect().right;
+    }));
+  }
+  await page.close();
+}
+
+async function testSelectPlacement() {
+  const page = await browser.newPage({viewport:{width:320,height:340}, colorScheme:"dark"});
+  await page.addInitScript(installDesktopFixture, []);
+  await page.goto(base);
+  await settled(page);
+  for (const name of ["更多设置", "应用设置", "AI 助手", "新增服务商"]) {
+    await page.getByRole("button", {name, exact:true}).click();
+  }
+  const preset = combo(page, "快速选用接口");
+  const original = await preset.getAttribute("value");
+  await preset.press("Enter");
+  const menu = page.getByRole("listbox");
+  await menu.waitFor();
+  for (const [width, height] of [[320,340], [360,460], [320,340]]) {
+    await page.setViewportSize({width,height});
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const box = await menu.boundingBox();
+    const anchor = await preset.boundingBox();
+    assert.ok(box.y >= 40 && box.y + box.height <= height - 8 && box.x >= 8 && box.x + box.width <= width - 8,
+      "下拉菜单应避开 macOS 标题栏和窗口边缘 " + JSON.stringify(box));
+    assert.ok(box.y >= anchor.y + anchor.height || box.y + box.height <= anchor.y);
+    await preset.press("End");
+    const last = menu.getByRole("option").last();
+    assert.equal(await preset.getAttribute("aria-activedescendant"), await last.getAttribute("id"));
+    const row = await last.boundingBox();
+    assert.ok(row.y >= box.y && row.y + row.height <= box.y + box.height + 1);
+  }
+  const hover = menu.getByRole("option", {name:"硅基流动",exact:true});
+  await hover.hover();
+  assert.equal(await preset.getAttribute("aria-activedescendant"), await hover.getAttribute("id"));
+  await preset.press("Home");
+  assert.equal(await preset.getAttribute("aria-activedescendant"), await menu.getByRole("option", {name:"DeepSeek",exact:true}).getAttribute("id"));
+  await preset.press("Escape");
+  await assertComboClosed(preset);
+  assert.ok(await preset.evaluate(node => node === document.activeElement));
+  assert.equal(await preset.getAttribute("value"), original);
+  assert.equal(await page.evaluate(() => window.todoFixture.aiCalls.length), 0);
+  await page.close();
+}
+
 async function testPolishedSurfaces() {
   for (const [width, colorScheme] of [[360,"light"],[320,"dark"],[320,"light"],[360,"dark"]]) {
     const page=await browser.newPage({viewport:{width,height:460},colorScheme,timezoneId:"Asia/Shanghai"});
@@ -131,7 +202,8 @@ async function testPolishedSurfaces() {
     const fills=await page.locator(".todo,.tabs .selected,.new-task").evaluateAll(nodes=>
       nodes.map(node=>getComputedStyle(node).backgroundColor.match(/[\d.]+/g).slice(0,3).map(Number)));
     assert.ok(fills.every(([r,g,b])=>r<=g && g<=b && b-r<=30),"cool neutral surfaces, legible controls");
-    assert.ok(await page.locator(".heading img").evaluate(img => img.complete && img.naturalWidth >= 128));
+    assert.equal(await page.locator(".heading img, .tabs svg").count(), 0);
+    assert.equal(await page.getByRole("heading", {level:1}).innerText(), "待办清单");
     const title=page.getByRole("button",{name:"修改：整理设计评审材料",exact:true});
     const before=await title.evaluate(node=>({background:getComputedStyle(node).backgroundColor,color:getComputedStyle(node).color,width:node.getBoundingClientRect().width}));
     await title.hover();
@@ -199,7 +271,10 @@ async function testPolishedSurfaces() {
     const list = await openCombo(provider);
     assert.equal(await list.evaluate(el => getComputedStyle(el).colorScheme), colorScheme);
     assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-    assert.ok((await list.getByRole("option", {selected:true}).innerText()).includes(profileName));
+    const option = list.getByRole("option", {selected:true});
+    assert.ok((await option.innerText()).includes(profileName));
+    assert.ok(await option.locator(".select-title").evaluate(el =>
+      el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), "菜单应完整显示服务商名称");
     await list.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
     const menu = await list.boundingBox();
     const anchor = await provider.boundingBox();
@@ -430,6 +505,157 @@ async function assertCompletedToggleReachable(toggle) {
   }), "已完成入口在 320×148 贴条上无需滚动即可点击");
 }
 
+async function testEditCheckbox() {
+  const page = await browser.newPage({ viewport: { width: 390, height: 540 }, timezoneId: "Asia/Shanghai" });
+  page.setDefaultTimeout(7000);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  const checklist = [{ text: "筛选照片", done: true }];
+  await page.addInitScript(installDesktopFixture, [
+    { id: "a", title: "整理照片", dueDate: null, completed: false, createdOrder: 1,
+      schedule: { icon: "bell", hint: "整理", checklist } },
+    { id: "b", title: "给相册选封面", dueDate: null, completed: false, createdOrder: 2 },
+    { id: "c", title: "检查相册", dueDate: null, completed: false, createdOrder: 3 },
+  ]);
+  const button = name => page.getByRole("button", { name, exact: true });
+  const editor = page.getByRole("textbox", { name: "修改任务标题" });
+  const calls = () => page.evaluate(() => window.todoFixture.calls.map(({operation}) => [operation.type, operation.id]));
+  const completed = () => page.evaluate(() => window.todoFixture.tasks.filter(t => t.completed).map(t => t.id));
+  async function edit(title = "整理旅行照片", delayed = false) {
+    await page.goto(base);
+    await settled(page);
+    await page.evaluate(hold => {
+      const ipc = window.__TAURI_INTERNALS__;
+      const invoke = ipc.invoke;
+      ipc.invoke = async (command, args) => {
+        if (command !== "mutate_tasks" || args.operation.type !== "rename") return invoke(command, args);
+        if (hold) await new Promise(resolve => { window.releaseRename = resolve; });
+        await invoke(command, args);
+        // Native Rename clears title-derived metadata, not the checklist.
+        const task = window.todoFixture.tasks.find(t => t.id === args.operation.id);
+        delete task.schedule.icon;
+        delete task.schedule.hint;
+        return structuredClone(window.todoFixture.tasks);
+      };
+    }, delayed);
+    await button("修改：整理照片").click();
+    await editor.waitFor();
+    if (title) await editor.fill(title);
+  }
+  async function press(id) {
+    const name = id === "a" ? "完成：整理照片" : "完成：给相册选封面";
+    await page.getByRole("checkbox", { name, exact: true }).hover();
+    // Keep the original coordinates even if blur reflows the list.
+    await page.mouse.down();
+    await sleep(40);
+  }
+  async function releaseRename() {
+    await page.waitForFunction(() => !!window.releaseRename);
+    assert.deepEqual(await calls(), [], "completion must wait for the rename");
+    await page.evaluate(() => window.releaseRename());
+    await settled(page);
+  }
+
+  for (const width of [390, 540]) {
+    await page.setViewportSize({ width, height: 540 });
+    for (const title of ["整理旅行照片", ""]) {
+      for (const id of ["b", "a"]) {
+        const delayed = !!title && width === 540;
+        await edit(title, delayed);
+        await press(id);
+        await page.mouse.up();
+        if (delayed) await releaseRename();
+        await settled(page);
+        const expected = title ? [["rename", "a"]] : [];
+        assert.deepEqual(await calls(), [...expected, ["complete", id]], JSON.stringify({width, title, id}));
+        assert.deepEqual(await completed(), [id]);
+        assert.equal(await page.evaluate(() => window.todoFixture.tasks[0].title), title || "整理照片");
+        if (title) assert.deepEqual(await page.evaluate(() => window.todoFixture.tasks[0].schedule), { checklist });
+        await button("已完成 1").waitFor();
+      }
+    }
+  }
+
+  // The old checkbox's location can belong to the next row immediately
+  // after completion. Consecutive real clicks must not complete that row.
+  for (const separateClicks of [false, true]) {
+    await edit();
+    const box = await page.getByRole("checkbox", { name: "完成：整理照片", exact: true }).boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    if (separateClicks) {
+      // Exercise a second independent native click even if its click count
+      // resets when the original checkbox is replaced.
+      await page.mouse.click(x, y);
+      await page.waitForFunction(() => window.todoFixture.tasks[0].completed);
+      await page.mouse.click(x, y);
+    } else {
+      await page.mouse.dblclick(x, y, { delay: 20 });
+    }
+    await settled(page);
+    assert.deepEqual(await calls(), [["rename", "a"], ["complete", "a"]]);
+    assert.deepEqual(await completed(), ["a"]);
+    // A genuinely different location remains immediately usable.
+    await page.getByRole("checkbox", { name: "完成：检查相册", exact: true }).click();
+    await settled(page);
+    assert.deepEqual(await calls(), [["rename", "a"], ["complete", "a"], ["complete", "c"]]);
+    assert.deepEqual(await completed(), ["a", "c"]);
+  }
+
+  await edit();
+  await press("b");
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  assert.deepEqual(await calls(), []);
+  await editor.dispatchEvent("compositionstart");
+  for (const key of ["Enter", "Escape"]) {
+    await editor.dispatchEvent("keydown", { key, bubbles: true, isComposing: true, keyCode: 229 });
+  }
+  assert.equal(await editor.inputValue(), "整理旅行照片");
+  await editor.dispatchEvent("compositionend");
+  await editor.press("Escape");
+  await button("修改：整理照片").waitFor();
+  assert.deepEqual(await calls(), []);
+
+  await edit("整理旅行照片", true);
+  await press("b");
+  await page.mouse.up();
+  await page.waitForFunction(() => !!window.releaseRename);
+  await page.keyboard.press("Escape");
+  await releaseRename();
+  assert.deepEqual(await calls(), [["rename", "a"]]);
+  assert.deepEqual(await completed(), []);
+
+  // Same ID and title, but the target has changed in the returned snapshot.
+  await edit("整理旅行照片", true);
+  await press("b");
+  await page.mouse.up();
+  await page.evaluate(() => { window.todoFixture.tasks[1].priority = "high"; });
+  await releaseRename();
+  assert.deepEqual(await calls(), [["rename", "a"]]);
+  assert.deepEqual(await completed(), []);
+
+  await edit();
+  await page.evaluate(() => { window.todoFixture.tasks[0].title = "其他窗口的修改"; });
+  await press("b");
+  await page.mouse.up();
+  await button("保留当前标题").click();
+  await settled(page);
+  assert.deepEqual(await calls(), [["rename", "a"]]);
+  assert.deepEqual(await completed(), []);
+
+  // A lost reply authorizes retry of the rename receipt only, not a later tick.
+  await edit();
+  await page.evaluate(() => { window.todoFixture.failAfterCommit = true; });
+  await press("b");
+  await page.mouse.up();
+  await button("重试保存").click();
+  await settled(page);
+  assert.deepEqual(await calls(), [["rename", "a"], ["rename", "a"]]);
+  assert.equal(await page.evaluate(() => new Set(window.todoFixture.calls.map(c => c.operationId)).size), 1);
+  assert.deepEqual(await completed(), []);
+  await page.close();
+  console.log("PASS: edit then check once, preserving cancellation, IME, conflicts and rename-only retry.");
+}
+
 async function testRealWindowFeedback() {
   const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"light",timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,{material:"liquidGlass",tasks:[
@@ -445,6 +671,7 @@ async function testRealWindowFeedback() {
   await trigger.click();
   let panel=page.getByRole("dialog",{name:"选择日期"});
   await panel.waitFor();
+  assert.equal(await panel.evaluate(node => getComputedStyle(node).opacity), "1", "日历打开时不透出任务文字");
   const columns = selector => panel.locator(selector).evaluateAll(buttons =>
     buttons.map(button => [button.offsetLeft, button.offsetWidth]));
   const shortcuts = await columns(".calendar-shortcuts button");
@@ -1118,7 +1345,7 @@ async function testSmartRecognition() {
   assert.equal(await page.getByLabel("截止时间",{exact:true}).first().inputValue(),"10:00");
   await page.getByLabel("步骤 1").fill("核对版本");
   await button("确认写入 2 项").click();
-  await page.getByText("已确认写入 AI 建议").waitFor();
+  await page.getByText("已确认写入 AI 建议 · 到期提醒已关闭",{exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks.map(t=>t.title)),["上线","另一个项目","测试 BMS","核对版本"]);
   assert.equal(await draft.inputValue(),"");
   for(const label of ["更多设置","应用设置","AI 助手"])await button(label).click();
@@ -1333,7 +1560,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"确认写入 1 项"}).click();
   await page.getByRole("button",{name:"重试保存"}).waitFor();
   await page.getByRole("button",{name:"重试保存"}).click();
-  await page.getByText("已确认写入 AI 建议").waitFor();
+  await page.getByText("已确认写入 AI 建议 · 到期提醒已关闭",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").dueTime),"15:45");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").priority),"low");
@@ -2666,7 +2893,7 @@ async function testReminders() {
   const background = () => popup.locator(".reminder-window").evaluate(node => getComputedStyle(node).backgroundColor);
   assert.match(await background(), /^rgba/);
   await popup.emulateMedia({ contrast:"more" });
-  assert.equal(await background(), "rgb(17, 24, 34)");
+  assert.equal(await background(), "rgb(30, 30, 32)");
   assert.equal(await popup.evaluate(()=>window.reminderFixture.plays.length),0);
   await popup.emulateMedia({reducedMotion:"no-preference"});
   const dismiss = popup.getByRole("button",{name:"知道了"});
@@ -3105,10 +3332,13 @@ async function run() {
   await testKeyBeforeModel();
   await testCombinedAiSettings();
   await testProviderDrafts();
+  await testNarrowList();
+  await testSelectPlacement();
   await testPolishedSurfaces();
   await testAppearanceLayout();
   await testQuickEntryRefresh();
   await testStaleRowActions();
+  await testEditCheckbox();
   await testRealWindowFeedback();
   await testDeadlines();
   await testShortcutRecorder();
@@ -3132,7 +3362,7 @@ async function run() {
   await page.getByRole("button", { name: "更多设置" }).click();
   await page.getByRole("button", { name: "不透明内容", exact: true }).click();
   await page.locator(".todo[data-material='opaque']").waitFor();
-  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(248, 250, 252)");
+  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(250, 250, 251)");
   await page.reload();
   await settled(page);
   await page.locator(".todo[data-material='opaque']").waitFor();
@@ -3242,9 +3472,14 @@ async function run() {
     const title = row.querySelector(".task-title").getBoundingClientRect();
     const date = row.querySelector(".date-button").getBoundingClientRect();
     const check = row.querySelector(".task-check").getBoundingClientRect();
-    return { titleHeight: title.height, titleRight: title.right, dateLeft: date.left, dateRight: date.right, checkRight: check.right, titleLeft: title.left, rowRight: row.getBoundingClientRect().right };
+    const menu = row.querySelector(".more-row").getBoundingClientRect();
+    return { titleHeight: title.height, titleRight: title.right, titleBottom: title.bottom,
+      dateLeft: date.left, dateTop: date.top, dateRight: date.right, checkRight: check.right,
+      titleLeft: title.left, menuLeft: menu.left, rowRight: row.getBoundingClientRect().right };
   });
-  assert.ok(layout.titleHeight > 40 && layout.titleRight <= layout.dateLeft && layout.dateRight <= layout.rowRight && layout.checkRight <= layout.titleLeft, JSON.stringify(layout));
+  assert.ok(layout.titleHeight > 40 && layout.titleRight <= layout.menuLeft &&
+    layout.titleBottom <= layout.dateTop && Math.abs(layout.titleLeft - layout.dateLeft) < 1 &&
+    layout.dateRight <= layout.rowRight && layout.checkRight <= layout.titleLeft, JSON.stringify(layout));
   await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.getByText("逾期 1 天", { exact: true }).waitFor();
@@ -3291,7 +3526,7 @@ async function run() {
   assert.ok(Object.values(lightContrast.text).every(value => value >= 4.5) && lightContrast.checkbox >= 3, JSON.stringify(lightContrast));
   if (process.env.TODO_SCREENSHOT) await countsPage.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-counts.png") });
   await countsPage.emulateMedia({ contrast: "more" });
-  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(248, 250, 252)");
+  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(250, 250, 251)");
   await countsPage.close();
 
   const dark = await browser.newPage({ viewport: { width: 320, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "dark" });
@@ -3308,11 +3543,11 @@ async function run() {
     const title = row.querySelector(".task-title").getBoundingClientRect();
     const date = row.querySelector(".date-button").getBoundingClientRect();
     const check = row.querySelector(".task-check").getBoundingClientRect();
-    return title.height > 40 && check.right <= title.left && title.right <= date.left;
+    return title.height > 40 && check.right <= title.left && title.bottom <= date.top && Math.abs(title.left - date.left) < 1;
   }));
   if (process.env.TODO_SCREENSHOT) await dark.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-dark.png") });
   await dark.emulateMedia({ contrast: "more" });
-  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(17, 24, 34)");
+  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(30, 30, 32)");
   await dark.emulateMedia({ forcedColors: "active" });
   assert.equal(await dark.locator(".task-check").first().evaluate(node => getComputedStyle(node).appearance), "auto");
   await dark.close();
@@ -3326,7 +3561,7 @@ async function run() {
     await fallback.locator(`.todo[data-material='${expected}']`).waitFor();
     if (expected === "opaque") {
       const actual=await fallback.locator(".todo").evaluate(node=>({background:getComputedStyle(node).backgroundColor,opacity:getComputedStyle(node).opacity}));
-      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(17, 24, 34)":"rgb(248, 250, 252)",opacity:"1"});
+      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(30, 30, 32)":"rgb(250, 250, 251)",opacity:"1"});
     }
     if (material === "unknown") {
       await fallback.evaluate(() => {

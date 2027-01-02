@@ -45,5 +45,6 @@ export const shortcutApi = {
   expand: (contentHeight: number | null) =>
     invoke<void>("quick_entry_expand", { expanded: contentHeight !== null, contentHeight }),
   hide: (pendingReceipt: boolean) => invoke<void>("hide_quick_entry",{pendingReceipt}),
+  quickAutomation: (automationCommand: string) => invoke<void>("hide_quick_entry", { pendingReceipt: false, automationCommand }),
   configureYunxiao: () => invoke<void>("hide_quick_entry", { pendingReceipt: false, openConnections: true }),
 };

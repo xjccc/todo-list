@@ -35,7 +35,7 @@ function stop(link: BugLink, event: MouseEvent, confirm = false) {
   <details :open="!collapsed" @toggle="selected=undefined" @pointerdown.capture="locked && guard()">
     <summary>云效联动（{{ links.length }}）</summary>
     <section v-for="link in links" :key="link.taskId" :aria-label="link.number">
-      <div class="heading"><strong>{{ link.number }}</strong><span :class="{ danger: /失败|待核对/.test(link.status) }">{{ link.status }}</span></div>
+      <div class="link-heading"><strong>{{ link.number }}</strong><span :class="{ danger: /失败|待核对/.test(link.status) }">{{ link.status }}</span></div>
       <div :title="link.url">{{ link.title }}</div>
       <p v-if="link.detail">{{ link.detail }}</p>
       <template v-if="active(link)">
@@ -54,7 +54,7 @@ function stop(link: BugLink, event: MouseEvent, confirm = false) {
 
 <style scoped>
 section { margin-top: 7px; user-select: text; }
-.heading { display: flex; justify-content: space-between; gap: 6px; color: var(--brand-ink); }
-.heading span { flex: none; max-width: 60%; font-size: 12px; }
+.link-heading { display: flex; justify-content: space-between; gap: 6px; }
+.link-heading span { flex: none; max-width: 60%; font-size: 12px; }
 .danger { color: var(--danger); }
 </style>

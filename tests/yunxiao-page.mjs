@@ -654,15 +654,161 @@ try {
     await untouched(task(status(pendingState, "处理中")), "STATUS_UNSUPPORTED");
     assert.deepEqual(await events(), []);
   }
+  // A task already in progress needs no transition at paste time. The visible
+  // status is sufficient, even when the menu is mounted lazily on first click.
+  const taskWithStart = control => taskMarkup(control).replace('<input type="date">', '<input type="date" value="2026-12-29">');
+  const finishRequest = task({ ...date(active, "plannedFinish"), requiredStatus:"已完成" });
   for (const control of [
     '<button aria-haspopup="listbox">处理中</button>',
-    pending.replace('value="doing"', 'selected value="doing"').replace('value="done"','disabled value="done"'),
+    '<span style="cursor:pointer">处理中</span>',
+    '<div role="combobox" aria-expanded="false">处理中</div>',
+    '<button class="next-menu-btn" aria-haspopup="true"><span>处理中</span></button>',
   ]) {
-    await render(taskMarkup(control).replace('<input type="date">', '<input type="date" value="2026-12-29">'));
-    assert.deepEqual(await previewTask(), { ...active, blocked:"TASK_STATUS" });
-    await untouched(task({ ...date(active, "plannedFinish"), requiredStatus:"已完成" }), "STATUS_UNSUPPORTED");
+    await render(taskWithStart(control));
+    assert.deepEqual(await previewTask(), { ...active, taskStart:"处理中" });
+    assert.deepEqual(await readTask(), active);
     assert.deepEqual(await events(), []);
   }
+  await render(taskWithStart('<span>处理中</span>'));
+  assert.deepEqual(await previewTask(), { ...active, taskStart:"处理中" });
+  await untouched(finishRequest, "STATUS_UNSUPPORTED");
+  await untouched(task(status(active,"已完成")), "STATUS_UNSUPPORTED");
+  assert.deepEqual(await events(), []);
+  await render(taskMarkup('<span>处理中</span>'));
+  assert.equal((await previewTask()).blocked, "TASK_STATUS");
+  const disabledDone = pending.replace('value="doing"', 'selected value="doing"').replace('value="done"','disabled value="done"');
+  await render(taskWithStart(disabledDone));
+  assert.deepEqual(await previewTask(), { ...active, taskStart:"处理中" });
+  await untouched(finishRequest, "STATUS_UNSUPPORTED");
+  await untouched(task(status(active,"已完成")), "STATUS_UNSUPPORTED");
+  for (const control of [
+    '<button disabled>处理中</button>', '<span aria-readonly="true">处理中</span>',
+    '<button aria-haspopup="true" class="next-disabled">处理中</button>',
+    '<button>处理中</button><button aria-label="其他操作"></button>',
+    '<button aria-haspopup="true">待验收</button>',
+  ]) {
+    await render(taskWithStart(control));
+    assert.ok((await previewTask()).blocked);
+    assert.deepEqual(await events(), []);
+  }
+  await render(taskWithStart('<button>已取消</button>'));
+  assert.equal((await previewTask()).blocked, "TASK_CANCELLED");
+  await render(taskWithStart('<button>已完成</button>'));
+  assert.deepEqual(await previewTask(), { ...active, status:"已完成" });
+
+  const renderTaskMenu = async (label, options) => {
+    const button = '<button id="workflow" aria-haspopup="menu" aria-controls="choices" aria-expanded="false">' + label + '</button>';
+    await render(label === "待处理" ? taskMarkup(button) : taskWithStart(button));
+    await page.evaluate(html => {
+      const trigger = document.getElementById("workflow");
+      trigger.onclick = () => {
+        const close = () => {
+          document.getElementById("choices").remove();
+          trigger.setAttribute("aria-expanded", "false");
+        };
+        if (document.getElementById("choices")) return close();
+        trigger.setAttribute("aria-expanded", "true");
+        document.body.insertAdjacentHTML("beforeend", '<div role="menu" id="choices">' + html + '</div>');
+        for (const item of document.querySelectorAll("#choices > *")) item.onclick = () => {
+          trigger.textContent = item.querySelector("span")?.textContent || item.textContent;
+          close();
+        };
+      };
+    }, options);
+  };
+  const doneOption = '<div role="menuitem" id="finishTask">已完成</div>';
+  const checkFinish = { ...finishRequest, phase:"checkStatus" };
+  const dateReady = { ...finishRequest, phase:"dateReady" };
+  for (const [options, reason] of [
+    [doneOption + doneOption, "AMBIGUOUS"],
+    ['<div role="menuitem">部分已完成</div>', "STATUS_UNSUPPORTED"],
+    ['<div role="option" aria-disabled="true">已完成</div>', "BLOCKED"],
+    ['<div role="option" data-workitem-id="other">已完成</div>', "CHANGED"],
+  ]) {
+    await renderTaskMenu("处理中", options);
+    assert.deepEqual(await invoke(finishRequest), { next:"checkStatus" });
+    await untouched(checkFinish, reason);
+    assert.equal(await page.locator("#finish input").inputValue(), "");
+    assert.equal(await page.locator("#workflow").textContent(), "处理中");
+  }
+  await renderTaskMenu("处理中", doneOption);
+  await untouched(dateReady, "CHANGED");
+  assert.deepEqual(await invoke(finishRequest), { next:"checkStatus" });
+  await untouched(task(status(active,"已完成","statusOption")), "CHANGED");
+  assert.deepEqual(await invoke(checkFinish), { next:"dateReady" });
+  assert.deepEqual(await invoke(dateReady), sent);
+  await untouched(dateReady, "CHANGED");
+  const finishing = { ...active, plannedFinish:tomorrow };
+  assert.deepEqual(await readTask(), finishing);
+  assert.deepEqual(await invoke(task(status(finishing,"已完成"))), { next:"statusOption" });
+  assert.deepEqual(await invoke(task(status(finishing,"已完成","statusOption"))), sent);
+  assert.deepEqual(await readTask(), { ...finishing, status:"已完成" });
+  assert.equal((await events()).filter(([type,id]) => type === "click" && id === "finishTask").length, 1);
+
+  // A non-native date picker adds a third phase after checking and closing
+  // the status menu. Keep the original start, even when both dates are past.
+  await renderTaskMenu("处理中", doneOption);
+  await page.evaluate(() => {
+    document.querySelector("#start input").value = "2026-12-22";
+    const finish = document.getElementById("finish");
+    finish.innerHTML = '<button aria-controls="calendar">2026-12-22</button>';
+    finish.firstChild.onclick = () => {
+      document.body.insertAdjacentHTML("beforeend", '<div role="grid" id="calendar"><button title="2026-12-30">30</button></div>');
+      document.querySelector("#calendar button").onclick = () => {
+        finish.firstChild.textContent = "2026-12-30";
+        document.getElementById("calendar").remove();
+      };
+    };
+  });
+  const past = { ...active, plannedStart:"2026-12-22", plannedFinish:"2026-12-22" };
+  assert.deepEqual(await previewTask(), { ...past, taskStart:"处理中" });
+  assert.deepEqual(await events(), []);
+  const finishDate = phase => ({ ...finishRequest, expected:past, phase });
+  assert.deepEqual(await invoke(finishDate()), { next:"checkStatus" });
+  assert.deepEqual(await invoke(finishDate("checkStatus")), { next:"dateReady" });
+  assert.deepEqual(await invoke(finishDate("dateReady")), { next:"dateOption" });
+  assert.deepEqual(await invoke(finishDate("dateOption")), sent);
+  assert.deepEqual(await readTask(), { ...past, plannedFinish:tomorrow });
+
+  const doingOption = '<li class="next-menu-item" role="option"><span class="projex-color-tag-workitemStatus">处理中</span><small>可流转</small></li>';
+  const waiting = { ...pendingState, status:"待处理" };
+  await renderTaskMenu("待处理", doingOption);
+  assert.deepEqual(await previewTask(), { ...waiting, taskStart:"处理中" });
+  assert.deepEqual(await events(), []);
+  assert.deepEqual(await invoke(task(status(waiting,"处理中"))), { next:"statusOption" });
+  assert.deepEqual(await invoke(task(status(waiting,"处理中","statusOption"))), sent);
+  assert.deepEqual(await readTask(), { ...waiting, status:"处理中" });
+  await renderTaskMenu("待处理", doingOption + '<div role="option">进行中</div>');
+  assert.deepEqual(await invoke(task(status(waiting,"处理中"))), { next:"statusOption" });
+  await untouched(task(status(waiting,"处理中","statusOption")), "AMBIGUOUS");
+  await renderTaskMenu("进行中", doneOption);
+  const ongoing = { ...active, status:"进行中" };
+  assert.deepEqual(await previewTask(), { ...ongoing, taskStart:"进行中" });
+  assert.deepEqual(await invoke(task(status(ongoing,"已完成"))), { next:"statusOption" });
+  await page.locator("#workflow").evaluate(el => el.replaceWith(el.cloneNode(true)));
+  await untouched(task(status(ongoing,"已完成","statusOption")), "CHANGED");
+
+  // Detached menus without aria-controls must be attributable to the task.
+  const live = '<button aria-haspopup="true" id="realMenu" class="next-menu-btn">处理中</button>';
+  await render(taskWithStart(live));
+  assert.deepEqual(await previewTask(), { ...active, taskStart:"处理中" });
+  const finishTask = phase => task(status(active, "已完成", phase));
+  assert.deepEqual(await invoke(finishTask()), { next:"statusOption" });
+  assert.deepEqual(await invoke(finishTask("statusOption")), { wait:true });
+  await page.evaluate(html => document.body.insertAdjacentHTML("beforeend", '<div role="menu">' + html + '</div>'), doneOption);
+  await untouched(finishTask("statusOption"), "CHANGED");
+  await page.locator('[role=menu]').evaluate(el => el.remove());
+  await page.evaluate(() => {
+    document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu"><li role="option" class="next-menu-item"><span class="projex-color-tag-workitemStatus">已完成</span></li></ul></div>');
+  });
+  assert.deepEqual(await invoke(finishTask("statusOption")), sent);
+  await renderTaskMenu("处理中", doneOption);
+  await untouched(task(date(active,"plannedFinish")), "STATUS_UNSUPPORTED");
+  assert.deepEqual(await invoke(finishRequest), { next:"checkStatus" });
+  await page.locator("#workflow").evaluate(el => el.textContent = "已取消");
+  await untouched(checkFinish, "CHANGED");
+  assert.equal(await page.locator("#finish input").inputValue(), "");
+
   // Single-field approval does not authorize a lifecycle transition or vice versa.
   const single = args => task({ ...args, singleField:true });
   const trigger = '<button class="next-menu-btn" aria-haspopup="true" id="trigger">未开始</button>';
@@ -746,6 +892,73 @@ try {
   assert.deepEqual(await readTask(), { ...pendingState, effortMinutes:90 });
   await untouched(register("effortSubmit"), "CHANGED");
   assert.deepEqual(await page.evaluate(() => window.submissions), [1.5]);
+  // Requirements can only be changed through manually confirmed edits.
+  const reqUrl = url.replace("/bug/", "/req/");
+  const req = args => ({ url:reqUrl, ...args });
+  await page.evaluate(address => history.replaceState(null, "", address), reqUrl);
+  for (const type of ["任务", "缺陷", "无关需求", "产品类需求说明"]) {
+    await render(markup().replace("缺陷", type));
+    await untouched(req(), "NOT_FOUND");
+    await untouched(req({ ...status(snapshot, "待开发"), singleField:true }), "NOT_FOUND");
+  }
+  const reqMarkup = markup(trigger.replace("未开始","待处理")).replace("缺陷", "产品类需求")
+    .replace("<h1>TEST-123 验收示例</h1>", '<span aria-label="需求编号">TEST-123</span><input aria-label="需求标题" value="验收示例">');
+  await render(reqMarkup);
+  const initialReq = { ...snapshot, status:"待处理" };
+  assert.deepEqual(await invoke(req()), initialReq);
+  await untouched(req({preview:true}), "INVALID");
+  await untouched(req(status(initialReq, "处理中")), "INVALID");
+  await untouched(req(date(initialReq)), "INVALID");
+  await untouched(task(), "CHANGED");
+  await page.locator("#trigger").evaluate((el, html) => {
+    el.onclick = () => {
+      document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu">' + html + '</ul></div>');
+      document.querySelector("li").onclick = () => {
+        el.textContent = "待开发";
+        document.querySelector(".next-overlay-inner").remove();
+      };
+    };
+  }, statusEntry.replace("待验收","待开发"));
+  const editReq = args => req({ ...args, singleField:true });
+  assert.deepEqual(await invoke(editReq(status(initialReq, "待开发"))), { next:"statusOption" });
+  assert.deepEqual(await invoke(editReq(status(initialReq, "待开发", "statusOption"))), sent);
+  const reqState = { ...initialReq, status:"待开发" };
+  assert.deepEqual(await invoke(req()), reqState);
+  await untouched(editReq(date(initialReq)), "CHANGED");
+  assert.deepEqual(await invoke(editReq(date(reqState))), sent);
+  const reqDates = { ...reqState, plannedStart:today };
+  assert.deepEqual(await invoke(editReq({ ...date(reqDates, "plannedFinish"), date:today })), sent);
+  assert.deepEqual(await invoke(req()), { ...reqDates, plannedFinish:today });
+  assert.deepEqual(await page.evaluate(() => window.submissions), []);
+  await render(reqMarkup + '<div class="next-dialog" role="dialog">登录态已过期，请重新登录<button>重新登录</button></div>');
+  await untouched(req(), "LOGIN_REQUIRED");
+  await untouched(editReq(status(initialReq, "待开发")), "LOGIN_REQUIRED");
+  for (const invalid of ["disabled", "extra", "other", ""]) {
+    await render(reqMarkup);
+    await page.locator("#trigger").evaluate((trigger, invalid) => {
+      trigger.onclick = () => {
+        trigger.setAttribute("aria-expanded","true");
+        document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu" role="listbox"><li class="next-menu-item" role="option"><div role="button" class="projex-color-tag-workitemStatus" aria-disabled="false"><span>待开发</span></div></li></ul></div>');
+        const tag = document.querySelector(".projex-color-tag-workitemStatus");
+        if (invalid==="disabled") tag.setAttribute("aria-disabled","true");
+        if (invalid==="extra") tag.insertAdjacentHTML("afterend",'<div role="button">其他</div>');
+        if (invalid==="other") tag.parentNode.insertAdjacentHTML("beforeend", "另一操作");
+        tag.onclick = () => {
+          trigger.textContent="待开发";
+          document.querySelector(".next-overlay-inner").remove();
+        };
+      };
+    },invalid);
+    assert.deepEqual(await invoke(editReq(status(initialReq,"待开发"))),{next:"statusOption"});
+    const select=editReq(status(initialReq,"待开发","statusOption"));
+    if (invalid) await untouched(select, invalid==="extra" ? "AMBIGUOUS" : "BLOCKED");
+    else {
+      assert.deepEqual(await invoke(select),sent);
+      assert.deepEqual(await invoke(req()),reqState);
+    }
+  }
+  await render(reqMarkup.replace('data-workitem-id="task"', 'data-workitem-id="other"'));
+  await untouched(req(), "CHANGED");
   console.log("云效隔离页面通过联动保护、单字段状态菜单、计划日期和默认成员工时登记检查。");
 } finally {
   await browser.close();

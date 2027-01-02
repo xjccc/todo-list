@@ -1,6 +1,9 @@
 <script lang="ts">
+import type { ImageRejection } from "./automationImage";
 export interface DraftFields {
   prompt: string;
+  image?: string;
+  imageRejection?: ImageRejection;
   replacing: boolean;
   direction: number;
   minutes: number | "";
@@ -9,9 +12,10 @@ export interface DraftFields {
 
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
-import { actions, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
+import { actions, backgroundIssue, isFeishuEdit, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
+import { browserStepIssue } from "./browserTask";
 import AutomationReview from "./AutomationReview.vue";
-import { builtinDraft, defaultTableChannel } from "./sessionSteps";
+import { builtinDraft, defaultTableChannel, feishuEditRuleIssue } from "./sessionSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
@@ -32,6 +36,19 @@ const rule = ref<Rule>(structuredClone(props.initial));
 const composer = ref<InstanceType<typeof AutomationComposer>>();
 const composing = ref(props.compose);
 const replacing = ref(props.draft?.replacing ?? !props.compose);
+const backgroundOnly = computed({
+  get: () => rule.value.backgroundOnly === true,
+  set(enabled: boolean) {
+    rule.value.backgroundOnly = enabled;
+    // Only a fresh description has a replaceable placeholder. Preserve a
+    // user's steps, even if a foreground action now blocks the preview.
+    if (composing.value && !replacing.value) {
+      rule.value.steps = [makeStep(enabled ? "ai" : "openUrl")];
+    } else if (enabled) {
+      for (const step of rule.value.steps) step.confirm = true;
+    }
+  },
+});
 const review = ref(false);
 const previewTask = shallowRef<Task>();
 const task = computed(() => review.value ? previewTask.value : props.tasks.find(item => item.id === rule.value.taskId));
@@ -48,10 +65,12 @@ function bindTask(id: string) {
 }
 const fixedTable = computed(() => rule.value.steps.length === 1 && rule.value.steps[0].kind === "feishuTable"
   && rule.value.steps[0].via === "chrome");
-const manualOnly = computed(() => fixedTable.value || rule.value.steps.some(step => step.kind === "yunxiaoEdit"));
+const editingTable = computed(() => rule.value.steps.some(step => isFeishuEdit(step.kind)));
+const singleStep = computed(() => fixedTable.value || editingTable.value);
+const manualOnly = computed(() => singleStep.value || rule.value.steps.some(step => step.kind === "yunxiaoEdit"));
 function updateStep(index: number, step: Step) {
   rule.value.steps[index] = step;
-  if (step.kind === "yunxiaoEdit" || fixedTable.value) {
+  if (step.kind === "yunxiaoEdit" || singleStep.value) {
     rule.value.trigger = "manual";
     rule.value.offsetMinutes = direction.value = 0;
   }
@@ -60,6 +79,9 @@ const timed = computed(() => rule.value.trigger === "due" || rule.value.trigger 
 const scroller = ref<HTMLElement>();
 const stepsPanel = ref<HTMLElement>();
 const prompt = ref(props.draft?.prompt ?? "");
+// The attachment belongs to this in-memory draft only, never the saved rule.
+const image = ref(props.draft?.image ?? "");
+const imageRejection = shallowRef(props.draft?.imageRejection);
 const permissionRevision = ref(0);
 const needsPermission = computed(() => props.plugins?.desktop && rule.value.steps.some(needsDesktopPermission));
 const defaultService = computed(() => props.aiReady ? "provider" : "codex");
@@ -88,7 +110,10 @@ const minutes = ref<number | "">(props.draft?.minutes ?? (Math.abs(rule.value.of
 function snapshot() {
   return {
     initial: structuredClone(toRaw(rule.value)), compose: composing.value,
-    draft: { prompt: prompt.value, replacing: replacing.value, direction: direction.value, minutes: minutes.value },
+    draft: {
+      prompt: prompt.value, image: image.value, imageRejection: imageRejection.value,
+      replacing: replacing.value, direction: direction.value, minutes: minutes.value,
+    },
   };
 }
 defineExpose({ snapshot, generating: computed(() => composer.value?.busy) });
@@ -97,7 +122,7 @@ watch([direction, minutes, timed], () => {
   rule.value.offsetMinutes = timed.value ? direction.value * Number(minutes.value) : 0;
 });
 const invalidField = ref("");
-watch([rule, prompt], () => {
+watch([rule, prompt, image], () => {
   invalidField.value = "";
   emit("dirty");
 }, { deep: true });
@@ -122,15 +147,23 @@ function showInvalid(event: Event) {
 }
 const reason = computed(() => {
   const draft = rule.value;
+  if (draft.backgroundOnly) {
+    const problem = backgroundIssue(draft.steps);
+    if (problem) return problem;
+  }
   if (!draft.name.trim()) return "请填写操作名称";
   if (props.canBind && !rule.value.taskId) return taskOptions.value.length > 1
     ? "请选择要绑定的待办。" : "请先用「快速录入」创建本地待办，再选择绑定。";
+  if (templateMode.value && editingTable.value) return "请直接在待办上编辑飞书表格，不能存为模板。";
+  const editIssue = feishuEditRuleIssue(draft);
+  if (editIssue) return editIssue;
   if (draft.steps.some(step => step.kind === "feishuTable" && step.text)
     && (!fixedTable.value || draft.workitemId)) return "固定内容填表仅支持单步 Chrome 操作，不能关联云效工作项。";
   if (manualOnly.value && (draft.trigger !== "manual" || draft.offsetMinutes !== 0))
     return fixedTable.value ? "固定内容填表仅支持手动执行。" : "云效编辑仅支持手动执行。";
   for (const [index, step] of draft.steps.entries()) {
-    const problem = yunxiaoEditIssue(step);
+    if (step.kind === "browser" && !draft.backgroundOnly) return "Chrome 后台网页需要开启「仅后台操作」。";
+    const problem = browserStepIssue(step, draft.steps[index - 1]?.kind) || yunxiaoEditIssue(step);
     if (problem) return "第 " + (index + 1) + " 步 · " + problem;
   }
   if (draft.enabled && (!task.value || task.value.completed)) return "任务已完成或删除，可停用或返回删除操作。";
@@ -166,7 +199,7 @@ function move(index: number, delta: number) {
   steps.splice(index + delta, 0, step);
 }
 function add() {
-  rule.value.steps.push(makeStep("openUrl"));
+  rule.value.steps.push(makeStep(rule.value.backgroundOnly ? "ai" : "openUrl"));
   nextTick(() => scroller.value?.scrollTo(0, scroller.value.scrollHeight));
 }
 function confirm(revision: string | null, runNow = false) {
@@ -176,16 +209,19 @@ function confirm(revision: string | null, runNow = false) {
 </script>
 
 <template>
-  <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" :replacing="replacing"
-    :template-mode="templateMode"
-    @edit="edit" @draft="acceptDraft"
+  <AutomationComposer v-if="composing" ref="composer" :background-only="backgroundOnly" :plugins="plugins" v-model="prompt" v-model:image="image"
+    v-model:image-rejection="imageRejection" :replacing="replacing" :template-mode="templateMode"
+    @edit="edit" @draft="acceptDraft" @link="startProposal"
     @yunxiao="startProposal({ name: actions.yunxiaoEdit, trigger: 'manual', offsetMinutes: 0, steps: [makeStep('yunxiaoEdit')] })"
     @builtin="startProposal(builtinDraft($event, 'provider', defaultTableChannel()))">
-    <template v-if="canBind">
-      <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
-      <p v-if="taskOptions.length===1">请先用「快速录入」创建本地待办，再选择绑定。</p>
-    </template>
-    <div v-else class="subject"><UiIcon name="check-square" :size="15"/> {{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</div>
+    <div class="row">
+      <UiSelect v-if="canBind" :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
+      <span v-else class="subject">{{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</span>
+      <label class="checklabel mode" title="开启后不切换窗口，不模拟鼠键，不读写剪贴板">
+        <input class="switch" type="checkbox" v-model="backgroundOnly">仅后台操作
+      </label>
+    </div>
+    <p v-if="canBind && taskOptions.length===1">请先用「快速录入」创建本地待办，再选择绑定。</p>
   </AutomationComposer>
   <AutomationReview v-else-if="review" :plugins="plugins" v-model="rule" :template-mode="templateMode" :task="previewTask" :reason="reason" :saving="saving"
     @modify="modify" @save="confirm" @share="emit('share', $event)"/>
@@ -196,6 +232,10 @@ function confirm(revision: string | null, runNow = false) {
         <button class="jump" type="button" @click="jumpToSteps">跳至步骤（{{ rule.steps.length }}）<UiIcon name="arrow-down" :size="14"/></button>
       </div>
       <section>
+        <div class="row">
+          <label class="checklabel mode"><input class="switch" type="checkbox" v-model="backgroundOnly">仅后台操作</label>
+          <small :class="backgroundOnly ? 'subject' : 'warning'">{{ backgroundOnly ? "不切窗，逐步确认" : "可授权前台操作" }}</small>
+        </div>
         <label v-if="canBind">绑定待办
           <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
         </label>
@@ -218,29 +258,31 @@ function confirm(revision: string | null, runNow = false) {
         </template>
         <label class="checklabel" v-if="rule.taskId"><input class="switch" type="checkbox" v-model="rule.enabled">启用操作</label>
       </section>
-      <AutomationLink v-if="!fixedTable || rule.workitemId || rule.requireStatus" v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
+      <AutomationLink v-if="!singleStep || rule.workitemId || rule.requireStatus" v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
-        <button v-if="!templateMode && plugins?.feishu && rule.steps.length===1 && rule.steps[0].kind==='openUrl' && !rule.steps[0].url"
+        <button v-if="!templateMode && plugins?.feishu && rule.steps.length===1 && (rule.steps[0].kind==='openUrl' && !rule.steps[0].url
+          || rule.steps[0].kind==='ai' && rule.steps[0].text===makeStep('ai').text)"
           type="button" class="add" @click="startProposal(builtinDraft('fixed', 'provider', 'chrome'))">
           <UiIcon name="rows" :size="14"/> 固定内容填表
         </button>
         <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
         <AutomationStep v-for="(step, index) in rule.steps" :key="index" :model-value="step" @update:model-value="updateStep(index, $event)" :task-id="rule.taskId"
-          :plugins="plugins" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
+          :background-only="rule.backgroundOnly" :plugins="plugins" :template-mode="templateMode" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />
       </div>
-      <button v-if="!fixedTable && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
+      <button v-if="!singleStep && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
     </div>
     <p role="alert" v-if="reason || invalidField" class="panel-error">{{ reason || invalidField }}</p>
     <footer>
-      <button type="button" v-if="templateMode" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
+      <button type="button" v-if="templateMode && !editingTable" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
       <button type="submit" class="primary" :disabled="saving || !!reason">预览操作</button>
     </footer>
   </form>
 </template>
 
 <style scoped>
+.mode { flex: none; font-size: 12px; gap: 5px; }
 .editor { display: flex; flex-direction: column; min-height: 0; gap: 7px; }
 .panel-error { flex: none; padding-block: 5px; }
 .trigger, .offset, .row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }
@@ -248,7 +290,7 @@ function confirm(revision: string | null, runNow = false) {
 .offset { justify-content: flex-end; }
 .offset input { width: 93px; }
 .jump { padding: 4px; color: var(--brand-ink); font-size: 12px; }
-.subject { color: var(--brand-ink); }
+.subject { color: var(--muted); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .steps { display: grid; gap: 9px; grid-template-columns: minmax(0, 1fr); }
 .add { flex: none; color: var(--brand-ink); }
 </style>

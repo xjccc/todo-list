@@ -93,16 +93,8 @@ impl Field {
         Ok(field)
     }
 
-    pub(super) fn after_focus(
-        &self,
-        driver: &impl Driver,
-        step: &Step,
-        raised: bool,
-    ) -> Result<Control> {
-        self.checked(driver, Self::observe(driver, step)?, raised)
-    }
-
-    fn checked(&self, driver: &impl Driver, fresh: Self, raised: bool) -> Result<Control> {
+    pub(super) fn after_focus(&self, driver: &impl Driver, step: &Step) -> Result<Control> {
+        let fresh = Self::observe(driver, step)?;
         if fresh.detail != self.detail {
             if !self.control.web_field
                 || !self.control.in_document
@@ -112,66 +104,21 @@ impl Field {
                 return Err(approval::focus_reason(&self.detail, &fresh.detail));
             }
             approval::check_after_focus(&self.view, &fresh.view)?;
-        }
-        if raised && !fresh.control.window_focused {
-            return Err("前台与目标窗口的焦点不一致，未发送正文（FRONT_WINDOW_UNVERIFIED）".into());
-        }
-        if raised || fresh.detail != self.detail {
             live_focus(driver, &self.control)
                 .map_err(|_| "聚焦后无法核实原控件焦点，未发送正文（FOCUS_TARGET_CHANGED）")?;
         }
         Ok(fresh.control)
     }
-
-    // AXFocused can be processed asynchronously. If Todo was still in front
-    // at the first observation, bracket the fresh snapshot with a second read.
-    // A late activation invalidates that snapshot, never the one-write limit.
-    fn resolve_focused(
-        &self,
-        driver: &impl Driver,
-        step: &Step,
-        original: &FrontWindow,
-    ) -> Result<(Control, FrontWindow)> {
-        let target = &self.view.owner.window;
-        let current = original.after_focus(driver, target)?;
-        if !current.is_todo() {
-            return Ok((
-                self.after_focus(driver, step, current != *original)?,
-                current,
-            ));
-        }
-        super::ready(driver)?;
-        let (view, check) = super::capture_once(driver, &step.app).map_err(|e| e.detail)?;
-        let fresh = self.checked(driver, Self::from_view(view, step)?, false)?;
-        let settled = current.after_focus(driver, target)?;
-        if settled != current {
-            return Ok((self.after_focus(driver, step, true)?, settled));
-        }
-        // Stable app-scoped focus alone cannot establish a global activation.
-        // A transition *during* the snapshot still invalidates its references.
-        if check == super::discovery::WindowCheck::GainedFocus {
-            return Err("前台与目标窗口的焦点不一致，未发送正文（FRONT_WINDOW_UNVERIFIED）".into());
-        }
-        Ok((fresh, current))
-    }
 }
 
-#[cfg(test)]
+// All semantic web writes use the existing in-app focus or an empty selection.
+// A focus request can raise the target even without --headed, so only the
+// separate, explicitly authorized foreground::input route may issue one.
 pub(super) fn write(
     driver: &impl Driver,
     step: &Step,
     text: &str,
     preview: &str,
-) -> Reply<Outcome> {
-    write_mode(driver, step, text, preview, false)
-}
-
-pub(super) fn write_mode(
-    driver: &impl Driver,
-    step: &Step,
-    text: &str,
-    preview: &str,
-    background_only: bool,
 ) -> Reply<Outcome> {
     if step.kind != Kind::AppFill || !step.confirm || !input::single_line(text) {
         return Err(Blocked("后台定位填写条件已变化，未发送正文".into()));
@@ -179,41 +126,25 @@ pub(super) fn write_mode(
     let initial = Field::approved(driver, step, preview).map_err(Blocked)?;
     ready(driver, &initial.control).map_err(Blocked)?;
     let target = &initial.view.owner.window;
-    let original = FrontWindow::read(driver, target).map_err(Blocked)?;
-    let (fresh, pinned) =
+    let pinned = FrontWindow::read(driver, target).map_err(Blocked)?;
+    let fresh =
         if initial.control.field_focused || has_focus(driver, &initial.control).map_err(Blocked)? {
-            // No focus request was sent. Require the original strict binding.
-            (
-                Field::approved(driver, step, preview)
-                    .map_err(Blocked)?
-                    .control,
-                original,
-            )
-        } else if background_only {
+            Field::approved(driver, step, preview)
+                .map_err(Blocked)?
+                .control
+        } else {
             // A zero-length selection does not request AXFocused or send input.
             // Its effect is provider-dependent, so re-check both focus scopes.
-            original.recheck(driver, target).map_err(Blocked)?;
+            pinned.recheck(driver, target).map_err(Blocked)?;
             let selector = super::flow::field_selector(&initial.view, &initial.control)
                 .ok_or_else(|| {
                     Blocked("无法确认输入框标识，未发送正文（CARET_TARGET_CHANGED）".into())
                 })?;
             driver.place_caret(target, &selector).map_err(Blocked)?;
-            original.recheck(driver, target).map_err(Blocked)?;
-            let fresh = initial.after_focus(driver, step, false).map_err(Blocked)?;
+            pinned.recheck(driver, target).map_err(Blocked)?;
+            let fresh = initial.after_focus(driver, step).map_err(Blocked)?;
             live_focus(driver, &initial.control).map_err(Blocked)?;
-            (fresh, original)
-        } else {
-            let focus: input::WriteReceipt = driver
-                .invoke(&["focus", &initial.control.reference], None)
-                .map_err(|e| Blocked(format!("未能确认控件已聚焦，未发送正文\n{}", e.message())))?;
-            if !focus.focus_sent() {
-                return Err(Blocked(
-                    "应用内聚焦未核实，未发送正文（FOCUS_UNVERIFIED）".into(),
-                ));
-            }
-            initial
-                .resolve_focused(driver, step, &original)
-                .map_err(Blocked)?
+            fresh
         };
     ready(driver, &fresh).map_err(Blocked)?;
     if !fresh.field_focused {

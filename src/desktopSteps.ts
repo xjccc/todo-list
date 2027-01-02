@@ -31,11 +31,11 @@ const keyNote = "Mac 使用 cmd，Windows 使用 ctrl。回车等按键可能直
 
 const catalog = {
   appFill: { ...control, label: "填入应用内容", parameter: { label: "填入内容", variables: true },
-    note: "「后台定位填写」不主动切窗、不模拟按键。目标窗口自行前置时仍写入原控件，切到其他窗口或目标变化时停止。「后台替换」会覆盖原值，应用可能自动保存。" },
+    note: "默认后台填写，不主动聚焦或切窗。无法核对目标时停止。仅本次明确授权前台输入后才切窗模拟按键。仅后台操作只会填入已核实的空框。关闭仅后台后，「后台替换」会覆盖原值，应用可能自动保存。" },
   appClick: { ...control, label: "点击应用控件", note: clickNote },
   appClear: { ...control, label: "清空输入框", note: "将清空原有文字，应用可能自动保存。" },
   appSelect: { ...control, label: "选择选项", parameter: option, note: "后台选择，无法确认选项时停止。" },
-  appFocus: { ...control, label: "聚焦控件", note: "Mac 请求应用内聚焦，应用可能自行切窗。Windows 需要前台操作，会切到目标窗口。" },
+  appFocus: { ...control, label: "聚焦控件", foreground: true, note: "聚焦控件可能切换到目标窗口，需本次确认。" },
   appCheckOn: { ...control, label: "勾选应用控件" },
   appCheckOff: { ...control, label: "取消勾选应用控件" },
   appExpand: { ...control, label: "展开应用控件" },

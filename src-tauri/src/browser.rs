@@ -1,5 +1,5 @@
-//! Only explicit HTTPS links reach Chrome. Draft contents stay out of URLs
-//! and process arguments, and reach the extension via a user-initiated paste.
+//! Legacy open-link and manual prefill actions. Chrome background jobs use
+//! the separately authorized browser_tasks path.
 #[path = "browser/chrome.rs"]
 pub(crate) mod chrome;
 

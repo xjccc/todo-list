@@ -15,6 +15,7 @@ use url::Url;
 mod yunxiao;
 #[path = "integrations/yunxiao_chrome.rs"]
 pub(crate) mod yunxiao_chrome;
+pub(crate) use yunxiao::validate_edit_url;
 pub use yunxiao::{BugAction, BugPreview, BugReceipt, parse_bug_url};
 pub use yunxiao::{Item, PipelineState, check_id, check_pipeline};
 

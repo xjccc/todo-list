@@ -158,7 +158,7 @@ watch([() => props.value, () => props.time], () => {
       {{ shortDateLabel(value, today, completed, time, now) }}
       <UiIcon v-if="draft" name="chevron-down" :size="14" />
     </button>
-    <AnchoredPopover v-if="open && trigger" :anchor="trigger" label="选择日期" :width="258" align-end @dismiss="close">
+    <AnchoredPopover v-if="open && trigger" :anchor="trigger" label="选择日期" :width="276" align-end @dismiss="close">
       <div v-if="stale" class="custom-date">
         <p role="alert">截止日期或时间已在其他窗口更改，请重新选择。</p>
         <div class="date-options"><button ref="staleClose" class="primary" @click="close(true)">关闭</button></div>
@@ -187,7 +187,9 @@ watch([() => props.value, () => props.time], () => {
       <template v-else>
         <div class="calendar-header">
           <button type="button" aria-label="上个月" :disabled="!canPrevious" @click="shiftMonth(-1)"><UiIcon name="chevron-left" /></button>
-          <button class="month-title" type="button" aria-label="输入日期" @click="enterDate()" title="输入指定日期">{{ monthTitle }}</button>
+          <button class="month-title" type="button" aria-label="输入日期" @click="enterDate()" title="输入指定日期">
+            {{ monthTitle }}<UiIcon name="chevron-down" :size="13" />
+          </button>
           <button type="button" aria-label="下个月" :disabled="!canNext" @click="shiftMonth(1)"><UiIcon name="chevron-right" /></button>
         </div>
         <div ref="grid" class="calendar-grid" :class="{ 'six-weeks': days.length > 35 }" @keydown="moveDay">
@@ -221,24 +223,30 @@ watch([() => props.value, () => props.time], () => {
 .date-control { display: grid; justify-items: end; min-width: 0; }
 .date-button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  min-height: 30px; max-width: 100%; padding: 3px 4px; border-radius: 9px;
+  min-height: 30px; max-width: 100%; padding: 3px 4px;
   color: var(--muted); white-space: nowrap; font-size: 13px; font-weight: 450;
   font-variant-numeric: tabular-nums;
 }
-.date-button.with-icon { padding-inline: 8px; font-size: 13px; border-radius: 9px; background: var(--brand-soft); color: var(--brand-ink); }
-.date-button.with-icon:enabled:hover { box-shadow: inset 0 0 0 1px var(--brand); }
+.date-button:focus-visible { outline-offset: 0; }
+.date-button.with-icon { padding-inline: 8px; color: var(--brand-ink); }
+.date-button.with-icon:enabled:hover { background: var(--hover); }
 .date-button.today:not(.with-icon, .overdue) { color: var(--brand-ink); }
 .date-button[aria-expanded="true"] { background: var(--soft); box-shadow: inset 0 0 0 1px var(--line); }
+.date-button.with-icon[aria-expanded="true"] { background: var(--selection-bg); }
 .date-button.overdue { color: var(--danger); font-weight: 550; }
 .calendar-header, .custom-date header { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
 .calendar-header button, .custom-date header button { display: grid; place-items: center; width: 30px; height: 29px; padding: 0; }
-.calendar-header .month-title { width: auto; font-size: 16px; font-weight: 620; padding: 0 8px; }
+.calendar-header .month-title {
+  display: flex; gap: 4px; width: auto; font-size: 14px; font-weight: 600;
+  font-variant-numeric: tabular-nums; padding: 0 8px;
+}
+.calendar-header .ui-icon { color: var(--muted); }
 .calendar-grid {
   display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); place-items: center;
   font-size: 14px; font-variant-numeric: tabular-nums;
 }
 .calendar-grid small, .calendar-grid button { display: grid; place-items: center; line-height: 1; }
-.calendar-grid small { font-size: 13px; color: var(--muted); height: 27px; }
+.calendar-grid small { font-size: 12px; color: var(--muted); height: 27px; }
 .calendar-grid button {
   width: 28px; height: 28px; padding: 0;
   border: 1px solid transparent; border-radius: 50%;
@@ -246,35 +254,33 @@ watch([() => props.value, () => props.time], () => {
 .calendar-grid button.current { border-color: var(--accent); color: var(--accent); font-weight: 650; }
 .calendar-grid button.selected { background: var(--accent-fill); color: var(--accent-text); border-color: transparent; font-weight: 650; }
 .calendar-grid button:focus-visible { outline-offset: 0; }
+.calendar-grid button.selected:focus-visible { outline-color: var(--accent-text); outline-offset: -3px; }
 .date-options { display: flex; gap: 10px; }
-.date-options button { flex: 1; font-size: 14px; font-weight: 550; padding: 6px 2px; min-height: 35px; border-radius: 10px; }
-.date-options button:where(:not(.primary)) { background: var(--subtle); border: 1px solid var(--line); box-shadow: var(--control-shadow); }
-.date-options button.active { background: var(--tint); border-color: var(--tint-line); color: var(--accent); }
-.date-options button:not(.primary):enabled:hover { border-color: var(--tint-line); background-color: var(--hover); }
+.date-options button { flex: 1; font-size: 13px; font-weight: 500; padding: 6px 2px; min-height: 35px; }
+.date-options button:where(:not(.primary)) { background: var(--subtle); border: 1px solid var(--line); }
+.date-options button.active { background: var(--selection-bg); border-color: var(--selection-border); color: var(--selection-fg); font-weight: 600; }
+.date-options button:not(.primary):enabled:hover { border-color: var(--control-border); }
 /* 两排同为四项时共用列宽，保留右侧时分和左侧「10 分钟后」的空间。 */
 .calendar-shortcuts, .reschedule:has(> :nth-child(4)) {
-  display: grid; grid-template-columns: 1fr .7fr 1fr 1fr; gap: 4px;
+  display: grid; grid-template-columns: 1fr .74fr 1fr 1.08fr; gap: 4px;
 }
 .calendar-shortcuts {
   padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--line);
 }
-.calendar-shortcuts button { font-size: 13px; min-height: 31px; white-space: nowrap; padding-block: 4px; }
+.calendar-shortcuts button { min-height: 31px; white-space: nowrap; padding-block: 4px; }
 .calendar-shortcuts .time-entry {
   display: flex; align-items: center; justify-content: center; gap: 3px;
   padding-inline: 2px; font-variant-numeric: tabular-nums;
 }
 .custom-date { padding: 2px 6px 6px; }
 .custom-date header { margin: 0 0 10px; }
-.custom-date header button { color: var(--muted); border-radius: 50%; }
-.custom-date strong { font-size: 17px; font-weight: 640; }
+.custom-date header button { color: var(--muted); }
+.custom-date strong { font-size: 16px; font-weight: 600; }
 .custom-date input:not([type=checkbox]) {
   width: 100%; min-height: 36px; padding: 4px 10px; text-align: left;
-  background: var(--field); border: 1px solid var(--line); border-radius: 10px;
-  font-size: 15px; font-variant-numeric: tabular-nums; caret-color: var(--focus);
+  background: var(--field); border: 1px solid var(--outline);
+  font-size: 14px; font-variant-numeric: tabular-nums; caret-color: var(--focus);
 }
-.custom-date input::-webkit-date-and-time-value { text-align: left; margin: 0; }
-.custom-date input::-webkit-datetime-edit { padding: 0; }
-.custom-date input::-webkit-calendar-picker-indicator { margin: -4px; padding: 4px; }
 .custom-date input:not([type=checkbox]):focus {
   outline: 2px solid var(--focus); outline-offset: -2px;
 }
@@ -302,6 +308,7 @@ watch([() => props.value, () => props.time], () => {
 }
 @media (forced-colors: active) {
   .calendar-grid button.selected, .calendar-shortcuts button.active { border-color: Highlight; }
+  .calendar-grid button.selected:focus-visible { outline-color: Highlight; }
 }
 @media (max-height: 510px) {
   .calendar-grid button { width: 26px; height: 26px; }

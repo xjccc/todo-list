@@ -1,11 +1,17 @@
 //! Chrome is a separate delivery channel. Only the native host decides
 //! where to write. Neither the site nor the model can supply executable code.
 use super::{
-    Delivery, Request, clean, fingerprint,
+    Delivery, PastePolicy, Request, clean,
+    edit::{self, CellWrite},
+    fingerprint,
     grid::{Sheet, Write},
     validate_chrome,
 };
-use crate::{desktop_actions::GridWindow, storage::Result};
+use crate::{
+    automation_plan::{Kind, Step},
+    desktop_actions::GridWindow,
+    storage::Result,
+};
 
 #[path = "canvas.rs"]
 pub(super) mod canvas;
@@ -88,10 +94,16 @@ impl Tab {
         allow_open: bool,
     ) -> Result<(Self, Page)> {
         validate_chrome(url)?;
-        let reply = send(
-            driver,
-            json!({"op":"open","url":url,"allowOpen":allow_open}),
-        )?;
+        Self::inspect_page(driver, allow_open, Self::table_payload(url, request))
+    }
+
+    fn inspect_page(driver: Driver, allow_open: bool, args: Value) -> Result<(Self, Page)> {
+        let url = args["url"].as_str().ok_or(INVALID)?;
+        let mut open = json!({"op":"open","url":url,"allowOpen":allow_open});
+        if args.get("edit").is_some() {
+            open["site"] = json!("feishuDocument");
+        }
+        let reply = send(driver, open)?;
         if reply.opened && !allow_open {
             return Err(CHANGED.into());
         }
@@ -106,8 +118,8 @@ impl Tab {
             if attempt > 0 || reply.opened {
                 thread::sleep(Duration::from_millis(450));
             }
-            let mut payload = tab.payload(request);
-            let seek = allow_open && !clicked && !request.heading.is_empty() && attempt < 8;
+            let mut payload = args.clone();
+            let seek = allow_open && !clicked && payload["heading"] != "" && attempt < 8;
             if seek {
                 payload["catalogue"] = json!("seek");
             } else if clicked {
@@ -144,21 +156,160 @@ impl Tab {
     }
 
     fn payload(&self, request: &Request) -> Value {
-        json!({"url":self.url,"title":request.title,"heading":request.heading,
+        Self::table_payload(&self.url, request)
+    }
+
+    fn table_payload(url: &str, request: &Request) -> Value {
+        json!({"url":url,"title":request.title,"heading":request.heading,
             "headers":request.layout.headers,"sections":request.layout.sections})
     }
 
     fn query(&self, driver: Driver, op: &str, payload: Value) -> Result<Page> {
         let code = format!("({PAGE})({payload})");
-        let reply = send(
-            driver,
-            json!({"op":op,"url":self.url,"tab":self.id,"code":code}),
-        )?;
+        let mut job = json!({"op":op,"url":self.url,"tab":self.id,"code":code});
+        if payload.get("edit").is_some() {
+            job["site"] = json!("feishuDocument");
+        }
+        let reply = send(driver, job)?;
         if reply.tab != self.id || reply.opened {
             return Err(CHANGED.into());
         }
         serde_json::from_str(&reply.result.ok_or(INVALID)?).map_err(|_| INVALID.into())
     }
+}
+
+// Direct edits use the linked page, not a computed child page. The tab's
+// snapshot binds the reviewed cell values and the identities of the controls.
+pub(crate) struct EditPreview {
+    pub(super) detail: String,
+    tab: Tab,
+    args: Value,
+    before: Snapshot,
+    writes: Vec<CellWrite>,
+}
+
+pub(super) fn preview_edit(step: &Step, driver: Driver) -> Result<EditPreview> {
+    inspect_edit(driver, step, false)
+}
+
+fn inspect_edit(driver: Driver, step: &Step, allow_open: bool) -> Result<EditPreview> {
+    if step.via.is_none() {
+        return Err(INVALID.into());
+    }
+    edit::validate(step)?;
+    let mode = match step.kind {
+        Kind::FeishuSetCell => "set",
+        Kind::FeishuAppendCell => "append",
+        Kind::FeishuAddRow => "add",
+        _ => return Err(INVALID.into()),
+    };
+    let args = json!({"edit":mode, "url":step.url,"title":"","heading":step.app});
+    let (tab, page) = Tab::inspect_page(driver, allow_open, args.clone())?;
+    if matches!(&page, Page::Error {error} if error=="CANVAS") {
+        return Err("FEISHU_EDIT_CANVAS".into());
+    }
+    let before = page.grid()?;
+    if !clean(&before.title, 180)
+        || before.mode.is_some()
+        || before.anchor.is_some()
+        || before.stamp.is_empty()
+        || before.stamp.len() > 512_000
+        || !(2..=500).contains(&before.cells.len())
+        || before.writable.len() != before.cells.len()
+        || before
+            .writable
+            .iter()
+            .zip(&before.cells)
+            .any(|(flags, row)| flags.len() != row.len())
+    {
+        return Err(INVALID.into());
+    }
+    let changes = edit::plan(step, &before.cells)?;
+    for write in &changes.writes {
+        if before
+            .writable
+            .get(write.row)
+            .and_then(|r| r.get(write.col))
+            != Some(&true)
+        {
+            return Err("目标单元格不可编辑，请核对表格和权限".into());
+        }
+    }
+    let heading = if step.app.is_empty() {
+        "页面唯一表格"
+    } else {
+        step.app.as_str()
+    };
+    let digest = fingerprint(json!([tab, before, step, changes.writes]));
+    let detail = format!(
+        "Google Chrome · 请核对飞书账号和修改内容，页面可能自动保存\n{}\n{} → {}\n{}\n核对标识 {digest}",
+        tab.url, before.title, heading, changes.detail
+    );
+    let plan = EditPreview {
+        detail,
+        tab,
+        args,
+        before,
+        writes: changes.writes,
+    };
+    if !plan.writes.is_empty() && plan.dispatch(driver, true)? != plan.before {
+        return Err(CHANGED.into());
+    }
+    Ok(plan)
+}
+
+impl EditPreview {
+    fn dispatch(&self, driver: Driver, dry_run: bool) -> Result<Snapshot> {
+        let mut args = self.args.clone();
+        args["writes"] = json!(self.writes);
+        args["expected"] = json!(self.before.stamp);
+        args["dryRun"] = json!(dry_run);
+        self.tab
+            .query(driver, if dry_run { "read" } else { "write" }, args)?
+            .grid()
+    }
+}
+
+pub(super) fn apply_edit(plan: EditPreview, driver: Driver) -> Result<String> {
+    commit_edit(driver, plan)
+}
+
+fn commit_edit(driver: Driver, plan: EditPreview) -> Result<String> {
+    if plan.writes.is_empty() {
+        return Ok("Chrome 已显示相同内容，未重复写入".into());
+    }
+    // Never dispatch again after a missing receipt. Read independently, checking
+    // the entire table so a changed neighbour cannot be reported as a success.
+    let after = plan.dispatch(driver, false).map_err(|_| UNKNOWN)?;
+    let mut expected = plan.before.cells;
+    for change in &plan.writes {
+        expected[change.row][change.col].clone_from(&change.after);
+    }
+    if after.title != plan.before.title
+        || after.cells != expected
+        || after.stamp.is_empty()
+        || after.stamp == plan.before.stamp
+        || after.writable != plan.before.writable
+        || after.mode.is_some()
+        || after.anchor.is_some()
+    {
+        return Err(UNKNOWN.into());
+    }
+    #[cfg(not(test))]
+    thread::sleep(Duration::from_millis(450));
+    if plan
+        .tab
+        .query(driver, "read", plan.args)
+        .and_then(Page::grid)
+        .map_err(|_| UNKNOWN)?
+        != after
+    {
+        return Err(UNKNOWN.into());
+    }
+    Ok(format!(
+        "Chrome 已回读核对 {} 个单元格，请在飞书确认保存状态",
+        plan.writes.len()
+    ))
 }
 
 pub(crate) struct Preview {
@@ -170,18 +321,13 @@ pub(crate) struct Preview {
     pub(super) desktop: Option<GridWindow>,
 }
 
-pub(super) fn preview(
-    request: Request,
-    allow_open: bool,
-    desktop: bool,
-    canvas_allowed: bool,
-) -> Result<Delivery> {
-    inspect(&invoke, request, allow_open, desktop, canvas_allowed)
+pub(super) fn preview(request: Request, driver: Driver, paste: PastePolicy) -> Result<Delivery> {
+    inspect(driver, request, false, paste)
 }
 
 #[cfg(test)]
 fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview> {
-    match inspect(driver, request, allow_open, false, false)? {
+    match inspect(driver, request, allow_open, PastePolicy::DesktopDisabled)? {
         Delivery::Chrome(plan) => Ok(*plan),
         _ => Err(INVALID.into()),
     }
@@ -191,8 +337,7 @@ fn inspect(
     driver: Driver,
     request: Request,
     allow_open: bool,
-    desktop_enabled: bool,
-    canvas_allowed: bool,
+    paste: PastePolicy,
 ) -> Result<Delivery> {
     let (entry, page) = Tab::inspect(driver, &request, &request.url, allow_open)?;
     let (entry, tab, page) = if let Page::Link { link } = page {
@@ -210,8 +355,12 @@ fn inspect(
     };
     // The worker checks the manual plan and its confirmations. Only a
     // directly bound document can be used for a canvas operation.
-    if desktop_enabled
-        && canvas_allowed
+    if paste == PastePolicy::BackgroundOnly
+        && matches!(&page, Page::Error { error } if error == "CANVAS")
+    {
+        return Err("画布表格需要前台操作。仅后台执行已停止，未写入，请手动核对表格。".into());
+    }
+    if paste == PastePolicy::GridAndCanvas
         && entry.is_none()
         && !request.title.is_empty()
         && !request.heading.is_empty()
@@ -248,7 +397,10 @@ fn inspect(
         }
     }
     let desktop = if !writes.is_empty() && before.mode.is_some() {
-        if !desktop_enabled {
+        if paste == PastePolicy::BackgroundOnly {
+            return Err("该网格需要前台粘贴。仅后台执行已停止，未写入，请手动核对表格。".into());
+        }
+        if paste == PastePolicy::DesktopDisabled {
             return Err(
                 "该网格需要桌面操作插件进行分区粘贴，未写入。请在执行中心启用桌面操作后重新预览"
                     .into(),
@@ -310,13 +462,17 @@ fn inspect(
     })))
 }
 
-pub(super) fn apply(plan: Preview, active: impl Fn() -> Result<()>) -> Result<String> {
+pub(super) fn apply(
+    plan: Preview,
+    driver: Driver,
+    active: impl Fn() -> Result<()>,
+) -> Result<String> {
     if let Some(desktop) = &plan.desktop {
         active()?;
         desktop.activate()?;
-        return grid_delivery::paste(&invoke, &plan, active);
+        return grid_delivery::paste(driver, &plan, active);
     }
-    commit(&invoke, plan)
+    commit(driver, plan)
 }
 
 fn commit(driver: Driver, plan: Preview) -> Result<String> {
@@ -397,6 +553,120 @@ mod tests {
             cells[2] = json!(["计划", "复核", ""]);
         }
         json!({"title":"周报","cells":cells,"writable":[[false,false,false],[false,true,true],[false,true,true]],"stamp":"version-1"})
+    }
+
+    #[test]
+    fn direct_edits_bind_the_actual_link_row_and_old_value_and_never_replay() {
+        let step: Step = serde_json::from_value(json!({
+            "kind":"feishuSetCell","via":"chrome","url":"https://team.feishu.cn/docx/demo",
+            "app":"项目组","target":"张三","field":"阶段","text":"已完成"
+        }))
+        .unwrap();
+        for failure in ["none", "lost", "changed"] {
+            let writes = Cell::new(0);
+            let opening = Cell::new(true);
+            let driver = |input: Value| -> Result<Reply> {
+                assert_eq!(input["site"], "feishuDocument");
+                assert_eq!(input["url"], step.url);
+                if input["op"] == "open" {
+                    assert_eq!(input["allowOpen"], opening.get());
+                    return Ok(reply(Value::Null));
+                }
+                assert_eq!(input["tab"], "12/23/34");
+                let args = page_args(&input);
+                assert_eq!(args["heading"], "项目组");
+                assert_eq!(args["title"], "");
+                assert_eq!(args["edit"], "set");
+                assert!(args.get("headers").is_none() && args.get("sections").is_none());
+                if args.get("writes").is_some() {
+                    assert_eq!(args["expected"], "v1");
+                    assert_eq!(
+                        args["writes"],
+                        json!([{"row":1,"col":0,"before":"待处理","after":"已完成"}])
+                    );
+                    assert_eq!(args["dryRun"], input["op"] == "read");
+                }
+                if input["op"] == "write" {
+                    assert!(!opening.get());
+                    writes.set(writes.get() + 1);
+                    if failure == "lost" {
+                        return Err("lost".into());
+                    }
+                }
+                let changed = writes.get() > 0;
+                let value = if changed { "已完成" } else { "待处理" };
+                let stamp = if !changed {
+                    "v1"
+                } else if failure == "changed" && input["op"] == "read" {
+                    "v3"
+                } else {
+                    "v2"
+                };
+                Ok(reply(
+                    json!({"title":"项目清单","cells":[["阶段","姓名"],[value,"张三"]],
+                  "writable":[[false,false],[true,false]],"stamp":stamp}),
+                ))
+            };
+            let preview = inspect_edit(&driver, &step, true).unwrap();
+            assert!(preview.detail.contains("待处理") && preview.detail.contains("已完成"));
+            assert!(preview.detail.contains("项目组") && preview.detail.contains(&step.url));
+            opening.set(false);
+            let fresh = inspect_edit(&driver, &step, false).unwrap();
+            assert_eq!(preview.detail, fresh.detail);
+            assert_eq!(writes.get(), 0);
+            assert_eq!(commit_edit(&driver, fresh).is_ok(), failure == "none");
+            let repeat = inspect_edit(&driver, &step, false).unwrap();
+            assert!(repeat.writes.is_empty());
+            commit_edit(&driver, repeat).unwrap();
+            assert_eq!(writes.get(), 1);
+        }
+    }
+
+    #[test]
+    fn direct_edits_reject_ambiguous_or_incomplete_tables_and_foreign_tabs() {
+        let step: Step = serde_json::from_value(json!({
+            "kind":"feishuAppendCell","via":"chrome","url":ENTRY,
+            "target":"张三","field":"备注","text":"已确认"
+        }))
+        .unwrap();
+        let valid = json!({"title":"项目清单","cells":[["姓名","备注"],["张三","初稿"]],
+            "writable":[[false,false],[false,true]],"stamp":"v1"});
+        let mut duplicate = valid.clone();
+        duplicate["cells"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["张三", ""]));
+        duplicate["writable"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([false, true]));
+        let mut locked = valid.clone();
+        locked["writable"][1][1] = json!(false);
+        for value in [
+            duplicate,
+            locked,
+            json!({"link": CHILD}),
+            json!({"cells":[]}),
+        ] {
+            let driver = |args: Value| {
+                assert_ne!(args["op"], "write");
+                Ok(reply(value.clone()))
+            };
+            assert!(inspect_edit(&driver, &step, false).is_err());
+        }
+        let driver = |args: Value| {
+            let mut output = reply(valid.clone());
+            if args["op"] == "read" {
+                output.tab = "1/2/3".into();
+            }
+            Ok(output)
+        };
+        assert!(inspect_edit(&driver, &step, false).is_err());
+        let original = inspect_edit(&|_| Ok(reply(valid.clone())), &step, false).unwrap();
+        let mut changed = valid;
+        changed["stamp"] = json!("v2");
+        let fresh = inspect_edit(&|_| Ok(reply(changed.clone())), &step, false).unwrap();
+        assert_ne!(original.detail, fresh.detail);
     }
 
     #[test]
@@ -512,6 +782,26 @@ mod tests {
     }
 
     #[test]
+    fn background_only_grid_and_canvas_stop_without_suggesting_frontend_permissions() {
+        let mut grid = snapshot(false);
+        grid["mode"] = json!("paste");
+        grid["anchor"] = json!("stable");
+        for result in [grid, json!({"error":"CANVAS"})] {
+            let driver = |input: Value| {
+                assert!(matches!(input["op"].as_str(), Some("open" | "read")));
+                Ok(reply(result.clone()))
+            };
+            let error = preview(request(), &driver, PastePolicy::BackgroundOnly)
+                .err()
+                .unwrap();
+            assert!(
+                error.contains("仅后台执行已停止") && !error.contains("启用桌面"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn weekly_canvas_preview_is_read_only_and_binds_verified_session_rows() {
         let inspect_calls = Cell::new(0);
         let driver = |input: Value| match input["op"].as_str().unwrap() {
@@ -533,12 +823,17 @@ mod tests {
             req.rows = req.layout.parse_rows(&result).unwrap();
             req
         };
-        for (desktop, manual) in [(false, false), (false, true), (true, false)] {
-            assert!(inspect(&driver, weekly("示例甲"), false, desktop, manual).is_err());
+        for paste in [
+            PastePolicy::DesktopDisabled,
+            PastePolicy::Grid,
+            PastePolicy::BackgroundOnly,
+        ] {
+            assert!(inspect(&driver, weekly("示例甲"), false, paste).is_err());
         }
         assert_eq!(inspect_calls.get(), 0);
-        let original = inspect(&driver, weekly("示例甲"), false, true, true).unwrap();
-        let changed = inspect(&driver, weekly("改变"), false, true, true).unwrap();
+        let original =
+            inspect(&driver, weekly("示例甲"), false, PastePolicy::GridAndCanvas).unwrap();
+        let changed = inspect(&driver, weekly("改变"), false, PastePolicy::GridAndCanvas).unwrap();
         assert!(original.needs_desktop());
         assert!(original.detail().contains("当前 · 第 1 行 · 项目 → 示例甲"));
         assert_ne!(original.detail(), changed.detail());

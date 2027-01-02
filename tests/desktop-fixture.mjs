@@ -60,6 +60,14 @@ export function installDesktopFixture(data = []) {
       switch (command) {
         case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
         case "automation_pending": return 0;
+        case "automation_results": {
+          const rows = structuredClone(state.actionResults ?? []).filter(item => item.seq > args.after);
+          if (state.holdResults) {
+            state.holdResults = false;
+            await new Promise(resolve => state.releaseResults = resolve);
+          }
+          return rows;
+        }
         case "focus_reminder": state.visits=(state.visits??0)+1;return true;
         case "read_reminders": return state.reminders;
         case "set_reminders": state.reminders=args.enabled; return;
@@ -209,6 +217,10 @@ export function installDesktopFixture(data = []) {
           const payload = JSON.parse(JSON.stringify(args));
           const { operationId, operation, day } = payload;
           state.calls.push(structuredClone(payload));
+          if (state.rejectBatch && operation.type === "createBatch") {
+            state.rejectBatch = false;
+            throw "BATCH_REJECTED: 本次没有保存";
+          }
           if(state.rejectAi && operation.type==="applyAi") throw "AI_PLAN_REJECTED: 预览中的任务已发生变化，请重新生成方案";
           if (!state.receipts.has(operationId)) {
             const task = state.tasks.find(({ id }) => id === operation.id);

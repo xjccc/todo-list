@@ -403,9 +403,100 @@ try {
   assert.equal(await page.locator("textarea").first().inputValue(), "恢复草稿");
   assert.equal(await page.locator("input").last().inputValue(), "");
   assert.equal((await events()).filter(e => e === "submit" || e === "click").length, 0);
+  // The Rust planner receives the physical table, including column zero.
+  // Only a confirmed set/append or an atomic check of an entirely blank row
+  // may yield any input events. No weekly date, sections or fixed header order.
+  const roster = `<h2>研发项目</h2>
+    <table><thead><tr><th>负责人</th><th>进展</th><th>备注</th></tr></thead><tbody>
+      <tr><td>陈明</td><td><select><option value="new">待办</option>${option}</select></td>
+        <td contenteditable="true">初稿</td></tr>
+      <tr><td><input value="张三"></td><td><input value="待处理"></td><td><textarea>已接手</textarea></td></tr>
+      <tr><td><input></td><td><select><option value="">请选择</option>${option}</select></td><td><input></td></tr>
+    </tbody></table>`;
+  const edit = { edit: "set", title: "", heading: "研发项目", headers: undefined, sections: undefined };
+  const set = { row: 2, col: 1, before: "待处理", after: "已完成" };
+  const commit = (read, writes) => ({ ...edit, expected: read.stamp, writes, dryRun: false });
+  await render(roster + "<h2>其他组</h2><table></table>", "计划表");
+  const rosterRead = await invoke(edit);
+  assert.deepEqual(rosterRead.cells, [
+    ["负责人", "进展", "备注"], ["陈明", "待办", "初稿"],
+    ["张三", "待处理", "已接手"], ["", "", ""],
+  ]);
+  assert.deepEqual(rosterRead.writable[1], [false, true, true]);
+  const setOne = commit(rosterRead, [set]);
+  await noWrite({ ...edit, heading: "" }, "AMBIGUOUS");
+  await noWrite({ ...setOne, expected: undefined }, "CHANGED");
+  await noWrite({ ...setOne, dryRun: undefined }, "CHANGED");
+  await noWrite({ ...setOne, url: url+"#moved" }, "CHANGED");
+  await noWrite({ ...setOne, title: "其他页面" }, "UNAVAILABLE");
+  for (const change of [{ before: "" }, { row: 0 }, { row: 1, col: 0, before: "陈明" }, { col: 3 }]) {
+    await noWrite(commit(rosterRead, [{ ...set, ...change }]), "UNWRITABLE");
+  }
+  for (const after of ["=1", "＝1", "\u200b=1", "x\ny", " ", "x".repeat(1001)]) {
+    await noWrite(commit(rosterRead, [{ ...set, after }]), "TEXT");
+  }
+  assert.deepEqual(await invoke({ ...setOne, dryRun: true }), rosterRead);
+  assert.deepEqual(await events(), []);
+  const changed = await invoke(setOne);
+  assert.deepEqual(changed.cells[2], ["张三", "已完成", "已接手"]);
+  assert.deepEqual(await invoke(edit), changed);
+  assert.deepEqual(await invoke(setOne), { error:"CHANGED" });
+  assert.deepEqual(await events(), ["input"]);
+  const selectOne = commit(changed,[{row:1, col:1, before:"待办", after:"进行中"}]);
+  assert.deepEqual((await invoke(selectOne)).cells[1], ["陈明","进行中","初稿"]);
+  assert.deepEqual(await events(), ["input", "change"]);
+
+  await render(roster);
+  const append = { ...edit, edit:"append", heading:"" };
+  const appended = { ...append, expected:(await invoke(append)).stamp, dryRun:false };
+  const suffix = { row:1, col:2, before:"初稿", after:"初稿，已确认" };
+  await noWrite({ ...appended, writes:[{ ...suffix, after:"已确认" }] }, "UNWRITABLE");
+  assert.equal((await invoke({ ...appended, writes:[suffix] })).cells[1][2], suffix.after);
+  assert.deepEqual(await events(), ["input"]);
+
+  await render(roster);
+  const add = { ...edit, edit:"add" };
+  const addRow = { ...add, expected:(await invoke(add)).stamp, dryRun:false };
+  const newRow = ["李四", "进行中", "已接手"].map((after,col) => ({ row:3, col, before:"", after }));
+  await noWrite({ ...addRow, writes:[{ row:2, col:0, before:"张三", after:"小王" }] }, "UNWRITABLE");
+  await noWrite({ ...addRow, writes:[newRow[0],newRow[0]] }, "UNWRITABLE");
+  await noWrite({ ...addRow, writes:[newRow[0], { ...newRow[1], after:"不可用选项" }] }, "OPTION");
+  assert.deepEqual((await invoke({ ...addRow, writes:newRow })).cells[3], ["李四", "进行中", "已接手"]);
+  assert.deepEqual(await events(), ["input", "change", "input"]);
+
+  await render(roster);
+  const stale = commit(await invoke(edit),[set]);
+  await page.locator("textarea").evaluate(el => { el.value = "其他人的编辑"; });
+  await noWrite(stale,"CHANGED");
+  await render(roster);
+  const addAgain = { ...addRow, expected:(await invoke(add)).stamp, writes:newRow };
+  await page.locator("tr").last().locator("input").first().evaluate(el => el.addEventListener("input", () => {
+    document.querySelector("textarea").value = "目标已变化";
+  }));
+  assert.deepEqual(await invoke(addAgain),{ error:"CHANGED" });
+  assert.deepEqual(await events(), ["input"]);
+  assert.equal(await page.locator("select").last().inputValue(),"");
+
+  for (const [body,error] of [
+    [roster + roster,"AMBIGUOUS"],
+    [roster.replace("<th>备注","<th>进展"),"AMBIGUOUS"],
+    [roster.replace("<table>",'<table aria-rowcount="999">'),"UNAVAILABLE"],
+    [roster.replace("<td>陈明",'<td rowspan="2">陈明'),"UNAVAILABLE"],
+    [roster.replace("<td>陈明",'<td hidden>陈明'),"UNAVAILABLE"],
+    [roster.replace("<td>陈明",'<td data-formula="1">陈明'),"UNAVAILABLE"],
+    [roster.replace("<input>",'<input type="password">'),"UNWRITABLE"],
+    ["<h2>研发项目</h2><iframe></iframe>","UNAVAILABLE"],
+    ["<h2>研发项目</h2><canvas></canvas>","CANVAS"],
+  ]) {
+    await render(body);
+    await noWrite(edit,error);
+  }
+  await render(root(block.replace("成员甲","研发项目") + roster.slice(roster.indexOf("<table>"))));
+  assert.deepEqual((await invoke(edit)).cells,rosterRead.cells);
+
   await gridCases({ page, render, invoke, form, request, writes, before });
   await canvasCases(page, render, request);
-  console.log("Chrome 本地合成表格通过定位、分区、下拉、空行保护、单次填写与回读验证。");
+  console.log("Chrome 本地合成表格通过标题定位、单元格修改与追加、空行新增、分区、下拉和回读验证。");
 } finally {
   await browser.close();
 }

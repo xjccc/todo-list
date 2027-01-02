@@ -1,0 +1,4 @@
+{
+  "extends": "../../tsconfig.json",
+  "include": ["repeat-preview.ts", "repeat-preview-entry.ts", "repeat-preview.vue"]
+}

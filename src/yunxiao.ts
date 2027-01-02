@@ -13,7 +13,7 @@ export interface BugLink {
 export type BugVia = "chrome" | "api";
 export interface BugPreview {
   via: BugVia;
-  opened?: boolean;
+  opened?: false;
   blocked?: string | null;
   effortMinutes?: number | null;
   pasteWorklog?: boolean;
@@ -34,10 +34,21 @@ export interface BugStart {
 }
 
 // Reject alternate hosts, ports, credentials, escaped paths and query strings.
-export function yunxiaoType(value: string) {
-  const match = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(bug|task)\/[a-zA-Z0-9_-]{1,128}$/.exec(value);
+function workItemType(value: string) {
+  const match = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(bug|task|req)\/[a-zA-Z0-9_-]{1,128}$/.exec(value);
   if (!match) return;
-  return match[1] === "task" ? "任务" : "缺陷";
+  return match[1] === "task" ? "任务" : match[1] === "req" ? "需求" : "缺陷";
+}
+
+// Requirements have their own status workflow. Only explicit manual edits
+// accept their links. Pasting must never enroll them in task/bug sync.
+export function isYunxiaoEditUrl(value: string) {
+  return workItemType(value) !== undefined;
+}
+
+export function yunxiaoType(value: string) {
+  const kind = workItemType(value);
+  return kind === "需求" ? undefined : kind;
 }
 
 export function isBugUrl(value: string) {
@@ -77,7 +88,7 @@ export function isBugLink(value: unknown): value is BugLink {
 function isPreview(value: unknown, via: BugVia): value is BugPreview {
   if (!value || typeof value !== "object" || !("via" in value) || value.via !== via || !("token" in value)) return false;
   if ("windows" in value || "requestId" in value || "partial" in value) return false;
-  if ("opened" in value && (via !== "chrome" || typeof value.opened !== "boolean")) return false;
+  if ("opened" in value && (via !== "chrome" || value.opened !== false)) return false;
   const blocked = "blocked" in value ? value.blocked : null;
   const effort = "effortMinutes" in value ? value.effortMinutes : null;
   if (effort != null && (typeof effort !== "number" || !Number.isSafeInteger(effort) || effort < 0)) return false;
@@ -173,7 +184,7 @@ export async function previewBug(url: string, via: BugVia, browser: YunxiaoBrows
   if (flow === "manual" && result.pasteWorklog !== undefined) throw "云效授权范围异常，请重新读取。";
   if (result.blocked) return result;
   const validStart = result.startStatus === "处理中" || (type === "任务" && result.startStatus === "进行中");
-  const incompletePaste = flow !== "manual" && (typeof result.opened !== "boolean" || typeof result.pasteWorklog !== "boolean"
+  const incompletePaste = flow !== "manual" && (result.opened !== false || typeof result.pasteWorklog !== "boolean"
     || !("plannedStart" in result) || !("plannedFinish" in result));
   if (!validStart || result.doneStatus !== "已完成" || result.status === result.doneStatus || incompletePaste) {
     throw `未能核对${type}状态、日期或来源，本次未联动。`;

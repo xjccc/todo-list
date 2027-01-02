@@ -4,10 +4,17 @@ use crate::{
     automation_plan::{Kind, Rule, Step},
     automation_worker, desktop_actions,
     plugins::Plugins,
-    storage::{Result, Store, Task, automation::Listing},
+    storage::{
+        Result, Task,
+        automation::Listing,
+        automation_activity::ActionResult,
+        automation_history::{Preview, Scope},
+    },
 };
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State, UserAttentionType};
+use tauri::{AppHandle, Manager, State, tray::TrayIcon};
+
+mod attention;
 
 #[tauri::command]
 pub fn automation_list(database: State<Database>) -> Result<Listing> {
@@ -17,6 +24,54 @@ pub fn automation_list(database: State<Database>) -> Result<Listing> {
 #[tauri::command]
 pub fn automation_pending(database: State<Database>) -> Result<i64> {
     database.with(|s| s.pending_actions())
+}
+
+#[tauri::command]
+pub fn automation_results(database: State<Database>, after: i64) -> Result<Vec<ActionResult>> {
+    database.with(|s| s.action_results(after))
+}
+
+#[tauri::command]
+pub fn automation_history_preview(database: State<Database>, scope: Scope) -> Result<Preview> {
+    database.with(|s| s.history_preview(&scope))
+}
+
+#[tauri::command]
+pub fn automation_history_delete(
+    database: State<Database>,
+    scope: Scope,
+    token: String,
+) -> Result<usize> {
+    database.with(|s| s.delete_history(&scope, &token))
+}
+
+#[tauri::command]
+pub async fn automation_login(
+    database: State<'_, Database>,
+    id: i64,
+    expected_detail: String,
+) -> Result<()> {
+    let db = database.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let url = db.with(|s| s.login_target(id, &expected_detail))?;
+        crate::browser::chrome::send(
+            &crate::browser::chrome::invoke,
+            serde_json::json!({"site":"yunxiao","op":"login","url":url}),
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "无法定位云效登录页面，请在原标签登录")?
+}
+
+#[tauri::command]
+pub fn automation_resume(
+    database: State<Database>,
+    id: i64,
+    expected_detail: String,
+    reconcile: Option<bool>,
+) -> Result<()> {
+    database.with(|s| s.resume_action(id, &expected_detail, reconcile.unwrap_or(false)))
 }
 
 #[tauri::command]
@@ -33,15 +88,46 @@ pub fn automation_set_plugins(
     database.with(|s| s.update_plugins(expected, plugins))
 }
 
+// Stored rules predate this setting. Default only a *new* submission to
+// background operation, never reinterpret an existing rule or a queued job.
+fn submitted_rule(mut input: serde_json::Value, expected: Option<&Rule>) -> Result<Rule> {
+    let invalid = || "请重新核对操作配置和执行方式".to_owned();
+    let fields = input.as_object_mut().ok_or_else(invalid)?;
+    fields
+        .entry("backgroundOnly")
+        .or_insert_with(|| expected.is_none_or(|old| old.background_only).into());
+    serde_json::from_value(input).map_err(|_| invalid())
+}
+
+#[test]
+fn default_background_is_applied_at_creation_not_when_reading_old_rules() {
+    let legacy = serde_json::json!({
+        "id":"rule", "taskId":"task", "name":"旧操作", "enabled":true, "trigger":"manual",
+        "offsetMinutes":0,"workitemId":"","requireStatus":"",
+        "steps":[{"kind":"openUrl","url":"https://example.org","confirm":true}]
+    });
+    let old: Rule = serde_json::from_value(legacy.clone()).unwrap();
+    let new = submitted_rule(legacy.clone(), None).unwrap();
+    assert!(new.background_only && new.validate().is_err());
+    assert_eq!(submitted_rule(legacy.clone(), Some(&old)).unwrap(), old);
+    assert_eq!(submitted_rule(legacy.clone(), Some(&new)).unwrap(), new);
+    let mut explicit = legacy;
+    explicit["backgroundOnly"] = false.into();
+    assert_eq!(submitted_rule(explicit.clone(), None).unwrap(), old);
+    explicit["backgroundOnly"] = "false".into();
+    assert!(submitted_rule(explicit, None).is_err());
+}
+
 #[tauri::command]
 pub async fn automation_save(
     database: State<'_, Database>,
-    rule: Rule,
+    rule: serde_json::Value,
     expected: Option<Rule>,
     expected_revision: Option<String>,
     expected_task: Option<Task>,
     execution_id: Option<String>,
 ) -> Result<()> {
+    let rule = submitted_rule(rule, expected.as_ref())?;
     let binding = automation_worker::validate_binding(&rule, expected_revision.as_deref())?;
     database.with(|s| {
         if rule.enabled {
@@ -133,8 +219,10 @@ pub fn automation_unlink_bug(
 pub fn automation_parse(
     database: State<Database>,
     prompt: String,
+    background_only: Option<bool>,
 ) -> Result<crate::automation_ai::Draft> {
     let draft = crate::automation_language::parse(&prompt)?;
+    draft.check_mode(background_only.unwrap_or(true))?;
     automation_plugins(database)?.check(&draft.steps)?;
     Ok(draft)
 }
@@ -207,7 +295,7 @@ pub async fn desktop_targets(
         .map_err(|_| "读取应用控件失败")?
 }
 
-pub fn start(app: &AppHandle) {
+pub fn start(app: &AppHandle, tray: TrayIcon) {
     // Subscribe before the first show. Tauri includes focus on the WebView2
     // child in these events, even when the Windows root HWND lacks key focus.
     let (focus_tx, mut focus) = tokio::sync::watch::channel(false);
@@ -222,34 +310,37 @@ pub fn start(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let database = app.state::<Database>();
         let requests = app.state::<Requests>();
+        let browser_tasks = app.state::<crate::browser_tasks::Tasks>();
         let mut initialized = false;
         let mut recover_bugs = false;
-        let mut alert_count = 0;
+        attention::start(&app, tray, focus.clone());
         loop {
             // The watch version also detects leaving and returning during a
             // read. Never hold a watch guard across database or desktop I/O.
             let focused = *focus.borrow_and_update();
             let still_focused = || focused && matches!(focus.has_changed(), Ok(false));
+            let browser_busy = browser_tasks.busy();
             let work = database.with(|s| {
                 if recover_bugs {
                     s.recover_bug_jobs()?;
                     recover_bugs = false;
                 }
-                if !initialized {
+                if !initialized && !browser_busy {
                     s.recover_actions()?;
                     initialized = true;
                 }
                 s.queue_due(&s.local_minute()?)?;
-                s.next_work_with_focus(focused)
+                s.next_dispatch(focused, browser_busy)
             });
             match work {
                 Ok(Some(job)) => {
                     let can_complete = job.step().kind == crate::automation_plan::Kind::Finish;
-                    if automation_worker::process_with_focus(
+                    if automation_worker::process_next(
                         &database,
                         &requests,
                         job,
                         still_focused,
+                        Some(&browser_tasks),
                     )
                     .await
                     .is_ok()
@@ -270,27 +361,10 @@ pub fn start(app: &AppHandle) {
                         Ok(false) => {}
                         Err(_) => recover_bugs = true,
                     }
-                    if let Ok(count) = database.with(|s| attention_count(s)) {
-                        if count > alert_count
-                            && let Some(main) = app.get_webview_window("main")
-                        {
-                            let _ =
-                                main.request_user_attention(Some(UserAttentionType::Informational));
-                        }
-                        alert_count = count;
-                    }
                 }
                 Err(_) => {}
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
-}
-
-fn attention_count(store: &Store) -> Result<i64> {
-    let count = store.pending_actions()?;
-    if count > 0 && !crate::reminders::allow_attention(store)? {
-        return Ok(0);
-    }
-    Ok(count)
 }

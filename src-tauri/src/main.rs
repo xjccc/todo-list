@@ -9,6 +9,8 @@ mod automation_language;
 mod automation_plan;
 mod automation_worker;
 mod browser;
+mod browser_extension;
+mod browser_tasks;
 mod database;
 mod desktop_actions;
 mod effect;
@@ -261,7 +263,7 @@ fn main() {
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            tray.build(app)?;
+            let tray = tray.build(app)?;
             // Native APIs are called once on the setup/main thread, before
             // showing the window. Errors leave the Vue surface opaque.
             let material = app
@@ -283,7 +285,7 @@ fn main() {
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(appearance::ReminderMaterial(reminder_material));
             reminders::start(app.handle());
-            automation::start(app.handle());
+            automation::start(app.handle(), tray);
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -376,6 +378,11 @@ fn main() {
             assistant::clear_ai_key,
             automation::automation_list,
             automation::automation_pending,
+            automation::automation_results,
+            automation::automation_history_preview,
+            automation::automation_history_delete,
+            automation::automation_resume,
+            automation::automation_login,
             automation::automation_save,
             automation::automation_delete,
             automation::automation_start,
@@ -383,6 +390,7 @@ fn main() {
             automation::automation_decide,
             automation::automation_unlink_bug,
             assistant::automation_propose,
+            assistant::automation_image_support,
             automation::automation_plugins,
             automation::automation_set_plugins,
             automation::automation_parse,
@@ -392,6 +400,14 @@ fn main() {
             automation::desktop_info,
             automation::desktop_targets,
             automation::desktop_preflight,
+            browser_extension::references::browser_reference_take,
+            assistant::browser_suggest,
+            browser_extension::browser_extension_status,
+            browser_extension::browser_extension_prepare,
+            browser_extension::browser_extension_open,
+            browser_extension::browser_extension_disconnect,
+            browser_tasks::browser_task_status,
+            browser_tasks::browser_task_cancel,
             integrations::integration_profile,
             integrations::integration_save,
             integrations::integration_search,
@@ -445,6 +461,16 @@ fn main() {
     // Tauri creates configured windows before setup. WebView2 can dispatch IPC
     // from the first window while the remaining windows are still being built.
     let data_directory = app.path().app_data_dir().expect("无法定位待办清单数据目录");
+    app.manage(browser_extension::Connections::new(
+        app.path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| data_directory.clone()),
+    ));
+    app.manage(browser_tasks::Tasks::new(
+        app.state::<browser_extension::Connections>()
+            .inner()
+            .clone(),
+    ));
     app.manage(Database::new(data_directory.join("tasks.sqlite3")));
     app.manage(updater::Updates::new(app.handle()));
     app.run(|app, event| {

@@ -89,32 +89,18 @@ onBeforeUnmount(() => {
 <style scoped>
 .anchored-popover {
   position: fixed; z-index: 40; max-width: calc(100vw - 16px); background: var(--surface);
-  border: 1px solid var(--outline); border-radius: 18px;
+  border: 1px solid var(--outline); border-radius: var(--radius-panel);
   box-shadow: var(--shadow);
-}
-@supports (backdrop-filter: blur(1px)) {
-  :where(.todo[data-surface="system"]:not([data-material="opaque"])) .anchored-popover {
-    /* Preserve legibility when the WebView compositor omits backdrop blur. */
-    background:
-      linear-gradient(155deg, light-dark(#ffffff60, #ffffff0e), transparent 40%, transparent 75%, light-dark(#dedede4d, #ffffff08)),
-      light-dark(rgb(250 253 255 / .992), rgb(27 39 56 / .992));
-    border-color: light-dark(#ffffffdf, #ffffff42);
-    backdrop-filter: blur(22px) saturate(145%);
-    box-shadow: inset 0 1px 1px rgb(255 255 255 / .18), 0 9px 24px rgb(0 0 0 / .22), 0 2px 5px rgb(0 0 0 / .1);
-  }
-}
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  .anchored-popover { background: var(--surface); backdrop-filter: none; box-shadow: var(--shadow); }
 }
 @media (prefers-reduced-motion: no-preference) {
   .anchored-popover {
     transform-origin: var(--arrow-x, 50%) center;
-    transition: transform 140ms cubic-bezier(.2,.8,.25,1), opacity 100ms ease-out;
+    transition: transform 140ms cubic-bezier(.2,.8,.25,1);
   }
   .anchored-popover[data-arrow="top"] { transform-origin: var(--arrow-x) top; }
   .anchored-popover[data-arrow="bottom"] { transform-origin: var(--arrow-x) bottom; }
   @starting-style {
-    .anchored-popover { transform: scale(.975); opacity: .65; }
+    .anchored-popover { transform: scale(.975); }
   }
 }
 .anchored-popover:focus { outline: none; }
@@ -131,7 +117,6 @@ onBeforeUnmount(() => {
 }
 .anchored-popover[data-arrow="top"]::before { top: -1px; transform: translate(-50%, -50%) rotate(45deg); }
 .anchored-popover[data-arrow="bottom"]::before { bottom: -1px; transform: translate(-50%, 50%) rotate(225deg); }
-.todo[data-platform="windows"] .anchored-popover { border-radius: 14px; }
 @media (prefers-contrast: more) {
   .anchored-popover { border-color: var(--control-border); }
 }

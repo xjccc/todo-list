@@ -72,20 +72,21 @@ impl Driver for WebField {
                 let activated = self.activated() && self.change != "slow-bounce";
                 let moved = self.change == "already-active"
                     || activated
-                        && (self.from_todo || matches!(self.change, "front" | "front-layout"))
-                    || self.change == "layout-late-front" && self.verified_original.get();
-                let returned = self.change == "returned" && self.confirmed_focus.get()
+                        && ((self.from_todo && self.change != "stay-todo")
+                            || matches!(self.change, "front" | "front-layout"))
+                    || self.change == "layout-late-front" && self.verified_original.get()
                     || self.change == "after-write" && self.sent.get();
                 let pid = if self.from_todo {
                     std::process::id()
                 } else {
                     12
                 };
-                let current = json!({"id":"w-56","pid":pid,"process_instance":"current","is_focused":!moved || returned});
+                let current =
+                    json!({"id":"w-56","pid":pid,"process_instance":"current","is_focused":!moved});
                 let mut result = vec![current];
                 if self.change != "missing" {
                     let mut window = self.app.windows[0].clone();
-                    window["is_focused"] = json!(moved && !returned);
+                    window["is_focused"] = json!(moved);
                     if moved {
                         match self.change {
                             "sibling" => {
@@ -107,7 +108,7 @@ impl Driver for WebField {
             }
             "list-windows" if self.from_todo && focused => {
                 let mut windows = self.app.windows.clone();
-                windows[0]["is_focused"] = json!(self.activated() && self.change != "disagrees");
+                windows[0]["is_focused"] = json!(self.activated() && self.change != "stay-todo");
                 if self.activated() && self.change == "slow-title" {
                     windows[0]["title"] = json!("不同窗口标题");
                 }
@@ -169,25 +170,7 @@ impl Driver for WebField {
                 json!({"ref":args[2],"found":empty,"predicate":"value","observed":{
                     "matched":empty,"value_present":true,"value_chars":if empty{0}else{6},"expected_chars":0}})
             }
-            "focus" => {
-                assert_eq!(args, ["focus", "@s123:e2"]);
-                assert!(!self.focused.replace(true));
-                if self.change == "lost-focus" {
-                    return Err(DispatchError::Uncertain("模拟聚焦回执丢失".into()));
-                }
-                let mut receipt = self.receipt(
-                    "focus",
-                    if self.change == "wrong-focus" {
-                        "other"
-                    } else {
-                        "AXFocused"
-                    },
-                );
-                if matches!(self.change, "delayed" | "blur") {
-                    receipt["disposition"]["delivery"] = json!("delivered_unverified");
-                }
-                receipt
-            }
+            "focus" => panic!("background fill must never send focus: {args:?}"),
             "is" if !focused => {
                 json!({"ref":args[1],"property":"focused","applicable":true,"result":false})
             }
@@ -248,9 +231,7 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
         "lost-value",
         "autofill",
         "late",
-        "delayed",
-        "wrong-focus",
-        "lost-focus",
+        "after-write",
         "blur",
         "wrong-value",
         "partial",
@@ -264,11 +245,8 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
         assert!(preview.foreground_available && !d.focused.get() && !d.sent.get());
         let result = focused_value::write(&d, &step, TEXT, &preview.detail);
         match change {
-            "lost-focus" => assert!(
-                matches!(result, Err(DispatchError::Blocked(reason)) if reason.contains("未发送正文"))
-            ),
-            "none" | "delayed" => assert!(matches!(result, Ok(Outcome::Done(_)))),
-            "partial" | "wrong-value" => assert!(
+            "none" => assert!(matches!(result, Ok(Outcome::Done(_)))),
+            "partial" | "wrong-value" | "after-write" => assert!(
                 matches!(result, Err(DispatchError::Uncertain(_))),
                 "{change}"
             ),
@@ -276,7 +254,7 @@ fn web_field_requires_a_fresh_empty_focused_ref_and_never_retries() {
         }
         assert_eq!(
             d.sent.get(),
-            matches!(change, "none" | "delayed" | "partial" | "wrong-value"),
+            matches!(change, "none" | "after-write" | "partial" | "wrong-value"),
             "{change}"
         );
     }
@@ -359,59 +337,28 @@ fn the_same_toolbar_layout_change_before_our_focus_request_still_blocks() {
 }
 
 #[test]
-fn headless_focus_can_raise_only_the_confirmed_target_and_never_authorizes_typing() {
+fn default_web_fill_must_not_accept_a_switch_from_todo_to_the_target() {
     for change in [
+        "stay-todo",
         "none",
         "layout",
-        "delayed",
-        "wrong-focus",
         "sibling",
         "reused",
         "wrong-pid",
         "ambiguous",
         "collision",
-        "disagrees",
-        "returned",
-        "page",
-        "duplicate",
-        "autofill",
-        "late",
-        "layout-account",
-        "layout-recipient",
-        "layout-tab",
-        "layout-lost",
-        "layout-stale-new",
-        "partial",
-        "after-write",
     ] {
         let mut d = WebField::new(change);
         d.from_todo = true;
         let step = d.app.step(Kind::AppFill, "#entry");
         let preview = prepare_preview(&d, &step, TEXT).unwrap();
         let result = execute(&d, &step, TEXT, &preview, false);
-        match change {
-            "none" | "layout" | "delayed" => {
-                assert!(
-                    matches!(result, Ok(Outcome::TargetActive(msg)) if msg.contains("未模拟按键")),
-                    "{change}"
-                );
-            }
-            "partial" | "after-write" => assert!(
-                matches!(result, Err(DispatchError::Uncertain(_))),
-                "{change}"
-            ),
-            _ => assert!(matches!(result, Err(DispatchError::Blocked(_))), "{change}"),
-        }
-        let wrote = matches!(
-            change,
-            "none" | "layout" | "delayed" | "partial" | "after-write"
-        );
-        assert_eq!(d.sent.get(), wrote, "{change}");
-        if wrote {
-            assert!(
-                d.verified_original.get() && d.confirmed_focus.get(),
-                "{change}"
-            );
+        if change == "stay-todo" {
+            assert!(matches!(result, Ok(Outcome::Done(_))));
+            assert!(d.sent.get() && d.verified_original.get() && d.confirmed_focus.get());
+        } else {
+            assert!(matches!(result, Err(DispatchError::Blocked(_))), "{change}");
+            assert!(!d.sent.get(), "{change}");
         }
     }
 }
@@ -431,26 +378,16 @@ fn initially_active_target_also_defers_the_next_desktop_approval() {
 }
 
 #[test]
-fn late_activation_requires_a_second_read_of_the_same_document() {
+fn delayed_activation_during_the_fresh_snapshot_stops_before_sending() {
     for change in ["slow", "slow-page", "slow-bounce", "slow-title"] {
         let mut d = WebField::new(change);
         d.from_todo = true;
         let step = d.app.step(Kind::AppFill, "#entry");
         let preview = prepare_preview(&d, &step, TEXT).unwrap();
         let result = execute(&d, &step, TEXT, &preview, false);
-        let reads = if matches!(change, "slow" | "slow-page") {
-            2
-        } else {
-            1
-        };
-        assert_eq!(d.focused_snapshots.get(), reads, "{change}");
-        if change == "slow" {
-            assert!(matches!(result, Ok(Outcome::TargetActive(_))));
-            assert!(d.sent.get() && d.verified_original.get() && d.confirmed_focus.get());
-        } else {
-            assert!(matches!(result, Err(DispatchError::Blocked(_))));
-            assert!(!d.sent.get());
-        }
+        assert_eq!(d.focused_snapshots.get(), 1, "{change}");
+        assert!(matches!(result, Err(DispatchError::Blocked(_))), "{change}");
+        assert!(!d.sent.get());
     }
 }
 
@@ -480,7 +417,7 @@ fn strict_caret_verifies_both_focus_scopes_and_never_falls_back() {
         let step = d.app.step(Kind::AppFill, "#entry");
         let preview = prepare_preview(&d, &step, TEXT).unwrap();
         assert!(preview.background_available);
-        let result = focused_value::write_mode(&d, &step, TEXT, &preview.detail, true);
+        let result = execute(&d, &step, TEXT, &preview, false);
         assert_eq!(result.is_ok(), change == "none", "{change}");
         assert_eq!(d.sent.get(), change == "none");
         if change == "no-caret" {
@@ -506,7 +443,7 @@ fn sequence(d: &WebField) -> Vec<Step> {
 }
 
 fn offered(d: &WebField, steps: &[Step]) -> Preview {
-    prepare_scope(d, &steps[0], TEXT, 0, steps, None).unwrap()
+    prepare_scope(d, &steps[0], TEXT, 0, steps, None, false).unwrap()
 }
 
 #[test]
@@ -586,7 +523,7 @@ fn batch_rejects_a_reused_ref_before_reading_back_the_field() {
     d.app.snapshot["tree"]["children"][1]["children"][0]["ref_id"] = json!("@s123:e2");
     let preview = offered(&d, &steps);
     assert!(!preview.background_available && preview.plan.is_none());
-    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(result.err().unwrap().contains("FLOW_FIELD_CHANGED"));
     assert!(!d.focused.get() && !d.sent.get());
 }
@@ -607,7 +544,7 @@ fn batch_stops_before_reading_a_different_field_with_the_same_name() {
     fields[2]["available_actions"] = fields[0]["available_actions"].take();
     fields[0]["available_actions"] = json!([]);
     assert_eq!(locate(&d, &steps[0]).unwrap().1.reference, "@s123:e4");
-    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(result.err().unwrap().contains("FLOW_CONTEXT_CHANGED"));
     assert!(!d.focused.get() && !d.sent.get());
 }
@@ -627,7 +564,7 @@ fn batch_checks_the_document_and_exact_value_again_after_form_feedback() {
     d.focused.set(true);
     d.sent.set(true);
     d.app.snapshot["tree"]["children"][0]["children"][2]["children"][0]["name"] = json!("已填写");
-    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.clone()));
+    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.clone()), false);
     assert!(check(&d).is_ok());
     d.change = "partial";
     assert!(check(&d).err().unwrap().contains("FLOW_VALUE_CHANGED"));
@@ -709,7 +646,7 @@ fn grants_are_session_scoped_one_use_and_only_move_to_the_next_confirmed_row() -
         assert_eq!(continuation.is_some(), case != "restart");
         d.focused.set(true);
         d.sent.set(true);
-        let next = prepare_scope(&d, &steps[1], "", 1, &[], continuation)?;
+        let next = prepare_scope(&d, &steps[1], "", 1, &[], continuation, false)?;
         assert_eq!(
             store.authorize_preview(&second, "检查", &now, false, Some(&next))?,
             case != "restart"
@@ -734,7 +671,7 @@ fn every_completed_value_condition_is_read_again_before_a_flow_click() {
     let plan = offered(&d, &steps).plan.unwrap();
     d.focused.set(true);
     d.sent.set(true);
-    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(check(&d).is_ok());
     d.change = "partial";
     assert!(check(&d).err().unwrap().contains("FLOW_VALUE_CHANGED"));

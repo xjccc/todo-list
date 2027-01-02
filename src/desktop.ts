@@ -8,7 +8,8 @@ import type { UpdateStatus } from "./update";
 
 export type WindowMaterial = "opaque" | "liquidGlass" | "vibrancy" | "mica";
 
-type TrayAction = { type: "show" | "settings" | "connections" } | { type: "mode"; mode: ViewMode };
+type TrayAction = { type: "show" | "settings" | "connections" } | { type: "mode"; mode: ViewMode }
+  | { type: "automation"; command: string };
 
 export const desktop = {
   available: isTauri,

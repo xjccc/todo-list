@@ -9,7 +9,7 @@ use crate::{
 const UNRECOGNIZED: &str = "有步骤没看懂。可按示例修改、手动编排，或选择用 AI 起草。";
 const TIME_ERROR: &str = "请用数字注明提前或延后的分钟、小时或天数，最多 7 天";
 
-fn timing(input: &str) -> Result<(Trigger, i32, &str)> {
+pub(crate) fn timing(input: &str) -> Result<(Trigger, i32, &str)> {
     let input = input.strip_prefix("当").unwrap_or(input).trim_start();
     for (prefix, trigger) in [
         ("待办完成", Trigger::Complete),
@@ -55,6 +55,7 @@ fn timing(input: &str) -> Result<(Trigger, i32, &str)> {
 fn closing(c: char) -> Option<char> {
     match c {
         '「' => Some('」'),
+        '『' => Some('』'),
         '“' => Some('”'),
         '"' => Some('"'),
         _ => None,
@@ -90,7 +91,7 @@ pub(crate) fn outside_quotes(input: &str) -> String {
     result
 }
 
-fn clauses(input: &str) -> Vec<&str> {
+pub(crate) fn clauses(input: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0;
     for (i, c) in unquoted(input) {
@@ -106,7 +107,7 @@ fn clauses(input: &str) -> Vec<&str> {
     result
 }
 
-fn value(raw: &str) -> Result<&str> {
+pub(crate) fn value(raw: &str) -> Result<&str> {
     let raw = raw.trim();
     let Some(first) = raw.chars().next() else {
         return Err(UNRECOGNIZED.into());
@@ -118,13 +119,13 @@ fn value(raw: &str) -> Result<&str> {
     } else {
         raw
     };
-    if inner.contains(['「', '」', '“', '”', '"']) || inner.trim().is_empty() {
+    if inner.contains(['「', '」', '『', '』', '“', '”', '"']) || inner.trim().is_empty() {
         return Err(UNRECOGNIZED.into());
     }
     Ok(inner)
 }
 
-fn content(raw: &str) -> Result<String> {
+pub(crate) fn content(raw: &str) -> Result<String> {
     Ok(match value(raw)? {
         "待办标题" | "任务标题" => "{{待办.标题}}",
         "截止时间" | "到期时间" => "{{待办.截止时间}}",
@@ -134,7 +135,7 @@ fn content(raw: &str) -> Result<String> {
     .into())
 }
 
-fn new_step(kind: Kind) -> Step {
+pub(crate) fn new_step(kind: Kind) -> Step {
     Step {
         via: None,
         source: None,
@@ -363,6 +364,164 @@ fn quoted(input: &str) -> Result<(&str, &str)> {
     Ok((literal, rest.trim_start()))
 }
 
+// A link alone is still just an openUrl. A direct edit never needs a
+// session, material selection, page naming convention or known sheet layout.
+fn feishu_draft(body: &str, trigger: Trigger) -> Result<Option<Draft>> {
+    let body = body.trim_start_matches([' ', '，', '。', '\n', '；']);
+    let body = body.strip_prefix("打开").unwrap_or(body).trim_start();
+    let Some(end) = body.find(|c: char| c.is_whitespace() || "，。；→".contains(c)) else {
+        return Ok(None);
+    };
+    let (url, rest) = body.split_at(end);
+    if !url.starts_with("https://") || !url.contains(".feishu.cn/") {
+        return Ok(None);
+    }
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "，；。→".contains(c));
+    let rest = rest.strip_prefix("帮我").unwrap_or(rest).trim_start();
+    let (heading, action) = if let Some(raw) = rest.strip_prefix('在')
+        && let Ok((heading, next)) = quoted(raw)
+        && let Some(action) = next.strip_prefix('下')
+    {
+        (heading, action.trim_start())
+    } else {
+        ("", rest)
+    };
+    let (name, mut step) = if let Some(params) = action.strip_prefix("追加正文") {
+        let (text, tail) = quoted(params)?;
+        if !tail.trim_end_matches('。').is_empty() {
+            return Err(UNRECOGNIZED.into());
+        }
+        let mut step = new_step(Kind::FeishuDocument);
+        step.text = text.into();
+        ("追加飞书正文", step)
+    } else if let Some(params) = action
+        .strip_prefix("新增一行")
+        .or_else(|| action.strip_prefix("添加一行"))
+    {
+        let (pairs, tail) = quoted(params)?;
+        if !tail.trim_end_matches('。').is_empty() || pairs.contains('|') {
+            return Err(UNRECOGNIZED.into());
+        }
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for pair in pairs.split(['，', ',']) {
+            let (key, value) = pair.split_once(['=', '：', ':']).ok_or(UNRECOGNIZED)?;
+            keys.push(key.trim());
+            values.push(value.trim());
+        }
+        let mut step = new_step(Kind::FeishuAddRow);
+        step.field = keys.join("|");
+        step.text = values.join("|");
+        ("在飞书表格新增一行", step)
+    } else if let Some(params) = action
+        .strip_prefix("查找内容")
+        .or_else(|| action.strip_prefix("完整匹配"))
+        .or_else(|| action.strip_prefix("找到"))
+        .or_else(|| action.strip_prefix("查找"))
+    {
+        let params = params.trim_start_matches([' ', '：', ':']);
+        let (target, tail) = quoted(params.trim_start())?;
+        let tail = tail.trim_start_matches([' ', '，', ',', '\n']);
+        let tail = tail
+            .strip_prefix("完整匹配")
+            .unwrap_or(tail)
+            .trim_start_matches([' ', '，', ',', '\n']);
+        let tail = tail.strip_prefix("然后").unwrap_or(tail).trim_start();
+        let (field, tail) = quoted(tail.strip_prefix(['把', '将', '在']).unwrap_or(tail))?;
+        let (kind, name, raw) = if let Some(raw) = tail.strip_prefix("追加") {
+            (Kind::FeishuAppendCell, "追加飞书单元格内容", raw)
+        } else {
+            let raw = tail
+                .strip_prefix("改为")
+                .or_else(|| tail.strip_prefix("改成"))
+                .ok_or(UNRECOGNIZED)?;
+            (Kind::FeishuSetCell, "修改飞书单元格", raw)
+        };
+        let (text, tail) = quoted(raw)?;
+        if !tail.trim_end_matches('。').is_empty() {
+            return Err(UNRECOGNIZED.into());
+        }
+        let mut step = new_step(kind);
+        step.target = target.into();
+        step.field = field.into();
+        step.text = text.into();
+        (name, step)
+    } else {
+        return Ok(None);
+    };
+    if trigger != Trigger::Manual {
+        return Err("按链接修改表格或追加内容仅支持手动执行".into());
+    }
+    step.url = url.into();
+    step.app = heading.into();
+    if cfg!(target_os = "macos") && !url.contains(".feishu.cn/sheets/") {
+        step.via = Some(TableChannel::Chrome);
+    }
+    step.validate()?;
+    Ok(Some(Draft {
+        name: name.into(),
+        trigger,
+        offset_minutes: 0,
+        steps: vec![step],
+    }))
+}
+
+const WEEKLY_FIELDS: &str = "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划";
+
+// The short form explicitly requests weekly materials. A link by itself
+// still means openUrl and must never select tasks or start a session.
+fn weekly_draft(body: &str, trigger: Trigger, offset_minutes: i32) -> Result<Option<Draft>> {
+    if !body.contains("填写飞书周报") {
+        return Ok(None);
+    }
+    let parts = clauses(body);
+    let [source, destination] = parts.as_slice() else {
+        return Ok(None);
+    };
+    let service = match *source {
+        "整理本周待办" | "帮我整理本周待办" | "汇总本周待办" => "provider",
+        "用 Codex 整理本周待办" => "codex",
+        _ => return Ok(None),
+    };
+    let Some(rest) = destination.strip_prefix("填写飞书周报") else {
+        return Ok(None);
+    };
+    let rest = rest.trim();
+    let (url, heading) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let mut session = new_step(Kind::Session);
+    session.app = service.into();
+    session.source = Some(SessionSource::Week);
+    session.text = "按业务成果合并同一任务的进展，分别整理本周工作与已有安排的下周计划。只写有依据的阶段和完成日期，缺少信息留空，不把勾选完成当作上线。".into();
+    let mut table = new_step(Kind::FeishuTable);
+    table.url = url.into();
+    if !heading.trim().is_empty() {
+        let heading = heading.trim();
+        let label = heading
+            .strip_prefix("标题")
+            .or_else(|| heading.strip_prefix("成员"))
+            .ok_or(UNRECOGNIZED)?;
+        let (name, tail) = quoted(label.trim_start())?;
+        if !tail.is_empty() {
+            return Err(UNRECOGNIZED.into());
+        }
+        table.app = name.into();
+    }
+    if cfg!(target_os = "macos") && !url.contains(".feishu.cn/sheets/") {
+        table.via = Some(TableChannel::Chrome);
+    }
+    table.field = WEEKLY_FIELDS.into();
+    session.validate()?;
+    if !url.is_empty() {
+        table.validate()?;
+    }
+    Ok(Some(Draft {
+        name: "整理周报并填写飞书".into(),
+        trigger,
+        offset_minutes,
+        steps: vec![session, table],
+    }))
+}
+
 fn session_action(input: &str) -> Result<Option<Step>> {
     for (prefix, app) in [
         ("新建 Codex 会话", "codex"),
@@ -451,8 +610,12 @@ fn session_action(input: &str) -> Result<Option<Step>> {
             step.app = heading.into();
             rest = tail;
         }
-        step.field = if rest.is_empty() {
-            "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划".into()
+        // Keep the explicit legacy page pattern without applying that layout
+        // to unnamed or differently named tables.
+        step.field = if rest.is_empty() && step.target == "{{周日}}-周报" {
+            WEEKLY_FIELDS.into()
+        } else if rest.is_empty() {
+            return Err("请注明表格的列和分区。修改指定内容可直接用链接和「找到…」描述".into());
         } else {
             let (headers, tail) = quoted(rest.strip_prefix("列").ok_or(UNRECOGNIZED)?)?;
             let (sections, tail) = quoted(tail.strip_prefix("分区").ok_or(UNRECOGNIZED)?)?;
@@ -502,6 +665,9 @@ fn yunxiao_action(url: &str, input: &str) -> Result<Step> {
             value(minutes)?
         }
         "plannedStart" | "plannedFinish" => value(raw)?,
+        "status" if matches!(raw, "处理中" | "进行中" | "已完成" | "待处理" | "已取消") => {
+            raw
+        }
         _ => {
             let (literal, rest) = quoted(raw)?;
             if !rest.is_empty() {
@@ -659,7 +825,13 @@ pub(crate) fn check_yunxiao_literals(description: &str, steps: &[Step]) -> Resul
 // In particular, “点击评论” must never become a separate click on the active app.
 fn yunxiao_draft(body: &str, trigger: Trigger) -> Result<Option<Draft>> {
     let body = body.trim_start_matches([' ', '，', '。', '\n', '；']);
-    let body = body.strip_prefix("打开").unwrap_or(body).trim_start();
+    let change = ["请帮我把", "帮我把", "请把", "把"]
+        .into_iter()
+        .find_map(|prefix| body.strip_prefix(prefix));
+    let body = change
+        .or_else(|| body.strip_prefix("打开"))
+        .unwrap_or(body)
+        .trim_start();
     if !body.starts_with("https://devops.aliyun.com/") {
         return Ok(None);
     }
@@ -667,6 +839,11 @@ fn yunxiao_draft(body: &str, trigger: Trigger) -> Result<Option<Draft>> {
         return Ok(None);
     };
     let (url, rest) = body.split_at(end);
+    let rest = if change.is_some() {
+        rest.trim_start().strip_prefix('的').ok_or(UNRECOGNIZED)?
+    } else {
+        rest
+    };
     let parts = clauses(rest);
     if parts.is_empty() || parts.iter().all(|part| part.starts_with("https://")) {
         return Ok(None);
@@ -696,6 +873,15 @@ pub fn parse(prompt: &str) -> Result<Draft> {
         return Err("描述需为 1 至 2000 字".into());
     }
     let (trigger, offset_minutes, body) = timing(input)?;
+    if let Some(draft) = crate::browser_tasks::language::parse(body, trigger, offset_minutes)? {
+        return Ok(draft);
+    }
+    if let Some(draft) = feishu_draft(body, trigger)? {
+        return Ok(draft);
+    }
+    if let Some(draft) = weekly_draft(body, trigger, offset_minutes)? {
+        return Ok(draft);
+    }
     if let Some(draft) = yunxiao_draft(body, trigger)? {
         return Ok(draft);
     }
@@ -825,6 +1011,153 @@ mod tests {
             );
         }
         assert!(parse(&format!("{url} {}", "添加评论「测试」，".repeat(9))).is_err());
+    }
+
+    #[test]
+    fn casual_status_changes_keep_the_literal_target_and_every_step() {
+        let url = "https://devops.aliyun.com/projex/project/p/task/t1";
+        let prompt = format!("帮我把 {url} 的状态改为处理中，再添加评论「已接手」");
+        let draft = parse(&prompt).unwrap();
+        assert_eq!(draft.trigger, Trigger::Manual);
+        assert_eq!(draft.steps.len(), 2);
+        for (step, (field, text)) in draft
+            .steps
+            .iter()
+            .zip([("status", "处理中"), ("comment", "已接手")])
+        {
+            assert!(step.confirm && step.url == url && step.kind == Kind::YunxiaoEdit);
+            assert_eq!((step.field.as_str(), step.text.as_str()), (field, text));
+        }
+        draft.check_request(&prompt).unwrap();
+        assert!(
+            draft
+                .check_request(&prompt.replace("处理中", "已完成"))
+                .is_err()
+        );
+        assert!(parse(&format!("把 {url} 的状态改为「处理中」")).is_ok());
+        for bad in [
+            "处理中并评论",
+            "处理中，再删除",
+            "处理中，完成后联动",
+            "处理中，添加评论「」",
+        ] {
+            assert!(parse(&format!("把 {url} 的状态改为{bad}")).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_feishu_edits_preserve_the_current_page_and_user_literals() {
+        let url = "https://team.feishu.cn/wiki/demo";
+        for (instruction, kind, app, target, field, text) in [
+            (
+                "找到「张三」，把「状态」改为「已完成」",
+                Kind::FeishuSetCell,
+                "",
+                "张三",
+                "状态",
+                "已完成",
+            ),
+            (
+                "在「项目组」下找到「张三」，在「备注」追加「已确认」",
+                Kind::FeishuAppendCell,
+                "项目组",
+                "张三",
+                "备注",
+                "已确认",
+            ),
+            (
+                "新增一行「姓名=张三，状态=待处理」",
+                Kind::FeishuAddRow,
+                "",
+                "",
+                "姓名|状态",
+                "张三|待处理",
+            ),
+            (
+                "在「会议记录」下追加正文「已确认」",
+                Kind::FeishuDocument,
+                "会议记录",
+                "",
+                "",
+                "已确认",
+            ),
+        ] {
+            let prompt = format!("{url} {instruction}");
+            let draft = parse(&prompt).unwrap();
+            assert_eq!(draft.steps.len(), 1);
+            let step = &draft.steps[0];
+            assert_eq!((draft.trigger, draft.offset_minutes), (Trigger::Manual, 0));
+            assert_eq!(step.kind, kind);
+            assert_eq!(step.url, url);
+            assert_eq!(step.app, app);
+            assert_eq!(step.target, target);
+            assert_eq!(step.field, field);
+            assert_eq!(step.text, text);
+            assert!(step.confirm && step.source.is_none() && step.source_ids.is_none());
+            let ai = crate::automation_ai::parse(&serde_json::to_string(&draft).unwrap()).unwrap();
+            ai.check_request(&prompt).unwrap();
+            assert!(parse(&format!("{prompt}，再删除表格")).is_err());
+            assert!(parse(&format!("截止时，{prompt}")).is_err());
+        }
+        for invalid in [
+            "找到「张三」，把「状态」改为「=1」",
+            "新增一行「姓名=张三，姓名=李四」",
+            "新增一行「姓名=张三，状态」",
+            "找到「张三」，不要把「状态」改为「已完成」",
+            "找到「张三」，把「状态」改为「已完成」，在「备注」追加「已确认」",
+        ] {
+            assert!(parse(&format!("{url} {invalid}")).is_err(), "{invalid}");
+        }
+        assert_eq!(parse(url).unwrap().steps[0].kind, Kind::OpenUrl);
+    }
+
+    #[test]
+    fn weekly_shortcut_builds_a_reviewable_session_and_table() {
+        let url = "https://team.feishu.cn/wiki/demo";
+        let prompt = format!("截止前 1 小时，整理本周待办，填写飞书周报 {url} 成员「测试成员」");
+        let mut draft = parse(&prompt).unwrap();
+        assert_eq!((draft.trigger, draft.offset_minutes), (Trigger::Due, -60));
+        let [session, table] = draft.steps.as_slice() else {
+            panic!("expected two steps")
+        };
+        assert!(session.confirm && table.confirm);
+        assert_eq!(session.kind, Kind::Session);
+        assert_eq!(session.source, Some(SessionSource::Week));
+        assert_eq!(session.app, "provider");
+        assert!(session.field.is_empty() && session.source_ids.is_none());
+        assert!(!session.text.contains("测试成员") && !session.text.contains(url));
+        assert_eq!(table.kind, Kind::FeishuTable);
+        assert_eq!(table.url, url);
+        assert_eq!(table.app, "测试成员");
+        assert!(table.target.is_empty());
+        assert_eq!(
+            table.field,
+            "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划"
+        );
+        assert_eq!(table.via.is_some(), cfg!(target_os = "macos"));
+        assert!(
+            crate::plugins::Plugins::default()
+                .check(&draft.steps)
+                .is_err()
+        );
+        draft.check_request(&prompt).unwrap();
+        draft.steps[1].app = "其他成员".into();
+        assert!(draft.check_request(&prompt).is_err());
+        let sheet = parse("用 Codex 整理本周待办，填写飞书周报 https://team.feishu.cn/sheets/demo")
+            .unwrap();
+        assert_eq!(sheet.steps[0].app, "codex");
+        assert!(sheet.steps[1].via.is_none());
+        let incomplete = parse("整理本周待办，填写飞书周报").unwrap();
+        assert!(incomplete.steps[1].validate().is_err());
+        assert_eq!(parse(url).unwrap().steps[0].kind, Kind::OpenUrl);
+        for bad in [
+            "?x=1",
+            " 成员「甲」 成员「乙」",
+            "，再发消息",
+            " https://team.feishu.cn/wiki/other",
+        ] {
+            assert!(parse(&format!("整理本周待办，填写飞书周报 {url}{bad}")).is_err());
+        }
     }
 
     #[test]

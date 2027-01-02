@@ -96,8 +96,9 @@
     const surface = 'table,iframe,canvas,[role="grid"],[role="table"]';
     const surfaces = [];
     const block = label?.matches(blockHeadings);
-    const sheet = block ? label.nextElementSibling : null;
-    if (block) require(sheet?.matches('[data-block-type="sheet"]') && visible(sheet), "NOT_FOUND");
+    const adjacent = block ? label.nextElementSibling : null;
+    const sheet = adjacent?.matches('[data-block-type="sheet"]') ? adjacent : null;
+    if (sheet || (block && !payload.edit)) require(sheet && visible(sheet), "NOT_FOUND");
     // One embedded spreadsheet can have several canvas layers, including
     // aria-hidden ones. None of them supplies verifiable cell values.
     if (sheet?.querySelector("canvas.spreadsheet-canvas")
@@ -113,6 +114,7 @@
     const outer = unique(surfaces);
     require(!sheet || sheet.contains(outer), "NOT_FOUND");
     if (outer.tagName !== "IFRAME") return { label, table: outer };
+    require(!payload.edit, "UNAVAILABLE");
     const doc = outer.contentDocument;
     require(doc && doc.defaultView.origin === window.origin, "CANVAS");
     const inner = [...doc.querySelectorAll(surface)].filter(el => visible(el) && !el.parentElement?.closest(surface));
@@ -305,6 +307,93 @@
     return { selected: select };
   }
 
+  function choiceFor(field, value) {
+    require(field.writable && !(field.max >= 0 && value.length > field.max), "UNWRITABLE");
+    if (!field.options) return;
+    const matches = field.options.flatMap(([text, , enabled], i) => text === value && enabled ? [i] : []);
+    require(matches.length === 1, "OPTION");
+    const choice = matches[0];
+    const key = field.options[choice][1];
+    require(field.options.filter(([, v]) => v === key).length === 1, "OPTION");
+    return choice;
+  }
+
+  // Direct edits have no synthetic section column. Never infer missing rows or
+  // cells in a merged, virtualized or partially loaded table.
+  function directSnapshot(label, table) {
+    require(table.tagName === "TABLE" && !table.tFoot && !table.shadowRoot
+      && !table.querySelector('table,iframe,canvas,[role="grid"],[role="table"],[data-formula],[data-actual-value]')
+      && !table.closest('[aria-busy="true"]') && (!table.tHead || table.tHead.rows.length === 1));
+    const count = (el, name, expected) => !el.hasAttribute(name) || el.getAttribute(name) === String(expected);
+    const height = table.rows.length, width = table.rows[0]?.cells.length;
+    require(height >= 2 && height <= 500 && width >= 1 && width <= 64
+      && count(table, "aria-rowcount", height) && count(table, "aria-colcount", width));
+    const fields = [], cells = [], writable = [], structure = [];
+    for (const [i, row] of [...table.rows].entries()) {
+      require(visible(row) && row.cells.length === width && count(row, "aria-rowindex", i + 1));
+      const line = [...row.cells].map((td, col) => {
+        require(visible(td) && td.colSpan === 1 && td.rowSpan === 1
+          && count(td, "aria-rowindex", i + 1) && count(td, "aria-colindex", col + 1)
+          && count(td, "aria-rowspan", 1) && count(td, "aria-colspan", 1));
+        if (!i) {
+          require(!td.isContentEditable && !td.querySelector("input,textarea,select,button,[contenteditable]"));
+          return { value: caption(td) };
+        }
+        const field = readCell(td);
+        require(!field.el || field.el !== field.el.ownerDocument.activeElement, "UNWRITABLE");
+        if (field.el?.isContentEditable && field.value) require(!field.el.childElementCount, "UNWRITABLE");
+        return field;
+      });
+      fields.push(line);
+      cells.push(line.map(f => f.value));
+      writable.push(line.map((f,col) => !!f.writable && !!cells[0][col]));
+      structure.push([identity(row), line.map((f,col) => [identity(row.cells[col]), f.el && identity(f.el), f.max, f.options])]);
+    }
+    require(cells[0].slice(1).every(Boolean) && new Set(cells[0]).size === width, "AMBIGUOUS");
+    const anchor = JSON.stringify([binding(label, table), payload.edit, structure, writable]);
+    const selected = fields.map(row => row.map(f => f.selected));
+    const stamp = JSON.stringify([anchor, cells, selected]);
+    require(stamp.length <= 512000);
+    return { fields, anchor, selected, result: { title: pageTitle(), cells, writable, stamp } };
+  }
+
+  function directEdit(label, table) {
+    const { writes, dryRun, expected, edit } = payload;
+    const before = directSnapshot(label, table);
+    const { cells, writable, stamp } = before.result;
+    if (writes === undefined) return before.result;
+    require(expected === stamp && typeof dryRun === "boolean", "CHANGED");
+    require(Array.isArray(writes) && writes.length > 0 && writes.length <= (edit === "add" ? 12 : 1), "UNWRITABLE");
+    const seen = new Set();
+    const plan = writes.map(({ row, col, before: old, after }) => {
+      require(Number.isInteger(row) && row > 0 && row < cells.length && row === writes[0].row
+        && Number.isInteger(col) && col >= 0 && col < cells[0].length && !seen.has(col)
+        && writable[row][col] && old === cells[row][col] && old !== after, "UNWRITABLE");
+      seen.add(col);
+      if (edit === "add") require(cells[row].every(v => !v), "UNWRITABLE");
+      require(typeof after === "string" && after && after.trim() === after && [...after].length <= 1000
+        && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(after)
+        && !/^["'=+@-]/.test(after.normalize("NFKC").trimStart()), "TEXT");
+      if (edit === "append") require(after.startsWith(old), "UNWRITABLE");
+      const field = before.fields[row][col];
+      return { row, col, value: after, el: field.el, choice: choiceFor(field, after) };
+    });
+    if (dryRun) return before.result;
+    let current = before;
+    for (const { row, col, value, el, choice } of plan) {
+      require(el.isConnected && current.fields[row][col].el === el, "CHANGED");
+      writeOnce(table, el, value, choice);
+      const active = locate("", payload.heading, true);
+      require(location.href === payload.url && active.label === label && active.table === table, "CHANGED");
+      current = directSnapshot(label, table);
+      cells[row][col] = value;
+      before.selected[row][col] = choice;
+      require(current.fields[row][col].el === el
+        && current.result.stamp === JSON.stringify([before.anchor, cells, before.selected]), "CHANGED");
+    }
+    return current.result;
+  }
+
   function planWrites(writes, fields, cells, width) {
     require(Array.isArray(writes) && writes.length > 0 && writes.length <= 50, "UNWRITABLE");
     const seen = new Set();
@@ -317,18 +406,9 @@
       values.forEach((value, col) => {
         if (value === "") return;
         const field = fields[index][col];
-        require(field.writable && typeof value === "string" && value.trim() === value
-          && [...value].length <= 1000 && !/^[=+@＝＋－＠-]|[\p{Cc}\u2028-\u202e\u2066-\u2069\ufeff\u200b]/u.test(value)
-          && !(field.max >= 0 && value.length > field.max), "UNWRITABLE");
-        let choice;
-        if (field.options) {
-          const matches = field.options.flatMap(([text, , enabled], i) => text === value && enabled ? [i] : []);
-          require(matches.length === 1, "OPTION");
-          choice = matches[0];
-          const key = field.options[choice][1];
-          require(field.options.filter(([, v]) => v === key).length === 1, "OPTION");
-        }
-        plan.push({ index, col, value, field, choice });
+        require(typeof value === "string" && value.trim() === value
+          && [...value].length <= 1000 && !/^[=+@＝＋－＠-]|[\p{Cc}\u2028-\u202e\u2066-\u2069\ufeff\u200b]/u.test(value), "UNWRITABLE");
+        plan.push({ index, col, value, field, choice: choiceFor(field, value) });
       });
     }
     return plan;
@@ -353,8 +433,12 @@
   function run() {
     const { url, title, heading, headers, sections, expected, writes, dryRun } = payload;
     require(top === window && location.href === url, "CHANGED");
-    require(typeof title === "string" && typeof heading === "string" && heading === heading.trim()
-      && [headers, sections].every(a => Array.isArray(a) && a.length && new Set(a).size === a.length
+    require(typeof title === "string" && typeof heading === "string" && heading === heading.trim());
+    if (payload.edit !== undefined) {
+      require(["set", "append", "add"].includes(payload.edit) && !title
+        && headers === undefined && sections === undefined
+        && payload.check === undefined && payload.select === undefined && payload.batch === undefined);
+    } else require([headers, sections].every(a => Array.isArray(a) && a.length && new Set(a).size === a.length
         && a.every(s => typeof s === "string" && s.trim() && s === s.trim()))
       && headers.length <= 12 && sections.length <= 8);
     const writing = writes !== undefined || payload.select !== undefined;
@@ -366,6 +450,10 @@
     const target = locate(title, heading, writing);
     if (target.link) return target;
     const { label, table } = target;
+    if (payload.edit) {
+      require(table.tagName !== "CANVAS", "CANVAS");
+      return directEdit(label, table);
+    }
     if (table.tagName !== "TABLE") {
       require(table.matches('[role="grid"],[role="table"]'), "CANVAS");
       require(!writes, "UNWRITABLE");

@@ -1,7 +1,7 @@
 //! A browser document preview is bound to one tab, document and insertion point.
 use super::{clean, document, fingerprint};
 use crate::{
-    browser::chrome::{Driver, invoke, send},
+    browser::chrome::{Driver, send},
     storage::Result,
 };
 use serde::Deserialize;
@@ -46,8 +46,8 @@ fn evaluate(driver: Driver, tab: &str, payload: Value) -> Result<Response> {
     serde_json::from_str(&raw).map_err(|_| INVALID.into())
 }
 
-pub(super) fn preview(url: &str, heading: &str, text: &str, allow_open: bool) -> Result<Plan> {
-    inspect(&invoke, url, heading, text, allow_open)
+pub(super) fn preview(url: &str, heading: &str, text: &str, driver: Driver) -> Result<Plan> {
+    inspect(driver, url, heading, text, false)
 }
 
 fn inspect(driver: Driver, url: &str, heading: &str, text: &str, allow_open: bool) -> Result<Plan> {
@@ -107,8 +107,8 @@ fn inspect(driver: Driver, url: &str, heading: &str, text: &str, allow_open: boo
     })
 }
 
-pub(super) fn apply(plan: Plan) -> Result<String> {
-    commit(&invoke, plan)
+pub(super) fn apply(plan: Plan, driver: Driver) -> Result<String> {
+    commit(driver, plan)
 }
 
 fn commit(driver: Driver, plan: Plan) -> Result<String> {

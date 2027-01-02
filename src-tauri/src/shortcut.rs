@@ -454,6 +454,7 @@ pub fn hide_quick_entry(
     window: WebviewWindow,
     pending_receipt: bool,
     open_connections: Option<bool>,
+    automation_command: Option<String>,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     let runtime = app.state::<ShortcutRuntime>();
@@ -462,7 +463,17 @@ pub fn hide_quick_entry(
         .begin_hide()
         .ok_or("快速输入窗正在处理，请稍后重试")?;
     let connect = open_connections == Some(true);
-    if connect {
+    let intent = app.state::<preferences::MenuIntent>();
+    if let Some(command) = &automation_command {
+        if connect || pending_receipt {
+            return Err("请先核对快速录入结果，再打开指令".into());
+        }
+        intent.check_command(command)?;
+        if app.get_webview_window(MAIN).is_none() {
+            return Err("主窗口暂不可用，指令已保留".into());
+        }
+        crate::window::show(&app).map_err(|_| "无法打开主窗口，指令已保留")?;
+    } else if connect {
         crate::window::show(&app).map_err(|_| "无法打开主窗口，请从执行中心的「连接」配置云效")?;
     }
     window.hide().map_err(|_| "无法关闭快速输入窗")?;
@@ -471,12 +482,14 @@ pub fn hide_quick_entry(
     if !matches!(window.is_visible(), Ok(false)) {
         return Err("无法确认快速输入窗已关闭，请重试".into());
     }
-    // A detour to the main window retains the draft in this WebView.
-    hiding.hidden(pending_receipt || connect);
-    if connect {
-        app.state::<preferences::MenuIntent>()
-            .request(preferences::TrayAction::Connections);
+    if let Some(command) = automation_command {
+        intent.send_command(command);
+    } else if connect {
+        intent.request(preferences::TrayAction::Connections);
     }
+    // A connection detour retains the draft in this WebView. A command
+    // belongs to the main window only after hiding was verified.
+    hiding.hidden(pending_receipt || connect);
     Ok(())
 }
 fn quick_create(

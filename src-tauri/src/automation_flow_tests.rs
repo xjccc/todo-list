@@ -8,6 +8,7 @@ fn rule(steps: Vec<Step>) -> Rule {
         task_id: "test".into(),
         name: "步骤验证".into(),
         enabled: true,
+        background_only: false,
         trigger: Trigger::Manual,
         offset_minutes: 0,
         workitem_id: String::new(),

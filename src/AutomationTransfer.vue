@@ -74,6 +74,7 @@ function proceed(event: MouseEvent) {
         <strong>{{ plan.name }}</strong>
         <p>{{ triggerLabel(plan) }} · {{ plan.steps.length }} 步 · {{ source ? "即将分享" : "导入副本，不会执行" }}</p>
       </div>
+      <p v-if="plan.steps.some(step => step.kind==='browser')">网页步骤只分享操作类型。请在本机补充地址、控件名称和内容，执行时单独授权。</p>
       <p v-if="!source && aiHint && plan.steps.some(needsProvider)" class="ai-setup">{{ aiHint }}</p>
       <ol>
         <li v-for="(step, index) in steps" :key="index">

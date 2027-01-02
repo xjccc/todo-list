@@ -92,7 +92,10 @@ fn empty_field_prefers_verified_single_insert_with_a_fresh_ref() {
         field.fixture.snapshot["snapshot_id"] = json!("new");
         field.fixture.snapshot["tree"]["children"][1]["ref_id"] = json!("@new:e2");
         field.read["ref"] = json!("@new:e2");
-        input::insert(&field, &step, TEXT, &preview.detail).unwrap();
+        assert!(matches!(
+            execute(&field, &step, TEXT, &preview, false),
+            Ok(Outcome::Done(_))
+        ));
         assert_eq!(field.calls.get(), 1);
     }
 }

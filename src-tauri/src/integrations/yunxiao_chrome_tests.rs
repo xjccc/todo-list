@@ -18,6 +18,7 @@ const DAY: &str = "2026-12-29";
 struct Browser {
     url: &'static str,
     task_start: Option<&'static str>,
+    custom_menu: bool,
     state: RefCell<Value>,
     phases: RefCell<Vec<String>>,
     required_statuses: RefCell<Vec<Value>>,
@@ -30,6 +31,7 @@ impl Browser {
         Self {
             url: URL,
             task_start: None,
+            custom_menu: false,
             state: RefCell::new(json!({
                 "title":"示例缺陷","number":"BUG-1","status":"再次打开",
                 "plannedStart":null,"plannedFinish":null,"effortMinutes":60,"stamp":"1798390623.5"
@@ -85,16 +87,23 @@ impl Browser {
             "date" => {
                 if let Some(status) = args.get("requiredStatus") {
                     self.required_statuses.borrow_mut().push(status.clone());
+                    if self.custom_menu {
+                        reply.result = Some(json!({"next":"checkStatus"}).to_string());
+                        return Ok(reply);
+                    }
                 }
                 json!({"next":"dateOption"})
             }
+            "checkStatus" => json!({"next":"dateReady"}),
+            "dateReady" => json!({"next":"dateOption"}),
             "dateOption" => {
                 if !self.date_ignored.get() {
                     state[args["field"].as_str().unwrap()] = args["date"].clone();
                 }
                 json!({"sent":true})
             }
-            "status" => {
+            "status" if self.custom_menu => json!({"next":"statusOption"}),
+            "status" | "statusOption" => {
                 state["status"] = args["status"].clone();
                 json!({"sent":true})
             }
@@ -133,11 +142,9 @@ impl Browser {
     fn run(&self, plan: &Approval, finish: Option<(&str, u32)>) -> Result<BugReceipt> {
         apply_with(
             &|r| {
-                if r["op"] == "open" {
-                    assert!(!plan.dates_only, "paste must stay on the original tab");
-                    assert!(finish.is_some());
-                    assert_eq!(r["previousTab"], plan.tab);
-                }
+                assert_eq!(r["backgroundOnly"], true);
+                assert_ne!(r["op"], "open", "synchronization may never reopen a tab");
+                assert_eq!(r["tab"], plan.tab);
                 self.send(r)
             },
             self.url,
@@ -149,7 +156,7 @@ impl Browser {
 }
 
 #[test]
-fn preview_and_all_edits_use_the_stored_browser_even_when_reopening() -> Result<()> {
+fn previews_and_edits_require_the_original_background_tab_in_the_stored_browser() -> Result<()> {
     for browser in [
         BrowserTarget::Chrome,
         BrowserTarget::Edge,
@@ -163,14 +170,14 @@ fn preview_and_all_edits_use_the_stored_browser_even_when_reopening() -> Result<
             let expected = (!browser.is_chrome()).then(|| json!(browser));
             let driver = |request: Value| {
                 assert_eq!(request.get("browser"), expected.as_ref());
+                assert_eq!(request["backgroundOnly"], true);
                 if request["op"] == "open" {
-                    if opens.get() == 0 {
-                        assert_eq!(request["windowAnchor"], "1/2/9");
-                    } else {
-                        assert!(!paste);
-                        assert_eq!(request["previousTab"], "1/2/3");
-                    }
+                    assert_eq!(opens.get(), 0);
+                    assert_eq!(request["allowOpen"], false);
+                    assert_eq!(request["windowAnchor"], "1/2/9");
                     opens.set(opens.get() + 1);
+                } else {
+                    assert_eq!(request["tab"], "1/2/3");
                 }
                 b.send(request)
             };
@@ -188,8 +195,41 @@ fn preview_and_all_edits_use_the_stored_browser_even_when_reopening() -> Result<
                 let receipt = apply_with(&driver, URL, &plan, finish, || Ok(()))?;
                 assert!(receipt.updated && receipt.message.contains(browser.name()));
             }
-            assert_eq!(opens.get(), if paste { 1 } else { 2 });
+            assert_eq!(opens.get(), 1);
             assert_eq!(b.state.borrow()["status"], DONE);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn completion_cannot_adopt_a_replacement_tab_or_open_a_missing_one() -> Result<()> {
+    for paste in [false, true] {
+        let b = Browser::new();
+        let plan = if paste {
+            b.paste_plan()?
+        } else {
+            b.preview()?.plan
+        };
+        assert!(b.run(&plan, None)?.updated);
+        b.phases.borrow_mut().clear();
+        for missing in [false, true] {
+            let calls = Cell::new(0);
+            let driver = |request: Value| {
+                calls.set(calls.get() + 1);
+                assert_eq!(request["op"], "read");
+                assert_eq!(request["tab"], plan.tab);
+                assert_eq!(request["backgroundOnly"], true);
+                if missing {
+                    return Err("原标签已关闭".into());
+                }
+                let mut reply = b.send(request)?;
+                reply.tab = "1/2/4".into();
+                Ok(reply)
+            };
+            assert!(apply_with(&driver, URL, &plan, Some((DAY, 10)), || Ok(())).is_err());
+            assert_eq!(calls.get(), 1);
+            assert!(b.phases.borrow().is_empty());
         }
     }
     Ok(())
@@ -432,6 +472,60 @@ fn task_start_is_bound_to_the_approved_workflow_and_tab() -> Result<()> {
 }
 
 #[test]
+fn active_menu_task_links_without_writes_and_checks_completion_before_changing_dates() -> Result<()>
+{
+    for status in ["进行中", START] {
+        let b = Browser {
+            url: TASK,
+            task_start: Some(status),
+            custom_menu: true,
+            ..Browser::new()
+        };
+        let original = json!({
+            "title":"示例任务","number":"TEST-123","status":status,
+            "plannedStart":"2026-12-22","plannedFinish":"2026-12-22",
+            "effortMinutes":null,"stamp":"1798390623.5"
+        });
+        *b.state.borrow_mut() = original.clone();
+        let plan = b.paste_plan()?;
+        assert!(b.run(&plan, None)?.updated);
+        assert!(b.phases.borrow().is_empty());
+        assert_eq!(*b.state.borrow(), original);
+
+        let finish = Some((DAY, 0));
+        let stopped = apply_with(&|r| b.send(r), TASK, &plan, finish, || {
+            if b.phases.borrow().len() == 2 {
+                Err("已撤销".into())
+            } else {
+                Ok(())
+            }
+        })?;
+        assert!(!stopped.updated);
+        assert_eq!(*b.phases.borrow(), ["date", "checkStatus"]);
+        assert_eq!(*b.state.borrow(), original);
+        b.phases.borrow_mut().clear();
+
+        assert!(b.run(&plan, finish)?.updated);
+        assert_eq!(
+            *b.phases.borrow(),
+            [
+                "date",
+                "checkStatus",
+                "dateReady",
+                "dateOption",
+                "status",
+                "statusOption"
+            ]
+        );
+        assert_eq!(b.state.borrow()["status"], DONE);
+        assert_eq!(b.state.borrow()["plannedFinish"], DAY);
+        assert_eq!(b.state.borrow()["plannedStart"], "2026-12-22");
+        assert!(b.state.borrow()["effortMinutes"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
 fn task_workflow_is_checked_again_before_any_edit() -> Result<()> {
     for paste in [false, true] {
         let mut b = Browser {
@@ -656,7 +750,7 @@ fn paste_finish_refuses_read_only_page_or_tab_changes_before_edit() -> Result<()
 }
 
 #[test]
-fn manual_without_account_then_reopen_with_fresh_effort_baseline() -> Result<()> {
+fn manual_completion_rechecks_effort_after_original_tab_reloads() -> Result<()> {
     let b = Browser::new();
     let preview = b.preview()?;
     assert!(preview.blocked.is_none());
@@ -816,7 +910,7 @@ fn ready(driver: Driver) -> Result<Preview> {
 }
 
 #[test]
-fn window_choice_stops_before_read_and_only_binds_the_next_open() -> Result<()> {
+fn window_choice_only_binds_existing_tabs_and_rejects_new_tabs_before_reading() -> Result<()> {
     let prompts = Cell::new(0);
     let list = |request: Value| {
         prompts.set(prompts.get() + 1);
@@ -842,27 +936,16 @@ fn window_choice_stops_before_read_and_only_binds_the_next_open() -> Result<()> 
     let chosen = windows::Anchor::Window("1/2/9".into());
     assert!(chrome_preview(&list, URL, DAY, Some(&chosen), false).is_err());
     let b = Browser::new();
-    let selected = |request: Value| {
-        if request["op"] == "open" {
-            assert_eq!(request["windowAnchor"], "1/2/9");
-            assert!(request.get("tabAnchor").is_none());
-            let mut reply = b.send(request)?;
-            reply.opened = true;
-            return Ok(reply);
-        } else {
-            assert_eq!(request["op"], "read");
-            assert!(request.get("windowAnchor").is_none());
-            assert_eq!(request["newTabPreview"], true);
-        }
-        b.send(request)
+    let new_tab = |request: Value| {
+        assert_eq!(request["op"], "open", "must stop before reading");
+        assert_eq!(request["allowOpen"], false);
+        assert_eq!(request["windowAnchor"], "1/2/9");
+        assert!(request.get("tabAnchor").is_none());
+        let mut reply = b.send(request)?;
+        reply.opened = true;
+        Ok(reply)
     };
-    let PreviewResult::Ready { preview, opened } =
-        chrome_preview(&selected, URL, DAY, Some(&chosen), false)?
-    else {
-        panic!("expected new tab preview");
-    };
-    assert!(opened);
-    assert!(preview.blocked.is_none());
+    assert!(chrome_preview(&new_tab, URL, DAY, Some(&chosen), false).is_err());
     assert!(b.phases.borrow().is_empty());
     Ok(())
 }
@@ -1036,7 +1119,7 @@ fn unknown_or_write_ambiguity_keeps_the_generic_message() {
 
 #[test]
 fn failure_after_tab_resolution_reports_origin_once() {
-    for (opened, label) in [(false, "已复用原标签"), (true, "本次新开标签")] {
+    for opened in [false, true] {
         let calls = std::cell::Cell::new(0);
         let driver = |request: Value| {
             calls.set(calls.get() + 1);
@@ -1053,8 +1136,13 @@ fn failure_after_tab_resolution_reports_origin_once() {
         let Err(message) = chrome_preview(&driver, URL, DAY, None, false) else {
             panic!("unexpected preview");
         };
-        assert_eq!(message, format!("{label}。模拟页面读取失败"));
-        assert_eq!(calls.get(), 2);
+        if opened {
+            assert_eq!(calls.get(), 1, "unexpected new tabs cannot be read");
+            assert!(message.contains("没有返回可核对的页面"));
+        } else {
+            assert_eq!(message, "已复用原标签。模拟页面读取失败");
+            assert_eq!(calls.get(), 2);
+        }
     }
 }
 

@@ -273,7 +273,6 @@ function useDate() {
 </template>
 <style scoped>
 .assistant-panel { gap: 10px; min-width: 0; font-size: 13px; }
-.assistant-heading h2 { font-size: 18px; font-weight: 650; }
 .assistant-heading button, .suggestion-title button, .suggestion-fields .remove-step, .clear-time {
   display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
   border: 0; background: transparent; color: var(--muted); flex: none;
@@ -284,13 +283,15 @@ function useDate() {
 .assistant-panel .panel-scroll h3 { font-size: 13px; font-weight: 650; }
 .assistant-empty {
   display: flex; flex-direction: column; flex: 1; justify-content: center; align-items: center;
-  gap: 13px; min-height: 0; padding: 10px; text-align: center; overflow-y: auto;
+  gap: 10px; min-height: 0; padding: 10px; text-align: center; overflow-y: auto;
 }
-.assistant-empty h3 { margin: 0; font-size: 17px; }
+.assistant-empty h3 { margin: 0; font-size: 16px; }
 .assistant-empty > svg { color: var(--accent); }
-.assistant-empty button { margin-top: 10px; max-width: 225px; }
+.assistant-empty button { max-width: 225px; }
+.assistant-empty button.primary { margin-top: 8px; }
+.assistant-empty button.wide:not(.primary) { color: var(--brand-ink); }
 .assistant-empty .generating {
-  display: flex; align-items: center; gap: 9px; border-radius: 20px; background: var(--subtle);
+  display: flex; align-items: center; gap: 9px; background: var(--subtle);
   border: 1px solid var(--outline); padding: 10px 16px;
 }
 .spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px dotted; border-top-color: transparent; }
@@ -299,21 +300,20 @@ function useDate() {
 }
 @keyframes rotate { to { transform: rotate(360deg); } }
 .assistant-panel footer { display: grid; gap: 8px; padding: 0 4px; }
-.assistant-panel .hint { display: flex; align-items: flex-start; gap: 7px; line-height: 1.45; }
+.assistant-panel .hint { display: flex; align-items: flex-start; gap: 7px; line-height: 1.45; font-size: 12px; }
 .hint svg { margin-top: 1px; }
-.hint:last-child { background: var(--subtle); padding: 6px 8px; border-radius: 9px; }
 .assistant-panel .panel-error { max-height: 17vh; overflow-y: auto; font-size: 12px; }
 .assistant-panel .assistant-actions { display: flex; gap: 10px; }
-.assistant-actions button { flex: 1; min-height: 36px; border-radius: 10px; font-size: 13px; }
+.assistant-actions button { flex: 1; min-height: 36px; font-size: 13px; }
 .assistant-actions .use-date { flex-grow: 1.4; }
 .assistant-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 .assistant-actions button:not(.primary):hover { background: var(--hover); }
-.assistant-panel .wide { font-size: 14px; min-height: 35px; }
-.web-draft { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--brand-ink); background: var(--brand-soft); }
+.assistant-panel .wide { font-size: 13px; min-height: 35px; }
+.web-draft { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--brand-ink); }
 .assistant-panel .compose textarea {
-  font-size: 14px; line-height: 1.55; border: 1px solid var(--line); border-radius: 10px; resize: vertical;
+  font-size: 14px; line-height: 1.55; resize: vertical;
   min-height: 110px; flex: 1 0 auto;
-  background: var(--subtle); padding: 8px 10px;
+  padding: 8px 10px;
 }
 .compose textarea::placeholder { color: var(--muted); opacity: 1; }
 .task-picker { border-top: 1px solid var(--line); padding-top: 9px; }
@@ -331,13 +331,10 @@ function useDate() {
   border-bottom: 1px solid var(--line); padding-bottom: 9px;
 }
 .send-preview dt { display: flex; align-items: center; gap: 7px; color: var(--muted); }
-.send-preview dd, .message {
-  margin: 0; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 8px;
-  background: var(--field); padding: 5px 8px; line-height: 1.4;
-}
+.send-preview dd, .message { margin: 0; overflow-wrap: anywhere; line-height: 1.4; }
 .preview-list { margin: 0; padding-left: 18px; font-size: 13px; overflow-wrap: anywhere; }
 .preview-list li + li, .message p + p { margin-top: 5px; }
-.message { background: var(--subtle); white-space: pre-wrap; }
+.message { white-space: pre-wrap; }
 .message summary { margin-top: 6px; cursor: pointer; color: var(--accent); font-weight: 550; }
 .message details p { margin-top: 6px; font-size: 12px; }
 .suggestion { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; padding: 9px 0; border-top: 1px solid var(--line); }
@@ -346,10 +343,10 @@ function useDate() {
 .suggestion-title button:hover, .clear-time:hover, .suggestion-fields .remove-step:hover { color: var(--danger); background: var(--error-surface); }
 .suggestion-fields { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; align-items: center; }
 .suggestion-fields:has(.remove-step) { grid-template-columns: minmax(0,1fr) auto; }
-.suggestion-fields > input { font-size: 14px; font-weight: 550; border-radius: 9px; }
+.suggestion-fields > input { font-size: 14px; font-weight: 500; }
 .chips { flex-wrap: wrap; grid-column: 1 / -1; }
 .chips input[type=date], .chips input[type=time], .priority {
-  width: auto; min-height: 31px; border: 0; border-radius: 9px; background: var(--tint); color: var(--accent);
+  width: auto; min-height: 31px; color: var(--accent);
   padding: 5px 7px; font-size: 13px;
 }
 .chips .priority { width: 88px; max-width: 100%; padding-block: 3px; background: var(--subtle); color: var(--text); }

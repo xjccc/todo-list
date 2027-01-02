@@ -101,7 +101,7 @@ function install() {
     <section v-if="status?.enabled && (canCancel || status.phase === 'installing')" class="update-flow" aria-label="应用更新">
       <header ref="updateHeading" class="about-heading" tabindex="-1">
         <template v-if="status.phase === 'checking'">
-          <span class="update-icon round"><UiIcon name="refresh" :size="28" /></span>
+          <span class="update-icon"><UiIcon name="refresh" :size="28" /></span>
           <h3>正在检查更新…</h3>
         </template>
         <template v-else-if="status.phase === 'available'">
@@ -110,7 +110,7 @@ function install() {
           <p v-if="status.offer" class="muted">发布于 {{ status.offer.publishedAt.slice(0,10) }}</p>
         </template>
         <template v-else-if="status.phase === 'downloading'">
-          <span class="update-icon round"><UiIcon name="down" :size="28" /></span>
+          <span class="update-icon"><UiIcon name="down" :size="28" /></span>
           <h3>正在下载<span v-if="percentage !== null" class="percentage">{{ percentage }}%</span></h3>
         </template>
         <template v-else>
@@ -184,7 +184,7 @@ function install() {
 </template>
 
 <style scoped>
-.about-update, .update-flow { display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.about-update, .update-flow { display: flex; flex-direction: column; gap: 10px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .about-update { flex: none; padding: 2px 4px 8px; }
 .about-heading { display: grid; justify-items: center; text-align: center; gap: 3px; padding: 8px 0 5px; }
 .app-identity {
@@ -193,52 +193,50 @@ function install() {
 }
 .app-identity img { grid-row: span 2; }
 .build-id { display:block; }
-.about-heading h3 { font-size: 19px; font-weight: 650; }
-.about-heading p { font-size: 13px; font-variant-numeric: tabular-nums; }
+.about-heading h3 { font-size: 17px; font-weight: 650; }
+.about-heading p { font-size: 12px; font-variant-numeric: tabular-nums; }
 .about-details, .backup-section { border-top: 1px solid var(--hairline); }
-.about-update .about-row { display: flex; align-items: center; gap: 10px; padding: 10px 6px; min-height: 44px; font-size: 14px; font-weight: 500; }
+.about-update .about-row { display: flex; align-items: center; gap: 10px; padding: 8px 6px; min-height: 40px; font-size: 14px; font-weight: 500; }
 .about-row > :last-child { margin-left: auto; }
 .about-row > svg { color: var(--muted); }
-.about-update summary { list-style: none; border-radius: 9px; cursor: pointer; }
+.about-update summary { list-style: none; border-radius: var(--radius-control); cursor: pointer; }
 summary::-webkit-details-marker { display: none; }
 summary:hover { background: var(--soft); }
-details[open] { background: var(--field); border-radius: 10px; margin-block: 6px; }
+details[open] { background: var(--field); border-radius: var(--radius-group); margin-block: 6px; }
 details[open] summary { background: transparent; }
 summary:focus-visible, .update-notes:focus-visible, .about-heading:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.about-heading:focus-visible { outline-offset: -2px; border-radius: 12px; }
+.about-heading:focus-visible { outline-offset: -2px; border-radius: var(--radius-group); }
 details[open] summary > :last-child { transform: rotate(90deg); }
 details p.muted { padding: 0 12px 12px 34px; line-height: 1.6; text-wrap: pretty; }
 .about-update .update-switch { border-top: 1px solid var(--line); cursor: pointer; }
-.about-update .check-update, .update-actions button { border-radius: 11px; min-height: 39px; padding: 8px 12px; font-size: 14px; font-weight: 600; }
+.about-update .check-update, .update-actions button { min-height: 34px; padding: 6px 12px; font-size: 13px; font-weight: 600; }
 .check-update, .update-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); box-shadow: var(--control-shadow); }
 .check-update:enabled:hover, .update-actions button:not(.primary):enabled:hover { background: var(--hover); border-color: var(--tint-line); }
 .about-update .check-update { margin-top: -5px; }
 .backup-section { margin-top: 3px; padding-top: 12px; }
-.backup-section h3 { margin: 0 0 7px 5px; font-size: 15px; font-weight: 620; }
+.backup-section h3 { margin: 0 0 7px 5px; font-size: 14px; font-weight: 620; }
 .about-update .backup-section button {
-  width: 100%; background: transparent; border: 0; border-radius: 10px; text-align: left;
+  width: 100%; background: transparent; border: 0; text-align: left;
 }
-.backup-section .about-row > svg:first-child { color: var(--brand-ink); }
 .about-update .backup-section button:focus-visible { outline-offset: -2px; background: var(--brand-soft); }
 .about-update .backup-section button:hover:not(:disabled) { background: var(--hover); }
 
 .update-flow { min-height: min(310px, 65vh); padding-bottom: 6px; }
 .update-flow .about-heading { gap: 4px; }
-.update-icon { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 6px; border-radius: 16px; color: var(--brand-ink); background: var(--brand-soft); border: 1px solid var(--hairline); box-shadow: var(--control-shadow); }
-.update-icon.round { border-radius: 50%; }
+.update-icon { display: grid; place-items: center; width: 46px; height: 46px; margin-bottom: 6px; color: var(--brand-ink); }
 .verified-icon { color: var(--brand-ink); }
-.update-note { padding: 11px 12px; background: var(--subtle); border: 1px solid var(--outline); border-radius: 12px; }
+.update-note { padding: 11px 12px; background: var(--subtle); border: 1px solid var(--outline); border-radius: var(--radius-group); }
 .update-notes { padding-inline-end: 10px; margin-top: 6px; white-space: pre-wrap; max-height: 22vh; overflow-y: auto; scrollbar-width: thin; }
 .update-hint { display: flex; align-items: center; gap: 9px; }
 .update-hint button { flex: none; margin-left: auto; }
 .percentage { margin-left: .35em; font-variant-numeric: tabular-nums; }
 .update-hint:not(.panel-error) svg { color: var(--brand-ink); }
 .update-progress { display: grid; gap: 6px; text-align: center; font-variant-numeric: tabular-nums; }
-.update-progress progress { width: 100%; height: 16px; accent-color: var(--accent-fill); border-radius: 20px; }
+.update-progress progress { width: 100%; height: 8px; accent-color: var(--accent-fill); border-radius: var(--radius-control); }
 @media (forced-colors: none) {
   .update-progress progress { appearance: none; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
   progress::-webkit-progress-bar { background: transparent; }
-  progress::-webkit-progress-value { border-radius: 20px; background: var(--brand); }
+  progress::-webkit-progress-value { border-radius: var(--radius-control); background: var(--brand); }
   .update-progress progress:indeterminate {
     background-image: linear-gradient(90deg, transparent 25%, var(--brand) 50%, transparent 75%);
     background-position: 50% 0;

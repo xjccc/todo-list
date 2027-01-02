@@ -24,5 +24,5 @@ const choices=computed(()=>{
 </template>
 <style scoped>
 .quick-times {display:flex;gap:4px;flex:none;min-width:0;}
-button{padding:4px 3px;min-height:26px;flex:1 0 auto;font-size:12px;white-space:nowrap;background:var(--brand-soft);color:var(--brand-ink);border-radius:8px;}
+button{padding:4px 3px;min-height:26px;flex:1 0 auto;font-size:12px;white-space:nowrap;background:var(--soft);color:var(--brand-ink);}
 </style>

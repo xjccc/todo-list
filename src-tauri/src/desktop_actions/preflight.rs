@@ -85,15 +85,15 @@ pub(super) fn actionable(driver: &impl Driver, action: &str, reference: &str) ->
 fn check_control(driver: &impl Driver, kind: Kind, control: &Control) -> Result<&'static str> {
     match kind {
         Kind::AppFill => {
-            let choice = super::input::choice(driver, control, None)?;
+            let choice = super::input::choice(driver, control, None, false)?;
             if choice.method == super::FillMethod::FocusedValue {
-                return Ok("可定位空文本框，确认后还需核对应用内焦点");
+                return Ok("后台填写需核对应用内焦点，不主动切换窗口");
             }
             if choice.method == super::FillMethod::Insert {
                 return Ok("当前可后台插入，执行时会再次核对");
             }
             actionable(driver, "set-value", &control.reference)?;
-            Ok("控件当前可填写，执行时会再次核对")
+            Ok("控件支持填写。仅后台操作要求文本框为空，执行时会再次核对")
         }
         Kind::AppClear => {
             actionable(driver, "clear", &control.reference)?;

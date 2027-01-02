@@ -203,7 +203,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .reminder-window {
   display: flex; flex-direction: column; gap: 8px;
-  height: 100%; padding: 13px 16px 15px; border-radius: 18px;
+  height: 100%; padding: 13px 16px 15px; border-radius: var(--radius-panel);
   background: var(--base); color: var(--text); box-shadow: inset 0 0 0 1px var(--outline);
 }
 .reminder-window[data-material="liquidGlass"] { background: var(--glass); }
@@ -217,17 +217,10 @@ onBeforeUnmount(() => {
   display: flex; align-items: center; gap: 8px;
   font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
 }
-.scene {
-  position: relative; flex: none; display: grid; place-items: center; width: 34px; height: 34px;
-  background: var(--brand-soft); color: var(--brand-ink); border-radius: 50%;
-}
-.scene::after {
-  content: ""; position: absolute; top: -1px; right: 0; width: 10px; height: 10px;
-  background: currentColor; clip-path: polygon(50% 0, 64% 36%, 100% 50%, 64% 64%, 50% 100%, 36% 64%, 0 50%, 36% 36%);
-}
+.scene { display: grid; place-items: center; flex: none; color: var(--muted); }
 .status { color: var(--brand-ink); overflow-wrap: anywhere; }
 .overdue { color: var(--danger); }
-time { margin-left: auto; white-space: nowrap; }
+time { margin-left: auto; white-space: nowrap; color: var(--muted); font-size: 12px; font-weight: 500; }
 .message { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 5px; text-align: center; }
 .effect { flex: 1; min-height: 0; }
 .effect:not(.custom) { max-height: 62px; }
@@ -237,7 +230,7 @@ time { margin-left: auto; white-space: nowrap; }
 .checklist { display: grid; gap: 2px; }
 .checklist button {
   display: flex; gap: 7px; align-items: center; text-align: start; padding: 6px 8px;
-  background: var(--soft); font-size: 13px; line-height: 18px; overflow-wrap: anywhere;
+  font-size: 14px; line-height: 19px; overflow-wrap: anywhere;
 }
 .checklist button:focus-visible { outline-offset: -2px; }
 .checklist button[aria-checked=true] { text-decoration: line-through; color: var(--muted); }
@@ -251,9 +244,8 @@ h1 {
 .actions { display: grid; grid-template-columns: 1fr 2fr 1.1fr; gap: 6px; }
 .actions button {
   display: flex; align-items: center; justify-content: center; gap: 4px;
-  min-height: 38px; padding: 4px 2px; font-size: 13px; white-space: nowrap; border-radius: 10px;
+  min-height: 34px; padding: 4px 2px; font-size: 13px; white-space: nowrap;
 }
-.actions .later { background: var(--brand-soft); color: var(--brand-ink); font-weight: 550; }
-.actions .later:hover:enabled { background: color-mix(in srgb, var(--brand) 10%, var(--brand-soft)); }
+.actions .later:not(:hover) { background: var(--subtle); }
 .panel-error { margin: 0; font-size: 12px; max-height: 44px; overflow: auto; flex: none; }
 </style>

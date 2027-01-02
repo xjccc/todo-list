@@ -1,4 +1,4 @@
-import { makeStep, type ActionKind, type Proposal, type Rule, type Step, type TableChannel } from "./automation";
+import { isFeishuEdit, makeStep, type ActionKind, type Proposal, type Rule, type Step, type TableChannel } from "./automation";
 import { validCalendarDate } from "./tasks";
 export { defaultTableChannel, type TableChannel } from "./automation";
 
@@ -54,6 +54,51 @@ export function pagePreview(title: string, day?: string | null): string {
   return title.replaceAll(sundayToken, sunday.toISOString().slice(0, 10).replaceAll("-", ""));
 }
 
+export function feishuLinkKind(text: string) {
+  const kind = /^https:\/\/[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.feishu\.cn\/(wiki|docx|sheets)\/[A-Za-z\d_-]{1,128}$/.exec(text)?.[1];
+  return kind === "wiki" || kind === "docx" || kind === "sheets" ? kind : undefined;
+}
+
+export function feishuEditRuleIssue(rule: Rule) {
+  if (!rule.steps.some(step => isFeishuEdit(step.kind))) return "";
+  if (rule.steps.length !== 1 || rule.workitemId || rule.requireStatus)
+    return "按内容编辑飞书表格仅支持单步操作，不能关联云效。";
+  if (rule.trigger !== "manual" || rule.offsetMinutes !== 0)
+    return "按内容编辑飞书表格仅支持手动执行。";
+  return "";
+}
+
+function validEditText(value: string, limit: number) {
+  return typeof value === "string" && !!value && value === value.trim() && Array.from(value).length <= limit
+    && !/\{\{|\}\}|[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value);
+}
+
+export function feishuEditIssue(step: Step) {
+  if (step.confirm !== true || (step.via !== undefined && step.via !== "chrome"))
+    return "请核对飞书写入方式并开启执行前确认";
+  if (step.source !== undefined || step.sourceIds !== undefined || step.material || step.projectId
+    || step.typeId || step.assignee || step.pipelineId || step.repo || step.tag)
+    return "飞书表格编辑包含无关参数";
+  const kind = feishuLinkKind(step.url);
+  if (!kind || (step.via && kind === "sheets"))
+    return step.via ? "请粘贴飞书 wiki 或 docx 纯链接" : "请粘贴飞书 wiki、docx 或 sheets 纯链接";
+  if (step.app !== "" && !validEditText(step.app, 80)) return "请核对标题或工作表名，最多 80 字";
+  const adding = step.kind === "feishuAddRow";
+  if (adding ? step.target !== "" : !validEditText(step.target, 200))
+    return adding ? "新增记录不能指定已有行" : "请填写查找内容，最多 200 字";
+  if (typeof step.field !== "string" || typeof step.text !== "string") return "请核对列名和内容";
+  const columns = adding ? step.field.split("|") : [step.field];
+  const values = adding ? step.text.split("|") : [step.text];
+  if (new TextEncoder().encode(step.field).length > 512 || columns.length > 12
+    || new Set(columns).size !== columns.length || columns.some(name => name.includes("|") || !validEditText(name, 80)))
+    return adding ? "请填写 1 至 12 个不重复的列名，每列最多 80 字" : "请填写列名，最多 80 字";
+  if (columns.length !== values.length) return "请让新增内容与列名一一对应";
+  if (Array.from(step.text).length > 2000 || values.some(value => !validEditText(value, 1000)
+    || /^["'=+@\-]/.test(value.normalize("NFKC").trimStart())))
+    return "请填写纯文本，每格最多 1000 字，共 2000 字。不能使用公式、变量或首尾空格";
+  return "";
+}
+
 function invalidLabels(line: string, limit: number) {
   const labels = line.split("|").map(item => item.trim());
   return labels.length > limit || new Set(labels).size !== labels.length
@@ -67,6 +112,7 @@ function fixedRows(text: string) {
 // Manual editing and AI draft review share this validation. No external read
 // or session is needed to catch an incomplete handoff before enabling a rule.
 export function sessionIssue(step: Step, previous?: ActionKind): string {
+  if (isFeishuEdit(step.kind)) return feishuEditIssue(step);
   if (previous === "session" && step.text.includes("{{上一步.结果}}") && !step.confirm)
     return "使用会话结果时，请打开执行前确认";
   if ((step.kind === "feishuDocument" || step.kind === "feishuTable") && step.via !== undefined && step.via !== "chrome")
@@ -105,7 +151,7 @@ export function sessionIssue(step: Step, previous?: ActionKind): string {
     if (step.text.includes("{{")) return "固定填表内容不支持变量";
     if (new TextEncoder().encode(step.text).length > 8000) return "固定填表内容最多 8000 字节";
   } else if (previous !== "session") return "填写飞书表格的上一步必须为「新建 AI 会话」";
-  if (step.via === "chrome" && !/^https:\/\/[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.feishu\.cn\/wiki\/[A-Za-z\d_-]{1,128}$/.test(step.url))
+  if (step.via === "chrome" && feishuLinkKind(step.url) !== "wiki")
     return "Chrome 需要不含参数的飞书知识库页面链接";
   if (!/^https:\/\/[a-z\d-]{1,128}\.feishu\.cn\/(?:wiki|sheets)\/[A-Za-z\d_-]{1,128}$/.test(step.url))
     return "请粘贴不含参数的飞书知识库或电子表格链接";

@@ -35,7 +35,7 @@ function change(key: keyof Plugins, event: Event) {
 
 <style scoped>
 .checklabel { gap: 7px; cursor: pointer; }
-.checklabel svg { color: var(--brand-ink); }
+.checklabel svg { color: var(--muted); }
 .checklabel strong { flex: 1; }
 p.warning { color: var(--warning); }
 </style>

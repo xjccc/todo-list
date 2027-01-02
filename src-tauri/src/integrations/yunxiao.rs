@@ -10,6 +10,7 @@ const BASE: &str = "https://openapi-rdc.aliyuncs.com/oapi/v1";
 
 #[path = "yunxiao_lifecycle.rs"]
 mod lifecycle;
+pub(crate) use lifecycle::validate_edit_url;
 pub use lifecycle::{BugAction, BugPreview, BugReceipt, parse_bug_url};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

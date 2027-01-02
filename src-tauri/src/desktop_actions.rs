@@ -43,6 +43,8 @@ use discovery::{Owner, Problem};
 mod approval;
 pub(crate) use approval::{change_reason, recheck_reason};
 
+#[path = "desktop_actions/background.rs"]
+mod background;
 #[path = "desktop_actions/flow.rs"]
 pub(crate) mod flow;
 #[path = "desktop_actions/focused_value.rs"]
@@ -447,7 +449,6 @@ pub(crate) struct Preview {
     pub plan: Option<flow::Plan>,
     pub background_available: bool,
     continuation: Option<flow::Plan>,
-    background_only: bool,
 }
 
 impl Preview {
@@ -458,7 +459,7 @@ impl Preview {
 
 #[cfg(test)]
 fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Preview> {
-    prepare_scope(driver, step, text, 0, &[], None)
+    prepare_scope(driver, step, text, 0, &[], None, false)
 }
 
 fn prepare_scope(
@@ -468,6 +469,7 @@ fn prepare_scope(
     index: usize,
     remaining: &[Step],
     continuation: Option<flow::Plan>,
+    background_only: bool,
 ) -> Result<Preview> {
     step.validate()?;
     if !step.kind.is_control() || step.kind == Kind::AppWait {
@@ -486,7 +488,6 @@ fn prepare_scope(
             plan: None,
             background_available: false,
             continuation: None,
-            background_only: false,
         });
     }
     let view = inspect(driver, &step.app, step.kind)?;
@@ -502,7 +503,6 @@ fn prepare_scope(
         plan: None,
         background_available: false,
         continuation,
-        background_only: false,
     };
     if step.kind == Kind::AppDrag {
         let view = inspect(driver, &step.app, step.kind)?;
@@ -519,7 +519,7 @@ fn prepare_scope(
         state::check(driver, &control)?;
     }
     if step.kind == Kind::AppFill {
-        let choice = input::choice(driver, &control, Some(text))?;
+        let choice = input::choice(driver, &control, Some(text), background_only)?;
         preview.fill = Some(choice.method);
         preview.foreground_available = step.confirm && choice.foreground;
     }
@@ -537,8 +537,17 @@ pub(crate) fn preview(
     index: usize,
     remaining: &[Step],
     continuation: Option<flow::Plan>,
+    background_only: bool,
 ) -> Result<Preview> {
-    prepare_scope(&Session::new()?, step, text, index, remaining, continuation)
+    prepare_scope(
+        &Session::new()?,
+        step,
+        text,
+        index,
+        remaining,
+        continuation,
+        background_only,
+    )
 }
 
 #[derive(Deserialize)]
@@ -669,10 +678,19 @@ pub(crate) enum Outcome {
     Stop(String),
 }
 
+pub(crate) fn background_fill(
+    step: &Step,
+    text: &str,
+    preview: &Preview,
+) -> native::Reply<Outcome> {
+    let session = Session::new().map_err(DispatchError::Blocked)?;
+    background::fill(&session, step, text, preview)
+}
+
 pub(crate) fn perform(
     step: &Step,
     text: &str,
-    mut preview: Preview,
+    preview: Preview,
     foreground: bool,
     background_only: bool,
 ) -> native::Reply<Outcome> {
@@ -681,7 +699,6 @@ pub(crate) fn perform(
             "仅后台输入不可用，本次未执行".into(),
         ));
     }
-    preview.background_only = background_only;
     let session = Session::new().map_err(DispatchError::Blocked)?;
     execute(&session, step, text, &preview, foreground)
 }
@@ -728,13 +745,7 @@ fn execute(
     } else {
         match preview.fill {
             Some(FillMethod::FocusedValue) => {
-                return focused_value::write_mode(
-                    driver,
-                    step,
-                    text,
-                    &preview.detail,
-                    preview.background_only,
-                );
+                return focused_value::write(driver, step, text, &preview.detail);
             }
             Some(FillMethod::Insert) => input::insert(driver, step, text, &preview.detail),
             _ => dispatch_bound(

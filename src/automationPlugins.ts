@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { isDesktop, type ActionKind, type Step } from "./automation";
+import { isDesktop, isFeishuEdit, type ActionKind, type Step } from "./automation";
 
 export interface Plugins { desktop: boolean; session: boolean; feishu: boolean }
 export const pluginLabels = {
@@ -11,7 +11,7 @@ export const pluginLabels = {
 export function pluginFor(kind: ActionKind): keyof Plugins | undefined {
   if (isDesktop(kind)) return "desktop";
   if (kind === "session") return "session";
-  if (kind === "feishuTable" || kind === "feishuDocument") return "feishu";
+  if (isFeishuEdit(kind) || kind === "feishuTable" || kind === "feishuDocument") return "feishu";
 }
 
 export function pluginIssue(plugins: Plugins | undefined, steps: readonly Step[]) {

@@ -67,16 +67,6 @@ impl FrontWindow {
         format!("{change}，未发送正文（FRONT_WINDOW_CHANGED）")
     }
 
-    // Only our own headless focus request can establish a new baseline.
-    // A sibling window, a recycled PID or a switch from another app is not it.
-    pub(super) fn after_focus(&self, driver: &impl Driver, target: &Window) -> Result<Self> {
-        let current = Self::read(driver, target)?;
-        if current == *self || (self.is_todo() && current.is_target(target)) {
-            return Ok(current);
-        }
-        Err(self.changed(&current, target))
-    }
-
     pub(super) fn recheck(&self, driver: &impl Driver, target: &Window) -> Result<()> {
         let current = Self::read(driver, target)?;
         if current != *self {

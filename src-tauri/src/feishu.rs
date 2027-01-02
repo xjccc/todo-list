@@ -4,11 +4,14 @@ mod api;
 mod chrome;
 pub(crate) mod document;
 mod document_chrome;
+pub(crate) mod edit;
 mod grid;
+mod sheet_edit;
 #[cfg(test)]
 mod tests;
 
 use crate::automation_plan::{Step, TableChannel};
+use crate::browser::chrome::Driver;
 use crate::storage::Result;
 use api::{Api, Live, Target};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -17,6 +20,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub(crate) enum Delivery {
+    BrowserEdit(Box<chrome::EditPreview>),
+    SheetEdit(Box<sheet_edit::Plan>),
     Document(Box<document::Plan>),
     BrowserDocument(Box<document_chrome::Plan>),
     Direct(Box<Plan>),
@@ -32,6 +37,8 @@ impl Delivery {
 
     pub fn detail(&self) -> &str {
         match self {
+            Self::BrowserEdit(plan) => &plan.detail,
+            Self::SheetEdit(plan) => &plan.detail,
             Self::Document(plan) => &plan.detail,
             Self::BrowserDocument(plan) => &plan.detail,
             Self::Direct(plan) => &plan.detail,
@@ -101,9 +108,11 @@ pub(crate) fn fixed_rows(text: &str) -> Result<String> {
 }
 
 pub(crate) fn validate_fixed_rows(layout: &str, text: &str) -> Result<()> {
-    Layout::parse(layout)?
-        .parse_rows(&fixed_rows(text)?)
-        .map(drop)
+    validate_session_rows(layout, &fixed_rows(text)?)
+}
+
+pub(crate) fn validate_session_rows(layout: &str, rows: &str) -> Result<()> {
+    Layout::parse(layout)?.parse_rows(rows).map(drop)
 }
 
 fn checked_layout(url: &str, title: &str, heading: &str, layout: &str) -> Result<Layout> {
@@ -143,30 +152,48 @@ pub(crate) fn locate(url: String, title: String, heading: String, layout: &str) 
     ))
 }
 
-pub(crate) fn preview_document(step: &Step, text: &str, allow_open: bool) -> Result<Delivery> {
+pub(crate) fn preview_edit(step: &Step, driver: Driver) -> Result<Delivery> {
+    edit::validate(step)?;
     match step.via {
-        Some(TableChannel::Chrome) => {
-            document_chrome::preview(&step.url, &step.app, text, allow_open)
-                .map(|plan| Delivery::BrowserDocument(Box::new(plan)))
-        }
+        Some(TableChannel::Chrome) => match chrome::preview_edit(step, driver) {
+            Ok(plan) => Ok(Delivery::BrowserEdit(Box::new(plan))),
+            Err(message) if message == "FEISHU_EDIT_CANVAS" => Err("此表格由画布绘制，Chrome 无法核对原值。未写入，请在编辑页改选飞书 CLI 并重新预览。".into()),
+            Err(message) => Err(message),
+        },
+        None => sheet_edit::preview(step).map(|plan| Delivery::SheetEdit(Box::new(plan))),
+    }
+}
+
+pub(crate) fn preview_document(step: &Step, text: &str, driver: Driver) -> Result<Delivery> {
+    match step.via {
+        Some(TableChannel::Chrome) => document_chrome::preview(&step.url, &step.app, text, driver)
+            .map(|plan| Delivery::BrowserDocument(Box::new(plan))),
         None => document::preview(&step.url, &step.app, text)
             .map(|plan| Delivery::Document(Box::new(plan))),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PastePolicy {
+    BackgroundOnly,
+    DesktopDisabled,
+    Grid,
+    GridAndCanvas,
 }
 
 pub(crate) fn preview(
     step: &Step,
     title: &str,
     rows: &str,
-    allow_open: bool,
-    desktop: bool,
-    canvas: bool,
+    driver: Driver,
+    paste: PastePolicy,
 ) -> Result<Delivery> {
+    if !step.confirm {
+        return Err("填写飞书表格需要本次确认".into());
+    }
     let request = from_rows(&step.url, title, &step.app, &step.field, rows)?;
     match step.via {
-        Some(TableChannel::Chrome) => {
-            chrome::preview(request, allow_open, desktop, canvas && step.confirm)
-        }
+        Some(TableChannel::Chrome) => chrome::preview(request, driver, paste),
         None => inspect(&Live, request).map(|p| Delivery::Direct(Box::new(p))),
     }
 }
@@ -247,12 +274,18 @@ fn inspect(api: &impl Api, request: Request) -> Result<Plan> {
     })
 }
 
-pub(crate) fn apply(plan: Delivery, grid_active: impl Fn() -> Result<()>) -> Result<String> {
+pub(crate) fn apply(
+    plan: Delivery,
+    driver: Driver,
+    grid_active: impl Fn() -> Result<()>,
+) -> Result<String> {
     match plan {
+        Delivery::SheetEdit(plan) => sheet_edit::apply(*plan),
+        Delivery::BrowserEdit(plan) => chrome::apply_edit(*plan, driver),
         Delivery::Document(plan) => document::apply(*plan),
-        Delivery::BrowserDocument(plan) => document_chrome::apply(*plan),
+        Delivery::BrowserDocument(plan) => document_chrome::apply(*plan, driver),
         Delivery::Direct(plan) => commit(&Live, *plan),
-        Delivery::Chrome(plan) => chrome::apply(*plan, grid_active),
+        Delivery::Chrome(plan) => chrome::apply(*plan, driver, grid_active),
         Delivery::Canvas(plan) => plan.apply(grid_active),
     }
 }
@@ -268,23 +301,7 @@ fn commit(api: &impl Api, fresh: Plan) -> Result<String> {
     let ranges = &fresh.ranges;
     // The values endpoint has no conditional write. Keep the pre-write check
     // adjacent to this single batch. An ambiguous acknowledgement is never retried.
-    let sent = api.call(
-        "POST",
-        &format!(
-            "/open-apis/sheets/v2/spreadsheets/{}/values_batch_update",
-            target.book
-        ),
-        json!({"valueRanges":ranges}),
-    );
-    let receipt = sent.as_ref().is_ok_and(|v| {
-        v["spreadsheetToken"] == target.book
-            && v["responses"].as_array().is_some_and(|rs| {
-                rs.len() == ranges.len()
-                    && rs.iter().zip(ranges).all(|(r, w)| {
-                        r["spreadsheetToken"] == target.book && r["updatedRange"] == w["range"]
-                    })
-            })
-    });
+    let receipt = api::send_ranges(api, target, ranges);
     let verified = verify(api, &fresh);
     if !receipt || verified.is_err() {
         return Err("飞书提交后的回执或回读不一致，请核对原表，勿重复写入".into());

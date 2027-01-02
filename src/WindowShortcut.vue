@@ -75,15 +75,14 @@ async function save() {
   </dialog>
 </template>
 <style scoped>
-.cycle { display: inline-flex; align-items: center; gap: 5px; min-height: 25px; padding: 2px 7px; font-size: 12px; color: var(--focus); }
+.cycle { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 2px 7px; font-size: 12px; color: var(--brand-ink); background: transparent; border: 0; }
 .cycle kbd { color: var(--text); font: 500 12px system-ui; }
-dialog { width: min(328px,92%); padding: 16px; max-height: 92vh; background: var(--surface); color: var(--text); border: 1px solid var(--outline); border-radius: 16px; box-shadow: var(--shadow); }
-dialog::backdrop { background: rgb(0 0 0 / .28); }
+dialog { width: min(328px,92%); padding: 16px; background: var(--surface); color: var(--text); border: 1px solid var(--outline); border-radius: var(--radius-panel); box-shadow: var(--shadow); }
 form { display: grid; gap: 10px; font-size: 13px; }
 form h3 { margin: 0; font-size: 16px; }
 .combo, .checklabel, .actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.combo { background: var(--field); padding: 8px 10px; border-radius: 10px; font-weight: 550; }
+.combo { font-weight: 550; }
 .combo > button { flex: 1; min-width: 0; }
-.actions button { min-height: 35px; flex: 1; }
+.actions button { min-height: 34px; flex: 1; }
 .actions button.primary { flex: 1.5; }
 </style>

@@ -27,9 +27,9 @@ const emit = defineEmits<{ clear: [] }>();
 .completed-heading button { padding: 0 4px; min-height: 32px; color: var(--muted); font-weight: 500; }
 .completed-heading button:focus-visible { outline-offset: -2px; }
 .completed-heading .completed-toggle {
-  flex: 1; min-height: 44px; gap: 7px; background: transparent; font-size: 14px;
+  flex: 1; min-height: 36px; gap: 7px; background: transparent; font-size: 13px;
 }
-.completed-toggle span { font-variant-numeric: tabular-nums; font-size: 13px; }
+.completed-toggle span { font-variant-numeric: tabular-nums; font-size: 12px; }
 .completed-toggle:disabled { opacity: 1; }
 .completed-toggle:enabled:hover { color: var(--focus); background: transparent; }
 .completed-toggle[aria-expanded="true"] svg { color: var(--focus); }

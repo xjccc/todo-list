@@ -4,7 +4,7 @@ ObjC.import("AppKit");
 
 const pageURL = /^https:\/\/[a-z0-9-]{1,128}\.feishu\.cn\/wiki\/[A-Za-z0-9_-]{1,128}$/;
 const documentURL = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.feishu\.cn\/(?:wiki|docx)\/[A-Za-z0-9_-]{1,128}$/;
-const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(?:bug|task)\/[a-zA-Z0-9_-]{1,128}$/;
+const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(?:bug|task|req)\/[a-zA-Z0-9_-]{1,128}$/;
 // Rust has already canonicalized the public HTTPS URL. Require an authority
 // without credentials or a custom port, and keep the entire path/query/hash.
 const linkURL = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^\s\\\x00-\x1f\x7f]*$/;
@@ -29,8 +29,15 @@ function request() {
   }
   if (r && r.op === "check") return Object.keys(r).every(k => k === "op" || k === "browser") ? r : null;
   if (!r || typeof r.url !== "string") return null;
+  // Only an explicit main-window login request may reveal an existing
+  // Yunxiao tab. No page script, alternate browser or new tab is accepted.
+  if (r.op === "login") return r.site === "yunxiao" && workItemURL.test(r.url)
+    && Object.keys(r).every(key => ["op","site","url"].includes(key)) ? r : null;
+  if (r.backgroundOnly !== undefined && (r.backgroundOnly !== true ||
+      !(r.op === "read" || r.op === "write" || (r.op === "open" && r.allowOpen === false)))) return null;
   if (r.background !== undefined &&
-      (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
+      (r.background !== true || r.site !== "yunxiao" || r.op !== "open" ||
+       (!r.backgroundOnly && r.allowOpen !== true))) return null;
   if (r.pinnedPreview !== undefined &&
       (r.pinnedPreview !== true || r.site !== "yunxiao" || r.op !== "read")) return null;
   if (r.newTabPreview !== undefined && (r.newTabPreview !== true || !r.pinnedPreview)) return null;
@@ -38,11 +45,15 @@ function request() {
       typeof r.tabAnchor !== "string" || !binding.test(r.tabAnchor))) return null;
   if (r.windowAnchor !== undefined &&
       (r.background !== true || typeof r.windowAnchor !== "string" || !binding.test(r.windowAnchor))) return null;
-  if (r.previousTab !== undefined && (typeof r.previousTab !== "string" || !binding.test(r.previousTab) ||
-      r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true || r.background !== undefined)) return null;
+  // Older completion requests could create a foreground tab or inherit a
+  // matching URL after a restart. Completions now use the original tab ID.
+  if (r.previousTab !== undefined) return null;
   if (r.probe !== undefined && (r.probe !== true || r.op !== "read" || !r.site)) return null;
   if (r.site === "yunxiao") {
     if (!workItemURL.test(r.url) || !["open", "read", "write"].includes(r.op)) return null;
+    if (r.op === "open" && !r.background && r.allowOpen !== false) return null;
+    if (r.url.split("/").slice(-2)[0] === "req"
+        && (r.browser !== undefined || r.pinnedPreview || r.probe || (r.op === "open" && r.allowOpen !== false))) return null;
   } else if (r.site === "feishuDocument") {
     if (!documentURL.test(r.url) || r.probe !== undefined) return null;
     if (r.op === "open") {
@@ -61,7 +72,8 @@ function request() {
     return typeof r.tab === "string" && binding.test(r.tab) && typeof r.code === "string" && r.code.trim() ? r : null;
   }
   if (r.op === "open") {
-    if (r.allowOpen !== undefined && typeof r.allowOpen !== "boolean") return null;
+    // A missing permission must never mean "create a tab".
+    if (typeof r.allowOpen !== "boolean") return null;
     return r.tab == null && r.code == null ? r : null;
   }
   if ((r.op === "read" || r.op === "write" || r.op === "select" || r.op === "grid") && typeof r.tab === "string" && binding.test(r.tab)
@@ -385,7 +397,7 @@ function boundTab(windows, anchor) {
   if (index < 0) return changed;
   const tab = target.win.tabs()[index];
   if (!tab || chromeId(tab.id()) !== tabId) return changed;
-  return { ...target, tab };
+  return { ...target, tab, tabIndex: index + 1 };
 }
 
 // Neither URLs nor titles leave the driver as part of a choice.
@@ -699,28 +711,32 @@ function dispatch(r) {
   const discovery = chromeProcess();
   if (discovery.error) return discovery;
   const targets = discovery.targets;
-  const front = r.background || r.pinnedPreview ? frontPID() : null;
+  const reuseOnly = r.op === "open" && r.allowOpen === false && r.site !== "link";
+  const front = r.backgroundOnly || r.background || r.pinnedPreview || reuseOnly ? frontPID() : null;
   // The wiki/grid adapters also control native selection. Keep their stricter
   // single-process and ordinary-window contract.
   const wiki = r.op !== "check" && (!r.site || r.site === "feishuDocument");
   if (wiki && targets.length !== 1) return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
+  if (r.op === "login" && targets.length !== 1) return {error:"请在原 Chrome 窗口登录云效，再回到待办继续"};
   if (r.tab && !targets.some(target => r.tab.startsWith(target.pid + "/"))) return changed;
   mark("windows");
   const pinned = r.pinnedPreview ? r.tab : r.tabAnchor;
   const allowPartial = r.background && !pinned && !r.windowAnchor;
-  const scan = inventory(targets, pinned, wiki, allowPartial);
+  const scan = inventory(targets, pinned, wiki || r.op === 'login', allowPartial);
   if (scan.error) return scan;
   const { windows, issue } = scan;
   if (r.op === "check") return { result: "ready" };
 
   mark("tabs");
-  // Completion reopens a URL, but must not migrate a prior approval to
-  // another account when independent Chrome instances are running.
-  const boundCompletion = r.site === "yunxiao" && r.op === "open" && r.allowOpen !== false && !r.background && targets.length > 1;
   const candidates = r.background && !pinned ? [] : undefined;
   let match = pinned ? boundTab(windows, pinned) : findTab(windows, r.url, candidates, allowPartial, issue);
   if (match && match.error) return match;
   if (match && match.result) return r.windowAnchor ? changed : match;
+  if (!match && reuseOnly) {
+    const page = r.site === "yunxiao" ? "云效工作项" : "飞书页面";
+    const next = r.backgroundOnly ? "，切到同一窗口的其他标签后再继续" : "，再从本步继续";
+    return { error: "未找到相同地址的" + page + "。请先在 Chrome 普通窗口打开该链接" + next };
+  }
   let choice;
   if (candidates && (windows.length > 1 || r.windowAnchor) && (!match || r.windowAnchor)) {
     choice = previewDestination(r, candidates);
@@ -730,10 +746,9 @@ function dispatch(r) {
   }
   let opened = false;
   if (!match) {
-    if (r.site === "feishuDocument" && r.op === "open" && !r.allowOpen)
-      return { error: "请在 Chrome 打开相同地址的飞书文档后重新预览" };
+    if (r.op === "login") return {error:"请在 Chrome 登录并打开原工作项，再回到待办继续"};
     if (r.site === "link" && r.op === "open") return { error: "请先在 Chrome 普通窗口打开与输入完全一致的链接，再确认读取" };
-    if (r.op !== "open" || r.allowOpen === false || boundCompletion) return changed;
+    if (r.op !== "open" || r.allowOpen === false) return changed;
     if (!choice && windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
     const target = choice ? choice.target : windows[0];
     const { win, chrome } = target;
@@ -746,10 +761,6 @@ function dispatch(r) {
     } else {
       win.tabs.push(chrome.Tab({ url: r.url }));
       match = findTab(windows, r.url);
-      for (let i = 0; r.site === "yunxiao" && !match && i < 10; i++) {
-        delay(0.15);
-        match = findTab(windows, r.url);
-      }
     }
     opened = true;
     if (!match) return { error: "未能确认新标签页，请核对 Chrome 已打开的页面" };
@@ -766,10 +777,33 @@ function dispatch(r) {
   if (pinned && tab !== pinned) return changed;
   if (choice && !tab.startsWith(choice.key + "/")) return changed;
   if (!binding.test(tab) || match.tab.url() !== r.url) return changed;
-  if (boundCompletion && r.previousTab !== tab) {
-    return { error: "多开 Chrome 时需保留原授权的工作项标签页，未更新云效" };
-  }
   if (gainedFocus(front, pid)) return focusChanged;
+  const inUse = { error: "目标标签页正在使用。请在同一窗口切到其他标签，再回到待办核对并继续。" };
+  function selectionIssue() {
+    if (!r.backgroundOnly) return;
+    // The PID-bound ScriptingBridge exposes the selected index, not an
+    // activeTab getter. Verify stable ids on both sides of the selection.
+    const active = match.win.activeTabIndex();
+    const ids = previewIds(match.win);
+    if (!Number.isInteger(active) || !ids[active - 1] || active !== match.win.activeTabIndex()
+        || ids[match.tabIndex - 1] !== chromeId(match.tab.id()) || new Set(ids).size !== ids.length) return changed;
+    if (active === match.tabIndex) return inUse;
+  }
+  const selected = selectionIssue();
+  if (selected) return selected;
+  if (r.op === "login") {
+    const tabs = match.win.tabs();
+    if (chromeId(tabs[match.tabIndex-1].id()) !== chromeId(match.tab.id()) || match.tab.url() !== r.url) return changed;
+    match.win.activeTabIndex = match.tabIndex;
+    const same = () => !targetError(targets,match.win) && match.win.activeTabIndex() === match.tabIndex
+      && chromeId(match.win.activeTab().id()) === chromeId(match.tab.id()) && match.tab.url() === r.url;
+    if (!same()) return changed;
+    if (windows.length > 1 && windows[0].id !== match.id) match.win.index = 1;
+    const first = () => chromeId(match.chrome.windows()[0].id()) === match.id;
+    if (!same() || !first()) return changed;
+    match.chrome.activate();
+    return same() && first() ? {tab, opened:false} : changed;
+  }
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
   const sheetCommand = r.op === "sheetFocus" || r.op === "sheetCopy";
@@ -785,26 +819,41 @@ function dispatch(r) {
   const [, windowId, tabId] = tab.split("/");
   if (windowId !== match.id) return changed;
   const exact = "location.href === " + JSON.stringify(r.url);
-  const javascript = exact + " ? (\n" + r.code + '\n) : "different-url"';
+  // Recheck inside the renderer in case the user switched tabs after the
+  // Apple event was sent. Never submit a second script to recover a write.
+  const guard = r.backgroundOnly ? 'document.visibilityState === "hidden" && !document.hasFocus() ? ' : "";
+  const guarded = code => guard + exact + " ? " + code + ' : "different-url"' + (guard ? ' : "tab-in-use"' : "");
+  const javascript = guarded("(\n" + r.code + "\n)");
   const pendingExtension = r.newTabPreview ? 'location.protocol === "chrome-extension:" || ' : "";
   const loading = r.site === "yunxiao" && r.op === "read"
     ? "(" + pendingExtension + '"about:blank" === location.href || ' + JSON.stringify(newTabPages())
       + '.includes(location.href)) ? JSON.stringify({wait:true}) : ' : "";
   if (r.probe) {
     mark("probe");
-    const probe = executeTabScript(match, tabId, loading + exact + ' ? "ready" : "different-url"');
+    const probe = executeTabScript(match, tabId, loading + guarded('"ready"'));
     mark("probeCheck");
     if (targetError(targets, match.win) || tabKey(match) !== tab || match.tab.url() !== r.url) return changed;
     if (gainedFocus(front, pid)) return focusChanged;
     if (loading && probe === JSON.stringify({ wait: true })) return { tab, result: probe };
+    if (r.backgroundOnly && probe === "tab-in-use") return inUse;
     if (probe === "different-url") return changed;
     if (probe !== "ready") return { error: "Chrome 脚本检测回执无效，未读取页面（C13）" };
+    const afterProbe = selectionIssue();
+    if (afterProbe) return afterProbe;
   }
   mark("execute");
   const result = executeTabScript(match, tabId, loading + javascript);
   mark("receipt");
+  if (r.backgroundOnly && result === "tab-in-use") return inUse;
   if (result === "different-url" || tabKey(match) !== tab || match.tab.url() !== r.url) return changed;
   if (gainedFocus(front, pid)) return focusChanged;
+  // A same-process tab switch is invisible to the frontmost PID check.
+  const afterScript = selectionIssue();
+  if (afterScript) {
+    return r.op === "write"
+      ? { error: "写入期间标签页状态变化，请核对网页结果，勿重复操作。" }
+      : afterScript;
+  }
   if (sheetCommand) {
     const same = () => !targetError(targets,match.win) && tabKey(match) === tab
       && match.tab.url() === r.url && chromeId(match.win.activeTab().id()) === tabId;

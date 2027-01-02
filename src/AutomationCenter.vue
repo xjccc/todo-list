@@ -1,30 +1,42 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import { actions, automation, canRunYunxiaoTogether, isDesktop, makeRule, needsConnection, statuses, triggerLabel,
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
+import { desktopStep } from "./desktopSteps";
+import { commandDraft } from "./commandDraft";
+import { makeStep, actions, automation, backgroundIssue, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
   yunxiaoEditFieldLabel, yunxiaoEditIssue, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { needsProvider, provideAutomationAi } from "./useAutomationAi";
 import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
-import { builtinDraft, defaultTableChannel, sectionCopies, type SectionCopy } from "./sessionSteps";
+import { builtinDraft, defaultTableChannel, feishuEditIssue, feishuEditRuleIssue, sectionCopies, type SectionCopy } from "./sessionSteps";
 import { shortcutApi } from "./shortcut";
 import { unlinkBug } from "./yunxiao";
 import AutomationLinks from "./AutomationLinks.vue";
+import AutomationHistory from "./AutomationHistory.vue";
+import { deleteHistory, type HistoryPreview, type HistoryScope } from "./automationHistory";
 import AutomationFixedCells from "./AutomationFixedCells.vue";
 import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from "./automationPlugins";
-import type { Task } from "./tasks";
+import { operationId, type Task } from "./tasks";
 import AutomationEditor, { type DraftFields } from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
+import BrowserTaskProgress from "./BrowserTaskProgress.vue";
+import { browserStepIssue } from "./browserTask";
+import BrowserExtension from "./BrowserExtension.vue";
 import YunxiaoConnection from "./YunxiaoConnection.vue";
 import { canChooseBrowser } from "./yunxiaoBrowser";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
+const BrowserFollowup = defineAsyncComponent(() => import("./BrowserFollowup.vue"));
 const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue"));
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const AutomationTransfer = defineAsyncComponent(() => import("./AutomationTransfer.vue"));
-const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string }>();
-const emit = defineEmits<{ close: [] }>();
+const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string; initialCommand?: string }>();
+const emit = defineEmits<{ createTodo: [title: string]; close: []; resumedLogin: [id: number]; historyDeleted: [] }>();
+const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
+const historyPanel = ref<InstanceType<typeof AutomationHistory>>();
+const managingHistory = computed(() => !!historyPanel.value?.active);
 const dialog = ref<HTMLDialogElement>();
 const { hint: aiHint, refreshAi, ready: aiReady } = provideAutomationAi();
 const unavailable = ref(false);
@@ -36,8 +48,8 @@ const plugins = shallowRef<Plugins>();
 const readingPlugins = ref(false);
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接", plugins: "插件" };
 type Tab = keyof typeof tabs;
-const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId || props.initialPrompt !== undefined ? "rules" : "runs");
-type Edit = { initial: Rule; expected: Rule | null; compose: boolean; draft?: DraftFields; canBind: boolean };
+const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId || props.initialCommand || props.initialPrompt !== undefined ? "rules" : "runs");
+type Edit = { executionId?: string; initial: Rule; expected: Rule | null; compose: boolean; draft?: DraftFields; canBind: boolean };
 const editor = shallowRef<Edit>();
 const form = ref<InstanceType<typeof AutomationEditor>>();
 const parked = shallowRef<{ tab: Tab; edit: Edit }>();
@@ -52,6 +64,7 @@ const discardNote = computed(() => {
   return "离开会丢弃未保存的修改。";
 });
 const title = computed(() => {
+  if (managingHistory.value) return "管理执行记录";
   if (discarding.value) return leavingDraft.value ? "放弃暂存草稿？" : "放弃修改？";
   if (transfer.value) return transfer.value.source ? "复制模板" : "导入模板";
   if (editor.value && !editor.value.initial.taskId && !editor.value.canBind) return "操作模板";
@@ -77,8 +90,8 @@ const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const openingQuick = ref(false);
 const quickError = ref("");
 const parkBlocked = computed(() => busy.value || locked.value || form.value?.generating);
-const quickBlocked = computed(() => parkBlocked.value || openingQuick.value || !!deleting.value || discarding.value);
-const restoreBlocked = computed(() => blocked.value || dirty.value || !!deleting.value || discarding.value);
+const quickBlocked = computed(() => managingHistory.value || parkBlocked.value || openingQuick.value || !!deleting.value || discarding.value);
+const restoreBlocked = computed(() => managingHistory.value || blocked.value || dirty.value || !!deleting.value || discarding.value);
 const tableCopies = computed(() => {
   const copies = new Map<number, { groups: SectionCopy[]; layout: string }>();
   if (!state.value || tab.value !== "runs") return copies;
@@ -96,7 +109,7 @@ const tableCopies = computed(() => {
   return copies;
 });
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
-const inputChoice = shallowRef<{ run: Run; mode: InputMode }>();
+const foregroundChoice = shallowRef<Run>();
 const windowFocused = ref(document.hasFocus());
 const loadingApprovals = ref(false);
 // A returning click can precede the list reply or a fresh desktop check.
@@ -104,19 +117,64 @@ const loadingApprovals = ref(false);
 const rechecking = shallowRef(new Set<number>());
 const waiting = shallowRef<{ run: Run; rule?: Rule; action: ApprovalAction; input?: InputMode }>();
 const checks = useApprovalChecks(state, (run, allowForeground) => {
-  const choice = inputChoice.value;
-  const lostInput = choice?.run.id === run.id && choice.mode === "foreground" && !allowForeground;
-  if (lostInput) inputChoice.value = undefined;
+  const lostInput = foregroundChoice.value?.id === run.id && !allowForeground;
+  if (lostInput) foregroundChoice.value = undefined;
   if (!rechecking.value.has(run.id) || lostInput || checks.current(run)?.error) guard();
   if (waiting.value?.run.id === run.id && !loadingApprovals.value) finishApproval();
 });
 function runRule(run: Run) {
   return state.value?.rules.find(r => r.id === run.ruleId && r.taskId === run.taskId);
 }
+function canContinue(run: Run) {
+  if (!(run.status === "failed" && run.canResume === true) && !(run.status === "unknown" && run.canReconcile === true)) return false;
+  const rule = runRule(run);
+  const owner = task(run.taskId);
+  return !!rule?.enabled && !!owner && (!owner.completed || rule.trigger === "complete") && !disabledRule(run);
+}
+function stepProgress(run: Run) {
+  // Old receipts may predate a change to the rule. Only a current run or
+  // a checked checkpoint can safely use today's step count.
+  const current = ["queued", "pending", "approved", "running", "watching"].includes(run.status)
+    || run.canResume || run.canReconcile;
+  const total = current ? runRule(run)?.steps.length : undefined;
+  const position = "第 " + (run.stepIndex + 1) + " 步";
+  return total && total > 1 && total > run.stepIndex ? position + " / 共 " + total + " 步" : position;
+}
+function continueRun(run: Run, event: MouseEvent) {
+  if (event.detail > 1 || blocked.value || waiting.value || loadingApprovals.value || tab.value !== "runs"
+    || !state.value?.runs.includes(run) || !canContinue(run)) return;
+  const message = run.canReconcile
+    ? "已请求核对原表，复用上次数据。请确认差异后再写入。"
+    : `已请求从第 ${run.stepIndex + 1} 步继续。重新预检后需再次确认。`;
+  void write(() => automation.resume(run), message);
+}
+function resumedLogin(id: number) {
+  emit("resumedLogin", id);
+  notice.value = "已请求继续云效操作。重新核对后仍需确认写入。";
+  guard();
+  refresh();
+}
 function disabledRule(run: Run) {
   const rule = runRule(run);
   if (!rule) return "";
   const step = rule.steps[run.stepIndex];
+  if (rule.backgroundOnly) {
+    if (run.requiresForeground) return "此步骤需要前台操作，仅后台模式已阻止。";
+    const problem = backgroundIssue(rule.steps);
+    if (problem) return problem;
+  }
+  if (step?.kind === "browser") {
+    if (!rule.backgroundOnly || run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim())
+      return "请重新核对后台网页操作和预览。";
+    const problem = browserStepIssue(step, rule.steps[run.stepIndex - 1]?.kind);
+    if (problem) return problem;
+  }
+  if (step && isFeishuEdit(step.kind)) {
+    if (run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim())
+      return "请重新核对飞书表格操作和预览。";
+    const problem = feishuEditRuleIssue(rule) || feishuEditIssue(step);
+    if (problem) return problem;
+  }
   if (step?.kind === "yunxiaoEdit") {
     if (rule.trigger !== "manual" || rule.offsetMinutes !== 0 || run.waitingForFocus
       || typeof run.detail !== "string" || !run.detail.trim()) return "请重新核对云效操作和预览。";
@@ -170,7 +228,7 @@ function discard() {
   void refresh();
 }
 function cancel() {
-  if (busy.value) return;
+  if (busy.value || historyPanel.value?.cancel()) return;
   if (editor.value && transfer.value?.source) {
     transfer.value = undefined;
     issue.value = notice.value = "";
@@ -190,15 +248,16 @@ function cancel() {
 }
 function sameApproval(a: Run, b: Run) {
   return a.id === b.id && a.ruleId === b.ruleId && a.taskId === b.taskId && a.stepIndex === b.stepIndex
-    && a.detail === b.detail && a.waitingForFocus === b.waitingForFocus && a.foregroundAvailable === b.foregroundAvailable
+    && a.detail === b.detail && a.requiresForeground === b.requiresForeground && a.waitingForFocus === b.waitingForFocus && a.foregroundAvailable === b.foregroundAvailable
     && a.backgroundOnlyAvailable === b.backgroundOnlyAvailable && a.flowOffer?.token === b.flowOffer?.token
     && a.flowOffer?.steps.length === b.flowOffer?.steps.length
     && (!a.flowOffer || a.flowOffer.steps.every((line, i) => line === b.flowOffer?.steps[i]));
 }
 function approvalsChanged(previous: Run[], current: Run[]) {
-  const before = previous.filter(run => run.status === "pending");
-  const after = current.filter(run => run.status === "pending");
-  return after.length !== before.length || after.some((run, i) => !sameApproval(run, before[i]));
+  const actionable = (run: Run) => run.status === "pending" || run.canResume || run.canReconcile;
+  const before = previous.filter(actionable);
+  const after = current.filter(actionable);
+  return after.length !== before.length || after.some((run, i) => run.status !== before[i].status || !sameApproval(run, before[i]));
 }
 async function load(review = false) {
   waiting.value = undefined;
@@ -223,10 +282,10 @@ async function load(review = false) {
         // A new approval can appear under the click that brought us back.
         const changed = tab.value === "runs" && (!state.value || approvalsChanged(state.value.runs, result.runs));
         if (changed) guard();
-        const choice = inputChoice.value;
-        if (choice && (!result.runs.some(selectedInput)
-          || (loadingApprovals.value && (choice.run.flowOffer || choice.mode === "backgroundOnly")))) {
-          inputChoice.value = undefined;
+        const choice = foregroundChoice.value;
+        if (choice && (!result.runs.some(run => selectedInput(run) === "foreground")
+          || (loadingApprovals.value && choice.flowOffer))) {
+          foregroundChoice.value = undefined;
           guard();
         }
         state.value = result;
@@ -254,6 +313,7 @@ async function load(review = false) {
   }
 }
 function refresh(review = true) {
+  if (managingHistory.value) return;
   if (!review && (loadingApprovals.value || waiting.value)) return;
   if (!busy.value && !editor.value && !transfer.value && !deleting.value && !dirty.value) void load(review);
 }
@@ -269,9 +329,9 @@ function onWindowFocus() {
   refresh(returning);
 }
 function select(value: Tab) {
-  if (busy.value || dirty.value || deleting.value) return;
+  if (busy.value || dirty.value || deleting.value || managingHistory.value) return;
   if (tab.value !== value) {
-    inputChoice.value = undefined;
+    foregroundChoice.value = undefined;
     showCredentials.value = !canChooseBrowser;
   }
   tab.value = value;
@@ -280,10 +340,13 @@ function select(value: Tab) {
   void refresh();
 }
 function edit(expected: Rule | null, initial: Rule, compose = false, draft?: DraftFields, canBind = false) {
+  beginEdit({ initial, expected, compose, draft, canBind });
+}
+function beginEdit(source: Edit) {
   generation++;
   deferredStart.value = undefined;
   issue.value = notice.value = "";
-  editor.value = { initial, expected, compose, draft, canBind };
+  editor.value = source;
 }
 async function openQuickEntry(event: MouseEvent) {
   if (quickBlocked.value || event.detail > 1) return;
@@ -309,12 +372,12 @@ function parkDraft() {
 }
 function restoreDraft() {
   if (!parked.value || editor.value || transfer.value || restoreBlocked.value) return;
-  const { expected, initial, compose, draft, canBind } = parked.value.edit;
+  const saved = parked.value.edit;
   tab.value = parked.value.tab;
   parked.value = undefined;
   profile.value = undefined;
-  inputChoice.value = undefined;
-  edit(expected, initial, compose, draft, canBind);
+  foregroundChoice.value = undefined;
+  beginEdit(saved);
   dirty.value = true;
   guard();
 }
@@ -381,8 +444,19 @@ async function useBuiltin(kind: Builtin, event: MouseEvent) {
   create({ ...makeRule(null), ...draft });
   guard();
 }
-function opensDocument(rule: Rule) {
-  return rule.trigger === "manual" && rule.steps.some(step => step.kind === "feishuDocument" && step.via === "chrome");
+function previewsDocument(rule: Rule) {
+  return rule.trigger === "manual" && rule.steps.some(step =>
+    step.via === "chrome" && (step.kind === "feishuDocument" || isFeishuEdit(step.kind)));
+}
+function webDraft(action: "search" | "fill" | "read", content: string) {
+  if (blocked.value || unsaved.value || waiting.value) return;
+  const initial = makeRule(null);
+  initial.trigger = "manual";
+  initial.name = "Chrome 后台网页";
+  initial.steps = [{ ...makeStep("browser"), field: action, text: content }];
+  edit(null, initial, false, undefined, true);
+  dirty.value = true;
+  guard();
 }
 function create(template?: Rule, prompt?: string) {
   const subject = props.taskId ? task(props.taskId) : null;
@@ -417,6 +491,31 @@ async function write(operation: () => Promise<void>, message = "", target = tab.
     busy.value = false;
   }
 }
+watch(managingHistory, active => {
+  if (active) {
+    // Freeze the displayed list, including any in-flight timer read. The
+    // native preview and deletion both recheck eligibility independently.
+    generation++;
+    notice.value = issue.value = quickError.value = "";
+    foregroundChoice.value = undefined;
+  } else if (!busy.value && dialog.value?.open) {
+    // Returning from management is an explicit return to the approvals view.
+    refresh();
+  }
+});
+function removeHistory(scope: HistoryScope, preview: HistoryPreview) {
+  if (!managingHistory.value || waiting.value || loadingApprovals.value) return;
+  void write(async () => {
+    try {
+      await deleteHistory(scope, preview);
+    } finally {
+      // A missing receipt may still mean the transaction committed. Do not
+      // redisplay old outputs or login signals if reloading also fails.
+      state.value = undefined;
+      emit("historyDeleted");
+    }
+  }, `已删除 ${preview.count} 条执行记录`);
+}
 function togglePlugin(key: keyof Plugins) {
   const expected = plugins.value;
   if (!expected || tab.value !== "plugins") return;
@@ -430,11 +529,22 @@ async function save(rule: Rule, revision: string | null, expectedTask: Task | nu
   const source = editor.value;
   if (!source) return;
   if (runNow) {
-    if (!canRunYunxiaoTogether(rule) || expectedTask?.id !== rule.taskId || task(rule.taskId)?.completed !== false) {
-      issue.value = "待办或云效操作已变化，请返回修改并重新预览。";
+    const background = canQueueBackground(rule);
+    if ((!background && !canRunYunxiaoTogether(rule)) || expectedTask?.id !== rule.taskId || task(rule.taskId)?.completed !== false) {
+      issue.value = "待办或操作已变化，请返回修改并重新预览。";
       return;
     }
-    return write(() => automation.save(rule, source.expected, revision, expectedTask, true), "操作已保存，已请求本次执行", "runs");
+    const message = background ? "已加入后台队列，请在执行记录中逐步确认" : "操作已保存，已请求本次执行";
+    // A missing IPC reply can follow a committed save. Keep the same receipt
+    // id while this editor is open so another click cannot enqueue it twice.
+    const request = source.executionId ??= operationId();
+    return write(async () => {
+      try {
+        await automation.save(rule, source.expected, revision, expectedTask, request);
+      } catch (error) {
+        throw String(error) + "。请先查看执行记录，核对本次请求是否已入队。";
+      }
+    }, message, "runs");
   }
   await write(async () => {
     if (rule.enabled && needsConnection(rule) && revision === null) throw Error("请先读取连接信息再保存。");
@@ -497,24 +607,37 @@ function runYunxiao(rule: Rule, event: MouseEvent) {
 }
 function canUseInput(run: Run, mode: InputMode) {
   if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string") return false;
-  if (runRule(run)?.steps[run.stepIndex]?.kind === "yunxiaoEdit") return false;
+  const kind = runRule(run)?.steps[run.stepIndex]?.kind;
+  if (kind && kind !== "appFill") return false;
   return mode === "backgroundOnly" ? run.backgroundOnlyAvailable === true
-    : run.foregroundAvailable === true && checks.current(run)?.foreground !== false;
+    : !runRule(run)?.backgroundOnly && run.foregroundAvailable === true && checks.current(run)?.foreground !== false;
 }
-function selectedInput(run: Run) {
-  const choice = inputChoice.value;
-  if (choice && sameApproval(choice.run, run) && canUseInput(run, choice.mode)) return choice.mode;
+function selectedInput(run: Run): InputMode | undefined {
+  if (foregroundChoice.value && sameApproval(foregroundChoice.value, run) && canUseInput(run, "foreground"))
+    return "foreground";
+  if (canUseInput(run, "backgroundOnly")) return "backgroundOnly";
 }
-function toggleInput(run: Run, mode: InputMode) {
-  if (approvalBlocked(run) || !state.value?.runs.includes(run) || !canUseInput(run, mode)) return;
-  inputChoice.value = selectedInput(run) === mode ? undefined : { run, mode };
+function toggleForeground(run: Run) {
+  if (approvalBlocked(run) || !state.value?.runs.includes(run) || !canUseInput(run, "foreground")) return;
+  foregroundChoice.value = selectedInput(run) === "foreground" ? undefined : run;
   guard();
+}
+function foregroundAction(run: Run) {
+  const kind = runRule(run)?.steps[run.stepIndex]?.kind;
+  return run.requiresForeground === true || !!(kind && desktopStep(kind)?.foreground);
 }
 function confirmationLabel(run: Run) {
   if (selectedInput(run) === "foreground") return "确认前台输入";
-  switch (runRule(run)?.steps[run.stepIndex]?.kind) {
+  const kind = runRule(run)?.steps[run.stepIndex]?.kind;
+  if (kind === "openUrl") return "确认打开网页";
+  if (foregroundAction(run)) return kind === "feishuTable" ? "授权前台写入" : "确认前台操作";
+  switch (kind) {
+    case "browser": return "确认后台操作";
     case "yunxiaoEdit": return "确认写入云效";
     case "session": return "确认发送并新建会话";
+    case "feishuSetCell":
+    case "feishuAppendCell":
+    case "feishuAddRow":
     case "feishuDocument":
     case "feishuTable": return "确认写入飞书";
     default: return "确认执行";
@@ -539,7 +662,7 @@ function finishApproval() {
   if (action !== "skip" && checks.current(current)?.pending) return;
   waiting.value = undefined;
   if (action !== "skip" && approvalBlocked(current)) return;
-  inputChoice.value = undefined;
+  foregroundChoice.value = undefined;
   // The refreshed card owns the decision status, including fast completions.
   void write(() => automation.decide(run, action, input));
 }
@@ -553,7 +676,17 @@ async function copy(text: string) {
 async function initialize() {
   await load(true);
   if (editor.value || tab.value !== "rules") return;
-  if (props.initialPrompt !== undefined && state.value) create(undefined, props.initialPrompt);
+  if (props.initialCommand) {
+    const draft = commandDraft(props.initialCommand);
+    if (!draft) {
+      issue.value = "无法识别这条指令，请从推荐列表中重新选择。";
+      return;
+    }
+    const fields = draft.prompt === undefined ? undefined : { prompt: draft.prompt, replacing: false, direction: 0, minutes: 30 };
+    edit(null, draft.rule, !!fields, fields, true);
+    dirty.value = true;
+    guard();
+  } else if (props.initialPrompt !== undefined && state.value) create(undefined, props.initialPrompt);
   else if (props.taskId && state.value && !rules.value.length) create();
 }
 function onDialogKeydown(event: KeyboardEvent) {
@@ -577,7 +710,7 @@ function onKeyup(event: KeyboardEvent) {
 function show() {
   const el = dialog.value;
   if (!el || el.open) return;
-  inputChoice.value = undefined;
+  foregroundChoice.value = undefined;
   try { el.showModal(); }
   catch { unavailable.value = true; return; }
   unavailable.value = !el.open;
@@ -601,7 +734,7 @@ function resume(taskId: string) {
 function showConnections() {
   if (!dialog.value?.open) return false;
   if (tab.value === "connections" && showCredentials.value) return true;
-  if (editor.value || transfer.value || dirty.value || discarding.value || deleting.value || busy.value) {
+  if (editor.value || transfer.value || dirty.value || discarding.value || deleting.value || busy.value || managingHistory.value) {
     if (!issue.value) issue.value = editor.value && !parked.value
       ? "当前操作已保留，可先暂存草稿，再打开「连接」。" : "当前操作已保留，请完成后打开「连接」。";
     return false;
@@ -643,7 +776,10 @@ onBeforeUnmount(() => {
     <header>
       <UiIcon :name="discarding ? 'alert' : 'route'" :size="19"/>
       <h2 id="automation-title">{{ title }}</h2>
-      <template v-if="!discarding">
+      <button v-if="managingHistory" type="button" :disabled="busy" aria-label="返回执行记录" @click="cancel">
+        <UiIcon name="chevron-left"/>
+      </button>
+      <template v-else-if="!discarding">
         <button type="button" class="draft" :disabled="quickBlocked"
           title="打开独立的快速录入窗口，保留当前编辑" @click="openQuickEntry">快速录入</button>
         <button v-if="editor && !parked && !transfer" type="button" class="draft" :disabled="parkBlocked"
@@ -679,38 +815,61 @@ onBeforeUnmount(() => {
           :saving="busy" @dirty="dirty=true" @modify="issue=''" @share="openTransfer" @save="save" />
       </div>
       <template v-else-if="!transfer">
-        <nav class="segments" aria-label="执行中心分类">
+        <nav v-show="!managingHistory" class="segments" aria-label="执行中心分类">
           <button v-for="(name, id) in tabs" type="button" :key="id" :aria-pressed="tab===id"
             :disabled="busy || dirty || !!deleting" @click="select(id)">{{ name }}</button>
         </nav>
+        <YunxiaoLoginPrompt v-if="tab==='runs' && state && !discarding && !unavailable && !readFailed"
+          v-show="!managingHistory" ref="loginPrompt" :listing="state" :tasks="tasks" :disabled="blocked || !!waiting || loadingApprovals || managingHistory"
+          @resumed="resumedLogin" @refresh="refresh()" @changed="guard"/>
         <p v-if="readingPlugins && !plugins" role="status">正在读取插件状态…</p>
         <AutomationPlugins v-else-if="tab==='plugins'" :plugins="plugins"
           :disabled="blocked || readingPlugins" @toggle="togglePlugin"/>
         <template v-else-if="tab==='connections'">
           <AutomationConnections v-if="profile" :profile="profile" :key="profile.revision" :saving="blocked" @dirty="dirty=$event" @save="saveProfile">
+            <BrowserExtension :disabled="blocked"/>
             <YunxiaoConnection v-if="canChooseBrowser" :disabled="blocked"/>
           </AutomationConnections>
           <div v-else class="panel-scroll">
+            <BrowserExtension :disabled="busy || locked"/>
             <YunxiaoConnection v-if="canChooseBrowser" :disabled="busy || locked"/>
             <button v-if="!showCredentials" type="button" :disabled="busy || locked" @click="openCredentials">配置 API 和 Webhook</button>
             <p v-else-if="!readFailed">正在读取连接…</p>
           </div>
         </template>
         <p v-else-if="!state && !readFailed" role="status">正在读取操作和执行记录…</p>
-        <div v-else-if="state && tab==='runs'" class="panel-scroll">
-          <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
-          <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
-            :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
-          <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty">
-            <UiIcon name="clock" :size="26"/>
-            <strong>还没有执行记录</strong>
-            <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>
-            <button class="primary" type="button" :disabled="blocked" @click="create()">添加操作</button>
-          </div>
-          <article v-for="run in state.runs" :key="run.id" :class="{ pending: run.status==='pending' }">
-            <div class="line"><strong>{{ run.name }}</strong><span>{{ statuses[run.status] }}</span></div>
-            <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
-            <p>{{ run.scheduledAt }} · 第 {{ run.stepIndex+1 }} 步</p>
+        <AutomationHistory v-else-if="state && tab==='runs'" ref="historyPanel" :runs="state.runs" :busy="busy"
+          :task-title="id => task(id)?.title || '原待办已移除'" :step-progress="stepProgress"
+          :disabled="blocked || !!waiting || loadingApprovals" @remove="removeHistory" @guard="guard">
+          <template #before>
+            <BrowserFollowup :disabled="blocked || unsaved || !!waiting" @draft="webDraft" @todo="emit('createTodo', $event)"/>
+            <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
+            <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
+              :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
+            <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty-runs">
+              <UiIcon name="clock" :size="26"/>
+              <strong>还没有执行记录</strong>
+              <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>
+              <button class="primary" type="button" :disabled="blocked" @click="create()">添加操作</button>
+            </div>
+          </template>
+          <template #default="{run}">
+            <p v-if="run.status==='pending' && runRule(run)?.backgroundOnly">仅后台 · 仅授权当前步骤，不切换窗口。</p>
+            <template v-if="runRule(run)?.steps[run.stepIndex]?.kind==='browser'">
+              <p v-if="run.status==='pending'" class="warning">请核对 Chrome 账号和网站。确认后，如需授权，请及时点击 Chrome 工具栏的「待办清单」扩展。</p>
+              <BrowserTaskProgress v-if="run.status==='running' || run.status==='approved'" :key="run.id" :id="run.id"
+                :queued="run.status==='approved'"
+                :disabled="blocked || !!waiting" @refresh="refresh(false)"/>
+            </template>
+            <p v-if="run.reason && (run.status==='failed' || run.status==='unknown')" class="run-reason">
+              <strong>{{ run.status==='failed' ? '失败原因' : '需核对的原因' }}</strong> {{ run.reason }}
+            </p>
+            <p v-if="run.status==='unknown'" class="warning">{{ run.canReconcile && canContinue(run)
+              ? "可能已部分写入。请先核对原表。续填沿用上次行数据，不再调用模型。重新核对差异并确认后才会写入。"
+              : "操作可能已经生效，请先核对目标中的实际结果。不会自动重试。" }}</p>
+            <p v-if="run.status==='succeeded' && !run.output && !run.detail">本步已完成，未返回其他内容。</p>
+            <p v-if="run.status==='pending' && runRule(run)?.steps[run.stepIndex]?.kind==='openUrl'" class="warning">仅本次授权打开网页，Chrome 可能切到前台。</p>
+            <p v-else-if="run.status==='pending' && foregroundAction(run)" class="warning">确认后将操作前台窗口，可能切换应用或移动指针。仅授权本次。</p>
             <p v-if="run.status==='pending' && runRule(run)?.steps[run.stepIndex]?.kind==='yunxiaoEdit'" class="warning">
               请核对 Chrome 中的工作项和字段值。仅授权这一步，后续写入需再次确认。
             </p>
@@ -720,7 +879,13 @@ onBeforeUnmount(() => {
             <div v-else-if="checks.current(run)?.error" class="check-error" role="alert">{{ checks.current(run)?.error }}</div>
             <div v-else-if="waiting?.run.id===run.id" class="notice" role="status">正在核对本次确认…</div>
             <div v-else-if="checks.current(run)?.pending && !rechecking.has(run.id)" class="notice" role="status">正在核对当前窗口和控件…</div>
-            <div v-if="run.detail && !run.waitingForFocus" class="output">{{ checks.display(run, task(run.taskId)?.title) }}</div>
+            <template v-if="run.detail && !run.waitingForFocus">
+              <details v-if="(run.status==='failed' || run.status==='unknown') && run.reason && run.detail!==run.reason">
+                <summary>查看执行详情</summary>
+                <div class="output">{{ run.detail }}</div>
+              </details>
+              <div v-else-if="(run.status!=='failed' && run.status!=='unknown') || !run.reason" class="output">{{ checks.display(run, task(run.taskId)?.title) }}</div>
+            </template>
             <p role="alert" v-if="run.status==='pending' && disabledRule(run)">{{ disabledRule(run) }}</p>
             <AutomationPermission v-if="plugins?.desktop && run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
@@ -730,24 +895,26 @@ onBeforeUnmount(() => {
               <p v-else class="warning">行格式不匹配或包含公式等不安全内容，已停用复制。</p>
             </template>
             <button type="button" v-else-if="run.output" @click="copy(run.output)">复制结果</button>
+            <BrowserFollowup v-if="run.status==='succeeded' && run.output && runRule(run)?.steps[run.stepIndex]?.kind==='browser'"
+              :key="run.id" :receipt="run.output" :disabled="blocked || unsaved || !!waiting" @draft="webDraft" @todo="emit('createTodo', $event)"/>
+            <footer v-if="canContinue(run) && loginPrompt?.active?.id!==run.id">
+              <button v-if="run.loginRequired" type="button" :disabled="blocked || !!waiting || loadingApprovals"
+                @click="loginPrompt?.open(run)">处理登录</button>
+              <button v-else type="button" :disabled="blocked || !!waiting || loadingApprovals" @click="continueRun(run, $event)">
+                {{ run.canReconcile ? "核对原表再续填" : "从第 " + (run.stepIndex + 1) + " 步继续" }}
+              </button>
+            </footer>
             <template v-if="canUseInput(run, 'backgroundOnly') || canUseInput(run, 'foreground')">
-              <div class="input-options">
-                <label v-if="canUseInput(run, 'backgroundOnly')" class="checklabel">
-                  <input type="checkbox" :disabled="approvalBlocked(run)" :checked="selectedInput(run)==='backgroundOnly'"
-                    :aria-describedby="'input-'+run.id" @change="toggleInput(run, 'backgroundOnly')">
-                  仅后台，不请求聚焦
-                </label>
-                <label v-if="canUseInput(run, 'foreground')" class="checklabel">
+              <div v-if="canUseInput(run, 'foreground')" class="input-options">
+                <label class="checklabel">
                   <input type="checkbox" :disabled="approvalBlocked(run)" :checked="selectedInput(run)==='foreground'"
-                    :aria-describedby="'input-'+run.id" @change="toggleInput(run, 'foreground')">
+                    :aria-describedby="'input-'+run.id" @change="toggleForeground(run)">
                   仅本次前台输入
                 </label>
               </div>
               <p :id="'input-'+run.id">
                 <template v-if="selectedInput(run)==='foreground'">本次改用前台输入，仅执行当前步骤。确认后会切到目标窗口，仅在普通空文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。完成后切回待办，保持标签页和接收人不变。</template>
-                <template v-else-if="selectedInput(run)==='backgroundOnly'">本次确认的填写都仅用后台。优先复用已有焦点，必要时在空框定位光标。不主动切窗，检测到切窗或无法核实时停止。</template>
-                <template v-else-if="canUseInput(run, 'foreground')">前台输入会切窗模拟按键，仅执行此步。</template>
-                <template v-else>仅后台模式遇到切窗会停止。</template>
+                <template v-else>默认后台填写，不主动请求聚焦或切窗。无法核对目标时停止。</template>
               </p>
             </template>
             <div v-if="run.flowOffer && selectedInput(run)!=='foreground'" :id="'flow-'+run.id" class="flow-preview">
@@ -769,8 +936,8 @@ onBeforeUnmount(() => {
                 {{ confirmationLabel(run) }}
               </button>
             </footer>
-          </article>
-        </div>
+          </template>
+        </AutomationHistory>
         <div v-else-if="state" class="panel-scroll">
           <p v-if="taskId && tab==='rules'">当前待办 · {{ task(taskId)?.title }}</p>
           <footer>
@@ -798,8 +965,8 @@ onBeforeUnmount(() => {
               <strong>{{ rule.name }}</strong><span>{{ !rule.taskId ? '模板' : rule.enabled ? '已启用' : '已停用' }}</span>
             </div>
             <p v-if="rule.taskId">{{ task(rule.taskId)?.title || "原待办已移除" }}</p>
-            <p>{{ triggerLabel(rule, task(rule.taskId)) }}</p>
-            <p v-if="opensDocument(rule)">执行时可在 Chrome 打开指定文档，追加正文前会单独确认。</p>
+            <p>{{ triggerLabel(rule, task(rule.taskId)) }}{{ rule.backgroundOnly ? " · 仅后台 · 逐步确认" : "" }}</p>
+            <p v-if="previewsDocument(rule) && !rule.steps.some(step => isFeishuEdit(step.kind))">请先在 Chrome 打开指定文档。后台核对原标签页，追加正文前会单独确认。</p>
             <template v-if="canRunYunxiaoTogether(rule)">
               <div :id="'yunxiao-'+rule.id" class="flow-preview">
                 <strong>本次将通过 Chrome 按顺序写入以下 {{ rule.steps.length }} 项</strong>
@@ -809,15 +976,18 @@ onBeforeUnmount(() => {
                     {{ index + 1 }}. {{ yunxiaoEditFieldLabel(step.field) }}<template v-if="step.field==='effort'"> · 登记日 {{ step.target }}</template>：<span class="output">{{ step.text }}</span>
                   </li>
                 </ol>
+                <p v-if="rule.steps.some(mayFillGoal)">若原描述首行只有「目标：」，则补全该行。否则追加到末尾。</p>
                 <p v-if="rule.steps.some(step => step.field==='comment')" class="warning">评论将公开发布，可能通知相关人员。</p>
-                <p>本次授权后不再逐步确认。若要逐步确认，请选「手动执行」。</p>
+                <p>请先在 Chrome 中打开指定工作项。本次授权后不再逐步确认。若要逐步确认，请选「手动执行」。</p>
               </div>
               <button v-if="!deleting && task(rule.taskId)?.completed===false" :key="JSON.stringify(rule)" type="button" class="primary"
                 :aria-describedby="'yunxiao-'+rule.id" :disabled="blocked" @click="runYunxiao(rule, $event)">授权并执行本次</button>
             </template>
             <template v-else>
-              <p v-if="rule.steps.some(step => step.kind==='yunxiaoEdit')">执行时可在 Chrome 打开云效工作项，每次写入前单独确认。</p>
+              <p v-if="rule.steps.some(step => step.kind==='yunxiaoEdit')">请先在 Chrome 中打开云效工作项。后台核对原标签页，每次写入前单独确认。</p>
               <p>{{ rule.steps.map(step => actions[step.kind]).join(' → ') }}</p>
+              <p v-if="rule.steps.some(step => step.kind==='feishuTable' && step.via==='chrome')">请提前打开目标表格，后台仅复用原标签页。</p>
+              <p v-if="rule.steps.some(step => isFeishuEdit(step.kind))">{{ previewsDocument(rule) ? "请先在 Chrome 打开指定页面。" : "" }}手动执行时定位表格并预览差异，确认后才写入。</p>
             </template>
             <AutomationFixedCells v-if="rule.taskId && rule.steps.length===1 && rule.steps[0].kind==='feishuTable' && rule.steps[0].text"
               :rule="rule" :disabled="blocked || !!deleting" @copy="copy"/>
@@ -839,9 +1009,9 @@ onBeforeUnmount(() => {
               </template>
               <template v-else>
                 <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting || !!pluginIssue(plugins, rule.steps)" @click="start(rule, $event)">
-                  {{ checkingRuleId===rule.id ? "预检中…" : opensDocument(rule) ? "打开并预览" : "手动执行" }}
+                  {{ checkingRuleId===rule.id ? "预检中…" : previewsDocument(rule) ? "后台预览" : "手动执行" }}
                 </button>
-                <button type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
+                <button v-if="!rule.steps.some(step => isFeishuEdit(step.kind))" type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
               </template>
               <button type="button" class="danger" :disabled="blocked || !!deleting" @click="requestDelete(rule, $event)">删除</button>
             </div>
@@ -858,20 +1028,19 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .actions-center {
-  width: min(420px, calc(100% - 16px)); padding: 10px 12px 12px; border-radius: 18px;
+  width: min(420px, calc(100% - 16px)); padding: 10px 12px 12px; border-radius: var(--radius-panel);
   border: 1px solid var(--outline); background: var(--surface); color: var(--text);
   box-shadow: var(--shadow); font-size: 13px; overflow-wrap: anywhere;
 }
-.actions-center[open] { display: flex; flex-direction: column; gap: 7px; max-height: calc(100% - 26px); }
-.actions-center::backdrop { background: rgb(9 23 43 / .32); backdrop-filter: blur(3px); }
+.actions-center[open] { display: flex; flex-direction: column; gap: 7px; }
 .actions-center.confirming { max-width: calc(100% - 28px); width: 326px; padding: 16px; gap: 10px; }
 .confirming > header { color: var(--warning); }
 .confirming .message { gap: 16px; }
 .confirming .message p { font-size: 13px; }
 header, .line, .buttons { display: flex; align-items: center; gap: 6px; }
-header { color: var(--brand-ink); }
+header { color: var(--muted); }
 header button { width: 30px; height: 30px; }
-header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 12px; white-space: nowrap; }
+header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 12px; white-space: nowrap; color: var(--brand-ink); }
 @media (max-width: 355px) {
   header { gap: 4px; }
   header > svg.ui-icon { display: none; }
@@ -879,38 +1048,43 @@ header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 1
 }
 h2 { flex: 1; font-size: 17px; font-weight: 620; color: var(--text); margin: 0; }
 .editor-frame { display: contents; }
-.builtins { gap: 0; }
-.builtin { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; text-align: left; padding: 8px 3px; color: var(--brand-ink); }
+.actions-center .builtins { gap: 0; }
+.builtin {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  text-align: left; padding: 8px 3px; color: var(--muted); border: 0; background: transparent;
+}
 .builtin + .builtin { border-top: 1px solid var(--line); }
 .builtin span { display: grid; min-width: 0; gap: 2px; color: var(--text); }
 .builtin small { font-size: 12px; line-height: 1.4; color: var(--muted); }
 .builtin .enable { color: var(--brand-ink); }
-.builtin .ai-badge { margin-left: 6px; padding: 1px 5px; border-radius: 5px; background: var(--brand-soft); color: var(--brand-ink); font-weight: 500; }
+.builtin .ai-badge { margin-left: 6px; font-weight: 400; white-space: nowrap; }
 .actions-center :deep(.ai-setup) { color: var(--warning); line-height: 1.5; }
 .body { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 nav button:first-child { flex: 1.55; }
 .actions-center :deep(.panel-scroll) { display: block; overflow-y: auto; padding: 3px; }
 .actions-center :deep(.panel-scroll > * + *) { margin-top: 9px; }
-.actions-center :deep(section), article, .actions-center :deep(.link) {
-  padding: 10px; border-radius: 13px; background: var(--field); border: 1px solid var(--line);
+.actions-center :deep(section), article {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; padding: 5px 2px;
 }
-.actions-center :deep(section), article { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; }
+.actions-center :deep(* + :is(section, article)), .actions-center :deep(.link) {
+  border-top: 1px solid var(--line); padding-top: 9px;
+}
 .actions-center :deep(label:not(.checklabel)) { display: grid; gap: 4px; min-width: 0; }
 .actions-center :deep(textarea) { resize: vertical; min-height: 52px; }
 .actions-center :deep(summary) { color: var(--brand-ink); cursor: pointer; }
-.actions-center :deep(p) { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
+:where(.actions-center) :deep(p) { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .actions-center :deep(.panel-error) { color: var(--danger); max-height: 16vh; overflow: auto; }
 .actions-center > .panel-error { flex-shrink: 0; max-height: 22vh; }
 .notice { color: var(--brand-ink); }
-article p.warning { color: var(--warning); }
+p.warning { color: var(--warning); }
 .line { justify-content: space-between; align-items: start; }
-.line span { flex: none; color: var(--brand-ink); font-size: 12px; }
-.pending { background: var(--brand-soft); border-color: var(--selection-border); }
+.line strong, .empty-runs strong { font-size: 14px; }
+.line span { flex: none; color: var(--muted); font-size: 12px; }
+.actions-center p.run-reason { background: var(--error-surface); color: var(--danger); border-radius: var(--radius-group); padding: 7px; white-space: pre-wrap; user-select: text; }
 .input-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .input-options .checklabel { gap: 3px; font-size: 12px; }
 .input-options input { margin: 0; }
-.flow-preview { display: grid; gap: 4px; padding: 8px; border-radius: 9px; background: var(--field); font-size: 12px; }
-.flow-preview strong { color: var(--brand-ink); }
+.flow-preview { display: grid; gap: 4px; padding: 8px; border-radius: var(--radius-group); background: var(--subtle); font-size: 12px; }
 .flow-preview ol { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; user-select: text; }
 .check-error { color: var(--danger); font-size: 12px; line-height: 1.48; }
 .output { white-space: pre-wrap; user-select: text; }
@@ -923,6 +1097,6 @@ article p.warning { color: var(--warning); }
 .actions-center footer.flow button { flex: auto; padding: 6px 4px; font-size: 12px; }
 .actions-center footer.flow button.primary { flex-grow: 2; }
 .message { display: grid; }
-.empty { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
-.empty svg { color: var(--brand-ink); }
+.empty-runs { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
+.empty-runs svg { color: var(--muted); }
 </style>

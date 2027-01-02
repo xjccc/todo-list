@@ -81,18 +81,18 @@ onBeforeUnmount(() => {
     </div>
     <p v-if="permission?.detail">{{ permission.detail }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
-    <p v-if="failedRun && state==='granted'">不会自动重试。请核对已执行的步骤后，再到「操作」手动执行。</p>
+    <p v-if="failedRun && state==='granted'">权限已恢复，不会自动重试。请先核对原结果，仅在记录提供继续按钮时从中断处继续。</p>
   </div>
 </template>
 
 <style scoped>
-.permission { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 10px; border-radius: 12px; background: var(--subtle); }
+.permission { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 10px; border-radius: var(--radius-group); background: var(--subtle); }
 .permission-state, .permission-actions, strong, button { display: flex; align-items: center; gap: 6px; }
 .permission-state { gap: 10px; }
 .permission-actions { flex: 1; }
 .permission p { flex-basis: 100%; }
-strong svg, span, button:not(.primary) { color: var(--brand-ink); }
-span, button { font-size: 12px; }
+strong svg, span { color: var(--muted); }
+span { font-size: 12px; }
 .warning { color: var(--warning); }
 .permission-actions button { flex: 1; min-width: 82px; justify-content: center; min-height: 30px; padding: 5px; }
 button:not(.primary) { background: var(--soft); }

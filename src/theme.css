@@ -1,5 +1,10 @@
 :root {
   font: 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --radius-control: 6px;
+  --radius-field: 7px;
+  --radius-group: 9px;
+  --radius-panel: 13px;
+  --scrim: rgb(0 0 0 / .28);
   font-synthesis: none;
   font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
@@ -12,39 +17,39 @@ html, body, #app { width: 100%; min-width: 0; height: 100%; margin: 0; backgroun
 :where(.todo, .quick, .reminder-window) {
   color-scheme: light;
   --brand: light-dark(#0963d2, #81bfff);
-  --brand-ink: light-dark(#0751af, #a3d3ff);
-  --brand-soft: light-dark(#e5f0ff, #213d60);
-  --hairline: light-dark(rgb(49 76 116 / .13), rgb(164 193 231 / .17));
-  --base: light-dark(#f8fafc, #111822);
-  --glass: light-dark(rgb(249 252 255 / .91), rgb(15 23 37 / .94));
-  --vibrant: light-dark(rgb(249 252 255 / .92), rgb(15 23 37 / .95));
-  --mica: light-dark(rgb(248 251 255 / .94), rgb(17 25 38 / .96));
-  --surface: light-dark(#fcfdff, #1c283a);
-  --text: light-dark(#142339, #f1f6ff);
-  --muted: light-dark(#41536b, #b4c3d7);
+  --brand-ink: light-dark(#0757b5, #91c9ff);
+  --brand-soft: light-dark(#e4efff, #223c59);
+  --hairline: light-dark(rgb(60 60 67 / .15), rgb(235 235 245 / .14));
+  --base: light-dark(#fafafb, #1e1e20);
+  --glass: light-dark(rgb(250 250 252 / .95), rgb(26 26 29 / .97));
+  --vibrant: light-dark(rgb(250 250 252 / .93), rgb(28 28 31 / .96));
+  --mica: light-dark(rgb(249 249 251 / .94), rgb(30 30 33 / .96));
+  --surface: light-dark(#fff, #29292c);
+  --text: light-dark(#1d1d1f, #f3f3f5);
+  --muted: light-dark(#595960, #bdbdc4);
   --selection-bg: var(--brand-soft);
   --selection-fg: var(--brand-ink);
   --selection-border: light-dark(#77a9eb, #70b9ff);
-  --option-hover: light-dark(rgb(26 112 218 / .065), rgb(113 178 255 / .1));
+  --option-hover: light-dark(rgb(0 0 0 / .055), rgb(255 255 255 / .08));
   --accent: var(--brand-ink);
-  --accent-fill: light-dark(#0c64d3, #8cc8ff);
+  --accent-fill: light-dark(#0864ce, #8cc8ff);
   --accent-text: light-dark(white, #0d233e);
-  --tint: light-dark(rgb(255 255 255 / .94), rgb(139 181 239 / .15));
-  --tint-line: light-dark(rgb(28 81 156 / .22), rgb(142 197 255 / .32));
+  --tint: light-dark(rgb(255 255 255 / .94), rgb(255 255 255 / .12));
+  --tint-line: light-dark(rgb(0 0 0 / .16), rgb(255 255 255 / .19));
   --line: var(--hairline);
-  --outline: light-dark(rgb(46 84 144 / .16), rgb(152 190 237 / .22));
-  --field: light-dark(rgb(255 255 255 / .9), rgb(157 172 186 / .105));
-  --soft: light-dark(rgb(26 78 147 / .075), rgb(168 205 255 / .09));
-  --subtle: light-dark(rgb(14 75 153 / .05), rgb(154 197 255 / .08));
-  --hover: light-dark(rgb(12 85 178 / .1), rgb(137 188 255 / .14));
-  --focus: light-dark(#0756b9, #88c6ff);
-  --control-border: light-dark(#627990, #9bb3cb);
-  --danger: light-dark(#a02c25, #ffad9d);
-  --error-surface: light-dark(#ffe9e7, #4c2c32);
+  --outline: light-dark(#cdced4, #56565b);
+  --field: light-dark(rgb(255 255 255 / .94), rgb(235 235 245 / .075));
+  --soft: light-dark(rgb(60 60 67 / .08), rgb(235 235 245 / .1));
+  --subtle: light-dark(rgb(60 60 67 / .045), rgb(235 235 245 / .06));
+  --hover: light-dark(rgb(0 0 0 / .08), rgb(255 255 255 / .12));
+  --focus: light-dark(#0759bc, #88c6ff);
+  --control-border: light-dark(#78787f, #a4a4ab);
+  --danger: light-dark(#b52620, #ff938b);
+  --error-surface: light-dark(#ffece9, #492729);
   --warning: light-dark(#754200, #ffcf7d);
   --warning-surface: light-dark(#fff2db, #403325);
-  --shadow: 0 12px 35px rgb(8 31 74 / .18), 0 2px 7px rgb(8 24 67 / .09);
-  --control-shadow: 0 2px 5px rgb(16 50 95 / .055), inset 0 1px rgb(237 247 255 / .11);
+  --shadow: 0 10px 28px rgb(0 0 0 / .16), 0 2px 6px rgb(0 0 0 / .09);
+  --control-shadow: 0 1px 2px rgb(0 0 0 / .08), inset 0 1px rgb(255 255 255 / .1);
   accent-color: var(--accent-fill);
   scrollbar-width: thin;
 }
@@ -54,18 +59,34 @@ html, body, #app { width: 100%; min-width: 0; height: 100%; margin: 0; backgroun
 }
 
 button, input, textarea, select { min-width: 0; font: inherit; color: inherit; }
-button, input, textarea { border: 0; border-radius: 9px; background: transparent; }
-button { cursor: pointer; }
+/* Overlay title bars reserve space above modal content on macOS. */
+dialog {
+  inset-block-start: var(--title-inset, 0px);
+  max-height: calc(100vh - var(--title-inset, 0px) - 16px);
+}
+dialog::backdrop { background: var(--scrim, rgb(0 0 0 / .28)); }
+button, input, textarea { border: 0; background: transparent; }
+button { cursor: pointer; border-radius: var(--radius-control); }
+input, textarea, select { border-radius: var(--radius-field); }
 button:hover:enabled { background-color: var(--hover); }
 button:enabled:active { filter: brightness(.94); }
 button:disabled, input:disabled, textarea:disabled, select:disabled { cursor: default; opacity: .54; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
-select { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 7px; }
+/* Keep native segment editing, validation and the calendar hit target in WebKit. */
+input:where([type=date], [type=time], [type=datetime-local]) {
+  font-size: 13px; font-variant-numeric: tabular-nums; text-align: left;
+  caret-color: var(--focus);
+}
+input:where([type=date], [type=time], [type=datetime-local]):focus-visible { outline-offset: 0; }
+input::-webkit-date-and-time-value { text-align: left; margin: 0; }
+input::-webkit-datetime-edit { padding: 0; }
+input::-webkit-calendar-picker-indicator { cursor: pointer; padding: 4px; margin: -4px; }
+input:disabled::-webkit-calendar-picker-indicator { cursor: default; }
 button.primary {
   color: white; background-color: light-dark(#0961d1, #1562c1);
   border: 1px solid var(--tint-line); box-shadow: var(--control-shadow);
-  font-weight: 600; border-radius: 11px; padding: 8px 12px;
+  font-weight: 600; padding: 8px 12px;
 }
 button.primary:enabled:hover {
   background-color: light-dark(#004fad, #1764c2);
@@ -74,20 +95,20 @@ button.primary:enabled:active { filter: brightness(.88); }
 .wide { width: 100%; padding: 9px; flex-shrink: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .muted { color: var(--muted); font-size: 13px; line-height: 1.5; }
-.panel-error { color: var(--danger); background: var(--error-surface); padding: 8px; border-radius: 10px; overflow-wrap: anywhere; }
+.panel-error { color: var(--danger); background: var(--error-surface); padding: 8px; border-radius: var(--radius-group); overflow-wrap: anywhere; }
 
 .segments {
   display: flex; align-items: stretch; gap: 2px; flex-shrink: 0; padding: 2px;
-  border-radius: 11px; background: var(--soft); border: 1px solid var(--line);
+  border-radius: var(--radius-group); background: light-dark(#eaeaee, #343438); border: 1px solid var(--line);
 }
 .segments button {
   flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px;
-  border-radius: 8px; min-height: 28px; padding: 4px; color: var(--muted);
+  min-height: 28px; padding: 4px; color: var(--muted);
   white-space: nowrap; font-size: 13px; font-weight: 500; line-height: 1.2;
 }
 .segments button:hover:enabled { color: var(--text); }
 .segments button[aria-pressed="true"] { color: var(--brand-ink); background: light-dark(white, #384655); box-shadow: 0 1px 3px rgb(0 0 0 / .18); font-weight: 600; }
-.segments button[aria-pressed="true"]:hover:enabled { background-color: light-dark(#fcfeff, #394f6c); }
+.segments button[aria-pressed="true"]:hover:enabled { background-color: light-dark(#fcfcfe, #354961); }
 .segments button:focus-visible { outline-offset: 0; }
 input.switch {
   flex: none; appearance: none; width: 36px; height: 21px; margin: 0;
@@ -158,7 +179,7 @@ input.task-check {
   background: var(--subtle); border: 1px solid var(--outline); padding: 6px 9px;
 }
 :where(.panel-scroll) :is(input:where(:not([type=checkbox],[type=radio])), textarea) {
-  padding: 8px; border: 1px solid var(--line); background: var(--field); width: 100%;
+  padding: 8px; border: 1px solid var(--outline); background: var(--field); width: 100%;
 }
 :where(.panel-scroll) :is(h3, p) { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
 :where(.panel-scroll) h3 { font-size: 14px; }

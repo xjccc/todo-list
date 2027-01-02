@@ -19,6 +19,7 @@ function browser(options = {}) {
   const { pid = 770, count = options.instances?.length ?? 1, windows = [[url]] } = options;
   const events = [];
   let front = options.front ?? 555;
+  let generation = options.generation ?? 0;
   const connections = [];
   const dispatches = [];
   const scripts = [];
@@ -31,7 +32,7 @@ function browser(options = {}) {
   let preparedPid;
   function runningApp({
     processIdentifier = pid, terminated = false, activationPolicy = 0,
-    bundleIdentifier = "com.google.Chrome", instance = processIdentifier,
+    bundleIdentifier = options.bundle ?? "com.google.Chrome", instance = processIdentifier,
   } = {}) {
     return {
       bundleIdentifier, instance,
@@ -48,6 +49,11 @@ function browser(options = {}) {
   const records = (options.records ?? defaults).map(runningApp);
   const apps = { count: String(records.length), records };
   const chromeId = value => options.textIds ? String(value) : value;
+  function sheetAction(event) {
+    events.push(event);
+    options.onSheetAction?.(instances);
+    if (options.loseSheetReply) throw Object.assign(Error("private data"), { number: -1712 });
+  }
   function makeTab(id, address, owner) {
     let executions = 0;
     return {
@@ -58,6 +64,11 @@ function browser(options = {}) {
         if (["verify", "receipt"].includes(options.focusAt) && options.focusAt === stages.at(-1)) front = owner;
         return address;
       },
+      nativeNavigate(value) {
+        events.push("set URL " + id);
+        address = options.navigationURL ?? value;
+        if (options.focusAt === "set") front = owner;
+      },
       execute({ javascript }) {
         const action = events.length;
         const renderer = options.rendererAt?.(++executions) ?? options.rendererURL ?? address;
@@ -66,6 +77,7 @@ function browser(options = {}) {
         const value = runInNewContext(javascript, {
           location: {
             get href() { return renderer; },
+            get protocol() { return new URL(renderer).protocol; },
             set href(next) {
               if (events[action] === "navigate " + id) events.push("navigate " + id);
               else events[action] = "navigate " + id;
@@ -75,8 +87,12 @@ function browser(options = {}) {
           },
           record: () => events.push("page " + id),
         });
+        if (value === "extension") options.onExtension?.(instances);
         if (options.loseReceipt) throw new Error("private data");
         if (options.navigateAfter) address = other;
+        options.onScript?.(instances);
+        front = options.frontAfterScript ?? front;
+        generation = options.generationAfterScript ?? generation;
         return value;
       },
     };
@@ -93,6 +109,20 @@ function browser(options = {}) {
     let active = options.activeTab ?? 0;
     let selectionReads = 0;
     const tabs = () => items;
+    // Only a tab addressed by its string ID exposes the native copy command.
+    tabs.byId = tabId => {
+      assert.equal(typeof tabId, "string");
+      const selected = items.find(item => String(item.id()) === tabId);
+      assert.ok(selected);
+      return {
+        id: () => options.lookupId ?? selected.id(),
+        url: () => options.lookupURL ?? selected.url(),
+        copySelection() {
+          generation++;
+          sheetAction("copySelection " + [owner, id, tabId].join("/"));
+        },
+      };
+    };
     tabs.id = () => { observedTabs = true; return items.map(tab => tab.id()); };
     tabs.url = () => {
       observedTabs = true;
@@ -308,7 +338,8 @@ function browser(options = {}) {
       appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(cls, action, target, ret, txn) {
         const script = cls === tag("CrSu");
         if (!script) assert.equal(cls, tag("core"));
-        assert.equal(action, tag(script ? "ExJa" : "crel"));
+        const setURL = action === tag("setd");
+        if (!setURL) assert.equal(action, tag(script ? "ExJa" : "crel"));
         assert.equal(ret, -1);
         assert.equal(txn, 0);
         const params = new Map();
@@ -319,9 +350,25 @@ function browser(options = {}) {
           paramDescriptorForKeyword: key => params.get(key) ?? nil,
           sendEventWithOptionsTimeoutError(flags, timeout, failure) {
             assert.equal(flags, 0x13);
-            assert.equal(timeout, script ? 6 : 8);
+            assert.equal(timeout, script || setURL ? 6 : 8);
             assert.equal(failure[0], nil);
             if (script) return scriptReply(params, target, failure);
+            if (setURL) {
+              const prop = params.get(tag("----"));
+              assert.equal(prop.descriptorType, tag("obj "));
+              assert.equal(prop.fields.get(tag("want")).typeCodeValue, tag("prop"));
+              assert.equal(prop.fields.get(tag("form")).enumCodeValue, tag("prop"));
+              assert.equal(prop.fields.get(tag("seld")).typeCodeValue, tag("URL "));
+              const ref = prop.fields.get(tag("from"));
+              const id = selectedId(ref, "CrTb");
+              const win = targetWindow(ref.fields.get(tag("from")), target);
+              const tab = win.tabs().find(t => String(t.id()) === id);
+              const url = params.get(tag("data")).stringValue;
+              assert.equal(url, defect);
+              tab.nativeNavigate(url);
+              if (options.loseSetReply) return nil;
+              return { paramDescriptorForKeyword: () => nil };
+            }
             const win = insertionWindow(params, target);
             dispatches.push({ pid: target.pid, window: String(win.id()) });
             if (options.sendError) throw Object.assign(Error("private data"), { number: options.sendError });
@@ -353,6 +400,10 @@ function browser(options = {}) {
         connections.push(id);
         assert.ok(checked.has(id));
         return {
+          activate() {
+            front = id;
+            sheetAction("activate " + id);
+          },
           windows() {
             if (options.windowsError) throw Object.assign(new Error("private data"), { number: options.windowsError });
             const windows = instances[options.alias ? 0 : id - pid];
@@ -373,6 +424,7 @@ function browser(options = {}) {
         NSSelectorFromString: name => name,
         NSNumber: { numberWithInt: value => value },
         NSAppleEventDescriptor: descriptors(),
+        NSPasteboard: { generalPasteboard: { get changeCount() { return generation; } } },
         SBApplication: { alloc: { initWithProcessIdentifier: directChrome } },
         NSWorkspace: { sharedWorkspace: {
           get frontmostApplication() {
@@ -387,7 +439,7 @@ function browser(options = {}) {
         NSString: { alloc: { initWithDataEncoding: (data, encoding) => encoding === 4 ? data : "" } },
         NSRunningApplication: {
           runningApplicationsWithBundleIdentifier(bundle) {
-            assert.equal(bundle, "com.google.Chrome");
+            assert.equal(bundle, options.bundle ?? "com.google.Chrome");
             if (options.discoveryError) throw new Error("private data");
             if (options.afterEnumeration && observedTabs) return options.afterEnumeration.map(runningApp);
             return apps;
@@ -637,6 +689,86 @@ test("grid approval needs the selected tab and pasting needs foreground Chrome",
   rejected(select, { front: Object(771) });
 });
 
+const sheetCode = "(() => { record(); return JSON.stringify({ok:true}); })()";
+const sheetFocus = { op: "sheetFocus", url, tab, code: sheetCode };
+const sheetCopy = { ...sheetFocus, op: "sheetCopy", generation: 17 };
+const sheetPage = ["execute 101", "page 101"];
+
+test("sheet focus activates only the verified Chrome PID and copy addresses its selected tab by string ID", () => {
+  const target = "772/100/102";
+  const ok = { tab: target, result: JSON.stringify({ ok: true }) };
+  for (const textIds of [false, true]) {
+    const b = browser({ pid: 772, windows: [[other, url]], activeTab: 1, textIds, generation: 17 });
+    assert.deepEqual(b.send({ ...sheetFocus, tab: target }), ok);
+    assert.equal(b.front, 772);
+    assert.deepEqual(b.send({ ...sheetCopy, tab: target }), ok);
+    assert.deepEqual(b.events, [
+      "execute 102", "page 102", "activate 772",
+      "execute 102", "page 102", "copySelection " + target,
+    ]);
+  }
+  const foreground = browser({ front: 770 });
+  assert.equal(foreground.send(sheetFocus).tab, tab);
+  assert.deepEqual(foreground.events, sheetPage);
+});
+
+for (const [request, options, action] of [
+  [sheetFocus, { front: 555 }, "activate 770"],
+  [sheetCopy, { front: 770, generation: 17 }, "copySelection " + tab],
+]) {
+  test(request.op + " accepts only the built-in wiki request and one selected, unambiguous tab", () => {
+    for (const extra of [
+      { site: "feishuDocument" }, { site: "link" }, { site: "yunxiao", url: defect }, { site: null },
+      { url: url.replace("/wiki/", "/docx/") }, { url: url + "?extra=1" },
+      { browser: "chrome" }, { allowOpen: false }, { extra: true },
+      { tab: undefined }, { tab: 101 }, { code: undefined }, { code: " " },
+    ]) assert.match(rejected({ ...request, ...extra }, options), /无效/);
+    for (const fault of [
+      { count: 2 }, { incognito: 0 }, { windows: [[url], [other]] }, { windows: [[url, url]] },
+      { windows: [[url, other]], activeTab: 1 }, { windows: [[other, url]], activeTab: 1 },
+    ]) rejected(request, { ...options, ...fault });
+    rejected(request, { ...options, rendererURL: other }, ["execute 101"]);
+  });
+
+  test(request.op + " requires the exact successful page receipt before any native action", () => {
+    for (const expression of [
+      "({ok:true})", "true", "'ready'", "JSON.stringify({ok:false})", "JSON.stringify({ok:true}, null, 2)",
+      "JSON.stringify({ok:1})", "JSON.stringify({ok:true,extra:1})",
+    ]) rejected({ ...request, code: "(record(), " + expression + ")" }, options, sheetPage);
+    rejected(request, { ...options, loseReceipt: true }, sheetPage);
+    rejected(request, { ...options, navigateAfter: true }, sheetPage);
+  });
+
+  test(request.op + " stops on a tab switch and never retries an uncertain native command", () => {
+    const pair = { ...options, windows: [[url, other]] };
+    // Keep the original tab alive but change which tab occupies the selected position.
+    const switchTab = instances => instances[0][0].tabs().reverse();
+    rejected(request, { ...pair, onScript: switchTab }, sheetPage);
+    rejected(request, { ...pair, onSheetAction: switchTab }, [...sheetPage, action]);
+    rejected(request, { ...options, loseSheetReply: true }, [...sheetPage, action]);
+  });
+}
+
+test("only sheetCopy takes a required nonnegative safe integer pasteboard generation", () => {
+  assert.match(rejected({ ...sheetFocus, generation: 0 }), /无效/);
+  for (const generation of [undefined, null, false, "17", [], -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.match(rejected({ ...sheetCopy, generation }, { front: 770, generation }), /无效/);
+  }
+  for (const generation of [0, Number.MAX_SAFE_INTEGER]) {
+    const b = browser({ front: 770, generation });
+    assert.deepEqual(b.send({ ...sheetCopy, generation }), { tab, result: JSON.stringify({ ok: true }) });
+    assert.deepEqual(b.events, [...sheetPage, "copySelection " + tab]);
+  }
+});
+
+test("sheetCopy checks the foreground PID, resolved tab and current pasteboard immediately before copying", () => {
+  rejected(sheetCopy, { front: 555, generation: 17 });
+  for (const fault of [
+    { frontAfterScript: 555 }, { lookupId: 102 }, { lookupURL: other },
+    { generation: 16 }, { generationAfterScript: 18 },
+  ]) rejected(sheetCopy, { front: 770, generation: 17, ...fault }, sheetPage);
+});
+
 test("defect tabs are isolated from the wiki adapter and bind every operation to the same URL and window", () => {
   const bug = "https://devops.aliyun.com/projex/project/my-p_1/bug/issue-1";
   const request = { ...read, url: bug, site: "yunxiao" };
@@ -666,6 +798,25 @@ const firstRead = { ...read, site: "yunxiao", url: defect, probe: true };
 const boundWrite = { ...write, site: "yunxiao", url: defect };
 const workbench = "https://devops.aliyun.com/workbench?_userId=private";
 const sameProject = "https://devops.aliyun.com/projex/project/acme/bug/T-2";
+
+test("task and bug bindings stay distinct even for identical project and item IDs", () => {
+  const task = defect.replace("/bug/", "/task/");
+  const opts = { windows: [[task, defect]] };
+  const b = browser(opts);
+  assert.deepEqual(b.send({ ...initial, url: task }), { tab, opened: false });
+  assert.equal(b.send({ ...firstRead, url: task }).tab, tab);
+  assert.equal(b.send({ ...boundWrite, url: task }).tab, tab);
+  rejected(boundWrite, opts);
+  rejected({ ...boundWrite, url: task }, { windows: [[defect]] });
+  for (const address of [task + "/", task + "?x", task + "#x", task.replace("/task/", "/story/"),
+    task.replace("/task/", "/task/../task/"), task.replace("/task/", "/Task/")]) {
+    rejected({ ...initial, url: address }, { windows: [[workbench]] });
+  }
+  const choices = browser({ windows: [[sameProject], [sameProject.replace("acme", "acme2")]] });
+  const result = choices.send({ ...initial, url: task });
+  assert.deepEqual(JSON.parse(result.result).windows.map(w => w.project), [true, false]);
+  assert.deepEqual(choices.events, []);
+});
 
 test("a missing defect never brings Chrome forward, even when it restores the original selection", () => {
   for (const options of [{ instances: [[[workbench]], []] }, { windows: [[workbench]] }]) {
@@ -713,7 +864,7 @@ test("only a newly appended built-in tab can navigate, after selection is restor
   }
   for (const address of ["chrome-extension://example/newtab.html", "chrome://newtab/extra", other, defect]) {
     assert.match(rejected(initial, { ...opts, openURL: address }, ["open 100", "restore 1"]), /C08/);
-    assert.match(rejected(initial, { ...opts, rendererURL: address }, ["open 100", "restore 1", "execute 102"]), /默认页.*C08/);
+    if (!address.startsWith("chrome-extension:")) assert.match(rejected(initial, { ...opts, rendererURL: address }, ["open 100", "restore 1", "execute 102"]), /默认页.*C08/);
   }
   assert.match(rejected(initial, { ...opts, ignoreRestore: true }, ["open 100", "restore 1"]), /C08/);
 });
@@ -1372,4 +1523,103 @@ test("an unreadable neighbor cannot block a pinned tab in the same process", () 
       assert.match(rejected(initial, { ...options, windowDenied: true }), /隐私与安全性/);
     }
   }
+});
+
+
+const extensionPage = "chrome-extension://example/newtab.html";
+test("a virtual new tab backed by an extension uses one native navigation on its own PID and tab", () => {
+  for (const options of [{windows:[[workbench]]}, {instances:[[], [[workbench]]], alias:true}]) {
+    const b = browser({...options, rendererAt: n => n === 1 ? extensionPage : defect});
+    const binding = options.instances ? "771/100/102" : "770/100/102";
+    assert.deepEqual(b.send(initial), {tab:binding, opened:true});
+    assert.deepEqual(b.events, ["open 100", "restore 1", "execute 102", "set URL 102"]);
+    assert.equal(b.send({...pinnedRead, tab:binding}).tab, binding);
+    assert.equal(b.front, 555);
+  }
+});
+
+test("a change during the extension check, a lost response or a redirect never dispatches a second navigation", () => {
+  const options = {instances:[[], [[workbench]]], rendererURL:extensionPage};
+  const before = ["open 100", "restore 1", "execute 102"];
+  for (const change of [
+    wins => wins[1][0].tabs().reverse(),
+    wins => { wins[1][0].tabs().pop(); },
+  ]) assert.match(rejected(initial, {...options, onExtension:change}, before), /C08/);
+  assert.match(rejected(initial, {...options, loseReceipt:true}, before), /C09/);
+  for (const [extra, reason] of [[{loseSetReply:true}, /C09/], [{navigationURL:other}, /C08/], [{focusAt:"set"}, /C10/]]) {
+    const b = browser({...options, ...extra});
+    assert.match(b.send(initial).error, reason);
+    assert.deepEqual(b.events.filter(e => e !== "delay"), [...before, "set URL 102"]);
+  }
+});
+
+test("Yunxiao only contacts the explicitly selected browser for checks, navigation, reads and edits", () => {
+  for (const [key,bundle,scheme,name] of [
+    ["chrome","com.google.Chrome","chrome","Chrome"], ["edge","com.microsoft.edgemac","edge","Microsoft Edge"],
+    ["edgeDev","com.microsoft.edgemac.Dev","edge","Microsoft Edge Dev"], ["brave","com.brave.Browser","brave","Brave"],
+    ["chromium","org.chromium.Chromium","chrome","Chromium"],
+  ]) {
+    const b = browser({bundle, windows:[[workbench]], openURL:scheme+"://newtab/"});
+    const send = request => b.send({...request,browser:key});
+    assert.deepEqual(send({op:"check"}), {result:"ready"});
+    const result = send(initial);
+    assert.deepEqual(result, {tab:"770/100/102",opened:true});
+    for (const req of [pinnedRead,boundWrite]) assert.equal(send({...req,tab:result.tab}).tab, result.tab);
+    const absent = browser({bundle,count:0});
+    assert.ok(absent.send({...initial,browser:key}).error.includes(name));
+    assert.deepEqual(absent.connections,[]);
+    if (key !== "chrome") {
+      const wrong = browser({bundle, current:{bundleIdentifier:"com.google.Chrome"}});
+      assert.ok(wrong.send({...initial,browser:key}).error.includes(name));
+      assert.deepEqual(wrong.connections,[]);
+    }
+  }
+});
+
+test("browser choice is strictly confined to the Yunxiao and permission check protocols", () => {
+  for (const req of [open,read,write,{...open,site:"link",url:other,allowOpen:false}, {op:"check",extra:true}]) {
+    assert.match(rejected({...req,browser:"edge"}),/无效/);
+  }
+  for (const key of ["",null,0,{},["chrome"],"__proto__","constructor","safari","com.google.Chrome"]) {
+    for (const req of [initial,pinnedRead,boundWrite,{op:"check"}]) assert.match(rejected({...req,browser:key}),/无效/);
+  }
+});
+
+test("only a newly opened pinned preview waits for an extension renderer, without executing the adapter", () => {
+  const opts = {windows:[[defect]], rendererURL:extensionPage};
+  const b = browser(opts);
+  for (const probe of [true,undefined]) {
+    assert.deepEqual(b.send({...pinnedRead,probe,newTabPreview:true}), {tab,result:JSON.stringify({wait:true})});
+  }
+  assert.deepEqual(b.events, ["execute 101", "execute 101"]);
+  assert.match(rejected(pinnedRead, opts, ["execute 101"]), /变化/);
+  for (const request of [initial,firstRead,boundWrite]) assert.match(rejected({...request,newTabPreview:true},opts),/无效/);
+});
+
+test("Feishu document actions bind wiki/docx and refuse grid, other sites and alternate browsers", () => {
+  const site = "feishuDocument";
+  for (const address of [url, url.replace("/wiki/", "/docx/")]) {
+    const b = browser({windows:[[address]]});
+    assert.match(rejected({...open,site,url:address,allowOpen:false},{windows:[[other]]}), /相同地址/);
+    assert.deepEqual(b.send({...open,site,url:address,allowOpen:false}),{tab,opened:false});
+    for (const request of [read,write]) {
+      assert.equal(b.send({...request,site,url:address}).tab,tab);
+      rejected({...request,site,url:address}, {windows:[[address,address]]});
+      rejected({...request,site,url:address}, {windows:[[address]],incognito:0});
+      rejected({...request,site,url:address}, {windows:[[address]],rendererURL:other}, ["execute 101"]);
+    }
+  }
+  for(const invalid of [{site,browser:"edge"},{site,op:"select"},{site,op:"grid"},
+    {site,url:other},{site,url:url+"?foo"},{site,url:url.replace("/wiki/","/sheets/")},
+    {site,url:url.replace(".feishu.cn/",".feishu.cn.evil.test/")},{site,probe:true}]) {
+    assert.match(rejected({...read,...invalid}), /无效/);
+  }
+});
+
+test("canvas editing never proceeds with a second ordinary window or a background tab",()=>{
+  const step={...read,op:"sheetSelect"};
+  rejected(step,{front:770,windows:[[url],[other]]});
+  rejected(step,{front:770,windows:[[url,other]],activeTab:1});
+  rejected(step,{front:456});
+  assert.equal(browser({front:770}).send(step).tab,tab);
 });

@@ -2,6 +2,8 @@
 //! The confirmed rule selects either a Chrome tab or the user's lark-cli account.
 mod api;
 mod chrome;
+pub(crate) mod document;
+mod document_chrome;
 mod grid;
 #[cfg(test)]
 mod tests;
@@ -15,19 +17,26 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub(crate) enum Delivery {
+    Document(Box<document::Plan>),
+    BrowserDocument(Box<document_chrome::Plan>),
     Direct(Box<Plan>),
     Chrome(Box<chrome::Preview>),
+    Canvas(Box<chrome::canvas::Plan>),
 }
 
 impl Delivery {
     pub(crate) fn needs_desktop(&self) -> bool {
-        matches!(self, Self::Chrome(plan) if plan.desktop.is_some())
+        matches!(self, Self::Canvas(_))
+            || matches!(self, Self::Chrome(plan) if plan.desktop.is_some())
     }
 
     pub fn detail(&self) -> &str {
         match self {
+            Self::Document(plan) => &plan.detail,
+            Self::BrowserDocument(plan) => &plan.detail,
             Self::Direct(plan) => &plan.detail,
             Self::Chrome(plan) => &plan.detail,
+            Self::Canvas(plan) => &plan.detail,
         }
     }
 }
@@ -61,6 +70,16 @@ struct Request {
     rows: Vec<Vec<String>>,
 }
 
+impl Request {
+    fn location_label(&self) -> &str {
+        if self.heading.is_empty() {
+            "页面唯一表格"
+        } else {
+            &self.heading
+        }
+    }
+}
+
 fn clean(s: &str, length: usize) -> bool {
     !s.is_empty()
         && s.trim() == s
@@ -72,10 +91,25 @@ pub(crate) fn validate(url: &str, title: &str, heading: &str, layout: &str) -> R
     checked_layout(url, title, heading, layout).map(drop)
 }
 
+// Keep empty cells (including the last one) and whitespace for parse_rows to check.
+pub(crate) fn fixed_rows(text: &str) -> Result<String> {
+    if text.contains("{{") {
+        return Err("固定填表内容不支持变量".into());
+    }
+    let rows: Vec<Vec<_>> = text.lines().map(|line| line.split('|').collect()).collect();
+    serde_json::to_string(&rows).map_err(|_| "无法转换飞书表格内容".into())
+}
+
+pub(crate) fn validate_fixed_rows(layout: &str, text: &str) -> Result<()> {
+    Layout::parse(layout)?
+        .parse_rows(&fixed_rows(text)?)
+        .map(drop)
+}
+
 fn checked_layout(url: &str, title: &str, heading: &str, layout: &str) -> Result<Layout> {
     api::address(url)?;
-    if !(title.is_empty() || clean(title, 120)) || !clean(heading, 80) {
-        return Err("请核对飞书页面标题和定位标题，独立表请填写工作表名".into());
+    if (!title.is_empty() && !clean(title, 120)) || (!heading.is_empty() && !clean(heading, 80)) {
+        return Err("请核对飞书页面名、文档内标题或工作表名".into());
     }
     let literal = title.replace("{{周日}}", "");
     if literal.contains("{{") || literal.contains("}}") || heading.contains("{{") {
@@ -98,11 +132,26 @@ pub(crate) fn locate(url: String, title: String, heading: String, layout: &str) 
     let target = api::resolve(&Live, &request)?;
     let sheet = grid::read(&Live, &target, request.layout.headers.len())?;
     sheet.plan(&request, &target)?;
-    let digest = fingerprint(json!([target, request.layout]));
+    let digest = fingerprint(json!([target, request.heading, request.layout]));
     Ok(format!(
         "已定位飞书 · 入口域名 {} · 账号 {} · {} → {} → {}\n目标标识 {digest}（填写前另行核对）\n",
-        target.tenant, target.account.label, target.title, request.heading, target.tab
+        target.tenant,
+        target.account.label,
+        target.title,
+        request.location_label(),
+        target.tab
     ))
+}
+
+pub(crate) fn preview_document(step: &Step, text: &str, allow_open: bool) -> Result<Delivery> {
+    match step.via {
+        Some(TableChannel::Chrome) => {
+            document_chrome::preview(&step.url, &step.app, text, allow_open)
+                .map(|plan| Delivery::BrowserDocument(Box::new(plan)))
+        }
+        None => document::preview(&step.url, &step.app, text)
+            .map(|plan| Delivery::Document(Box::new(plan))),
+    }
 }
 
 pub(crate) fn preview(
@@ -111,11 +160,12 @@ pub(crate) fn preview(
     rows: &str,
     allow_open: bool,
     desktop: bool,
+    canvas: bool,
 ) -> Result<Delivery> {
     let request = from_rows(&step.url, title, &step.app, &step.field, rows)?;
     match step.via {
         Some(TableChannel::Chrome) => {
-            chrome::preview(request, allow_open, desktop).map(|p| Delivery::Chrome(Box::new(p)))
+            chrome::preview(request, allow_open, desktop, canvas && step.confirm)
         }
         None => inspect(&Live, request).map(|p| Delivery::Direct(Box::new(p))),
     }
@@ -167,7 +217,13 @@ fn inspect(api: &impl Api, request: Request) -> Result<Plan> {
     if ranges.len() > 100 {
         return Err("一次填写超出 100 个单元格区域，请分批核对".into());
     }
-    let digest = fingerprint(json!([target, sheet, request.layout, request.rows]));
+    let digest = fingerprint(json!([
+        target,
+        sheet,
+        request.heading,
+        request.layout,
+        request.rows
+    ]));
     let protected = sheet.protected(&writes);
     let detail = format!(
         "飞书入口域名 {} · 账号 {}\n{} → {} · {} · 工作表 {} ({})\n{} · 仅填空行，已有内容不覆盖\n{}\n核对标识 {digest}",
@@ -175,7 +231,7 @@ fn inspect(api: &impl Api, request: Request) -> Result<Plan> {
         target.account.label,
         request.url,
         target.title,
-        request.heading,
+        request.location_label(),
         target.tab,
         target.id,
         request.layout.headers.join(" | "),
@@ -193,8 +249,11 @@ fn inspect(api: &impl Api, request: Request) -> Result<Plan> {
 
 pub(crate) fn apply(plan: Delivery, grid_active: impl Fn() -> Result<()>) -> Result<String> {
     match plan {
+        Delivery::Document(plan) => document::apply(*plan),
+        Delivery::BrowserDocument(plan) => document_chrome::apply(*plan),
         Delivery::Direct(plan) => commit(&Live, *plan),
         Delivery::Chrome(plan) => chrome::apply(*plan, grid_active),
+        Delivery::Canvas(plan) => plan.apply(grid_active),
     }
 }
 

@@ -537,6 +537,8 @@ pub async fn automation_propose(
     let draft = crate::automation_ai::parse(&raw)?;
     if template {
         draft.check_template(&prompt)?;
+    } else {
+        draft.check_request(&prompt)?;
     }
     plugins.check(&draft.steps)?;
     database.with(|s| crate::plugins::Plugins::read(s)?.check(&draft.steps))?;

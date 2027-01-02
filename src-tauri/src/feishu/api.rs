@@ -74,16 +74,16 @@ fn safe_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn token(v: &Value) -> Result<&str> {
+pub(super) fn token(v: &Value) -> Result<&str> {
     v.as_str()
         .filter(|s| safe_token(s))
         .ok_or_else(|| "无法核实飞书返回的标识".into())
 }
 
 pub(super) struct Address<'a> {
-    host: &'a str,
-    wiki: bool,
-    key: &'a str,
+    pub(super) host: &'a str,
+    pub(super) wiki: bool,
+    pub(super) key: &'a str,
 }
 
 pub(super) fn address(url: &str) -> Result<Address<'_>> {
@@ -130,7 +130,7 @@ pub(super) struct Merge {
     pub end_column_index: usize,
 }
 
-fn list(api: &impl Api, path: &str, mut params: Value) -> Result<Vec<Value>> {
+pub(super) fn list(api: &impl Api, path: &str, mut params: Value) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     let error = "飞书列表信息不完整，无法确认目标唯一";
     for _ in 0..12 {
@@ -162,7 +162,7 @@ fn only<T>(mut items: impl Iterator<Item = T>, error: &str) -> Result<T> {
     Ok(item)
 }
 
-fn resolve_node(api: &impl Api, key: &str, title: &str) -> Result<Value> {
+pub(super) fn resolve_node(api: &impl Api, key: &str, title: &str) -> Result<Value> {
     let result = api.call(
         "GET",
         "/open-apis/wiki/v2/spaces/get_node",
@@ -194,7 +194,7 @@ fn resolve_node(api: &impl Api, key: &str, title: &str) -> Result<Value> {
     Ok(node)
 }
 
-fn heading(block: &Value) -> Result<Option<(u64, String)>> {
+pub(super) fn heading(block: &Value) -> Result<Option<(u64, String)>> {
     let block_type = block["block_type"]
         .as_u64()
         .ok_or("无法核实飞书文档块类型")?;
@@ -225,12 +225,26 @@ fn embedded(api: &impl Api, doc: &str, name: &str) -> Result<(String, String, St
     )?;
     let mut found = None;
     let mut sheets = Vec::new();
-    let mut inside = false;
+    let mut inside = name.is_empty();
     for block in &blocks {
         if block["parent_id"] != doc {
             return Err("飞书文档块层级不符".into());
         }
-        if let Some((level, text)) = heading(block)? {
+        if name.is_empty() {
+            // This listing omits descendants, so a child could hide another sheet.
+            if let Some(children) = block.get("children")
+                && !children.as_array().is_some_and(Vec::is_empty)
+            {
+                return Err("页面含未核实的子块，无法确认表格唯一，请指定定位标题".into());
+            }
+            // A native table or bitable also makes a page-wide choice unsafe.
+            let kind = block["block_type"]
+                .as_u64()
+                .ok_or("无法核实飞书文档块类型")?;
+            if matches!(kind, 18 | 31) {
+                return Err("页面含多维表格或普通文档表格，请指定定位标题".into());
+            }
+        } else if let Some((level, text)) = heading(block)? {
             if text == name {
                 if found.is_some() {
                     return Err("飞书文档存在同名标题，请核对范围".into());
@@ -240,15 +254,21 @@ fn embedded(api: &impl Api, doc: &str, name: &str) -> Result<(String, String, St
             } else if found.is_some_and(|(previous, _)| level <= previous) {
                 inside = false;
             }
-        } else if inside && block["block_type"] == 30 {
+        }
+        if inside && block["block_type"] == 30 {
             sheets.push(block);
         }
     }
-    let (_, section) = found.ok_or("没有匹配的飞书文档标题")?;
-    let block = only(
-        sheets.into_iter(),
-        "标题下需要唯一的嵌入电子表格，普通文档表格或图片无法填写",
-    )?;
+    let (section, error) = if name.is_empty() {
+        ("", "页面需要唯一的嵌入电子表格，请核对链接或指定定位标题")
+    } else {
+        let (_, section) = found.ok_or("没有匹配的飞书文档标题")?;
+        (
+            section,
+            "标题下需要唯一的嵌入电子表格，普通文档表格或图片无法填写",
+        )
+    };
+    let block = only(sheets.into_iter(), error)?;
     let combined = token(&block["sheet"]["token"])?;
     let (book, id) = combined
         .rsplit_once('_')
@@ -261,7 +281,7 @@ fn embedded(api: &impl Api, doc: &str, name: &str) -> Result<(String, String, St
     ))
 }
 
-fn check_domain(info: &Value, host: &str) -> Result<()> {
+pub(super) fn check_domain(info: &Value, host: &str) -> Result<()> {
     if let Some(link) = info["url"].as_str().filter(|s| !s.is_empty()) {
         let url = Url::parse(link).map_err(|_| "飞书返回了无效的文档地址")?;
         if url.scheme() != "https" || url.host_str() != Some(host) {
@@ -318,7 +338,7 @@ pub(super) fn resolve(api: &impl Api, request: &Request) -> Result<Target> {
     let tab = only(
         tabs.iter().filter(|t| match &embedded_id {
             Some(id) => t["sheet_id"] == *id,
-            None => t["title"] == request.heading,
+            None => request.heading.is_empty() || t["title"] == request.heading,
         }),
         "未定位到唯一的飞书工作表",
     )?;

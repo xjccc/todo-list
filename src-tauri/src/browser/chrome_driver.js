@@ -3,7 +3,8 @@ ObjC.import("Foundation");
 ObjC.import("AppKit");
 
 const pageURL = /^https:\/\/[a-z0-9-]{1,128}\.feishu\.cn\/wiki\/[A-Za-z0-9_-]{1,128}$/;
-const bugURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/bug\/[a-zA-Z0-9_-]{1,128}$/;
+const documentURL = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.feishu\.cn\/(?:wiki|docx)\/[A-Za-z0-9_-]{1,128}$/;
+const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(?:bug|task)\/[a-zA-Z0-9_-]{1,128}$/;
 // Rust has already canonicalized the public HTTPS URL. Require an authority
 // without credentials or a custom port, and keep the entire path/query/hash.
 const linkURL = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^\s\\\x00-\x1f\x7f]*$/;
@@ -22,12 +23,17 @@ function request() {
   const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
   const text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
   const r = JSON.parse(ObjC.unwrap(text));
-  if (r && r.op === "check") return Object.keys(r).length === 1 ? r : null;
+  if (r && r.browser !== undefined) {
+    if (typeof r.browser !== "string" || !Object.prototype.hasOwnProperty.call(browsers, r.browser)
+        || (r.op !== "check" && r.site !== "yunxiao")) return null;
+  }
+  if (r && r.op === "check") return Object.keys(r).every(k => k === "op" || k === "browser") ? r : null;
   if (!r || typeof r.url !== "string") return null;
   if (r.background !== undefined &&
       (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
   if (r.pinnedPreview !== undefined &&
       (r.pinnedPreview !== true || r.site !== "yunxiao" || r.op !== "read")) return null;
+  if (r.newTabPreview !== undefined && (r.newTabPreview !== true || !r.pinnedPreview)) return null;
   if (r.tabAnchor !== undefined && (r.background !== true || r.windowAnchor !== undefined ||
       typeof r.tabAnchor !== "string" || !binding.test(r.tabAnchor))) return null;
   if (r.windowAnchor !== undefined &&
@@ -36,12 +42,24 @@ function request() {
       r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true || r.background !== undefined)) return null;
   if (r.probe !== undefined && (r.probe !== true || r.op !== "read" || !r.site)) return null;
   if (r.site === "yunxiao") {
-    if (!bugURL.test(r.url) || !["open", "read", "write"].includes(r.op)) return null;
+    if (!workItemURL.test(r.url) || !["open", "read", "write"].includes(r.op)) return null;
+  } else if (r.site === "feishuDocument") {
+    if (!documentURL.test(r.url) || r.probe !== undefined) return null;
+    if (r.op === "open") {
+      if (typeof r.allowOpen !== "boolean") return null;
+    } else if (!["read", "write"].includes(r.op) || r.allowOpen !== undefined) return null;
   } else if (r.site === "link") {
     const lookup = r.op === "open" && r.allowOpen === false;
     const read = r.op === "read" && r.allowOpen === undefined;
     if ((!lookup && !read) || r.url.length > 4096 || !linkURL.test(r.url)) return null;
   } else if (r.site !== undefined || !pageURL.test(r.url)) return null;
+  if (["sheetFocus","sheetCopy","sheetSelect"].includes(r.op)) {
+    const copy = r.op === "sheetCopy";
+    const fields = ["op","tab","url","code",...(copy ? ["generation"] : [])];
+    if (r.site !== undefined || !Object.keys(r).every(key => fields.includes(key))
+        || (copy && (!Number.isSafeInteger(r.generation) || r.generation < 0))) return null;
+    return typeof r.tab === "string" && binding.test(r.tab) && typeof r.code === "string" && r.code.trim() ? r : null;
+  }
   if (r.op === "open") {
     if (r.allowOpen !== undefined && typeof r.allowOpen !== "boolean") return null;
     return r.tab == null && r.code == null ? r : null;
@@ -77,13 +95,22 @@ function hasTerminated(app) {
   throw new Error("Invalid AppKit termination status");
 }
 
-const chromeBundle = "com.google.Chrome";
+// One invocation handles one native request. Never enumerate other browsers
+// or use the system default if the selected application isn't running.
+const browsers = {
+  chrome: { bundle: "com.google.Chrome", name: "Chrome" },
+  edge: { bundle: "com.microsoft.edgemac", name: "Microsoft Edge", scheme: "edge" },
+  edgeDev: { bundle: "com.microsoft.edgemac.Dev", name: "Microsoft Edge Dev", scheme: "edge" },
+  brave: { bundle: "com.brave.Browser", name: "Brave", scheme: "brave" },
+  chromium: { bundle: "org.chromium.Chromium", name: "Chromium" },
+};
+let browser = browsers.chrome;
 
 function chromePID(app) {
   if (hasTerminated(app)) return null;
   const policy = processInteger(app, "activationPolicy");
   if (policy === 1 || policy === 2) return null; // Accessory or prohibited, not a regular GUI app.
-  if (policy !== 0 || ObjC.unwrap(app.bundleIdentifier) !== chromeBundle) throw new Error("Invalid Chrome identity");
+  if (policy !== 0 || ObjC.unwrap(app.bundleIdentifier) !== browser.bundle) throw new Error("Invalid Chrome identity");
   const pid = processInteger(app, "processIdentifier");
   if (pid === -1) return null; // AppKit record without a corresponding process.
   if (pid <= 0) throw new Error("Invalid Chrome PID");
@@ -93,7 +120,7 @@ function chromePID(app) {
 function chromeProcess() {
   const failed = { error: "系统无法核实 Google Chrome 进程，请待浏览器启动完成后重新核对" };
   try {
-    const apps = applicationRecords($.NSRunningApplication.runningApplicationsWithBundleIdentifier(chromeBundle));
+    const apps = applicationRecords($.NSRunningApplication.runningApplicationsWithBundleIdentifier(browser.bundle));
     const targets = [];
     for (const app of apps) {
       const pid = chromePID(app);
@@ -384,7 +411,7 @@ function findTab(windows, url, candidates, allowPartial = false, issue) {
   }
   if (!matches.length) return issue;
   if (matches.length === 1 && !issue) return matches[0];
-  if (!candidates) return { error: "Chrome 中有多个相同链接，请仅在目标账号保留一个同地址标签页" };
+  if (!candidates) return { error: "Chrome 中有多个相同链接，请只保留一个该地址的标签页" };
   const rows = [];
   const visited = new Set();
   for (const match of matches) {
@@ -411,12 +438,12 @@ function previewDestination(r, candidates) {
     const index = urls.findIndex((u, i) => isYunxiao(u) && String(tabs[i].id()) === tabId);
     return index < 0 ? changed : { target, key, anchor: tabs[index] };
   }
-  if (!candidates.length) return { error: "请在目标 Chrome 窗口打开云效工作台，再读取缺陷" };
+  if (!candidates.length) return { error: "请在目标 Chrome 窗口打开云效工作台，再读取工作项" };
   if (candidates.length === 1) {
     const { target, tabs, urls } = candidates[0];
     return { target, key: windowKey(target), anchor: tabs[urls.findIndex(isYunxiao)] };
   }
-  const project = r.url.slice(0, r.url.lastIndexOf("/bug/"));
+  const project = r.url.split("/").slice(0, -2).join("/");
   const windows = [];
   for (const { target, tabs, urls } of candidates) {
     const anchor = windowKey(target) + "/" + tabs[urls.findIndex(isYunxiao)].id();
@@ -448,7 +475,11 @@ function targetError(targets, win) {
 const unverifiedTab = { error: "Chrome 新标签页或目标窗口已变化，请核对已打开的页面（C08）" };
 const customPage = { error: "新标签页不是 Chrome 默认页，未跳转。请在目标窗口打开详情后读取（C08）" };
 const focusChanged = { error: "Chrome 已切到前台，已停止本次联动，请核对当前页面（C10）" };
-const nativeNewTabs = ["chrome://newtab/", "chrome://new-tab-page/", "chrome://new-tab-page-third-party/"];
+function newTabPages() {
+  const schemes = browser.scheme ? ["chrome", browser.scheme] : ["chrome"];
+  return schemes.flatMap(scheme => ["newtab", "new-tab-page", "new-tab-page-third-party"]
+    .map(page => scheme + "://" + page + "/"));
+}
 
 function frontPID() {
   return processInteger($.NSWorkspace.sharedWorkspace.frontmostApplication, "processIdentifier");
@@ -477,13 +508,27 @@ function restoreSelection(previous, win, createdId) {
   }
 }
 
-// The virtual URL can hide a custom new-tab extension. Check the actual
-// document in the same script as the navigation, before assigning location.
-// Only an explicit "loading" sentinel permits polling the blank document.
+// Chrome may expose chrome://newtab/ while an extension renders the document.
+// Set only the new tab's URL property, addressing both containers by native ID.
+function navigateExtensionTab(target, tabId, url) {
+  const tab = chromeObject(chromeTabs, tabId, chromeWindowObject(target.id));
+  const AE = $.NSAppleEventDescriptor;
+  const property = chromeRecord({
+    want: AE.descriptorWithTypeCode(aeCode("prop")), form: AE.descriptorWithEnumCode(aeCode("prop")),
+    seld: AE.descriptorWithTypeCode(aeCode("URL ")), from: tab,
+  }, "obj ");
+  const event = chromeEvent(target.pid, "core", "setd", {
+    "----": property, data: AE.descriptorWithString(url),
+  });
+  sendChromeEvent(event, 6);
+}
+
 function navigatePreview(target, added, url, targets, tookFocus) {
+  const nativeNewTabs = newTabPages();
   const { win, id } = target;
   const { tab, createdId, originalIds } = added;
   const javascript = '(() => { if (location.href === "about:blank") return "loading"; '
+    + 'if (location.protocol === "chrome-extension:") return "extension"; '
     + 'if (!' + JSON.stringify(nativeNewTabs) + '.includes(location.href)) return "changed"; '
     + 'location.href = ' + JSON.stringify(url) + '; return "navigating"; })()';
   let sent = false;
@@ -511,7 +556,14 @@ function navigatePreview(target, added, url, targets, tookFocus) {
     const result = executeTabScript({ ...target, tab }, createdId, javascript);
     if (result === "loading") continue;
     if (result === "changed") return customPage;
-    if (result !== "navigating") throw new Error("Unknown navigation result");
+    if (result === "extension") {
+      // The renderer only reported its type. No navigation has been attempted.
+      if (targetError(targets, win) || chromeId(win.id()) !== id || chromeId(tab.id()) !== createdId
+          || !isAppend(originalIds, previewIds(win), createdId) || win.activeTabIndex() !== selected
+          || tab.url() !== address) return unverifiedTab;
+      if (tookFocus()) return focusChanged;
+      navigateExtensionTab(target, createdId, url);
+    } else if (result !== "navigating") throw new Error("Unknown navigation result");
     sent = true;
     if (tookFocus()) return focusChanged;
     if (tab.url() === url) return { ...target, tab };
@@ -650,7 +702,7 @@ function dispatch(r) {
   const front = r.background || r.pinnedPreview ? frontPID() : null;
   // The wiki/grid adapters also control native selection. Keep their stricter
   // single-process and ordinary-window contract.
-  const wiki = r.op !== "check" && !r.site;
+  const wiki = r.op !== "check" && (!r.site || r.site === "feishuDocument");
   if (wiki && targets.length !== 1) return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
   if (r.tab && !targets.some(target => r.tab.startsWith(target.pid + "/"))) return changed;
   mark("windows");
@@ -678,6 +730,8 @@ function dispatch(r) {
   }
   let opened = false;
   if (!match) {
+    if (r.site === "feishuDocument" && r.op === "open" && !r.allowOpen)
+      return { error: "请在 Chrome 打开相同地址的飞书文档后重新预览" };
     if (r.site === "link" && r.op === "open") return { error: "请先在 Chrome 普通窗口打开与输入完全一致的链接，再确认读取" };
     if (r.op !== "open" || r.allowOpen === false || boundCompletion) return changed;
     if (!choice && windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
@@ -713,15 +767,18 @@ function dispatch(r) {
   if (choice && !tab.startsWith(choice.key + "/")) return changed;
   if (!binding.test(tab) || match.tab.url() !== r.url) return changed;
   if (boundCompletion && r.previousTab !== tab) {
-    return { error: "多开 Chrome 时需保留原授权的缺陷标签页，未更新云效" };
+    return { error: "多开 Chrome 时需保留原授权的工作项标签页，未更新云效" };
   }
   if (gainedFocus(front, pid)) return focusChanged;
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
-  if ((r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
+  const sheetCommand = r.op === "sheetFocus" || r.op === "sheetCopy";
+  const sheetSelect = r.op === "sheetSelect";
+  if ((sheetCommand || sheetSelect) && windows.length !== 1) return changed;
+  if ((sheetCommand || sheetSelect || r.op === "select" || r.op === "grid") && match.win.activeTab().id() !== match.tab.id()) {
     return { error: "请先在 Chrome 窗口选中目标表格标签，再核对填写内容" };
   }
-  if (r.op === "select" && (processInteger($.NSWorkspace.sharedWorkspace.frontmostApplication, "processIdentifier") !== pid
+  if ((sheetSelect || r.op === "select" || r.op === "sheetCopy") && (processInteger($.NSWorkspace.sharedWorkspace.frontmostApplication, "processIdentifier") !== pid
       || windows[0].win.id() !== match.win.id())) return changed;
 
   // Also check the committed URL inside the renderer, after Apple event delivery.
@@ -729,8 +786,9 @@ function dispatch(r) {
   if (windowId !== match.id) return changed;
   const exact = "location.href === " + JSON.stringify(r.url);
   const javascript = exact + " ? (\n" + r.code + '\n) : "different-url"';
+  const pendingExtension = r.newTabPreview ? 'location.protocol === "chrome-extension:" || ' : "";
   const loading = r.site === "yunxiao" && r.op === "read"
-    ? '("about:blank" === location.href || ' + JSON.stringify(nativeNewTabs)
+    ? "(" + pendingExtension + '"about:blank" === location.href || ' + JSON.stringify(newTabPages())
       + '.includes(location.href)) ? JSON.stringify({wait:true}) : ' : "";
   if (r.probe) {
     mark("probe");
@@ -747,6 +805,22 @@ function dispatch(r) {
   mark("receipt");
   if (result === "different-url" || tabKey(match) !== tab || match.tab.url() !== r.url) return changed;
   if (gainedFocus(front, pid)) return focusChanged;
+  if (sheetCommand) {
+    const same = () => !targetError(targets,match.win) && tabKey(match) === tab
+      && match.tab.url() === r.url && chromeId(match.win.activeTab().id()) === tabId;
+    if (result !== JSON.stringify({ok:true}) || !same()) return changed;
+    if (r.op === "sheetFocus") {
+      if (frontPID() !== pid) match.chrome.activate();
+    } else {
+      // Use Chrome's own CrSu/Cop command, only on the exact tab. Never
+      // send system keystrokes or fall back to copying the active tab.
+      const selected = match.win.tabs.byId(tabId);
+      if (chromeId(selected.id()) !== tabId || selected.url() !== r.url || frontPID() !== pid
+          || Number($.NSPasteboard.generalPasteboard.changeCount) !== r.generation) return changed;
+      selected.copySelection();
+    }
+    if (!same()) return changed;
+  }
   return { tab, result };
 }
 
@@ -768,6 +842,14 @@ function scriptError(err) {
 }
 
 function run() {
+  const output = runRequest();
+  if (browser === browsers.chrome) return output;
+  const reply = JSON.parse(output);
+  if (reply.error) reply.error = reply.error.replace(/(?:Google )?Chrome/g, browser.name);
+  return JSON.stringify(reply);
+}
+
+function runRequest() {
   let r;
   try {
     mark("input");
@@ -777,6 +859,7 @@ function run() {
   }
   if (!r) return JSON.stringify({ error: "浏览器请求无效，请检查链接与操作" });
   try {
+    browser = browsers[r.browser || "chrome"];
     return JSON.stringify(dispatch(r));
   } catch (err) {
     // Apple event errors can contain page contents. Never echo them or retry.

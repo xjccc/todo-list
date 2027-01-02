@@ -33,7 +33,7 @@ import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
 import { shortcutApi, type ShortcutStatus } from "./shortcut";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
-import { isBugUrl, startBug, takeBugPaste, type BugStart } from "./yunxiao";
+import { startBug, takeBugPaste, yunxiaoType, type BugStart } from "./yunxiao";
 import QuickYunxiao from "./QuickYunxiao.vue";
 import { useActivationGuard } from "./useActivationGuard";
 import type { WindowMaterial } from "./desktop";
@@ -57,6 +57,12 @@ const now = ref(localTime());
 const view = ref<ListView>("all");
 const center = ref(false);
 const automationTask = ref<string | null>(null);
+const automationPrompt = ref<string>();
+function draftWebOperation(prompt: string) {
+  if (locked.value || automationTask.value !== null) return;
+  automationPrompt.value = prompt;
+  openAutomation();
+}
 const automationCenter = ref<InstanceType<typeof AutomationCenter>>();
 const initialConnections = ref(false);
 function openAutomation(taskId = "") {
@@ -77,6 +83,7 @@ async function checkPendingActions() {
 }
 watch(automationTask, id => {
   if (id !== null) return;
+  automationPrompt.value = undefined;
   initialConnections.value = false;
   void checkPendingActions();
 });
@@ -105,9 +112,10 @@ const undoButton = ref<HTMLButtonElement>();
 const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
+const draftType = computed(() => yunxiaoType(draft.value.trim()));
 const draftLink = computed(() => {
   const raw = draft.value.trim();
-  return isBugUrl(raw) || webLink(raw) ? raw : "";
+  return draftType.value || webLink(raw) ? raw : "";
 });
 const linkInput = computed(() => !!draftLink.value || looksLikeLink(draft.value));
 const correction = computed(() => draftLink.value ? undefined : suggestedLink(draft.value));
@@ -351,7 +359,7 @@ async function enableReminders() {
 }
 function canRefreshQuickEntry() {
   return available && loaded.value && !locked.value && !showSnapshots.value && !hasRowEdits.value &&
-    !settingsPanel.value && !aiPanel.value && !previewId.value;
+    !settingsPanel.value && (!aiPanel.value || automationPrompt.value !== undefined) && !previewId.value;
 }
 async function checkQuickEntry() {
   if (quickEntryPolling || !canRefreshQuickEntry()) return;
@@ -626,7 +634,7 @@ async function retry() {
       pending.value = null;
       draft.value = "";
       dismissNotice();
-      notice.value = request.source + "。已建待办，状态和日期等待同步。";
+      notice.value = request.source;
       return;
     }
     tasks.value = await desktop.mutate(request.id, request.day, request.operation);
@@ -639,7 +647,7 @@ async function retry() {
     if ("bug" in request) {
       if (message.startsWith("YUNXIAO_REJECTED:")) {
         pending.value = null;
-        issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || "未建待办，请重新核对缺陷。";
+        issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || `未建待办，请重新核对云效${draftType.value}。`;
       } else {
         issue.value = "联动回执未确认，请重试原请求，不会重复创建。";
       }
@@ -769,11 +777,12 @@ function pasteTasks(event: ClipboardEvent) {
     return;
   }
   if (!available || openingLink.value || batchText.value) return;
-  const url = takeBugPaste(event);
-  if (!url) return;
+  const pasted = takeBugPaste(event);
+  if (!pasted) return;
+  const { url, browser } = pasted;
   draft.value = url;
   pastedBug.value = url;
-  void nextTick(() => bugPanel.value?.readPaste(url));
+  void nextTick(() => bugPanel.value?.readPaste(url, browser));
 }
 
 function addBatch(items: NewTask[]) {
@@ -1003,7 +1012,7 @@ function confirmRestore() {
       :backup-busy="locked || showSnapshots" @backup="backupAction" @update="updateStatus = $event"
       @saved="savedPreferences" @preview="previewAppearance" @drag="dragHeader" @close="closeSettings" />
     <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :now="now" :locked="locked" :initial-text="draft"
-      @drag="dragHeader" @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" />
+      @drag="dragHeader" @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" @automate="draftWebOperation" />
 
     <template v-else-if="compact">
       <h1 class="sr-only">{{ edge ? '单项贴条' : '专注待办' }}</h1>
@@ -1150,7 +1159,7 @@ function confirmRestore() {
         <div v-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed">
           <UiIcon name="link" :size="16" />
           <template v-if="draftLink">
-            <span>{{ isBugUrl(draftLink) ? '云效缺陷' : '网页链接' }}</span>
+            <span>{{ draftType ? '云效' + draftType : '网页链接' }}</span>
             <button type="button" class="suggest" :disabled="locked || openingLink || linkGuarded"
               :aria-busy="openingLink" @click="showDraftLink">{{ pastedBug ? '前往快速录入' : '在快速录入中读取' }}</button>
             <p v-if="linkFailed" class="link-error" role="alert">未能打开快速录入，链接已保留，请重试。</p>
@@ -1212,7 +1221,7 @@ function confirmRestore() {
     </template>
 
     <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
-      :task-id="automationTask" :tasks="tasks" :initial-connections="initialConnections" @close="automationTask=null"/>
+      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"

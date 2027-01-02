@@ -531,6 +531,44 @@ fn permission_recovery_preserves_receipts_and_never_requeues_a_run() {
 }
 
 #[test]
+fn document_open_is_single_use_and_cannot_survive_recovery() -> Result<()> {
+    for status in ["queued", "pending", "approved"] {
+        let (mut store, mut rule) = fresh();
+        let plugins = Plugins::read(&store)?;
+        store.update_plugins(
+            plugins,
+            Plugins {
+                feishu: true,
+                ..plugins
+            },
+        )?;
+        rule.steps = crate::automation_language::parse(
+            "用 Chrome 追加飞书正文「https://team.feishu.cn/docx/sample」内容「联调」",
+        )?
+        .steps;
+        rule.trigger = Trigger::Manual;
+        rule.offset_minutes = 0;
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_checked(&rule.id, &rule)?;
+        let initial = work(&store);
+        if status != "queued" {
+            assert!(store.take_document_open(initial.run.id)?);
+            assert!(!store.take_document_open(initial.run.id)?);
+            assert!(!store.authorize(&initial, "文档预览", START)?);
+            if status == "approved" {
+                store.decide(initial.run.id, true)?;
+            }
+        }
+        store.recover_actions()?;
+        let restored = work(&store);
+        assert_eq!(restored.run.status, "queued");
+        assert!(!store.take_document_open(restored.run.id)?);
+        assert!(!store.take_document_open(initial.run.id)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn manual_preflight_cannot_enqueue_a_changed_rule() {
     let (mut s, rule) = fresh();
     s.change_rule(None, Some(&rule), "").unwrap();
@@ -1220,5 +1258,57 @@ fn grid_permissions_do_not_survive_plugin_toggle_or_rule_stop() -> Result<()> {
             assert!(store.decide(id, true).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn one_review_authorizes_only_this_same_item_run_and_never_replays() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    rule.steps=crate::automation_language::parse("https://devops.aliyun.com/projex/project/demo/task/single 在描述中添加「测试」，点击评论也添加「测试」")?.steps;
+    let request = "a".repeat(32);
+    let mut bad = rule.clone();
+    bad.steps[1].url.push('2');
+    assert!(
+        store
+            .save_automation(None, Some(&bad), "", Some(&request))
+            .is_err()
+    );
+    assert!(store.automations()?.rules.is_empty());
+    store.save_automation(None, Some(&rule), "", Some(&request))?;
+    for index in 0..2 {
+        let current = work(&store);
+        assert_eq!(current.run.step_index, index);
+        assert_eq!(store.take_document_open(current.run.id)?, index == 0);
+        store.bind_edit_page(&current, "1/2/3", "123")?;
+        assert!(store.bind_edit_page(&current, "1/2/4", "123").is_err());
+        assert!(store.bind_edit_page(&current, "1/2/3", "456").is_err());
+        assert!(store.authorize(&current, "同步", START)?);
+        assert!(!store.authorize(&current, "同步", START)?);
+        store.check_edit(current.run.id, true)?;
+        if index == 1 {
+            db(store
+                .connection
+                .execute("UPDATE edit_grants SET expires=unixepoch()", []))?;
+            assert!(store.check_edit(current.run.id, true).is_err());
+            db(store
+                .connection
+                .execute("UPDATE edit_grants SET expires=unixepoch()+10", []))?;
+        }
+        store.succeed(&current, "核对通过")?;
+        assert!(store.check_edit(current.run.id, true).is_err());
+    }
+    assert!(store.run_edits(&rule, &request).is_err());
+    assert!(store.next_work()?.is_none());
+    store.run_edits(&rule, &"b".repeat(32))?;
+    store.recover_actions()?;
+    let current = work(&store);
+    assert!(!store.authorize(&current, "需重新确认", START)?);
+    store.decide(current.run.id, true)?;
+    let approved = work(&store);
+    db(store.connection.execute("DELETE FROM input_approvals", []))?;
+    assert!(!store.authorize(&approved, "需重新确认", START)?);
+    assert!(store.next_work()?.is_none());
     Ok(())
 }

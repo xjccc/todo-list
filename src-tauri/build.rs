@@ -83,6 +83,8 @@ fn main() {
             "quick_open_automation_settings",
             "open_task_link",
             "quick_entry_submit",
+            "read_paste_worklog",
+            "set_paste_worklog",
             "main_yunxiao_preview",
             "main_yunxiao_start",
             "quick_yunxiao_preview",

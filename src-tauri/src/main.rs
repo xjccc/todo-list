@@ -427,6 +427,8 @@ fn main() {
             shortcut::quick_open_automation_settings,
             link_preview::open_task_link,
             shortcut::quick_entry_submit,
+            shortcut::read_paste_worklog,
+            shortcut::set_paste_worklog,
             shortcut::main_yunxiao_preview,
             shortcut::main_yunxiao_start,
             shortcut::quick_yunxiao_preview,

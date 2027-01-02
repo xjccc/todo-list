@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, ref, watch } from "vue";
 import { triggerLabel, type Rule } from "./automation";
 import { pluginIssue, type Plugins } from "./automationPlugins";
 import { isTemplateDescription, newTemplate, parseTemplate, prepareTemplate, summarizeStep, type Transfer } from "./templateTransfer";
 
+const aiHint = useAutomationAiHint();
 const props = defineProps<{ source?: Rule; plugins?: Plugins; busy: boolean }>();
 const emit = defineEmits<{
   copy: [content: string]; edit: [rule: Rule]; describe: [text: string]; dirty: [value: boolean];
@@ -72,6 +74,7 @@ function proceed(event: MouseEvent) {
         <strong>{{ plan.name }}</strong>
         <p>{{ triggerLabel(plan) }} · {{ plan.steps.length }} 步 · {{ source ? "即将分享" : "导入副本，不会执行" }}</p>
       </div>
+      <p v-if="!source && aiHint && plan.steps.some(needsProvider)" class="ai-setup">{{ aiHint }}</p>
       <ol>
         <li v-for="(step, index) in steps" :key="index">
           <strong>{{ step.title }}</strong>

@@ -1,12 +1,14 @@
 //! Chrome is a separate delivery channel. Only the native host decides
 //! where to write. Neither the site nor the model can supply executable code.
 use super::{
-    Request, clean, fingerprint,
+    Delivery, Request, clean, fingerprint,
     grid::{Sheet, Write},
     validate_chrome,
 };
 use crate::{desktop_actions::GridWindow, storage::Result};
 
+#[path = "canvas.rs"]
+pub(super) mod canvas;
 #[path = "grid_delivery.rs"]
 mod grid_delivery;
 use serde::{Deserialize, Serialize};
@@ -57,7 +59,7 @@ impl Page {
             Self::Link { .. } | Self::Selected { .. } => Err(CHANGED.into()),
             Self::Error { error } => Err(match error.as_str() {
                 "CANVAS" => {
-                    "已找到目标标题，画布或内嵌表格未提供完整可核对的单元格。未写入，请在上一步「核对原表空行」按分区处理"
+                    "画布或内嵌表格未提供完整可核对的单元格。未写入，请在飞书核对空行并手动填写"
                 }
                 "AMBIGUOUS" => "网页存在多个同名目标或表格，请核对页面",
                 "NOT_FOUND" => "未找到指定页面、标题或表格，请核对链接并等待内容加载",
@@ -97,20 +99,27 @@ impl Tab {
             url: url.into(),
             id: reply.tab,
         };
-        // A newly opened wiki can render its headings asynchronously. Only
-        // poll reads on that same tab. Never repeat an open or a write.
+        // Only the initial preview may reveal an unloaded heading. After one
+        // catalogue click, poll the pinned document without clicking again.
+        let mut clicked = false;
         for attempt in 0..=8 {
             if attempt > 0 || reply.opened {
                 thread::sleep(Duration::from_millis(450));
             }
-            let page = tab.evaluate(driver, request, None)?;
-            if matches!(&page, Page::Error {error} if error=="NOT_FOUND")
-                && allow_open
-                && attempt < 8
-            {
-                continue;
+            let mut payload = tab.payload(request);
+            let seek = allow_open && !clicked && !request.heading.is_empty() && attempt < 8;
+            if seek {
+                payload["catalogue"] = json!("seek");
+            } else if clicked {
+                payload["catalogue"] = json!("wait");
             }
-            return Ok((tab, page));
+            let page = tab.query(driver, "read", payload)?;
+            match &page {
+                Page::Error { error } if error == "CATALOGUE_CLICKED" && seek => clicked = true,
+                Page::Error { error } if error == "NOT_FOUND" && allow_open && attempt < 8 => {}
+                Page::Link { .. } if clicked => return Err(CHANGED.into()),
+                _ => return Ok((tab, page)),
+            }
         }
         Err(INVALID.into())
     }
@@ -161,13 +170,21 @@ pub(crate) struct Preview {
     pub(super) desktop: Option<GridWindow>,
 }
 
-pub(super) fn preview(request: Request, allow_open: bool, desktop: bool) -> Result<Preview> {
-    inspect(&invoke, request, allow_open, desktop)
+pub(super) fn preview(
+    request: Request,
+    allow_open: bool,
+    desktop: bool,
+    canvas_allowed: bool,
+) -> Result<Delivery> {
+    inspect(&invoke, request, allow_open, desktop, canvas_allowed)
 }
 
 #[cfg(test)]
 fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview> {
-    inspect(driver, request, allow_open, false)
+    match inspect(driver, request, allow_open, false, false)? {
+        Delivery::Chrome(plan) => Ok(*plan),
+        _ => Err(INVALID.into()),
+    }
 }
 
 fn inspect(
@@ -175,7 +192,8 @@ fn inspect(
     request: Request,
     allow_open: bool,
     desktop_enabled: bool,
-) -> Result<Preview> {
+    canvas_allowed: bool,
+) -> Result<Delivery> {
     let (entry, page) = Tab::inspect(driver, &request, &request.url, allow_open)?;
     let (entry, tab, page) = if let Page::Link { link } = page {
         if request.title.is_empty()
@@ -190,6 +208,17 @@ fn inspect(
     } else {
         (None, entry, page)
     };
+    // The worker checks the manual plan and its confirmations. Only a
+    // directly bound document can be used for a canvas operation.
+    if desktop_enabled
+        && canvas_allowed
+        && entry.is_none()
+        && !request.title.is_empty()
+        && !request.heading.is_empty()
+        && matches!(&page,Page::Error {error} if error=="CANVAS")
+    {
+        return canvas::prepare(driver, request, tab).map(|plan| Delivery::Canvas(Box::new(plan)));
+    }
     let before = page.grid()?;
     if !clean(&before.title, 180)
         || (!request.title.is_empty() && request.title != before.title)
@@ -214,14 +243,15 @@ fn inspect(
             if (before.mode.is_some() || !value.is_empty())
                 && !before.writable[write.index][col + 1]
             {
-                return Err("目标空行包含不可编辑的列，未写入。可复制会话结果".into());
+                return Err("目标空行包含不可编辑的列，未写入。请在飞书核对列权限".into());
             }
         }
     }
     let desktop = if !writes.is_empty() && before.mode.is_some() {
         if !desktop_enabled {
             return Err(
-                "该网格需要桌面操作插件进行分区粘贴，未写入。也可在上一步手动核对空行".into(),
+                "该网格需要桌面操作插件进行分区粘贴，未写入。请在执行中心启用桌面操作后重新预览"
+                    .into(),
             );
         }
         grid_delivery::validate(&writes)?;
@@ -266,18 +296,18 @@ fn inspect(
         "{method}Google Chrome · 请核对当前登录的飞书账号\n{}\n{} → {}\n{} · 仅填空行，页面可能自动保存\n{}\n核对标识 {digest}",
         tab.url,
         before.title,
-        request.heading,
+        request.location_label(),
         request.layout.headers.join(" | "),
         lines.join("\n")
     );
-    Ok(Preview {
+    Ok(Delivery::Chrome(Box::new(Preview {
         detail,
         request,
         tab,
         before,
         writes,
         desktop,
-    })
+    })))
 }
 
 pub(super) fn apply(plan: Preview, active: impl Fn() -> Result<()>) -> Result<String> {
@@ -354,6 +384,12 @@ mod tests {
         }
     }
 
+    fn page_args(input: &Value) -> Value {
+        let code = input["code"].as_str().unwrap();
+        let args = code.strip_prefix(&format!("({PAGE})(")).unwrap();
+        serde_json::from_str(args.strip_suffix(')').unwrap()).unwrap()
+    }
+
     fn snapshot(written: bool) -> Value {
         let mut cells = json!([["", "项目", "进度"], ["当前", "", ""], ["计划", "", ""]]);
         if written {
@@ -379,14 +415,7 @@ mod tests {
                     return Ok(reply(json!({"link":CHILD})));
                 }
                 assert_eq!(input["url"], CHILD);
-                let code = input["code"].as_str().unwrap();
-                let args: Value = serde_json::from_str(
-                    code.strip_prefix(&format!("({PAGE})("))
-                        .unwrap()
-                        .strip_suffix(')')
-                        .unwrap(),
-                )
-                .unwrap();
+                let args = page_args(&input);
                 assert_eq!(args["heading"], "成员");
                 if !args["writes"].is_null() {
                     assert_eq!(args["expected"], "version-1");
@@ -417,6 +446,103 @@ mod tests {
             commit(&driver, repeat).unwrap();
             assert_eq!(writes.get(), 1);
         }
+    }
+
+    #[test]
+    fn catalogue_reveal_is_preview_only_and_followed_by_pinned_reads() {
+        let reads = Cell::new(0);
+        let driver = |input: Value| {
+            assert_eq!(input["url"], ENTRY);
+            if input["op"] == "open" {
+                return Ok(reply(Value::Null));
+            }
+            assert_eq!(input["tab"], "12/23/34");
+            assert_eq!(input["op"], "read");
+            let args = page_args(&input);
+            let n = reads.get();
+            reads.set(n + 1);
+            let expected = match n {
+                0 | 1 => json!("seek"),
+                2 | 3 => json!("wait"),
+                _ => Value::Null,
+            };
+            assert_eq!(args["catalogue"], expected);
+            Ok(reply(match n {
+                0 | 2 => json!({"error":"NOT_FOUND"}),
+                1 => json!({"error":"CATALOGUE_CLICKED"}),
+                _ => snapshot(false),
+            }))
+        };
+        let preview = prepare(&driver, request(), true).unwrap();
+        let fresh = prepare(&driver, request(), false).unwrap();
+        assert_eq!(preview.detail, fresh.detail);
+        assert_eq!(reads.get(), 7);
+    }
+
+    #[test]
+    fn empty_title_and_heading_keep_the_entry_tab_and_require_a_stable_readback() {
+        let direct = || Request {
+            title: String::new(),
+            heading: String::new(),
+            ..request()
+        };
+        let redirect = |_: Value| Ok(reply(json!({"link":CHILD})));
+        assert!(prepare(&redirect, direct(), false).is_err());
+
+        let writes = Cell::new(0);
+        let driver = |input: Value| {
+            assert_eq!(input["url"], ENTRY);
+            if input["op"] == "write" {
+                writes.set(writes.get() + 1);
+                return Ok(reply(snapshot(true)));
+            }
+            if writes.get() > 0 {
+                assert_eq!(input["op"], "read");
+                return Ok(reply(json!({"error":"AMBIGUOUS"})));
+            }
+            Ok(reply(snapshot(false)))
+        };
+        let preview = prepare(&driver, direct(), true).unwrap();
+        assert!(preview.detail.contains("周报 → 页面唯一表格"));
+        let fresh = prepare(&driver, direct(), false).unwrap();
+        assert_eq!(preview.detail, fresh.detail);
+        assert_eq!(writes.get(), 0);
+        assert_eq!(commit(&driver, fresh).unwrap_err(), UNKNOWN);
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn weekly_canvas_preview_is_read_only_and_binds_verified_session_rows() {
+        let inspect_calls = Cell::new(0);
+        let driver = |input: Value| match input["op"].as_str().unwrap() {
+            "open" => Ok(reply(json!({}))),
+            "read" => Ok(reply(json!({"error":"CANVAS"}))),
+            "grid" => {
+                inspect_calls.set(inspect_calls.get() + 1);
+                assert!(!input["code"].as_str().unwrap().contains("示例甲"));
+                Ok(reply(
+                    json!({"anchor":"same-sheet","width":752,"height":326}),
+                ))
+            }
+            _ => panic!("preview must not copy, focus, or write"),
+        };
+        let weekly = |name: &str| {
+            let mut req = request();
+            let raw = format!(r#"[["当前","{name}","联调"],["计划","示例乙","复核"]]"#);
+            let result = crate::session::result(&raw, true).unwrap();
+            req.rows = req.layout.parse_rows(&result).unwrap();
+            req
+        };
+        for (desktop, manual) in [(false, false), (false, true), (true, false)] {
+            assert!(inspect(&driver, weekly("示例甲"), false, desktop, manual).is_err());
+        }
+        assert_eq!(inspect_calls.get(), 0);
+        let original = inspect(&driver, weekly("示例甲"), false, true, true).unwrap();
+        let changed = inspect(&driver, weekly("改变"), false, true, true).unwrap();
+        assert!(original.needs_desktop());
+        assert!(original.detail().contains("当前 · 第 1 行 · 项目 → 示例甲"));
+        assert_ne!(original.detail(), changed.detail());
+        assert_eq!(inspect_calls.get(), 2);
     }
 
     #[test]

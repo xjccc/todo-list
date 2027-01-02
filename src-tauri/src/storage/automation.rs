@@ -119,7 +119,21 @@ impl Store {
     pub(super) fn init_input_approvals(&self) -> Result<()> {
         flow_grants::init(&self.connection)?;
         db(self.connection.execute_batch(
-            "CREATE TEMP TABLE grid_approvals(id INTEGER PRIMARY KEY);
+            "CREATE TEMP TABLE edit_grants(
+                 rule_id TEXT, occurrence TEXT, digest TEXT NOT NULL, expires INTEGER NOT NULL, page TEXT, next_step INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(rule_id,occurrence));
+             CREATE TEMP TRIGGER clear_edit_grants AFTER UPDATE ON main.automation_runs
+             WHEN NEW.stopped=1 OR NEW.status IN ('failed','cancelled','skipped','unknown','pending') BEGIN
+                 DELETE FROM edit_grants WHERE rule_id=NEW.rule_id AND occurrence=NEW.occurrence;
+             END;
+             CREATE TEMP TABLE document_opens(
+                 rule_id TEXT, occurrence TEXT, step_index INTEGER,
+                 PRIMARY KEY(rule_id,occurrence,step_index));
+             CREATE TEMP TRIGGER clear_document_opens AFTER UPDATE ON main.automation_runs
+             WHEN NEW.stopped=1 OR NEW.status IN ('failed','cancelled','skipped','unknown') BEGIN
+                 DELETE FROM document_opens WHERE rule_id=NEW.rule_id AND occurrence=NEW.occurrence;
+             END;
+             CREATE TEMP TABLE grid_approvals(id INTEGER PRIMARY KEY);
              CREATE TEMP TRIGGER clear_grid_approval AFTER UPDATE ON main.automation_runs
              WHEN NEW.stopped=1 OR NEW.status NOT IN ('pending','approved','running') BEGIN
                  DELETE FROM grid_approvals WHERE id=NEW.id;
@@ -247,6 +261,16 @@ impl Store {
         replacement: Option<&Rule>,
         binding: &str,
     ) -> Result<()> {
+        self.save_automation(expected, replacement, binding, None)
+    }
+
+    pub(crate) fn save_automation(
+        &mut self,
+        expected: Option<&Rule>,
+        replacement: Option<&Rule>,
+        binding: &str,
+        execution: Option<&str>,
+    ) -> Result<()> {
         let target = expected.or(replacement).ok_or("缺少操作信息")?;
         validate_id(&target.id)?;
         if let Some(rule) = replacement.filter(|r| r.enabled) {
@@ -308,7 +332,63 @@ impl Store {
                 status=CASE WHEN status='running' THEN status WHEN status='watching' THEN 'unknown' ELSE 'cancelled' END
                 WHERE rule_id=?1 AND status IN ('queued','approved','pending','running','watching')",[&target.id]))?;
         }
+        if let Some(request) = execution {
+            Self::enqueue_edits(&tx, replacement.ok_or("未指定云效操作")?, request)?;
+        }
         db(tx.commit())
+    }
+
+    pub(crate) fn run_edits(&self, rule: &Rule, request: &str) -> Result<()> {
+        let tx = db(self.connection.unchecked_transaction())?;
+        Self::enqueue_edits(&tx, rule, request)?;
+        db(tx.commit())
+    }
+
+    // The user has reviewed all literal changes to one item. Never persist a
+    // reusable grant or accept one from an AI proposal or portable template.
+    fn enqueue_edits(tx: &Transaction<'_>, rule: &Rule, request: &str) -> Result<()> {
+        rule.validate()?;
+        let mut fields = HashSet::new();
+        if request.len() != 32
+            || !request.bytes().all(|b| b.is_ascii_hexdigit())
+            || rule.trigger != Trigger::Manual
+            || !rule.enabled
+            || rule.connected()
+            || !rule.steps.iter().all(|s| {
+                s.kind == Kind::YunxiaoEdit
+                    && s.confirm
+                    && s.url == rule.steps[0].url
+                    && fields.insert(&s.field)
+            })
+            || load_rule(tx, &rule.id)?.as_ref() != Some(rule)
+        {
+            return Err("仅可一次授权同一云效工作项的明确修改，请重新核对".into());
+        }
+        let digest = serialized_hash(rule)?;
+        let occurrence = format!("edits/{request}");
+        if db(tx.execute(
+            "INSERT OR IGNORE INTO receipts(id,operation_hash) VALUES(?1,?2)",
+            params![occurrence, digest],
+        ))? != 1
+        {
+            return Err("本次请求已处理，请查看执行记录".into());
+        }
+        if db(tx.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,force_confirm)
+            SELECT ?1,?2,?3,strftime('%Y-%m-%d %H:%M','now','localtime'),?4,1 FROM tasks WHERE id=?2 AND completed=0
+            AND NOT EXISTS(SELECT 1 FROM automation_runs WHERE rule_id=?1 AND status IN ('queued','pending','approved','running','watching'))",
+            params![rule.id,rule.task_id,rule.name,occurrence]))?!=1 {
+            return Err("待办已变化或操作正在执行，请先查看执行记录".into());
+        }
+        db(tx.execute("DELETE FROM edit_grants WHERE expires<unixepoch()", []))?;
+        db(tx.execute(
+            "INSERT INTO edit_grants(rule_id,occurrence,digest,expires) VALUES(?1,?2,?3,unixepoch()+300)",
+            params![rule.id, occurrence, digest],
+        ))?;
+        db(tx.execute(
+            "INSERT INTO document_opens VALUES(?1,?2,0)",
+            params![rule.id, occurrence],
+        ))?;
+        Ok(())
     }
 
     // Preflight runs without the database lock. Compare the full rule under
@@ -319,7 +399,37 @@ impl Store {
         {
             return Err("操作已变化，请刷新并重新核对后执行".into());
         }
-        self.queue_manual(rule_id)
+        if expected.trigger != Trigger::Manual
+            || !expected.steps.iter().any(|s| {
+                s.kind == Kind::YunxiaoEdit || (s.kind == Kind::FeishuDocument && s.via.is_some())
+            })
+        {
+            return self.queue_manual(rule_id);
+        }
+        // This permission belongs to this click, never to the persisted rule.
+        let tx = db(self.connection.unchecked_transaction())?;
+        self.queue_manual(rule_id)?;
+        let first = tx.last_insert_rowid();
+        for (index, step) in expected.steps.iter().enumerate() {
+            if step.kind == Kind::YunxiaoEdit
+                || (step.kind == Kind::FeishuDocument && step.via.is_some())
+            {
+                let step_index = i64::try_from(index).map_err(|_| "操作步骤编号无效")?;
+                db(tx.execute(
+                    "INSERT INTO document_opens SELECT rule_id,occurrence,?2 FROM automation_runs WHERE id=?1",
+                    params![first, step_index],
+                ))?;
+            }
+        }
+        db(tx.commit())
+    }
+
+    pub(crate) fn take_document_open(&self, id: i64) -> Result<bool> {
+        db(self.connection.execute(
+            "DELETE FROM document_opens WHERE (rule_id,occurrence,step_index) IN
+             (SELECT rule_id,occurrence,step_index FROM automation_runs WHERE id=?1 AND status='queued' AND stopped=0)",
+            [id],
+        )).map(|count| count == 1)
     }
 
     pub fn queue_manual(&self, rule_id: &str) -> Result<()> {
@@ -400,7 +510,7 @@ impl Store {
             let saved = db(tx.execute(
                 "INSERT OR REPLACE INTO input_approvals(id,detail,foreground)
                  SELECT a.id,a.detail,?2 FROM automation_runs a JOIN automation_rules r ON r.id=a.rule_id
-                 WHERE a.id=?1 AND json_extract(r.config,'$.steps['||a.step_index||'].kind')='appFill'
+                 WHERE a.id=?1 AND json_extract(r.config,'$.steps['||a.step_index||'].kind') IN ('appFill','yunxiaoEdit')
                  AND json_extract(r.config,'$.steps['||a.step_index||'].confirm')=1",
                 params![id, selected],
             ))?;
@@ -421,6 +531,8 @@ impl Store {
             "DELETE FROM flow_grants;
              DELETE FROM input_approvals;
              DELETE FROM grid_approvals;
+             DELETE FROM document_opens;
+             DELETE FROM edit_grants;
              UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
              WHERE status='running';
              UPDATE automation_runs SET force_confirm=1 WHERE status IN ('queued','watching');
@@ -429,7 +541,7 @@ impl Store {
              SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index,
                  CASE WHEN status='approved' OR EXISTS(
                      SELECT 1 FROM automation_rules r WHERE r.id=a.rule_id
-                     AND (json_extract(r.config,'$.steps['||a.step_index||'].kind')='appFill'
+                     AND (json_extract(r.config,'$.steps['||a.step_index||'].kind') IN ('appFill','yunxiaoEdit')
                        OR json_extract(r.config,'$.steps['||a.step_index||'].via')='chrome')
                  ) THEN 'queued' ELSE 'pending' END,
                  detail,output,1,stopped,next_poll
@@ -620,6 +732,45 @@ impl Store {
         Ok(dispatch)
     }
 
+    // Bind the first live tab before claiming step zero. A replacement tab or
+    // navigation cannot inherit permission for any later step in the batch.
+    pub(crate) fn bind_edit_page(&self, work: &Work, tab: &str, stamp: &str) -> Result<()> {
+        if work.run.status != "queued" {
+            return Ok(());
+        }
+        let id = work.run.id;
+        let binding = serialized_hash(&(tab, stamp))?;
+        let valid:Option<bool>=db(self.connection.query_row(
+            "SELECT g.page=?2 OR (g.page IS NULL AND a.step_index=0) FROM automation_runs a
+             JOIN edit_grants g USING(rule_id,occurrence) WHERE a.id=?1 AND a.status='queued' AND a.stopped=0",
+            params![id,binding],|r| r.get(0)).optional())?;
+        if valid == Some(false) {
+            return Err("浏览器标签或页面已变化，已停止后续云效操作".into());
+        }
+        if valid.is_some() && work.run.step_index == 0 {
+            db(self.connection.execute(
+                "UPDATE edit_grants SET page=?2 WHERE (rule_id,occurrence) IN
+                (SELECT rule_id,occurrence FROM automation_runs WHERE id=?1) AND page IS NULL",
+                params![id, binding],
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_edit(&self, id: i64, batch: bool) -> Result<()> {
+        let active: bool = db(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_runs a WHERE a.id=?1 AND a.status='running' AND a.stopped=0
+             AND (NOT ?2 OR EXISTS(SELECT 1 FROM edit_grants g
+                WHERE g.rule_id=a.rule_id AND g.occurrence=a.occurrence AND g.next_step=a.step_index+1
+                  AND g.page IS NOT NULL AND g.expires>unixepoch())))",
+            params![id,batch], |row| row.get(0),
+        ))?;
+        if !active {
+            return Err("云效编辑已停止或授权过期，请检查工作项，勿重复提交".into());
+        }
+        Ok(())
+    }
+
     pub fn check_grid(&self, id: i64) -> Result<()> {
         let active = db(self.connection.query_row(
             "SELECT EXISTS (
@@ -661,6 +812,10 @@ impl Store {
             Some("本次流程授权已过期或目标变化，未执行（FLOW_EXPIRED）".into())
         } else if (work.foreground && (!approved || !available))
             || (approved && fill && self.input_decision(run)? != Some(work.foreground))
+            || (work.step().kind == Kind::YunxiaoEdit
+                && (work.grant.is_some()
+                    || !work.step().confirm
+                    || (approved && self.input_decision(run)? != Some(false))))
         {
             Some("本次输入授权已失效或前台输入不可用，未执行，请重新核对".to_string())
         } else {
@@ -674,8 +829,17 @@ impl Store {
             ))?;
             return Ok(false);
         }
-        let dispatch = approved || !confirmation || work.grant.is_some();
+        let batch = work.step().kind == Kind::YunxiaoEdit && run.status=="queued" && db(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_runs a JOIN edit_grants g USING(rule_id,occurrence)
+            WHERE a.id=?1 AND g.digest=?2 AND g.expires>unixepoch() AND a.step_index=?3 AND a.stopped=0 AND g.page IS NOT NULL AND g.next_step=a.step_index)",
+            params![run.id,serialized_hash(&work.rule)?,i64::try_from(run.step_index).map_err(|_|"无效步骤")?], |row| row.get::<_,bool>(0)))?;
+        let dispatch = batch || approved || !confirmation || work.grant.is_some();
         let summary = work.grant.as_ref().map(|g| g.summary(detail));
+        let summary = if batch {
+            Some(format!("已授权本次云效操作\n{detail}"))
+        } else {
+            summary
+        };
         let new_status = if dispatch { "running" } else { "pending" };
         let tx = db(self.connection.transaction())?;
         let count = db(tx.execute(
@@ -693,6 +857,13 @@ impl Store {
                 work.force_confirm
             ],
         ))?;
+        if count == 1 && batch {
+            db(tx.execute(
+                "UPDATE edit_grants SET next_step=next_step+1 WHERE (rule_id,occurrence) IN
+                (SELECT rule_id,occurrence FROM automation_runs WHERE id=?1)",
+                [run.id],
+            ))?;
+        }
         if count == 1
             && !dispatch
             && let Some(preview) = preview

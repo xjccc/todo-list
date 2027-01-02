@@ -40,9 +40,9 @@ function installSmart(quick) {
       state.bugPreviews.push(structuredClone(args));
       await new Promise(resolve=>{state.finishPreview=resolve;});
       delete state.finishPreview;
-      return {number:"BMS-218", title:"校验后台读取", status:"待处理", account:"测试用户", opened:false,
+      return {number:"BMS-218", title:"校验后台读取", status:"待处理", opened:false,
         via:"chrome", plannedStart:"2026-12-27", plannedFinish:"2027-01-05", effortMinutes:0,
-        startStatus:"处理中", doneStatus:"已完成", token:"a".repeat(32), ...state.bugOverride};
+        startStatus:"处理中", doneStatus:"已完成", token:"a".repeat(32), pasteWorklog:false, ...state.bugOverride};
     }
     if(!quick && cmd==="main_yunxiao_start"){
       state.bugStarts.push(structuredClone(args));
@@ -108,8 +108,30 @@ async function checkLinkPrefixes(page,input,btn,shot){
   assert.equal(await page.evaluate(()=>window.todoFixture.recognitions.at(-1).text),"www 资料整理");
   await input.fill("");
 }
+async function checkWindowsBugPaste(browser, base) {
+  const page = await browser.newPage({ viewport: { width: 360, height: 460 }, permissions: ["clipboard-write"] });
+  await page.addInitScript({ content: `(${installDesktopFixture.toString()})();(${installSmart.toString()})(false);
+    Object.defineProperty(navigator, "platform", { value: "Win32" });` });
+  await page.goto(base);
+  const input = page.getByRole("textbox", { name: "添加待办", exact: true });
+  const url = "https://devops.aliyun.com/projex/project/team_8/bug/BMS-218";
+  await input.fill("");
+  await page.evaluate(value => navigator.clipboard.writeText(value), url);
+  await input.press("ControlOrMeta+v");
+  await page.getByText("云效缺陷", { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), url);
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.linkHandoffs), []);
+  await page.getByRole("button", { name: "在快速录入中读取", exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => {
+    const { bugPreviews, bugStarts, linkHandoffs } = window.todoFixture;
+    return [bugPreviews, bugStarts, linkHandoffs];
+  }), [[], [], [{ link: url }]]);
+  await page.close();
+  console.log("PASS Windows paste waits for explicit quick entry without invoking the Mac browser bridge");
+}
 async function checkMainBugPaste(browser, base) {
-  const page = await browser.newPage({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai", permissions: ["clipboard-write"] });
+  const context = await browser.newContext({ viewport: { width: 360, height: 460 }, timezoneId: "Asia/Shanghai", permissions: ["clipboard-write"] });
+  const page = await context.newPage();
   await page.clock.install({ time: new Date("2026-12-29T03:00:00Z") });
   await page.addInitScript({ content: `(${installDesktopFixture.toString()})();(${installSmart.toString()})(false);
     Object.defineProperty(navigator, "platform", { value: "MacIntel" });` });
@@ -156,13 +178,14 @@ async function checkMainBugPaste(browser, base) {
   assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), [], "失效的预览不得启动联动");
 
   await page.evaluate(() => { window.todoFixture.bugOverride = {
-    account: "", accountUnavailable: true, token: "", blocked: "未识别到当前登录账号",
+    token: "", blocked: "状态或计划日期为只读，无法操作",
   }; });
   await input.selectText();
   await input.press("ControlOrMeta+v");
   await page.waitForFunction(() => !!window.todoFixture.finishPreview);
   await page.evaluate(() => window.todoFixture.finishPreview());
-  await page.getByRole("alert").filter({ hasText: /仅可预览。未识别到当前登录账号/ }).waitFor();
+  await page.getByRole("alert").filter({ hasText: "仅可预览。状态或计划日期为只读，无法操作" }).waitFor();
+  await page.getByText("当前状态「待处理」", { exact: true }).waitFor();
   assert.equal(await input.inputValue(), url);
   assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), []);
   await page.evaluate(() => { delete window.todoFixture.bugOverride; });
@@ -186,7 +209,7 @@ async function checkMainBugPaste(browser, base) {
     const state = window.todoFixture;
     return [state.bugPreviews, state.linkHandoffs, state.directLinkCalls, state.recognitions, state.calls];
   }), [Array(4).fill({ url }), [], [], [], []]);
-  await page.getByText(/已复用原标签。已建待办，状态和日期等待同步/).waitFor();
+  await page.getByText(/云效缺陷.*已复用原标签。已建待办，状态和日期等待同步，不登记工时/).waitFor();
   for (const [failure, message] of [["YUNXIAO_REJECTED: 预览已失效", /预览已失效/], ["模拟回执丢失", /未确认/]]) {
     await input.fill("");
     const before = await page.evaluate(reason => {
@@ -207,12 +230,51 @@ async function checkMainBugPaste(browser, base) {
   const attempts = await page.evaluate(() => window.todoFixture.bugStarts);
   assert.deepEqual(attempts.at(-1), attempts.at(-2), "只有手动重试才可重放原请求");
   assert.equal(await input.inputValue(), "");
-  await page.close();
+  const task = url.replace("/bug/", "/task/");
+  await page.evaluate(async value => {
+    window.todoFixture.bugOverride = { startStatus: "进行中", plannedStart: null, pasteWorklog:true };
+    await navigator.clipboard.writeText(value);
+  }, task);
+  await input.press("ControlOrMeta+v");
+  await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+  await page.getByText(/正在后台读取云效任务.*按粘贴设置处理/).waitFor();
+  await page.evaluate(() => window.todoFixture.finishPreview());
+  await page.getByText(/云效任务.*已建待办.*首次完成时登记工时，请保留原标签/).waitFor();
+  assert.equal(await input.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => {
+    const state = window.todoFixture;
+    return [state.bugPreviews.at(-1), state.bugStarts.length, state.directLinkCalls, state.recognitions, state.calls];
+  }), [{ url: task }, attempts.length + 1, [], [], []]);
+  await page.evaluate(async value => {
+    delete window.todoFixture.bugOverride;
+    await navigator.clipboard.writeText(value);
+  }, url);
+  const afterTask = await page.evaluate(() => window.todoFixture.bugStarts);
+  // A selection changed in another WebView invalidates an in-flight paste.
+  const prefs = await context.newPage();
+  await prefs.goto(base);
+  await prefs.evaluate(() => localStorage.setItem("todo.yunxiao.browser", "edgeDev"));
+  await page.bringToFront();
+  await input.fill("");
+  await input.press("ControlOrMeta+v");
+  await page.waitForFunction(() => !!window.todoFixture.finishPreview);
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.bugPreviews.at(-1)), {url, browser:"edgeDev"});
+  await prefs.evaluate(() => {
+    localStorage.setItem("todo.yunxiao.browser", "brave:" + crypto.randomUUID().replaceAll("-", ""));
+    localStorage.setItem("todo.yunxiao.browser", "edgeDev:" + crypto.randomUUID().replaceAll("-", ""));
+  });
+  await page.getByText(/云效浏览器已变更/).waitFor();
+  await page.evaluate(() => window.todoFixture.finishPreview());
+  await page.clock.fastForward(900);
+  assert.deepEqual(await page.evaluate(() => window.todoFixture.bugStarts), afterTask);
+  assert.equal(await input.inputValue(), url);
+  await context.close();
   console.log("PASS main Chrome paste links once in place, no focus transfer, AI or extra writes");
 }
 async function checkMainLinkHandoff(page,input,btn,shot){
   const url="https://www.baidu.com";
   const bug="https://devops.aliyun.com/projex/project/team_8/bug/BMS-218";
+  const task=bug.replace("/bug/","/task/");
   const read=btn("在快速录入中读取");
   const before=await page.evaluate(()=>[window.todoFixture.recognitions.length,window.todoFixture.calls.length]);
   await input.pressSequentially(url);
@@ -231,6 +293,10 @@ async function checkMainLinkHandoff(page,input,btn,shot){
   await shot("link-bug");
   await read.click();
   assert.equal(await input.inputValue(),"  "+bug+" ");
+  await input.fill(task);
+  await page.getByText("云效任务",{exact:true}).waitFor();
+  await read.click();
+  assert.equal(await input.inputValue(),task);
   const typo="https：//www.baidu.com";
   await input.fill(typo);
   await page.waitForTimeout(940);
@@ -240,7 +306,7 @@ async function checkMainLinkHandoff(page,input,btn,shot){
   await shot("link-correction");
   await btn("修正网址").click();
   assert.equal(await input.inputValue(),url);
-  assert.deepEqual(await page.evaluate(()=>window.todoFixture.linkHandoffs),[{link:url},{link:bug}]);
+  assert.deepEqual(await page.evaluate(()=>window.todoFixture.linkHandoffs),[{link:url},{link:bug},{link:task}]);
   await page.evaluate(()=>{window.todoFixture.failLink=true;});
   await read.click();
   await page.getByRole("alert").filter({hasText:"未能打开快速录入"}).waitFor();
@@ -249,7 +315,7 @@ async function checkMainLinkHandoff(page,input,btn,shot){
   assert.deepEqual(await page.evaluate(()=>{
     const state=window.todoFixture;
     return [state.recognitions.length,state.calls.length,state.directLinkCalls,state.linkHandoffs];
-  }),[...before,[],[{link:url},{link:bug},{link:url}]]);
+  }),[...before,[],[{link:url},{link:bug},{link:task},{link:url}]]);
   await btn("添加新任务").click();
   await page.waitForFunction(url=>window.todoFixture.calls.at(-1)?.operation?.title===url,url);
   assert.equal(await page.getByText(/未能打开快速录入/).count(),0);
@@ -261,6 +327,7 @@ let browser;
 try {
   await server.listen();
   browser=await chromium.launch(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{});
+  await checkWindowsBugPaste(browser,server.resolvedUrls.local[0]);
   await checkMainBugPaste(browser,server.resolvedUrls.local[0]);
   for(const quick of [false,true]){
     const page=await browser.newPage({viewport:{width:quick?320:360,height:quick?366:460},timezoneId:"Asia/Shanghai",colorScheme:quick?"dark":"light"});

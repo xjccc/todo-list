@@ -18,7 +18,7 @@ import QuickTimes from "./QuickTimes.vue";
 import QuickLink from "./QuickLink.vue";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
 import QuickYunxiao from "./QuickYunxiao.vue";
-import { isBugUrl, takeBugPaste, startBug, type BugStart, type BugVia } from "./yunxiao";
+import { isBugUrl, takeBugPaste, startBug, yunxiaoType, type BugStart, type BugVia } from "./yunxiao";
 import { useActivationGuard } from "./useActivationGuard";
 import UiIcon from "./UiIcon.vue";
 
@@ -381,14 +381,15 @@ function paste(event: ClipboardEvent) {
   if (busy.value || pending.value || composing.value || edit.value || batchText.value) return;
   if (!text) {
     if (bugVia.value !== "chrome") return;
-    const url = takeBugPaste(event);
-    if (!url) return;
+    const pasted = takeBugPaste(event);
+    if (!pasted) return;
+    const { url, browser } = pasted;
     cancelEarlyEnter();
     // A trusted full-link paste is a fresh gesture, even during the post-rejection click guard.
     retryLocked.value = false;
     draft.value = url;
     void nextTick(() => {
-      if (!closed && showBug.value) bugPanel.value?.readPaste(url);
+      if (!closed && showBug.value) bugPanel.value?.readPaste(url, browser);
     });
     return;
   }
@@ -520,7 +521,7 @@ async function write(){
     }
     edit.value=null;draft.value="";
     if (receipt.kind === "bug" && receipt.source) {
-      notice.value = receipt.source + "。已建待办，状态和日期等待同步。";
+      notice.value = receipt.source;
       return;
     }
     notice.value=receipt.kind==="edit"?"已保存待办":"已加入待办";
@@ -529,7 +530,7 @@ async function write(){
     if (receipt.kind === "bug" && message.startsWith("YUNXIAO_REJECTED:")) {
       pending.value = null;
       guardRetry();
-      issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || "联动未生效，请重新读取云效缺陷。";
+      issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || `联动未生效，请重新读取云效${yunxiaoType(bugUrl.value)}。`;
       focusInput();
     } else if (receipt.kind === "create" && "merge" in receipt.request && message.startsWith("TASK_CONFLICT:")) {
       pending.value = null;

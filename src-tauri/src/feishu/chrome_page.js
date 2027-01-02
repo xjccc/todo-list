@@ -6,9 +6,21 @@
   const visible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]')
     && el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
   const disabled = el => el.matches(":disabled") || !!el.closest('[aria-disabled="true"],[aria-readonly="true"]');
-  const headings = 'h1,h2,h3,h4,h5,h6,[role="heading"]';
-  const level = el => Number(el.getAttribute("aria-level") || el.tagName.slice(1)) || 2;
+  const blockHeadings = Array.from({ length: 9 }, (_, i) => '[data-block-type="heading' + (i + 1) + '"]').join(",");
+  const headings = 'h1,h2,h3,h4,h5,h6,[role="heading"],' + blockHeadings;
+  const level = el => Number(el.dataset.blockType?.match(/^heading([1-9])$/)?.[1]
+    || el.getAttribute("aria-level") || el.tagName.slice(1)) || 2;
   const caption = el => el.innerText.trim();
+  // Only titles have editor padding. Preserve interior characters and all cell data.
+  const unpad = text => text.replace(/^[\s\u200b]+|[\s\u200b]+$/gu, "");
+  const headingText = el => unpad(el.innerText);
+  // Feishu can prefix the page name with an invisible watermark. Keep the
+  // literal document.title in binding() and in the live write guard.
+  function pageTitle() {
+    const raw = document.title;
+    return document.querySelectorAll(".page-block-children").length === 1
+      ? raw.replace(/^\p{Default_Ignorable_Code_Point}+/u, "") : raw;
+  }
   const unique = (nodes, missing = "NOT_FOUND") => {
     require(nodes.length === 1, nodes.length ? "AMBIGUOUS" : missing);
     return nodes[0];
@@ -22,30 +34,84 @@
     return parts;
   }
 
+  function seekHeading(root, heading, loaded) {
+    const entries = [...document.querySelectorAll("a.catalogue__item-title .text")]
+      .filter(el => !root.contains(el) && visible(el) && headingText(el) === heading);
+    const canSeek = !loaded && payload.catalogue === "seek" && document.visibilityState === "visible";
+    if (!entries.length) {
+      // Virtual lists only mount nearby links. Advance one overlapping viewport
+      // per preview poll, wrapping at the bottom when the user started mid-list.
+      if (!canSeek) return;
+      const lists = [...document.querySelectorAll(".catalogue__scroller")]
+        .filter(el => visible(el) && !root.contains(el) && !el.contains(root));
+      if (!lists.length) return;
+      const list = unique(lists);
+      const end = list.scrollHeight - list.clientHeight;
+      if (list.clientHeight && end > 1 && list.querySelector("li.fixed-size-list-placeholder")) {
+        const step = Math.max(1, Math.floor(list.clientHeight * 0.75));
+        list.scrollTo({ top: list.scrollTop >= end - 1 ? 0 : Math.min(end, list.scrollTop + step), behavior: "instant" });
+      }
+      return;
+    }
+    const anchor = unique(entries).closest("a.catalogue__item-title");
+    if (!canSeek) return;
+    require(visible(anchor) && !disabled(anchor) && !anchor.isContentEditable
+      && !anchor.matches("[download],[ping],[onclick],[attributionsrc]")
+      && !document.querySelector("base[target]") && ["", "_self"].includes(anchor.target)
+      && anchor.getAttribute("href")?.trim() && anchor.href.split("#")[0] === location.href, "NOT_FOUND");
+    // Allow the app's click handler to load the section, preserving the pinned URL.
+    anchor.addEventListener("click", event => event.preventDefault(), { once: true });
+    anchor.click();
+    require(location.href === payload.url, "CHANGED");
+    fail("CATALOGUE_CLICKED");
+  }
+
   function locate(title, heading, writing) {
-    const labels = [...document.querySelectorAll(headings)].filter(visible);
+    const roots = [...document.querySelectorAll(".page-block-children")];
+    const root = roots.length ? unique(roots) : document;
+    const labels = [...root.querySelectorAll(headings)]
+      .filter(el => visible(el) && !el.parentElement.closest(blockHeadings));
     const main = labels.filter(h => level(h) === 1);
-    const genericTitle = ["", "文档", "飞书", "飞书云文档"].includes(document.title);
-    const titleMatches = [title, title + " - 飞书", title + " - 飞书云文档"].includes(document.title);
-    if (title && !titleMatches && !(genericTitle && main.length === 1 && caption(main[0]) === title)) {
-      require(!writing, "CHANGED");
-      const anchor = unique([...document.querySelectorAll("a[href]")].filter(a => visible(a) && caption(a) === title));
+    const name = pageTitle();
+    const genericTitle = ["", "文档", "飞书", "飞书云文档"].includes(name);
+    const titleMatches = [title, title + " - 飞书", title + " - 飞书云文档"].includes(name);
+    if (title && !titleMatches && !(genericTitle && main.length === 1 && headingText(main[0]) === title)) {
+      require(!writing && payload.catalogue !== "wait", "CHANGED");
+      const anchor = unique([...document.querySelectorAll("a[href]:not(.catalogue__item-title)")]
+        .filter(a => visible(a) && headingText(a) === title));
       const link = new URL(anchor.href);
       require(link.origin === location.origin && !link.username && !link.password
         && /^\/wiki\/[A-Za-z0-9_-]{1,128}$/.test(link.pathname)
         && link.href === link.origin + link.pathname && link.href !== location.href, "NOT_FOUND");
       return { link: link.href };
     }
-    const label = unique(labels.filter(h => caption(h) === heading));
+    // Keep plain HTML support, but never search the whole page while a Feishu body mounts.
+    if (root === document) {
+      require(payload.catalogue !== "wait" && !document.querySelector(
+        '.catalogue__scroller,a.catalogue__item-title,[data-block-type="sheet"],' + blockHeadings), "NOT_FOUND");
+    } else require(visible(root), "NOT_FOUND");
+    const matches = heading ? labels.filter(h => headingText(h) === heading) : [];
+    if (root !== document && heading) seekHeading(root, heading, matches.length > 0);
+    const label = heading ? unique(matches) : null;
     const surface = 'table,iframe,canvas,[role="grid"],[role="table"]';
     const surfaces = [];
-    for (const el of document.querySelectorAll(headings + "," + surface)) {
-      if (!(label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) || !visible(el)) continue;
-      if (el.matches(headings)) {
+    const block = label?.matches(blockHeadings);
+    const sheet = block ? label.nextElementSibling : null;
+    if (block) require(sheet?.matches('[data-block-type="sheet"]') && visible(sheet), "NOT_FOUND");
+    // One embedded spreadsheet can have several canvas layers, including
+    // aria-hidden ones. None of them supplies verifiable cell values.
+    if (sheet?.querySelector("canvas.spreadsheet-canvas")
+      && !sheet.querySelector('table,iframe,[role="grid"],[role="table"]')) fail("CANVAS");
+    for (const el of root.querySelectorAll(label ? headings + "," + surface : surface)) {
+      if (label && !(label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+      if (!visible(el)) continue;
+      if (label && el.matches(headings)) {
+        if (el.parentElement.closest(blockHeadings)) continue;
         if (level(el) <= level(label)) break;
       } else if (!el.parentElement?.closest(surface)) surfaces.push(el);
     }
     const outer = unique(surfaces);
+    require(!sheet || sheet.contains(outer), "NOT_FOUND");
     if (outer.tagName !== "IFRAME") return { label, table: outer };
     const doc = outer.contentDocument;
     require(doc && doc.defaultView.origin === window.origin, "CANVAS");
@@ -59,7 +125,8 @@
     const doc = table.ownerDocument;
     const frame = doc.defaultView.frameElement;
     return [location.href, performance.timeOrigin, document.title, payload.title, payload.heading,
-      path(label), frame && [path(frame), doc.URL, doc.defaultView.performance.timeOrigin], path(table)];
+      label && [path(label), level(label), label.innerText],
+      frame && [path(frame), doc.URL, doc.defaultView.performance.timeOrigin], path(table)];
   }
 
   function readCell(td) {
@@ -97,7 +164,8 @@
 
   function snapshot(label, table) {
     const { url, title, heading, headers, sections } = payload;
-    require(location.href === url && label.isConnected && table.isConnected && caption(label) === heading, "CHANGED");
+    require(location.href === url && table.isConnected
+      && (!label || (label.isConnected && headingText(label) === heading)), "CHANGED");
     require(!table.tFoot && table.rows.length >= 2 && table.rows.length <= 500);
     const [head, ...rows] = table.rows;
     const header = [...head.cells].map(td => {
@@ -139,7 +207,7 @@
     }
     require(!remaining && section === sections.length);
     const stamp = JSON.stringify([binding(label, table), first, structure, cells, writable]);
-    return { fields, result: { title: title || document.title, cells, writable, stamp } };
+    return { fields, result: { title: title || pageTitle(), cells, writable, stamp } };
   }
 
   // A canvas can expose an accessibility grid alongside its pixels. Require
@@ -187,7 +255,7 @@
     }
     require(section === sections.length && !remaining, "CANVAS");
     const anchor = JSON.stringify([binding(label, table), fields.map(row => row.map(el => el && identity(el))), writable]);
-    return { fields, result: { mode: "paste", title: title || document.title, anchor,
+    return { fields, result: { mode: "paste", title: title || pageTitle(), anchor,
       cells, writable, stamp: JSON.stringify([anchor, cells]) } };
   }
 
@@ -285,11 +353,16 @@
   function run() {
     const { url, title, heading, headers, sections, expected, writes, dryRun } = payload;
     require(top === window && location.href === url, "CHANGED");
-    require(typeof title === "string" && typeof heading === "string" && heading
+    require(typeof title === "string" && typeof heading === "string" && heading === heading.trim()
       && [headers, sections].every(a => Array.isArray(a) && a.length && new Set(a).size === a.length
         && a.every(s => typeof s === "string" && s.trim() && s === s.trim()))
       && headers.length <= 12 && sections.length <= 8);
     const writing = writes !== undefined || payload.select !== undefined;
+    if (payload.catalogue !== undefined) {
+      require(heading && ["seek", "wait"].includes(payload.catalogue) && !writing
+        && expected === undefined && dryRun === undefined && payload.check === undefined
+        && payload.batch === undefined, "CHANGED");
+    }
     const target = locate(title, heading, writing);
     if (target.link) return target;
     const { label, table } = target;
@@ -305,10 +378,17 @@
     const plan = planWrites(writes, fields, result.cells, headers.length);
     if (dryRun) return result;
     const originalTitle = document.title;
+    const originalHeading = label?.innerText;
+    // Synchronous input handlers can change the section outside the observed table.
+    function checkTarget() {
+      const current = locate(title, heading, true);
+      require(location.href === url && document.title === originalTitle && table.isConnected
+        && current.table === table && current.label === label && label?.innerText === originalHeading, "CHANGED");
+    }
     for (const { index, col, value, field, choice } of plan) {
       const { el } = field;
-      require(location.href === url && document.title === originalTitle && label.isConnected
-        && caption(label) === heading && table.isConnected && el.closest("tr") === table.rows[index], "CHANGED");
+      checkTarget();
+      require(el.closest("tr") === table.rows[index], "CHANGED");
       const row = table.rows[index];
       const td = row.cells[row.cells.length - headers.length + col];
       const live = readCell(td);
@@ -318,8 +398,7 @@
       require(el.isConnected && readCell(td).value === value, "CHANGED");
       result.cells[index][col + 1] = value;
     }
-    const current = locate(title, heading, true);
-    require(current.table === table && current.label === label && document.title === originalTitle, "CHANGED");
+    checkTarget();
     const after = snapshot(label, table).result;
     require(JSON.stringify(after.cells) === JSON.stringify(result.cells), "CHANGED");
     return after;
@@ -327,7 +406,7 @@
   try {
     return JSON.stringify(run());
   } catch (code) {
-    const errors = ["TEXT", "CANVAS", "CHANGED", "NOT_FOUND", "AMBIGUOUS", "UNWRITABLE", "OPTION"];
+    const errors = ["TEXT", "CANVAS", "CHANGED", "NOT_FOUND", "AMBIGUOUS", "UNWRITABLE", "OPTION", "CATALOGUE_CLICKED"];
     return JSON.stringify({ error: errors.includes(code) ? code : "UNAVAILABLE" });
   }
 }

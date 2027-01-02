@@ -127,7 +127,7 @@ impl Tool {
         match self {
             Self::Codex => "Codex 未正常完成，请检查 CLI 版本和登录状态，未自动重试",
             Self::Lark => {
-                "飞书请求未正常完成，请核对 lark-cli 登录、表格权限及实际结果，未自动重试"
+                "飞书请求未正常完成，请核对 lark-cli 登录、文档或表格权限及实际结果，未自动重试"
             }
         }
     }
@@ -146,6 +146,8 @@ impl Tool {
             if matches!(self, Self::Codex) {
                 dirs.push("/Applications/Codex.app/Contents/Resources".into());
                 dirs.push(home.join("Applications/Codex.app/Contents/Resources"));
+                // Finder launches do not inherit the shell's pnpm home.
+                dirs.push(home.join("Library/pnpm/bin"));
             }
         }
         #[cfg(windows)]

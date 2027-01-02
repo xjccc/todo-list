@@ -40,13 +40,19 @@ pub async fn automation_save(
     expected: Option<Rule>,
     expected_revision: Option<String>,
     expected_task: Option<Task>,
+    execution_id: Option<String>,
 ) -> Result<()> {
     let binding = automation_worker::validate_binding(&rule, expected_revision.as_deref())?;
     database.with(|s| {
         if rule.enabled {
             s.verify_owner(&rule, expected_task.as_ref())?;
         }
-        s.change_rule(expected.as_ref(), Some(&rule), &binding)
+        s.save_automation(
+            expected.as_ref(),
+            Some(&rule),
+            &binding,
+            execution_id.as_deref(),
+        )
     })
 }
 
@@ -56,9 +62,20 @@ pub fn automation_delete(database: State<Database>, expected: Rule) -> Result<()
 }
 
 #[tauri::command]
-pub fn automation_start(database: State<Database>, rule_id: String, expected: Rule) -> Result<()> {
+pub fn automation_start(
+    database: State<Database>,
+    rule_id: String,
+    expected: Rule,
+    execution_id: Option<String>,
+) -> Result<()> {
     database.with(|s| {
         Plugins::read(s)?.check(&expected.steps)?;
+        if let Some(request) = execution_id {
+            if rule_id != expected.id {
+                return Err("操作标识已变化".into());
+            }
+            return s.run_edits(&expected, &request);
+        }
         s.queue_checked(&rule_id, &expected)
     })
 }

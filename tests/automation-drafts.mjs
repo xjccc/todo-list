@@ -146,6 +146,7 @@ export async function exerciseParkedDraft(page, modal, button, fits) {
   await advance(button("保存模板"));
   await modal.getByText("模板已保存").waitFor();
   await button("连接").click();
+  if (await page.evaluate(()=>navigator.platform.startsWith("Mac"))) await button("配置 API 和 Webhook").click();
   const token = modal.getByLabel("云效个人访问令牌", { exact: true });
   await token.fill("fixture");
   assert.equal(await restore.isDisabled(), true);

@@ -204,6 +204,50 @@ fn sessions_compose_with_desktop_and_custom_sheet_layouts() {
 }
 
 #[test]
+fn document_content_and_location_are_independent_of_weekly_selection() {
+    use crate::plugins::Plugins;
+    for (where_to, expected) in [("", ""), ("标题「版本记录」", "版本记录")] {
+        let input =
+            format!("追加飞书正文「https://team.feishu.cn/docx/demo」{where_to}内容「本次已复核」");
+        let draft = parse(&input).unwrap();
+        assert_eq!(draft.steps[0].kind, Kind::FeishuDocument);
+        assert_eq!(draft.steps[0].via.is_some(), cfg!(target_os = "macos"));
+        let chrome = parse(&format!("用 Chrome {input}")).unwrap();
+        assert!(chrome.steps[0].via.is_some());
+        rule(chrome.steps).validate().unwrap();
+        let cli = parse(&format!("用飞书 CLI {input}")).unwrap();
+        assert!(cli.steps[0].via.is_none());
+        rule(cli.steps).validate().unwrap();
+        assert_eq!(draft.steps[0].app, expected);
+        assert!(draft.steps[0].source.is_none());
+        let ai = crate::automation_ai::parse(&serde_json::to_string(&draft).unwrap()).unwrap();
+        assert_eq!(ai.steps, draft.steps);
+        assert!(Plugins::default().check(&draft.steps).is_err());
+        Plugins {
+            feishu: true,
+            ..Default::default()
+        }
+        .check(&draft.steps)
+        .unwrap();
+        let mut flow = rule(draft.steps);
+        flow.validate().unwrap();
+        flow.steps[0].confirm = false;
+        assert!(flow.validate().is_err());
+        assert!(parse(&input.replace("team.feishu.cn", "other.invalid")).is_err());
+        assert!(parse(&input.replace("/docx/", "/sheets/")).is_err());
+        flow.steps[0].confirm = true;
+        for invalid in ["分段\n".repeat(50), "制\t表".to_owned()] {
+            flow.steps[0].text = invalid;
+            assert!(flow.validate().is_err());
+        }
+    }
+    let draft = parse("新建 AI 会话「整理会议结论」补充「继续联调」，填写飞书表格「https://team.feishu.cn/wiki/demo」列「事项|进展」分区「会议结论」").unwrap();
+    assert!(draft.steps[0].source.is_none());
+    assert!(draft.steps[1].app.is_empty());
+    rule(draft.steps).validate().unwrap();
+}
+
+#[test]
 fn model_cannot_invoke_disabled_plugins_or_pick_a_program() {
     use crate::plugins::Plugins;
     let mut plugins = Plugins {

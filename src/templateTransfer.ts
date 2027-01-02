@@ -1,4 +1,5 @@
-import { actions, makeRule, makeStep, textLabel, triggers, type ActionKind, type Rule, type Step } from "./automation";
+import { actions, makeRule, makeStep, textLabel, triggers, yunxiaoEditFieldLabel, yunxiaoEditIssue,
+  type ActionKind, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 
 const format = "todo-list-template";
@@ -20,9 +21,11 @@ export interface Transfer {
 function fields(kind: ActionKind) {
   const spec = desktopStep(kind);
   const keys = ["kind"];
+  if (kind === "yunxiaoEdit") return [...keys, "field", "text", "target", "via"];
   if (textLabel(kind)) keys.push("text");
   if (kind === "session") keys.push("app", "source");
-  if (kind === "feishuTable") keys.push("via", "field", "target");
+  if (kind === "feishuTable" || kind === "feishuDocument") keys.push("via");
+  if (kind === "feishuTable") keys.push("field", "target");
   if (kind === "fill") keys.push("field");
   if (spec && spec.target !== "system") keys.push("app");
   if (spec?.target === "control") keys.push("target");
@@ -32,13 +35,14 @@ function fields(kind: ActionKind) {
 function portable(step: Step, withText: boolean): PortableStep {
   const out: PortableStep = { kind: step.kind };
   const keys = fields(step.kind);
+  if (step.kind === "yunxiaoEdit") out.field = step.field;
   if (step.kind === "session") {
     out.app = step.app;
     // Only a rolling, unfiltered week has the same meaning on another device.
     if (step.source === "week" && !step.target && !step.sourceIds && !step.field) out.source = "week";
   }
-  if (step.kind === "feishuTable" && step.via) out.via = step.via;
-  if (keys.includes("text") && variable.test(step.text)) out.text = step.text;
+  if (keys.includes("via") && step.via) out.via = step.via;
+  if (step.kind !== "yunxiaoEdit" && keys.includes("text") && variable.test(step.text)) out.text = step.text;
   if (withText) {
     for (const key of ["text", "field", "app", "target"] as const) {
       if (keys.includes(key) && step[key]) out[key] = step[key];
@@ -48,6 +52,8 @@ function portable(step: Step, withText: boolean): PortableStep {
 }
 
 export function prepareTemplate(rule: Rule, withText: boolean) {
+  if (rule.steps.some(step => step.kind === "feishuTable" && step.text))
+    throw Error("固定内容填表仅供本机手动使用，不能复制为共享模板。");
   const content = JSON.stringify({
     format, version: 1,
     name: withText ? rule.name : rule.steps.map(step => actions[step.kind]).join(" → ").slice(0, 80).trim(),
@@ -87,7 +93,9 @@ function readStep(value: unknown): Step {
   if (!record(value) || !isAction(value.kind)) throw Error("无法识别操作类型，请检查模板版本。");
   const kind = value.kind;
   checkKeys(value, fields(kind));
-  const step = makeStep(kind);
+  if (value.via !== undefined && value.via !== "chrome") throw Error("无法识别写入方式。");
+  // An omitted channel in a shared template always means CLI, even on a Mac.
+  const step = makeStep(kind, value.via ?? "cli");
   step.confirm = true;
   step.text = value.text === undefined ? "" : label(value.text, 2000, true);
   if (kind === "session") {
@@ -98,15 +106,16 @@ function readStep(value: unknown): Step {
       step.source = value.source;
     }
   } else if (value.app !== undefined) step.app = label(value.app, 128);
-  if (value.via !== undefined) {
-    if (value.via !== "chrome") throw Error("无法识别表格写入方式。");
-    step.via = value.via;
-  }
   if (value.target !== undefined) step.target = label(value.target, kind === "feishuTable" ? 120 : 160);
   if (value.field !== undefined) {
     const table = kind === "feishuTable";
     step.field = label(value.field, table ? 512 : 128, table);
     if (table && step.field.split("\n").length !== 2) throw Error("请核对表格列和分区。");
+  }
+  if (kind === "yunxiaoEdit") {
+    if (value.field === undefined) throw Error("请选择云效字段。");
+    const issue = yunxiaoEditIssue(step, true);
+    if (issue) throw Error(issue);
   }
   return step;
 }
@@ -126,6 +135,7 @@ export function parseTemplate(content: string): Transfer {
   if (!Array.isArray(value.steps) || !value.steps.length || value.steps.length > 8) throw Error("模板需有 1 至 8 步。");
   const steps = value.steps.map(readStep);
   for (const [i, step] of steps.entries()) {
+    if (step.kind === "yunxiaoEdit" && trigger !== "manual") throw Error("云效编辑仅支持手动执行。");
     if (step.kind === "feishuTable" && steps[i-1]?.kind !== "session") throw Error("填写飞书表格前需先新建会话。");
     if (step.kind === "finish" && (link !== "status" || trigger === "complete" || i + 1 !== steps.length))
       throw Error("完成待办需放在末步，并指定云效状态与有效触发方式。");
@@ -171,16 +181,27 @@ export function summarizeStep(step: Step) {
   if (spec?.target === "notification") missing.push("通知标题");
   if (kind === "openUrl" || kind === "fill") missing.push("网页地址");
   if (kind === "fill") field("表单字段", step.field);
+  if (kind === "yunxiaoEdit") {
+    title = "通过 Chrome 编辑云效工作项 · " + yunxiaoEditFieldLabel(step.field);
+    missing.push("云效任务或缺陷链接");
+    if (step.field === "effort") field("工时登记日", step.target);
+    field("字段值", step.text);
+  }
   if (kind === "createWorkitem") missing.push("项目 ID", "工作项类型 ID", "负责人用户 ID");
   if (kind === "pipeline") missing.push("流水线 ID", "代码库地址", "发布标签");
   if (kind === "session") {
     title = step.app === "codex" ? "用 Codex CLI 新建会话" : "用当前 AI 服务商新建会话";
     details.push(step.source === "week" ? "按周选取本机待办" : "不自动选取待办，可自行补充资料");
   }
+  if (kind === "feishuDocument") {
+    title = step.via === "chrome" ? "通过 Chrome 追加飞书正文" : "通过飞书 CLI 追加飞书正文";
+    missing.push("飞书文档链接（请重新核对追加位置）");
+  }
   if (kind === "feishuTable") {
     const chrome = step.via === "chrome";
     title = chrome ? "通过 Chrome 填写飞书表格" : "通过飞书 CLI 填写表格";
-    missing.push("飞书链接", chrome ? "文档内标题" : "文档内标题或工作表名");
+    missing.push("飞书链接");
+    details.push("定位标题可选，留空时须有唯一表格");
     if (step.target) field("页面名称", step.target);
     const [columns, sections] = step.field.split("\n");
     field("列名", columns);

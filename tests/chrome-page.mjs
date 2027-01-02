@@ -1,3 +1,4 @@
+import { canvasCases } from "./canvas-sheet.mjs";
 import { gridCases } from "./chrome-grid.mjs";
 // Run the same fixed expression used by Chrome in an isolated local fixture.
 import assert from "node:assert/strict";
@@ -39,7 +40,8 @@ try {
       window.events = [];
       for (const type of ["input", "change", "click", "focusin", "submit"]) {
         document.addEventListener(type, event => {
-          event.preventDefault();
+          // Let the bundled script itself prevent catalogue navigation.
+          if (type !== "click") event.preventDefault();
           window.events.push(type);
         });
       }
@@ -86,6 +88,247 @@ try {
   assert.deepEqual(await invoke({ expected, writes }), { error: "CHANGED" });
   assert.deepEqual(await invoke({ expected: after.stamp, writes }), { error: "UNWRITABLE" });
   assert.equal((await events()).length, 6);
+
+  const direct = { title: "", heading: "" };
+  const bare = form.slice(form.indexOf("<form>"));
+  const root = body => '<section class="page-block-children">' + body + '</section>';
+  const entry = '<a class="catalogue__item-title" href="#member"><span class="text">\u200b成员甲</span></a>';
+  const block = '<div data-block-type="heading3" data-block-id="member"><h3>\u200b成员甲\u200b</h3></div>';
+  const sheet = body => '<div data-block-type="sheet">' + body + '</div>';
+  const seek = { catalogue: "seek" };
+  const wait = { catalogue: "wait" };
+  const watermark = String.fromCodePoint(8204, 8205, 8289, 8290, 8236, 8291, 8203, 65279);
+  const pageName = title + " - 飞书云文档";
+  await render(root(form), watermark + pageName);
+  const marked = await invoke();
+  assert.equal(marked.title, title);
+  assert.equal((await invoke({ title: "" })).title, pageName);
+  assert.equal(JSON.parse(marked.stamp)[0][2], watermark + pageName);
+  assert.deepEqual(await invoke({ expected: marked.stamp, writes, dryRun: true }), marked);
+  await page.evaluate(name => { document.title = name; }, "\u2060\u2064\u200e" + pageName);
+  const changedMark = await invoke();
+  assert.equal(changedMark.title, title);
+  assert.notEqual(changedMark.stamp, marked.stamp);
+  await noWrite({ expected: marked.stamp, writes }, "CHANGED");
+  for (const prefix of [watermark, "\u200b", "\ufeff"]) {
+    await render(form, prefix + title);
+    await noWrite({}, "NOT_FOUND");
+    await render(root(form), title + prefix);
+    await noWrite({}, "NOT_FOUND");
+  }
+  await render(root(form) + root(""), watermark + title);
+  await noWrite({}, "AMBIGUOUS");
+  await render(root(form.replace("成员甲", watermark + "成员甲")), watermark + title);
+  await noWrite({}, "NOT_FOUND");
+  await render(root(form), title.replace("-", watermark + "-"));
+  await noWrite({}, "NOT_FOUND");
+
+  const catalogue = '<ul class="catalogue__scroller" style="overflow:auto;height:100px;padding:0">' +
+    '<li class="fixed-size-list-placeholder" style="height:300px"></li></ul>';
+  const offset = () => page.locator(".catalogue__scroller").first().evaluate(el => el.scrollTop);
+  await render(catalogue + root(""));
+  for (const top of [75, 150, 200, 0]) {
+    await noWrite(seek, "NOT_FOUND");
+    assert.equal(await offset(), top);
+  }
+
+  // Replace the virtual row only when native scrolling reveals the next range.
+  await render(catalogue + root(""));
+  await page.locator(".catalogue__scroller").evaluate((list, { entry, section }) => {
+    const row = list.querySelector("li");
+    row.innerHTML = entry.replace("成员甲", "成员乙");
+    list.addEventListener("scroll", () => {
+      if (list.scrollTop < 75) return;
+      row.innerHTML = '<div style="transform:translateY(100px)">' + entry + '</div>';
+      row.querySelector("a").addEventListener("click", () => {
+        document.querySelector(".page-block-children").innerHTML = section;
+      });
+    });
+  }, { entry, section: block + sheet(bare) });
+  for (const top of [0, 75]) {
+    if (top) {
+      await noWrite(seek, "NOT_FOUND");
+      assert.equal(await offset(), top);
+      await page.locator(".catalogue__scroller .text").filter({ hasText: request.heading }).waitFor();
+    }
+    for (const args of [{}, wait, { check: writes }, { expected, writes, dryRun: true },
+      { expected, writes }, { expected, select: 2 }]) {
+      await noWrite(args, "NOT_FOUND");
+      assert.equal(await offset(), top);
+    }
+    for (const mode of [seek, wait]) {
+      for (const extra of [{ expected }, { dryRun: false }, { writes }, { select: 2 }, { check: writes }, { batch: writes }]) {
+        await noWrite({ ...mode, ...extra }, "CHANGED");
+        assert.equal(await offset(), top);
+      }
+    }
+  }
+  assert.deepEqual(await invoke(seek), { error: "CATALOGUE_CLICKED" });
+  assert.equal(page.url(), url);
+  const mounted = await invoke(wait);
+  assert.deepEqual(mounted.cells, before.cells);
+  assert.deepEqual(await invoke({ expected: mounted.stamp, writes, dryRun: true }), mounted);
+  assert.deepEqual(await events(), ["click"]);
+  assert.deepEqual((await invoke({ expected: mounted.stamp, writes })).cells, after.cells);
+  assert.equal((await events()).filter(type => type === "click").length, 1);
+  assert.equal(await offset(), 75);
+  await render(catalogue + catalogue + root(""));
+  await noWrite(seek, "AMBIGUOUS");
+  assert.equal(await offset(), 0);
+  await render(catalogue + root(block + sheet(bare)));
+  assert.deepEqual((await invoke(seek)).cells, before.cells);
+  assert.equal(await offset(), 0);
+
+  // Hidden tabs can still read a mounted section, but cannot move the page.
+  await page.evaluate(() => Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true }));
+  assert.deepEqual((await invoke(seek)).cells, before.cells);
+  await render(catalogue + root(""));
+  await noWrite(seek, "NOT_FOUND");
+  assert.equal(await offset(), 0);
+  await render(entry + root(""));
+  await noWrite(seek, "NOT_FOUND");
+  await page.evaluate(() => { delete document.visibilityState; });
+
+  // A virtual catalogue may exist before its first link or document root.
+  await render(form);
+  const outer = await invoke();
+  await page.locator("main").evaluate((el, html) => el.insertAdjacentHTML("beforeend", html), catalogue);
+  for (const args of [{}, seek, { writes, expected: outer.stamp, dryRun: true }, { writes, expected: outer.stamp }]) {
+    await noWrite(args, "NOT_FOUND");
+  }
+
+  // A matching form outside the virtualized document must never be targeted.
+  await render(form + entry + root("加载中"), watermark + title + " - 飞书");
+  await noWrite({}, "NOT_FOUND");
+  await noWrite({ writes, expected }, "NOT_FOUND");
+  for (const extra of [{ writes, expected }, { writes, expected, dryRun: true },
+    { check: writes }, { select: 2 }, { batch: writes }, { heading: "" }]) {
+    await noWrite({ ...seek, ...extra }, "CHANGED");
+  }
+  await page.locator("a.catalogue__item-title").evaluate(anchor => {
+    anchor.addEventListener("click", () => {
+      document.querySelector(".page-block-children").textContent = "局部加载";
+    });
+  });
+  assert.deepEqual(await invoke(seek), { error: "CATALOGUE_CLICKED" });
+  assert.equal(page.url(), url);
+  const bodyRoot = page.locator(".page-block-children");
+  assert.equal(await bodyRoot.textContent(), "局部加载");
+  assert.deepEqual(await invoke(wait), { error: "NOT_FOUND" });
+  await bodyRoot.evaluate((root, html) => { root.innerHTML = html; }, block);
+  assert.deepEqual(await invoke(wait), { error: "NOT_FOUND" });
+  await bodyRoot.evaluate((root, html) => root.insertAdjacentHTML("beforeend", html),
+    sheet(bare) + '<div data-block-type="heading3">其他成员</div>' + sheet(bare));
+  const loaded = await invoke(wait);
+  assert.deepEqual(loaded.cells, before.cells);
+  assert.deepEqual(await invoke(seek), loaded);
+  assert.deepEqual(await invoke({ writes, expected: loaded.stamp, dryRun: true }), loaded);
+  assert.deepEqual(await events(), ["click"]);
+  assert.deepEqual((await invoke({ writes, expected: loaded.stamp })).cells, after.cells);
+  assert.equal(await first.inputValue(), "");
+  assert.equal(await bodyRoot.locator("input").first().inputValue(), "项目甲");
+  assert.equal(await bodyRoot.locator("input").last().inputValue(), "");
+  assert.equal((await events()).filter(e => e === "click").length, 1);
+
+  for (const [html, error] of [
+    [entry + form, "NOT_FOUND"], [entry + root("") + root(""), "AMBIGUOUS"],
+    [entry + entry.replace("\u200b", "") + root(""), "AMBIGUOUS"], [root(entry), "NOT_FOUND"],
+    [entry.replace("成员甲", "成员甲乙") + root(""), "NOT_FOUND"],
+    [root(block + sheet(bare) + block), "AMBIGUOUS"], [root(block + sheet(bare) + sheet(bare)), "AMBIGUOUS"],
+    [root(block.replace("成员甲", "成员\u200b甲") + sheet(bare)), "NOT_FOUND"],
+    [root(block + "<p>说明</p>" + sheet(bare)), "NOT_FOUND"],
+    [root(block + sheet("") + sheet(bare)), "NOT_FOUND"],
+    [root(block + sheet(bare.replace("阶段", "阶段\u200b"))), "UNAVAILABLE"],
+  ]) {
+    await render(html);
+    await noWrite(seek, error);
+  }
+  for (const attrs of ['href="/wiki/other#member"', 'href="?q=1"', 'href="https://other.invalid/wiki/current"',
+    'href="javascript:void(0)"', 'href="#member" download', 'href="#member" target="_blank"',
+    'href="#member" aria-disabled="true"', 'href="#member" ping="/track"', ""]) {
+    await render(entry.replace('href="#member"', attrs) + root(""));
+    await noWrite(seek, "NOT_FOUND");
+  }
+  await render(entry + root(""), "其他页面");
+  await noWrite(seek, "NOT_FOUND");
+  await noWrite(wait, "CHANGED");
+  await render(entry + root(""));
+  await page.locator("a.catalogue__item-title").evaluate(anchor => {
+    anchor.addEventListener("click", () => history.replaceState(null, "", "#changed"));
+  });
+  assert.deepEqual(await invoke(seek), { error: "CHANGED" });
+  assert.deepEqual(await invoke(wait), { error: "CHANGED" });
+  assert.deepEqual(await events(), ["click"]);
+  await page.evaluate(url => history.replaceState(null, "", url), url);
+  await render(entry + root(block + sheet(bare)), "\u200b" + title);
+  assert.equal((await invoke({ title: "" })).title, title);
+  const padded = await invoke();
+  await bodyRoot.locator("h3").evaluate(el => { el.textContent = "成员甲"; });
+  await noWrite({ expected: padded.stamp, writes }, "CHANGED");
+  await first.evaluate(el => el.addEventListener("input", () => {
+    document.querySelector("h3").textContent += "\u200b";
+  }));
+  assert.deepEqual(await invoke({ expected: (await invoke()).stamp, writes }), { error: "CHANGED" });
+  assert.deepEqual(await events(), ["input"]);
+  assert.equal(await page.locator("select").first().inputValue(), "");
+
+  await render(form.replace("成员甲", "发布清单 (Q1)") + "<h2>归档</h2><table></table>");
+  assert.deepEqual((await invoke({ heading: "发布清单 (Q1)" })).cells, before.cells);
+  await noWrite({ heading: "发布清单" }, "NOT_FOUND");
+  await noWrite(direct, "AMBIGUOUS");
+  await render(bare);
+  const only = await invoke(direct);
+  assert.equal(only.title, title + " - 飞书云文档");
+  assert.deepEqual(only.cells, before.cells);
+  assert.deepEqual((await invoke({ heading: "" })).cells, before.cells);
+  await noWrite({ heading: "缺失" }, "NOT_FOUND");
+  await noWrite({ heading: " " }, "UNAVAILABLE");
+  await noWrite({ ...direct, expected: "stale", writes }, "CHANGED");
+  await noWrite({ ...direct, expected: only.stamp, writes: [{ ...writes[0], index: 1 }] }, "UNWRITABLE");
+  const approved = { ...direct, expected: only.stamp, writes };
+  assert.deepEqual(await invoke({ ...approved, dryRun: true }), only);
+  assert.deepEqual(await events(), []);
+  const written = await invoke(approved);
+  assert.deepEqual(written.cells, after.cells);
+  assert.deepEqual(await invoke(direct), written);
+  for (const [body, error] of [
+    ["<h2>无表格</h2>", "NOT_FOUND"], [bare + "<canvas></canvas>", "AMBIGUOUS"],
+    [bare.replace("阶段", "状态"), "UNAVAILABLE"], [bare.replace("下周计划", "其他"), "UNAVAILABLE"],
+  ]) {
+    await render(body);
+    await noWrite(direct, error);
+  }
+  await render(bare);
+  await first.evaluate(el => el.addEventListener("input", () => {
+    document.body.insertAdjacentHTML("beforeend", "<table><tr><td>新增表格</td></tr></table>");
+  }));
+  assert.deepEqual(await invoke({ ...direct, expected: (await invoke(direct)).stamp, writes }), { error: "AMBIGUOUS" });
+  assert.deepEqual(await events(), ["input"]);
+
+  for (const [change, error] of [
+    ["duplicate heading", "AMBIGUOUS"], ["second table", "AMBIGUOUS"],
+    ["peer section", "NOT_FOUND"], ["replace heading", "CHANGED"], ["replace table", "CHANGED"],
+  ]) {
+    await render();
+    await first.evaluate((el, change) => el.addEventListener("input", () => {
+      const label = document.querySelector("h2");
+      const table = document.querySelector("table");
+      if (change === "duplicate heading") label.after(label.cloneNode(true));
+      if (change === "second table") table.after(table.cloneNode(true));
+      if (change === "peer section") label.insertAdjacentHTML("afterend", "<h2>归档</h2>");
+      if (change === "replace heading") label.replaceWith(label.cloneNode(true));
+      if (change === "replace table") {
+        // Keep the original connected but outside the selected section.
+        const next = document.createElement("h2");
+        next.textContent = "归档";
+        table.before(table.cloneNode(true), next);
+      }
+    }), change);
+    const expected = (await invoke()).stamp;
+    assert.deepEqual(await invoke({ expected, writes }), { error }, change);
+    assert.deepEqual(await events(), ["input"], change);
+    assert.ok(await page.evaluate(() => [...document.querySelectorAll("select")].every(el => el.value === "")), change);
+  }
 
   await render("<h1>" + title + "</h1>" + form.replace("<th></th>", ""), "文档");
   assert.deepEqual((await invoke()).cells, before.cells);
@@ -161,6 +404,7 @@ try {
   assert.equal(await page.locator("input").last().inputValue(), "");
   assert.equal((await events()).filter(e => e === "submit" || e === "click").length, 0);
   await gridCases({ page, render, invoke, form, request, writes, before });
+  await canvasCases(page, render, request);
   console.log("Chrome 本地合成表格通过定位、分区、下拉、空行保护、单次填写与回读验证。");
 } finally {
   await browser.close();

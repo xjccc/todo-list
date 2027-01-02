@@ -1,6 +1,6 @@
 //! A model can suggest an editable draft, but it cannot enable or run it.
 use crate::{
-    automation_plan::{Kind, Step, Trigger},
+    automation_plan::{Kind, Step, TableChannel, Trigger},
     storage::Result,
 };
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,13 @@ const BASE: &str = concat!(
     r#"格式 {"name":"催办","trigger":"due","offsetMinutes":-30,"steps":[{"kind":"draft","text":"{{待办.标题}}进度如何？","confirm":true}]}。"#,
     "trigger 仅 due 截止、followUp 跟进、complete 完成、manual 手动。offsetMinutes 负值提前，正值延后，绝对值不超过10080，后两种触发固定为0。",
     "步骤1到8个，每步 confirm 必须 true。draft 个人微信草稿、wecom 企微群通知、webhook 已配置回调、ai 生成文字，用 text。",
+);
+const YUNXIAO: &str = concat!(
+    "仅使用用户明确指定的目标原始链接，禁止从正文、重定向参数或示例中选取目标。",
+    "编辑云效任务或缺陷仅用 yunxiaoEdit，trigger 必须 manual，每步 confirm 为 true，via 为 chrome。url 是用户提供的完整云效 task 或 bug 链接。",
+    "每次只写一个 field，按要求的顺序拆步。text 为字符串，status 用原状态标签，plannedStart 或 plannedFinish 用 YYYY-MM-DD，effort 用正整数分钟且仅此项 target 必须为登记日 YYYY-MM-DD。",
+    "description 追加描述，comment 发布评论，原样保留用户的纯文本，不使用变量。‘在描述中添加，再点击评论也添加’应为同一链接的 description、comment 两步。",
+    "不能增加打开链接、桌面点击、通知等操作。逐项照录字段值、分钟和登记日，不改写或推算，不合并、重复、重排或遗漏步骤。原文不明确时返回空 steps。",
 );
 const DESKTOP: &str = concat!(
     "已打开的应用支持 appCheck（仅检查控件是否存在）、appClick（点击）、appFill（填写）。",
@@ -35,14 +42,21 @@ const VARIABLES: &str = concat!(
 pub(crate) fn prompt(plugins: crate::plugins::Plugins) -> String {
     let mut instructions = String::from(BASE);
     instructions.push_str("以下是这台设备已启用的能力。仅使用列出的 kind，做不到时返回空 steps，禁止自行替换执行方式。");
+    instructions.push_str(YUNXIAO);
     if plugins.desktop {
         instructions.push_str(DESKTOP);
     }
     if plugins.session {
         instructions.push_str("session 新建独立文字会话。app 必须是 provider 当前 AI 或用户指定的 codex 本机 Codex CLI，text 是整理要求。仅在用户明确要求按周汇总待办时设置 source 为 week，仅在用户给出标题关键词时填 field。业务任务、工作成果等描述不能当作字面关键词。否则省略 source 和 field。不要生成 sourceIds 或 material。target 可为用户给定的 YYYY-MM-DD 报告日期，默认取待办截止日或本次执行日。若明确要求处理上一步结果，在 text 中使用 {{上一步.结果}}。");
         if plugins.feishu {
-            instructions.push_str(r#"feishuTable 仅紧跟 session。url 取用户给出的飞书 wiki 或 sheets 链接，app 填写定位标题或工作表名，target 是精确页面名，可用 {{周日}} 表示当周周日 YYYYMMDD。field 为两行，每行用 | 分隔，第一行列名，第二行分区名。周报可用 "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划"。表格内容由新会话生成，无需 text。明确要求通过 Chrome 填写时在 feishuTable 增加 "via":"chrome"，仅支持飞书 wiki。否则省略 via。模型只生成行，不要增加浏览器或桌面点击步骤。"#);
+            instructions.push_str(r#"用户明确要求填飞书表格或写飞书周报时使用 session 后紧跟 feishuTable，不能用正文、点击或网页预填代替。url 取用户给出的飞书 wiki 或 sheets 链接，app 填写任意定位标题或工作表名，链接页只有一个表格时可留空，target 是精确页面名，可用 {{周日}} 表示当周周日 YYYYMMDD。field 为两行，每行用 | 分隔，第一行列名，第二行分区名。周报可用 "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划"。表格内容由新会话生成，无需 text。Chrome 写入使用 "via":"chrome"，仅支持飞书 wiki。CLI 方式省略 via。模型只生成行，不要增加浏览器或桌面点击步骤。"#);
         }
+    }
+    if plugins.feishu {
+        instructions.push_str("用户明确要求向飞书文档追加正文时使用 feishuDocument，url 为用户提供的飞书 wiki 或 docx 纯链接，app 为指定的文档内标题，不指定则留空追加至文档末尾。text 只填用户提供的正文或明确要求的变量。无需按周汇总或创建会话。");
+    }
+    if plugins.feishu && cfg!(target_os = "macos") {
+        instructions.push_str(r#"本机默认通过 Chrome 追加飞书正文或填写 wiki 中的表格，这两种情况增加 "via":"chrome"。用户指定飞书 CLI 或使用独立 sheets 链接时省略 via。"#);
     }
     instructions.push_str(VARIABLES);
     instructions
@@ -69,23 +83,124 @@ pub struct Draft {
     pub steps: Vec<Step>,
 }
 
+pub(crate) fn requests_table(intent: &str) -> bool {
+    intent.contains("周报")
+        || intent.contains("填表")
+        || ["填", "写入", "更新", "同步", "录入"]
+            .iter()
+            .any(|word| intent.contains(word))
+            && ["表格", "工作表", "飞书", ".feishu.cn/"]
+                .iter()
+                .any(|word| intent.contains(word))
+}
+
 impl Draft {
+    pub(crate) fn check_request(&self, description: &str) -> Result<()> {
+        // A deterministic local edit is also the exact scope of the model's proposal.
+        if description.contains("devops.aliyun.com/")
+            && let Ok(local) = crate::automation_language::parse(description)
+            && local
+                .steps
+                .first()
+                .is_some_and(|step| step.kind == Kind::YunxiaoEdit)
+        {
+            return if local.steps == self.steps && self.trigger == Trigger::Manual {
+                Ok(())
+            } else {
+                Err("AI 草案与指定的云效编辑步骤不一致，请核对链接、字段、内容和顺序".into())
+            };
+        }
+        let lower = description.to_ascii_lowercase();
+        let intent = crate::automation_language::outside_quotes(description);
+        let has_edits = self.steps.iter().any(|s| s.kind == Kind::YunxiaoEdit);
+        let mentions_field = [
+            "评论",
+            "描述",
+            "工时",
+            "计划开始",
+            "计划完成",
+            "状态",
+            "留言",
+        ]
+        .iter()
+        .any(|key| intent.contains(key));
+        let yunxiao = lower.contains("devops.aliyun.com/")
+            || has_edits
+            || intent.contains("云效") && mentions_field;
+        let table = requests_table(&intent);
+        let feishu = lower.contains(".feishu.cn/")
+            || intent.contains("飞书") && table
+            || self
+                .steps
+                .iter()
+                .any(|s| matches!(s.kind, Kind::FeishuTable | Kind::FeishuDocument));
+        if has_edits || (lower.contains("devops.aliyun.com/") && mentions_field) {
+            crate::automation_language::check_yunxiao_literals(description, &self.steps)?;
+        }
+        for (i, step) in self.steps.iter().enumerate() {
+            if !step.url.is_empty() && !mentions_link(description, &step.url) {
+                return Err("AI 草案包含描述中未提供的链接，请核对目标后再生成".into());
+            }
+            if matches!(step.kind, Kind::FeishuDocument | Kind::FeishuTable)
+                && !step.url.is_empty()
+                && !url::Url::parse(&step.url).is_ok_and(|u| {
+                    u.host_str()
+                        .is_some_and(|host| host.ends_with(".feishu.cn"))
+                })
+            {
+                return Err("请明确指定唯一的飞书写入链接，多项请分开起草".into());
+            }
+            if !yunxiao && !feishu {
+                continue;
+            }
+            // The local parser already handled explicitly repeated edits above.
+            if self.steps[..i].iter().any(|prev| match step.kind {
+                Kind::YunxiaoEdit => prev.kind == step.kind && prev.field == step.field,
+                Kind::FeishuDocument | Kind::FeishuTable => prev.kind == step.kind,
+                _ => false,
+            }) {
+                return Err("草案包含重复写入，请拆分描述或手动编排".into());
+            }
+            match step.kind {
+                Kind::YunxiaoEdit => {
+                    if !mentions_link(&intent, &step.url) {
+                        return Err("请在正文引号外指定唯一的云效工作项链接，多项请分开起草".into());
+                    }
+                }
+                Kind::Session
+                    if feishu
+                        && table
+                        && self
+                            .steps
+                            .get(i + 1)
+                            .is_some_and(|s| s.kind == Kind::FeishuTable) => {}
+                Kind::FeishuTable if table && i > 0 && self.steps[i - 1].kind == Kind::Session => {
+                    if yunxiao && (step.url.is_empty() || !mentions_link(&intent, &step.url)) {
+                        return Err("请明确提供需要填写的飞书表格链接".into());
+                    }
+                    if !step.url.is_empty() && !step.field.is_empty() {
+                        step.validate()?;
+                    }
+                }
+                Kind::FeishuDocument
+                    if !yunxiao && (intent.contains("正文") || intent.contains("追加")) => {}
+                Kind::OpenUrl if self.steps.len() == 1 && intent.contains("打开") => {}
+                _ => return Err("云效或飞书草案包含未要求的操作，请核对描述后再生成".into()),
+            }
+        }
+        Ok(())
+    }
+
     // Unbound templates may need personal details later. Check the structure
     // before preview without demanding a real link, account or work item.
     pub(crate) fn check_template(&self, description: &str) -> Result<()> {
+        self.check_request(description)?;
         for (i, step) in self.steps.iter().enumerate() {
             if step.kind == Kind::Finish {
                 return Err("按云效状态完成待办需要手动绑定工作项和状态，请使用手动编排".into());
             }
-            if step.kind == Kind::FeishuTable && (i == 0 || self.steps[i - 1].kind != Kind::Session)
-            {
-                return Err("模板中填写飞书表格前需先新建会话，请调整描述".into());
-            }
             if i == 0 && step.text.contains("{{上一步.结果}}") {
                 return Err("模板第一步不能使用上一步的结果，请调整描述".into());
-            }
-            if !step.url.is_empty() && !mentions_link(description, &step.url) {
-                return Err("模板包含描述中未提供的链接，请核对描述后再生成".into());
             }
         }
         Ok(())
@@ -98,6 +213,12 @@ fn mentions_link(description: &str, link: &str) -> bool {
     let Ok(destination) = url::Url::parse(link) else {
         return false;
     };
+    let site = match destination.host_str() {
+        Some("devops.aliyun.com") => Some("devops.aliyun.com"),
+        Some(host) if host.ends_with(".feishu.cn") => Some(".feishu.cn"),
+        _ => None,
+    };
+    let mut found = false;
     let mut labels = markdown_labels(description).into_iter().peekable();
     let separator = |c: char| c.is_whitespace() || "，。；：！？、（）「」《》“”<>`\"".contains(c);
     let mut offset = 0;
@@ -130,14 +251,25 @@ fn mentions_link(description: &str, link: &str) -> bool {
             } else {
                 candidate
             };
-            if url::Url::parse(raw).is_ok_and(|provided| provided == destination) {
+            // Preserve the literal path for writes. Parsing alone normalizes /../ and :443.
+            if let Some(site) = site {
+                // Repeated mentions of the same target are fine. A second destination
+                // on the same service makes the requested write ambiguous.
+                if raw == link && !word[..start].contains("://") && !word[..start].ends_with('=') {
+                    found = true;
+                } else if url::Url::parse(raw)
+                    .is_ok_and(|u| u.host_str().is_some_and(|host| host.ends_with(site)))
+                {
+                    return false;
+                }
+            } else if url::Url::parse(raw).is_ok_and(|provided| provided == destination) {
                 return true;
             }
             // Later URLs in the same token may be nested redirect parameters.
             break;
         }
     }
-    false
+    found
 }
 
 // Stop at the matching Markdown delimiter, preserving parentheses in the path.
@@ -207,7 +339,26 @@ pub fn parse(raw: &str) -> Result<Draft> {
     {
         return Err("AI 草案缺少有效的操作名称、步骤或触发时间".into());
     }
+    if draft.steps.iter().any(|s| s.kind == Kind::YunxiaoEdit)
+        && draft.steps.iter().any(|s| {
+            !matches!(
+                s.kind,
+                Kind::YunxiaoEdit | Kind::Session | Kind::FeishuTable
+            )
+        })
+    {
+        return Err("云效编辑草案不能附带桌面、网页或其他操作".into());
+    }
     for step in &mut draft.steps {
+        // Check the original fields before generic draft cleanup can discard them.
+        if step.kind == Kind::YunxiaoEdit {
+            if draft.trigger != Trigger::Manual {
+                return Err("编辑云效工作项仅支持手动执行".into());
+            }
+            step.validate_yunxiao()?;
+            step.via = Some(TableChannel::Chrome);
+            continue;
+        }
         step.confirm = true;
         if !step.material.is_empty() || step.source_ids.is_some() {
             return Err("AI 草案不能代选待办或代填补充材料，请在编辑时自行选择".into());
@@ -240,17 +391,23 @@ pub fn parse(raw: &str) -> Result<Draft> {
             if !step.target.is_empty() {
                 Step::validate_target(&step.target)?;
             }
-        } else if !matches!(step.kind, Kind::Session | Kind::FeishuTable) {
+        } else if !matches!(
+            step.kind,
+            Kind::Session | Kind::FeishuTable | Kind::FeishuDocument
+        ) {
             step.app.clear();
             step.target.clear();
         }
-        if step.via.is_some() && step.kind != Kind::FeishuTable {
-            return Err("仅飞书表格可指定填写渠道".into());
+        if step.via.is_some() && !matches!(step.kind, Kind::FeishuTable | Kind::FeishuDocument) {
+            return Err("仅飞书表格或正文可指定填写渠道".into());
         }
         if !matches!(step.kind, Kind::Fill | Kind::Session | Kind::FeishuTable) {
             step.field.clear();
         }
-        if !matches!(step.kind, Kind::OpenUrl | Kind::Fill | Kind::FeishuTable) {
+        if !matches!(
+            step.kind,
+            Kind::OpenUrl | Kind::Fill | Kind::FeishuTable | Kind::FeishuDocument
+        ) {
             step.url.clear();
         }
         if step.text.chars().count() > 2000 || step.text.contains('\0') {
@@ -263,7 +420,10 @@ pub fn parse(raw: &str) -> Result<Draft> {
         step.pipeline_id.clear();
         step.repo.clear();
         step.tag.clear();
-        if matches!(step.kind, Kind::Session | Kind::FeishuTable) {
+        if matches!(
+            step.kind,
+            Kind::Session | Kind::FeishuTable | Kind::FeishuDocument
+        ) {
             if step.app.len() > 512
                 || step.field.len() > 512
                 || step.target.len() > 512
@@ -286,6 +446,221 @@ pub fn parse(raw: &str) -> Result<Draft> {
         }
     }
     Ok(draft)
+}
+
+#[test]
+fn yunxiao_ai_checks_manual_parameters_before_cleanup() {
+    use serde_json::json;
+    let url = "https://devops.aliyun.com/projex/project/p/bug/item";
+    let raw = json!({"name":"工时","trigger":"manual","steps":[{
+        "kind":"yunxiaoEdit","url":url,"field":"effort","text":"15","target":"2026-12-30"
+    }]});
+    let draft = parse(&raw.to_string()).unwrap();
+    let step = &draft.steps[0];
+    assert_eq!(step.via, Some(TableChannel::Chrome));
+    assert_eq!(step.target, "2026-12-30");
+    assert!(step.confirm && step.validate().is_ok());
+    draft
+        .check_request(&format!("请在 {url} 登记 2026-12-30 的工时 15 分钟"))
+        .unwrap();
+    for (key, value) in [
+        ("confirm", json!(false)),
+        ("app", json!("Chrome")),
+        ("projectId", json!("hidden")),
+        ("via", json!("cli")),
+        ("url", json!("")),
+        ("target", json!("")),
+        ("text", json!("15分钟")),
+    ] {
+        let mut bad = raw.clone();
+        bad["steps"][0][key] = value;
+        assert!(parse(&bad.to_string()).is_err(), "{key}");
+    }
+    assert!(parse(&raw.to_string().replace("manual", "due")).is_err());
+}
+
+#[test]
+fn yunxiao_fallback_binds_each_value_to_its_clause_in_order() {
+    let url = "https://devops.aliyun.com/projex/project/p/task/item";
+    let original = format!(
+        "{url} 在描述中添加「甲，评论乙」，添加评论「乙」，状态改为「进行中」，计划开始日期设为2026-12-20，计划完成日期设为2026-12-31，登记工时115分钟 登记日2026-12-30"
+    );
+    let prompt = format!(
+        "请在 {}",
+        original.replace(
+            "登记工时115分钟 登记日2026-12-30",
+            "登记 2026-12-30 的工时 115 分钟"
+        )
+    );
+    assert!(crate::automation_language::parse(&prompt).is_err());
+    let local = crate::automation_language::parse(&original).unwrap();
+    let raw = serde_json::to_string(&local).unwrap();
+    let draft = parse(&raw).unwrap();
+    draft.check_request(&prompt).unwrap();
+    draft.check_template(&prompt).unwrap();
+    let reject = |bad: &Draft| {
+        assert!(bad.check_request(&prompt).is_err());
+        assert!(bad.check_template(&prompt).is_err());
+    };
+    for (i, replacement) in [
+        (0, "甲"),
+        (0, "乙"),
+        (1, "甲，评论乙"),
+        (1, "乙。"),
+        (2, "已完成"),
+        (3, "2026-12-31"),
+        (4, "2026-12-30"),
+        (5, "15"),
+        (5, "120"),
+    ] {
+        let mut bad = parse(&raw).unwrap();
+        bad.steps[i].text = replacement.into();
+        reject(&bad);
+    }
+    let mut bad = parse(&raw).unwrap();
+    bad.steps[5].target = "2026-12-20".into();
+    reject(&bad);
+    let mut bad = parse(&raw).unwrap();
+    bad.steps.swap(0, 1);
+    reject(&bad);
+    let mut bad = parse(&raw).unwrap();
+    bad.steps.remove(1);
+    reject(&bad);
+    let mut bad = parse(&raw).unwrap();
+    bad.steps.push(bad.steps[5].clone());
+    reject(&bad);
+}
+
+#[test]
+fn yunxiao_fallback_rejects_ambiguous_or_repeated_requests() {
+    let url = "https://devops.aliyun.com/projex/project/p/bug/item";
+    let local = crate::automation_language::parse(&format!("{url} 添加评论「通过」")).unwrap();
+    let draft = parse(&serde_json::to_string(&local).unwrap()).unwrap();
+    draft
+        .check_request(&format!("请给 {url} 添加评论「通过」"))
+        .unwrap();
+    for body in [
+        "评论未通过",
+        "评论「通过」后取消",
+        "不要评论「通过」",
+        "评论「通过」，再评论「拒绝」",
+        "追加描述「通过」，评论「待定」",
+        "评论「通过」，登记工时15分钟",
+    ] {
+        let prompt = format!("请给 {url} {body}");
+        assert!(draft.check_request(&prompt).is_err(), "{body}");
+    }
+    let repeated = format!("{url} 添加评论「通过」，再添加评论「拒绝」");
+    let draft = crate::automation_language::parse(&repeated).unwrap();
+    draft.check_request(&repeated).unwrap();
+    assert!(draft.check_request(&format!("请给 {repeated}")).is_err());
+}
+
+#[test]
+fn yunxiao_ai_rejects_retargeting_and_added_operations() {
+    use serde_json::json;
+    let url = "https://devops.aliyun.com/projex/project/p/task/one";
+    let other = url.replace("one", "two");
+    let edit = json!({"kind":"yunxiaoEdit","url":url,"field":"comment","text":"测试"});
+    let raw = json!({"name":"评论","trigger":"manual","steps":[edit]});
+    let draft = parse(&raw.to_string()).unwrap();
+    draft
+        .check_template(&format!("请在[任务]({url}) 中评论测试"))
+        .unwrap();
+    draft
+        .check_request(&format!("请给 {url} 评论测试，目标仍为 {url}"))
+        .unwrap();
+    for description in [
+        format!("请给 {other} 添加评论「测试」"),
+        format!("请给 {url}2 添加评论「测试」"),
+        format!("请给 {url}?x=1 添加评论「测试」"),
+        format!("请给 https://example.org/?go={url} 添加评论「测试」"),
+        format!("请给 [{url}]({other}) 添加评论「测试」"),
+        format!("请给 {other} 发表评论「参考 {url} 」"),
+        format!("请给 {other} 发表评论，{url} 仅作参考"),
+        format!(
+            "请给 {} 添加评论「测试」",
+            url.replace("/one", "/two/../one")
+        ),
+        format!("{url} 在描述中添加「测试」，点击评论也添加「测试」"),
+        format!("{url} 添加评论「其他内容」"),
+        format!("请打开 {url}"),
+    ] {
+        assert!(draft.check_request(&description).is_err(), "{description}");
+        assert!(draft.check_template(&description).is_err(), "{description}");
+    }
+    for extra in [
+        edit,
+        json!({"kind":"appClick","app":"Chrome","target":"发布"}),
+        json!({"kind":"webhook","text":"测试"}),
+        json!({"kind":"openUrl","url":url}),
+        json!({"kind":"session","app":"provider","text":"整理"}),
+    ] {
+        let mut bad = raw.clone();
+        bad["steps"].as_array_mut().unwrap().push(extra);
+        assert!(
+            parse(&bad.to_string())
+                .and_then(|d| d.check_request(&format!("请在 {url} 评论测试")))
+                .is_err()
+        );
+    }
+    let desktop = parse(r#"{"name":"点击","trigger":"manual","steps":[{"kind":"appClick","app":"Chrome","target":"评论"}]}"#).unwrap();
+    assert!(
+        desktop
+            .check_request(&format!("请在 {url} 评论测试"))
+            .is_err()
+    );
+}
+
+#[test]
+fn feishu_ai_requires_the_requested_table_pair_and_destination() {
+    use serde_json::json;
+    let url = "https://team.feishu.cn/wiki/demo";
+    let item = "https://devops.aliyun.com/projex/project/p/task/one";
+    let mut raw = json!({"name":"周报","trigger":"manual","steps":[
+        {"kind":"session","app":"provider","text":"整理本周工作","source":"week"},
+        {"kind":"feishuTable","via":"chrome","url":url,"field":"项目|进展\n本周工作|下周计划"}
+    ]});
+    let draft = parse(&raw.to_string()).unwrap();
+    let report = format!("整理本周待办，填写飞书周报 {url}");
+    draft.check_request(&report).unwrap();
+    draft.check_template(&report).unwrap();
+    draft
+        .check_request(&format!("{report}，目标仍为 {url}"))
+        .unwrap();
+    let mut doubled = parse(&raw.to_string()).unwrap();
+    doubled.steps.extend_from_within(..);
+    assert!(doubled.check_request(&report).is_err());
+    assert!(
+        draft
+            .check_request(&report.replace("demo", "other"))
+            .is_err()
+    );
+    assert!(draft.check_request(&format!("打开 {url}")).is_err());
+    assert!(
+        draft
+            .check_request(&format!("{report}，另一个表格 {url}2 仅供参考"))
+            .is_err()
+    );
+    raw["steps"].as_array_mut().unwrap().insert(
+        0,
+        json!({"kind":"yunxiaoEdit","url":item,"field":"comment","text":"测试"}),
+    );
+    let combined = parse(&raw.to_string()).unwrap();
+    combined
+        .check_request(&format!("请在 {item} 评论测试，再{report}"))
+        .unwrap();
+    assert!(
+        combined
+            .check_request(&format!("请在 {item} 评论测试，参考 {url}"))
+            .is_err()
+    );
+    let changed = parse(&raw.to_string().replace("/wiki/demo", "/wiki/other")).unwrap();
+    assert!(
+        changed
+            .check_request(&format!("请在 {item} 评论测试，再{report}"))
+            .is_err()
+    );
 }
 
 #[test]

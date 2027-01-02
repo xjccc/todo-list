@@ -8,11 +8,10 @@ export interface DraftFields {
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, shallowRef, toRaw, watch } from "vue";
-import { needsDesktopPermission, makeStep, triggerLabel, triggers, type Proposal, type Rule } from "./automation";
+import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
+import { actions, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
 import AutomationReview from "./AutomationReview.vue";
-import { weeklyDraft, type TableChannel } from "./sessionSteps";
-import { readSmartPrefs } from "./smartApi";
+import { builtinDraft, defaultTableChannel } from "./sessionSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
@@ -22,9 +21,9 @@ import AutomationStep from "./AutomationStep.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
-const props = defineProps<{ plugins?: Plugins; initial: Rule; tasks: Task[]; compose: boolean; draft?: DraftFields; saving: boolean; canBind: boolean }>();
+const props = defineProps<{ plugins?: Plugins; aiReady: boolean; initial: Rule; tasks: Task[]; compose: boolean; draft?: DraftFields; saving: boolean; canBind: boolean }>();
 const emit = defineEmits<{
-  save: [rule: Rule, expectedRevision: string | null, expectedTask: Task | null];
+  save: [rule: Rule, expectedRevision: string | null, expectedTask: Task | null, runNow?: boolean];
   share: [rule: Rule];
   dirty: [];
   modify: [];
@@ -37,34 +36,46 @@ const review = ref(false);
 const previewTask = shallowRef<Task>();
 const task = computed(() => review.value ? previewTask.value : props.tasks.find(item => item.id === rule.value.taskId));
 const triggerOptions = (Object.keys(triggers) as Rule["trigger"][]).map(value => ({ value, label: triggers[value] }));
-const taskOptions = computed(() =>
-  props.tasks.filter(item => !item.completed).map(item => ({ value: item.id, label: item.title })));
+const taskOptions = computed(() => [
+  { value: "", label: "请选择未完成的待办", disabled: true },
+  ...props.tasks.filter(item => !item.completed).map(item => ({ value: item.id, label: item.title })),
+]);
+const templateMode = computed(() => !props.canBind && !rule.value.taskId);
+function bindTask(id: string) {
+  if (!props.canBind || !props.tasks.some(task => task.id === id && !task.completed)) return;
+  if (!rule.value.taskId) rule.value.enabled = true;
+  rule.value.taskId = id;
+}
+const fixedTable = computed(() => rule.value.steps.length === 1 && rule.value.steps[0].kind === "feishuTable"
+  && rule.value.steps[0].via === "chrome");
+const manualOnly = computed(() => fixedTable.value || rule.value.steps.some(step => step.kind === "yunxiaoEdit"));
+function updateStep(index: number, step: Step) {
+  rule.value.steps[index] = step;
+  if (step.kind === "yunxiaoEdit" || fixedTable.value) {
+    rule.value.trigger = "manual";
+    rule.value.offsetMinutes = direction.value = 0;
+  }
+}
 const timed = computed(() => rule.value.trigger === "due" || rule.value.trigger === "followUp");
 const scroller = ref<HTMLElement>();
 const stepsPanel = ref<HTMLElement>();
 const prompt = ref(props.draft?.prompt ?? "");
 const permissionRevision = ref(0);
 const needsPermission = computed(() => props.plugins?.desktop && rule.value.steps.some(needsDesktopPermission));
-const defaultService = ref("codex");
-onMounted(async () => {
-  if (!props.plugins?.session) return;
-  // Local metadata only. Seed new steps without reading Keychain or changing an existing choice.
-  const prefs = await readSmartPrefs().catch(() => undefined);
-  if (prefs?.ready) defaultService.value = "provider";
-});
+const defaultService = computed(() => props.aiReady ? "provider" : "codex");
 function edit() {
   composing.value = false;
   replacing.value = true;
 }
-function startWeekly(channel: TableChannel) {
-  rule.value = { ...rule.value, ...weeklyDraft(defaultService.value, channel) };
+function startProposal(proposal: Proposal) {
+  rule.value = { ...rule.value, ...proposal };
   direction.value = 0;
   edit();
   nextTick(jumpToSteps);
 }
 function acceptDraft(draft: Proposal, local: boolean) {
   const urlsOnly = prompt.value.trim().split(/\r?\n/).every(line => /^https:\/\/\S+$/i.test(line.trim()));
-  const trigger = local && urlsOnly && task.value?.dueTime ? "due" : draft.trigger;
+  const trigger = local && urlsOnly && task.value?.dueTime && draft.steps.every(step => step.kind === "openUrl") ? "due" : draft.trigger;
   rule.value = { ...rule.value, name: draft.name, steps: draft.steps, offsetMinutes: draft.offsetMinutes, trigger };
   direction.value = Math.sign(draft.offsetMinutes);
   minutes.value = Math.abs(draft.offsetMinutes) || 30;
@@ -112,6 +123,16 @@ function showInvalid(event: Event) {
 const reason = computed(() => {
   const draft = rule.value;
   if (!draft.name.trim()) return "请填写操作名称";
+  if (props.canBind && !rule.value.taskId) return taskOptions.value.length > 1
+    ? "请选择要绑定的待办。" : "请先用「快速录入」创建本地待办，再选择绑定。";
+  if (draft.steps.some(step => step.kind === "feishuTable" && step.text)
+    && (!fixedTable.value || draft.workitemId)) return "固定内容填表仅支持单步 Chrome 操作，不能关联云效工作项。";
+  if (manualOnly.value && (draft.trigger !== "manual" || draft.offsetMinutes !== 0))
+    return fixedTable.value ? "固定内容填表仅支持手动执行。" : "云效编辑仅支持手动执行。";
+  for (const [index, step] of draft.steps.entries()) {
+    const problem = yunxiaoEditIssue(step);
+    if (problem) return "第 " + (index + 1) + " 步 · " + problem;
+  }
   if (draft.enabled && (!task.value || task.value.completed)) return "任务已完成或删除，可停用或返回删除操作。";
   if (draft.enabled && draft.trigger === "due" && !task.value?.dueTime) return "请先设置截止时分，或更换触发方式。";
   if (draft.enabled && draft.trigger === "followUp" && !task.value?.schedule?.waitingUntil) return "请先设置跟进时间，或更换触发方式。";
@@ -148,20 +169,25 @@ function add() {
   rule.value.steps.push(makeStep("openUrl"));
   nextTick(() => scroller.value?.scrollTo(0, scroller.value.scrollHeight));
 }
-function confirm(revision: string | null) {
+function confirm(revision: string | null, runNow = false) {
   if (reason.value || props.saving || !review.value) return;
-  emit("save", toRaw(rule.value), revision, rule.value.enabled ? previewTask.value ?? null : null);
+  emit("save", toRaw(rule.value), revision, rule.value.enabled ? previewTask.value ?? null : null, runNow);
 }
 </script>
 
 <template>
   <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" :replacing="replacing"
-    :template-mode="!rule.taskId"
-    @edit="edit" @weekly="startWeekly" @draft="acceptDraft">
-    <UiSelect v-if="canBind" v-model="rule.taskId" label="绑定待办" :options="taskOptions"/>
+    :template-mode="templateMode"
+    @edit="edit" @draft="acceptDraft"
+    @yunxiao="startProposal({ name: actions.yunxiaoEdit, trigger: 'manual', offsetMinutes: 0, steps: [makeStep('yunxiaoEdit')] })"
+    @builtin="startProposal(builtinDraft($event, 'provider', defaultTableChannel()))">
+    <template v-if="canBind">
+      <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
+      <p v-if="taskOptions.length===1">请先用「快速录入」创建本地待办，再选择绑定。</p>
+    </template>
     <div v-else class="subject"><UiIcon name="check-square" :size="15"/> {{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</div>
   </AutomationComposer>
-  <AutomationReview v-else-if="review" :plugins="plugins" v-model="rule" :task="previewTask" :reason="reason" :saving="saving"
+  <AutomationReview v-else-if="review" :plugins="plugins" v-model="rule" :template-mode="templateMode" :task="previewTask" :reason="reason" :saving="saving"
     @modify="modify" @save="confirm" @share="emit('share', $event)"/>
   <form v-else class="editor" @submit.prevent="!saving && !reason && preview()" @invalid.capture="showInvalid">
     <div ref="scroller" class="panel-scroll" :inert="saving">
@@ -171,13 +197,14 @@ function confirm(revision: string | null) {
       </div>
       <section>
         <label v-if="canBind">绑定待办
-          <UiSelect v-model="rule.taskId" label="绑定待办" :options="taskOptions"/>
+          <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
         </label>
         <strong v-else>{{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</strong>
         <label>操作名称<input v-model.trim="rule.name" maxlength="80" required></label>
         <div class="trigger">
           <span><UiIcon name="clock" :size="16"/> 触发方式</span>
-          <UiSelect label="触发方式" v-model="rule.trigger" :options="triggerOptions"/>
+          <UiSelect label="触发方式" v-model="rule.trigger" :options="manualOnly ? triggerOptions.filter(t => t.value==='manual') : triggerOptions"
+            :disabled="manualOnly && rule.trigger==='manual'"/>
         </div>
         <template v-if="timed">
           <div class="segments" role="group" aria-label="调整触发时间">
@@ -191,19 +218,23 @@ function confirm(revision: string | null) {
         </template>
         <label class="checklabel" v-if="rule.taskId"><input class="switch" type="checkbox" v-model="rule.enabled">启用操作</label>
       </section>
-      <AutomationLink v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
+      <AutomationLink v-if="!fixedTable || rule.workitemId || rule.requireStatus" v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
+        <button v-if="!templateMode && plugins?.feishu && rule.steps.length===1 && rule.steps[0].kind==='openUrl' && !rule.steps[0].url"
+          type="button" class="add" @click="startProposal(builtinDraft('fixed', 'provider', 'chrome'))">
+          <UiIcon name="rows" :size="14"/> 固定内容填表
+        </button>
         <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
-        <AutomationStep v-for="(_, index) in rule.steps" :key="index" v-model="rule.steps[index]" :task-id="rule.taskId"
+        <AutomationStep v-for="(step, index) in rule.steps" :key="index" :model-value="step" @update:model-value="updateStep(index, $event)" :task-id="rule.taskId"
           :plugins="plugins" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />
       </div>
-      <button v-if="rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
+      <button v-if="!fixedTable && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
     </div>
     <p role="alert" v-if="reason || invalidField" class="panel-error">{{ reason || invalidField }}</p>
     <footer>
-      <button type="button" v-if="!rule.taskId" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
+      <button type="button" v-if="templateMode" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
       <button type="submit" class="primary" :disabled="saving || !!reason">预览操作</button>
     </footer>
   </form>

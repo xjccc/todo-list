@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import YunxiaoBrowser from "./YunxiaoBrowser.vue";
+import { browserNames, refreshBrowser, useYunxiaoBrowser, selectedKey } from "./yunxiaoBrowser";
 import { localDay } from "./tasks";
 import { useChromeAccess } from "./useChromeAccess";
 import { useActivationGuard } from "./useActivationGuard";
-import { previewBug, type BugPreview, type BugVia, type WindowPrompt } from "./yunxiao";
+import { previewBug, yunxiaoType, type BugPreview, type BugVia, type WindowPrompt } from "./yunxiao";
 
 const props = defineProps<{ url: string; day: string; disabled: boolean; canUseChrome: boolean; inline?: boolean }>();
+const itemType = computed(() => yunxiaoType(props.url));
 const via = defineModel<BugVia>("via", { required: true });
 const emit = defineEmits<{ read: []; plain: []; connect: []; start: [url: string, token: string, day: string, source?: string] }>();
+const selection = useYunxiaoBrowser();
+const browser = computed(() => selectedKey(selection.value));
+const browserLabel = computed(() => browser.value === "chrome" ? "Chrome" : browser.value ? browserNames[browser.value] : "浏览器");
 const preview = shallowRef<BugPreview>();
 const windows = shallowRef<WindowPrompt>();
 const linkingPaste = ref(false);
@@ -19,7 +25,7 @@ const soleMatch = computed(() => windows.value?.partial && windows.value.windows
   ? windows.value.windows[0] : undefined);
 const choiceTitle = computed(() => {
   if (windows.value?.partial) return "请选择一个已匹配的标签";
-  return choosingTab.value ? "多个标签打开了同一缺陷，请选择一个" : "多个窗口已打开云效，请选择一个";
+  return choosingTab.value ? `多个标签打开了同一${itemType.value}，请选择一个` : "多个窗口已打开云效，请选择一个";
 });
 const panel = ref<HTMLElement>();
 const reading = ref(false);
@@ -71,15 +77,21 @@ function visibilityChanged() {
   if (visible()) focus();
   else blur();
 }
-function readPaste(url: string) {
+// Recheck at action boundaries too: another WebView's storage event may still be queued.
+function currentBrowser() {
+  const expected = selection.value;
+  return expected !== null && refreshBrowser() === expected;
+}
+function readPaste(url: string, pastedBrowser: string | null) {
   if (url !== props.url || !visible() || !props.canUseChrome || via.value !== "chrome"
-      || windows.value) return;
+      || !pastedBrowser || pastedBrowser !== selection.value || windows.value) return;
   void read(undefined, true);
 }
 async function read(event?: MouseEvent, fromPaste = false) {
   if (unavailable.value || (!fromPaste && preview.value?.token) || (event && event.detail > 1)) return;
   if (props.inline && !fromPaste) return;
   if (fromPaste && event && (!event.isTrusted || !visible())) return;
+  if (via.value === "chrome" && !currentBrowser()) return;
   const prompt = windows.value;
   const index = soleMatch.value ? 0 : selected.value;
   // Partial scans require an explicit primary click, even for one verified match.
@@ -107,22 +119,24 @@ async function read(event?: MouseEvent, fromPaste = false) {
       if (current !== generation) return;
       discard();
       retainLink.value = true;
-      error.value = "读取云效缺陷超时，未自动重试。请检查 Chrome 页面和系统自动化授权。";
+      error.value = `读取云效${itemType.value}超时，未自动重试。请检查 ${browserLabel.value} 页面和系统自动化授权。`;
       guard();
     }, 30_000);
   }
   try {
     const flow = !link ? "manual" : props.inline ? "mainPaste" : "quickPaste";
-    const value = await previewBug(props.url, via.value, choice, flow);
-    if (current !== generation || (via.value !== "chrome" && !visible())) return;
+    const value = await previewBug(props.url, via.value, browser.value, choice, flow);
+    if (current !== generation || (via.value === "chrome" ? !currentBrowser() : !visible())) return;
     if ("windows" in value) {
       windows.value = value;
       retainLink.value = true;
     } else if (link && !value.blocked) {
       if (props.disabled || props.day !== localDay()) throw "日期或输入状态已变化，本次未联动。";
       retainLink.value = false;
-      const source = value.number + (value.opened ? " · 本次新开标签" : " · 已复用原标签");
-      emit("start", props.url, value.token, props.day, source);
+      const source = `${browserLabel.value} · 云效${itemType.value} ${value.number} · ${value.opened ? "本次新开标签" : "已复用原标签"}`;
+      const scope = value.pasteWorklog ? "首次完成时登记工时，请保留原标签"
+        : value.effortMinutes == null ? "未读到工时合计，本次不登记工时" : "不登记工时";
+      emit("start", props.url, value.token, props.day, source + "。已建待办，状态和日期等待同步，" + scope + "。");
     } else {
       preview.value = value;
       retainLink.value = false;
@@ -141,6 +155,7 @@ async function read(event?: MouseEvent, fromPaste = false) {
 }
 function confirm(event: MouseEvent) {
   if (event.detail > 1 || unavailable.value || !preview.value?.token || preview.value.blocked || !visible()) return;
+  if (via.value === "chrome" && !currentBrowser()) return;
   if (props.day !== localDay()) {
     discard();
     error.value = "日期已变化，请重新读取。";
@@ -151,6 +166,16 @@ function confirm(event: MouseEvent) {
   guard();
   emit("start", props.url, token, props.day);
 }
+watch(selection, () => {
+  if (via.value !== "chrome") return;
+  const pending = reading.value || windows.value || preview.value || checking.value;
+  discard();
+  if (pending) {
+    retainLink.value = true;
+    error.value = "云效浏览器已变更，请重新读取。";
+    guard();
+  }
+}, { flush: "sync" });
 watch(() => props.day, discard);
 onMounted(() => {
   window.addEventListener("blur", blur);
@@ -168,22 +193,28 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
 </script>
 
 <template>
-  <section ref="panel" tabindex="-1" aria-label="云效缺陷" class="bug" :class="{ inline }" @pointerdown.capture="locked && guard()">
+  <section ref="panel" tabindex="-1" :aria-label="'云效' + itemType" class="bug" :class="{ inline }" @pointerdown.capture="locked && guard()">
     <header v-if="canUseChrome && !inline">
-      <strong>{{ preview?.account ? '云效账号 · ' + preview.account : '云效缺陷' }}</strong>
-      <button v-if="via==='chrome' && !preview && !windows" type="button" data-chrome-check class="check-access" :disabled="unavailable"
-        @click="panel?.focus({ preventScroll: true }); error=''; checkAccess()">检测权限</button>
+      <strong>云效{{ itemType }}</strong>
+      <button v-if="via==='chrome' && !preview && !windows" type="button" data-chrome-check class="check-access" :disabled="unavailable || !browser"
+        @click="panel?.focus({ preventScroll: true }); error=''; browser && currentBrowser() && checkAccess(browser)">检测权限</button>
+      <YunxiaoBrowser v-if="via==='chrome' && (preview || windows)" :disabled="unavailable" compact/>
       <div class="segments" role="group" aria-label="云效访问方式">
-        <button type="button" :aria-pressed="via==='chrome'" :disabled="unavailable" @click="switchVia('chrome')">Chrome</button>
+        <button type="button" :aria-pressed="via==='chrome'" :disabled="unavailable" @click="switchVia('chrome')">{{ browser === 'chrome' ? 'Chrome' : '浏览器' }}</button>
         <button type="button" :aria-pressed="via==='api'" :disabled="unavailable" @click="switchVia('api')">API</button>
       </div>
     </header>
+    <div v-if="canUseChrome && via==='chrome' && (inline || (!preview && !windows))" class="browser-row">
+      <YunxiaoBrowser :disabled="unavailable"/>
+      <button v-if="!inline && !reading" type="button" class="settings"
+        :disabled="unavailable || !browser" @click="error=''; browser && currentBrowser() && openSettings(browser)">打开自动化设置</button>
+    </div>
     <div v-if="preview" class="bug-heading">
       <h3><span>{{ preview.number }}</span> {{ preview.title }}</h3>
       <small v-if="preview.opened !== undefined">{{ preview.opened ? "本次新开标签" : "已复用原标签" }}</small>
     </div>
     <template v-if="preview?.blocked">
-      <p v-if="inline">{{ preview.status }} · {{ preview.account || "未核实账号" }}</p>
+      <p v-if="inline">当前状态「{{ preview.status }}」</p>
       <p v-else>当前状态「{{ preview.status }}」<template v-if="preview.effortMinutes != null">，实际工时 {{ preview.effortMinutes }} 分钟</template>。</p>
       <div v-if="!inline" class="dates">
         <p>计划开始时间　{{ preview.plannedStart || "以云效页面为准" }}</p>
@@ -192,21 +223,23 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
       <p role="alert" class="read-error">仅可预览。{{ preview.blocked }}</p>
     </template>
     <template v-else-if="preview">
-      <p>加入后从「{{ preview.status }}」改为「{{ preview.startStatus }}」，勾选完成后改为「{{ preview.doneStatus }}」。</p>
+      <p>
+        <template v-if="preview.status === preview.startStatus">加入后保持「{{ preview.status }}」</template>
+        <template v-else>加入后从「{{ preview.status }}」改为「{{ preview.startStatus }}」</template>，首次勾选完成后改为「{{ preview.doneStatus }}」。
+      </p>
       <div class="dates">
-        <p>计划开始时间　{{ preview.plannedStart || "未设置" }} → 今天 {{ day }}</p>
-        <p>计划完成时间　{{ preview.plannedFinish || "未设置" }} → 勾选完成日</p>
-        <p v-if="preview.plannedStart || preview.plannedFinish" class="overwrite">已有计划日期会在对应步骤被覆盖。</p>
+        <p>计划开始时间　{{ preview.plannedStart ? preview.plannedStart + "（保留）" : "未设置 → 待办创建日 " + day }}</p>
+        <p>计划完成时间　{{ preview.plannedFinish || "未设置" }} → 首次勾选完成日</p>
       </div>
       <p>
         <template v-if="preview.effortMinutes != null">实际工时 {{ preview.effortMinutes }} 分钟。</template>
-        从加入到勾选完成的工时包含夜间，按分钟向上取整。
+        手动授权后，工时从待办创建计至首次勾选完成，包含夜间，按分钟向上取整。
         <span v-if="via==='chrome' && preview.effortMinutes == null" class="overwrite">若完成时仍无工时合计，只更新日期和状态，不登记工时。</span>
-        <template v-else>工时登记在完成日。</template>
+        <template v-else>登记在首次完成日。</template>
       </p>
     </template>
     <template v-else-if="windows">
-      <strong v-if="windows.partial" role="status" class="overwrite">部分 Chrome 窗口无法核对</strong>
+      <strong v-if="windows.partial" role="status" class="overwrite">部分 {{ browserLabel }} 窗口无法核对</strong>
       <template v-if="linkingPaste">
         <span>{{ choiceTitle }}</span>
         <div class="targets" role="group" :aria-label="choiceTitle">
@@ -218,16 +251,16 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
       <template v-else>
         <label for="yunxiao-window">{{ choiceTitle }}</label>
         <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
-          <option disabled :value="-1">{{ choosingTab ? "选择已有标签" : "选择 Chrome 窗口" }}</option>
+          <option disabled :value="-1">{{ choosingTab ? "选择已有标签" : `选择 ${browserLabel} 窗口` }}</option>
           <option v-for="(win, index) in windows.windows" :key="index" :value="index">
             {{ choiceLabel(win) }}
           </option>
         </select>
       </template>
       <p v-if="windows.partial">只读已匹配的标签，不会新开页面或更新云效。</p>
-      <p v-else-if="choosingTab">只预览所选标签，不会新开页面或更新云效。请核对云效账号。</p>
-      <p v-else-if="linkingPaste">选定后将在该窗口后台读取，创建待办并同步状态和日期。</p>
-      <p v-else>将在所选窗口后台打开缺陷详情。读取后请核对云效账号。</p>
+      <p v-else-if="choosingTab">只预览所选标签，不会新开页面或更新云效。</p>
+      <p v-else-if="linkingPaste">选定后将在后台读取{{ itemType }}，创建待办并同步状态和日期。工时按粘贴设置处理。</p>
+      <p v-else>将在所选窗口后台打开{{ itemType }}详情。</p>
     </template>
     <template v-else-if="needsConnection">
       <p class="read-error" role="alert">云效 API 尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
@@ -235,27 +268,25 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
     </template>
     <template v-else-if="via==='chrome' && access">
       <p :role="denied ? 'alert' : 'status'" :class="{ 'read-error': denied }">{{ access }}</p>
-      <p v-if="!checking && !denied">Chrome 菜单「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
+      <p v-if="!checking && !denied">{{ browserLabel }} 菜单「显示 → 开发者 → 允许来自 Apple 事件的 JavaScript」。</p>
     </template>
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
-    <p v-else-if="reading && linkingPaste" role="status">正在后台读取，核对后自动创建待办并同步状态和日期。</p>
-    <p v-else-if="reading" role="status">正在读取云效缺陷…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
-    <p v-else-if="via==='chrome'" role="status">优先后台读取已打开的详情，缺少时可能新开标签。授权后才更新云效。</p>
-    <p v-else role="status">回车读取云效缺陷，确认后才会更新云效。</p>
-    <button v-if="!inline && via==='chrome' && canUseChrome && !preview && !reading && !windows" type="button" class="settings"
-      :disabled="unavailable" @click="error=''; openSettings()">打开自动化设置</button>
+    <p v-else-if="reading && linkingPaste" role="status">正在后台读取云效{{ itemType }}，核对后自动创建待办并同步状态和日期。工时按粘贴设置处理。</p>
+    <p v-else-if="reading" role="status">正在读取云效{{ itemType }}…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
+    <p v-else-if="via==='chrome'" role="status">优先后台读取已打开的{{ itemType }}详情，缺少时可能新开标签。授权后才更新云效。</p>
+    <p v-else role="status">回车读取云效{{ itemType }}，确认后才会更新云效。</p>
     <div v-if="windows" class="choices">
       <button type="button" :disabled="unavailable" @click="discard(); guard()">取消选择</button>
       <button v-if="!linkingPaste" type="button" class="primary" :disabled="unavailable || (!soleMatch && selected < 0)" @click="read">{{ choosingTab ? "读取所选标签" : "在所选窗口读取" }}</button>
     </div>
     <button v-else-if="inline && !reading" type="button" class="settings"
-      :disabled="unavailable" @click="read($event, true)">重新读取并联动</button>
+      :disabled="unavailable || !browser" @click="read($event, true)">重新读取并联动</button>
     <div v-else-if="!inline && !(reading && linkingPaste)" class="choices">
       <button type="button" :disabled="unavailable" @click="emit('plain')">仅添加普通待办</button>
       <button v-if="preview?.token" type="button" class="primary" :disabled="unavailable" @click="confirm">加入并授权本次联动</button>
       <button v-else-if="needsConnection" type="button" class="primary" :disabled="unavailable" @click="emit('connect')">去配置云效连接</button>
-      <button v-else type="button" class="primary" :disabled="unavailable" :aria-busy="reading"
-        :data-chrome-preview="via==='chrome' ? '' : undefined" @click="read">读取云效缺陷</button>
+      <button v-else type="button" class="primary" :disabled="unavailable || (via==='chrome' && !browser)" :aria-busy="reading"
+        :data-chrome-preview="via==='chrome' ? '' : undefined" @click="read">读取云效{{ itemType }}</button>
     </div>
   </section>
 </template>
@@ -266,6 +297,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
 .inline h3 { font-size:13px; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .bug header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .segments { width:122px; }
+.browser-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px; justify-items:start; }
 .check-access,.settings { padding:4px 6px; font-size:inherit; color:var(--brand-ink); }
 .check-access { margin-left:auto; }
 .settings { justify-self:start; background:var(--soft); }
@@ -286,6 +318,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
 .choices button { padding:7px; min-height:34px; }
 .choices button:not(.primary) { background:var(--soft); }
 @media(max-width:480px) {
+  .bug header { gap:4px; }
   .bug { font-size:12px; padding:10px; }
   .choices button { flex:auto; padding-inline:4px; }
 }

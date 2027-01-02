@@ -1,10 +1,11 @@
 //! One dispatcher for all windows. The SQLite claim precedes the side effect.
 //! Never replay an ambiguous write, including an interrupted model request.
+use crate::integrations::yunxiao_chrome::{fields, notes};
 use crate::{
     Database,
     assistant::{self, Requests},
     assistant_contract::{Config, read_profiles},
-    automation_plan::{Kind, Rule},
+    automation_plan::{Kind, Rule, Trigger},
     browser, desktop_actions, feishu,
     integrations::{self, Connections, PipelineState},
     local_tool,
@@ -42,14 +43,95 @@ pub fn validate_binding(rule: &Rule, expected: Option<&str>) -> Result<String> {
     Ok(binding.into())
 }
 
+enum Edit {
+    Field(fields::Plan),
+    Note(notes::Plan),
+}
+
 struct Prepared {
+    edit: Option<Edit>,
     detail: String,
     text: String,
     ai: Option<Config>,
     connection: Option<Connections>,
     desktop_preview: Option<desktop_actions::Preview>,
     session: Option<session::Request>,
-    table: Option<feishu::Delivery>,
+    delivery: Option<feishu::Delivery>,
+}
+
+// Only the explicitly labelled manual launch may open a document. Scheduled
+// runs and the second approval pass must reuse an already open exact tab.
+fn may_open_document(trigger: Trigger, status: &str) -> bool {
+    trigger == Trigger::Manual && status == "queued"
+}
+
+#[test]
+fn scheduled_documents_and_approval_checks_never_open_tabs() {
+    for trigger in [
+        Trigger::Due,
+        Trigger::Complete,
+        Trigger::FollowUp,
+        Trigger::Manual,
+    ] {
+        assert_eq!(
+            may_open_document(trigger, "queued"),
+            trigger == Trigger::Manual
+        );
+        assert!(!may_open_document(trigger, "approved"));
+    }
+}
+
+// Canvas inspection uses the system clipboard after an explicit table
+// approval. Only direct, manual plans with a known source may request it.
+fn permits_canvas(rule: &Rule, index: usize) -> bool {
+    if rule.trigger != Trigger::Manual || !rule.workitem_id.is_empty() {
+        return false;
+    }
+    let Some(table) = rule.steps.get(index) else {
+        return false;
+    };
+    if table.kind != Kind::FeishuTable || table.via.is_none() || !table.confirm {
+        return false;
+    }
+    match (rule.steps.as_slice(), index) {
+        ([_], 0) => !table.text.is_empty(),
+        ([source, _], 1) => source.kind == Kind::Session && source.confirm && table.text.is_empty(),
+        _ => false,
+    }
+}
+
+#[test]
+fn canvas_requires_a_manual_table_approval_and_a_confirmed_source() {
+    let mut rule:Rule = serde_json::from_value(serde_json::json!({
+        "id":"week", "taskId":"task", "name":"周报", "enabled":true, "trigger":"manual",
+        "offsetMinutes":0, "workitemId":"", "requireStatus":"",
+        "steps":[{"kind":"session","app":"provider","text":"按补充材料整理","material":"本周工作，示例甲，联调","confirm":true},
+                 {"kind":"feishuTable","via":"chrome","url":"https://team.feishu.cn/wiki/report",
+                  "target":"{{周日}}-周报","app":"成员","field":"项目|内容
+本周工作|下周计划","confirm":true}]
+    })).unwrap();
+    rule.validate().unwrap();
+    assert!(permits_canvas(&rule, 1));
+    assert!(!permits_canvas(&rule, 0));
+    for i in [0, 1] {
+        let mut altered = rule.clone();
+        altered.steps[i].confirm = false;
+        assert!(!permits_canvas(&altered, 1));
+    }
+    for trigger in [Trigger::Complete, Trigger::Due, Trigger::FollowUp] {
+        let mut altered = rule.clone();
+        altered.trigger = trigger;
+        assert!(!permits_canvas(&altered, 1));
+    }
+    let mut altered = rule.clone();
+    altered.steps[1].via = None;
+    assert!(!permits_canvas(&altered, 1));
+    rule.steps.remove(0);
+    assert!(!permits_canvas(&rule, 0));
+    rule.steps[0].text = "本周工作|示例甲|联调".into();
+    assert!(permits_canvas(&rule, 0));
+    rule.workitem_id = "external".into();
+    assert!(!permits_canvas(&rule, 0));
 }
 
 async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
@@ -126,23 +208,76 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     } else {
         None
     };
-    let table = if step.kind == Kind::FeishuTable {
-        let target = step.clone();
-        let title = session::title(work)?;
-        let rows = work.previous.clone();
-        let allow_open = work.run.status == "queued";
-        let desktop = db.with(|s| Plugins::read(s))?.desktop;
-        let plan = tokio::task::spawn_blocking(move || {
-            feishu::preview(&target, &title, &rows, allow_open, desktop)
+    let allow_open = work.run.status == "queued";
+    let edit = if step.kind == Kind::YunxiaoEdit {
+        let mut target = step.clone();
+        target.text = text.clone();
+        target.validate_yunxiao()?;
+        let open = may_open_document(work.rule.trigger, &work.run.status)
+            && db.with(|s| s.take_document_open(work.run.id))?;
+        let plan = tokio::task::spawn_blocking(move || match target.field.as_str() {
+            "description" | "comment" => notes::preview(&target, open).map(Edit::Note),
+            _ => fields::preview(&target, open).map(Edit::Field),
         })
         .await
-        .map_err(|_| "飞书预览中断，未填写")??;
-        detail.push_str(plan.detail());
+        .map_err(|_| "读取云效工作项失败，未写入")??;
+        let (tab, stamp) = match &plan {
+            Edit::Field(p) => p.page_binding(),
+            Edit::Note(p) => p.page_binding(),
+        };
+        db.with(|store| store.bind_edit_page(work, tab, stamp))?;
+        detail.push_str(match &plan {
+            Edit::Field(p) => &p.detail,
+            Edit::Note(p) => &p.detail,
+        });
         detail.push('\n');
         Some(plan)
     } else {
         None
     };
+    let delivery = match step.kind {
+        Kind::FeishuDocument => {
+            let (target, body) = (step.clone(), text.clone());
+            let open_document = step.via.is_some()
+                && may_open_document(work.rule.trigger, &work.run.status)
+                && db.with(|s| s.take_document_open(work.run.id))?;
+            let plan = tokio::task::spawn_blocking(move || {
+                feishu::preview_document(&target, &body, open_document)
+            })
+            .await
+            .map_err(|_| "飞书文档预览中断，未写入")?;
+            match plan {
+                Ok(plan) => Some(plan),
+                Err(reason) if step.via.is_some() && work.run.status == "queued" => {
+                    return Ok(Preparation::ManualCopy { reason, text });
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+        Kind::FeishuTable => {
+            let target = step.clone();
+            let title = session::title(work)?;
+            let rows = if step.text.is_empty() {
+                work.previous.clone()
+            } else {
+                feishu::fixed_rows(&step.text)?
+            };
+            let desktop = db.with(|s| Plugins::read(s))?.desktop;
+            let canvas = permits_canvas(&work.rule, work.run.step_index);
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    feishu::preview(&target, &title, &rows, allow_open, desktop, canvas)
+                })
+                .await
+                .map_err(|_| "飞书预览中断，未填写")??,
+            )
+        }
+        _ => None,
+    };
+    if let Some(plan) = &delivery {
+        detail.push_str(plan.detail());
+        detail.push('\n');
+    }
     if matches!(step.kind, Kind::Wecom | Kind::Webhook) && !work.binding.is_empty() {
         detail.push_str(&format!("已授权连接 v{}\n", work.binding));
     }
@@ -195,7 +330,8 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         connection: client,
         desktop_preview,
         session,
-        table,
+        edit,
+        delivery,
     })))
 }
 
@@ -228,6 +364,7 @@ pub(crate) async fn recheck_pending(db: &Database, id: i64, expected: &str) -> R
 }
 
 enum Preparation {
+    ManualCopy { reason: String, text: String },
     Skip(String),
     Ready(Box<Prepared>),
 }
@@ -273,6 +410,21 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
                 Err(desktop_actions::DispatchError::Uncertain(reason)) => return Err(reason),
             }
         }
+        Kind::YunxiaoEdit => {
+            let plan = p.edit.ok_or("缺少已确认的云效编辑预览")?;
+            let batch = work.run.status == "queued";
+            let id = work.run.id;
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || {
+                let guard = || db.with(|s| s.check_edit(id, batch));
+                match plan {
+                    Edit::Field(plan) => fields::apply(plan, guard),
+                    Edit::Note(plan) => notes::apply(plan, guard),
+                }
+            })
+            .await
+            .map_err(|_| "云效编辑中断，请核对工作项，勿重复操作")??
+        }
         Kind::OpenUrl => {
             browser::open(&step.url)?;
             "已请求 Chrome 打开网页".into()
@@ -311,15 +463,15 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             .await?;
             session::result(&answer, request.table)?
         }
-        Kind::FeishuTable => {
-            let plan = p.table.ok_or("缺少已确认的写入预览")?;
+        Kind::FeishuDocument | Kind::FeishuTable => {
+            let plan = p.delivery.ok_or("缺少已确认的写入预览")?;
             let id = work.run.id;
             let db = db.clone();
             tokio::task::spawn_blocking(move || {
                 feishu::apply(plan, || db.with(|s| s.check_grid(id)))
             })
             .await
-            .map_err(|_| "飞书填写中断，请核对实际表格")??
+            .map_err(|_| "飞书写入中断，请核对目标，勿重复执行")??
         }
         Kind::CreateWorkitem => {
             client()?
@@ -393,6 +545,10 @@ pub async fn process_with_focus(
     }
     let prepared = match result {
         Ok(Preparation::Ready(value)) => value,
+        Ok(Preparation::ManualCopy { reason, text }) => {
+            let message = format!("{reason}。未写入，可复制下方正文手动填写。");
+            return db.with(|s| s.end_action(id, "failed", &message, &text));
+        }
         Ok(Preparation::Skip(reason)) => {
             return db.with(|s| s.end_action(id, "skipped", &reason, ""));
         }
@@ -405,7 +561,7 @@ pub async fn process_with_focus(
         .is_some_and(|p| p.foreground_available);
     if !db.with(|s| {
         if prepared
-            .table
+            .delivery
             .as_ref()
             .is_some_and(feishu::Delivery::needs_desktop)
         {
@@ -437,7 +593,11 @@ pub async fn process_with_focus(
                 || (work.step().kind.is_desktop() && !work.step().kind.only_observes())
                 || matches!(
                     work.step().kind,
-                    Kind::Ai | Kind::Session | Kind::FeishuTable
+                    Kind::Ai
+                        | Kind::Session
+                        | Kind::FeishuTable
+                        | Kind::FeishuDocument
+                        | Kind::YunxiaoEdit
                 ) {
                 "unknown"
             } else {

@@ -27,7 +27,12 @@ export async function exerciseWeeklyPreview(page, modal, button, fits) {
   await page.evaluate(() => Object.assign(window.automationFixture.plugins, { session: true, feishu: true }));
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
-  await button("Chrome 周报").click();
+  await button("飞书周报").click();
+  const channel = modal.getByRole("combobox", { name: "写入方式" });
+  if (await channel.getAttribute("value") !== "chrome") {
+    await channel.click();
+    await modal.getByRole("option", { name: "Google Chrome（Mac）" }).click();
+  }
   const date = modal.getByLabel("参考日期");
   await date.waitFor();
   await checkReferenceDate(modal, date);

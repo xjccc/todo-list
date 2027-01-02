@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent } from "vue";
-import { acceptsPrevious, actions, isDesktopState, makeStep, mustConfirm, textLabel, type ActionKind, type Step } from "./automation";
+import { acceptsPrevious, actions, isDesktopState, makeStep, mustConfirm, textLabel, yunxiaoEditFields,
+  yunxiaoEditFieldLabel, type ActionKind, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 import { pluginFor, type Plugins } from "./automationPlugins";
 import UiIcon from "./UiIcon.vue";
@@ -8,6 +10,7 @@ import UiSelect from "./UiSelect.vue";
 
 const AutomationSession = defineAsyncComponent(() => import("./AutomationSession.vue"));
 const AutomationDesktop = defineAsyncComponent(() => import("./AutomationDesktop.vue"));
+const aiHint = useAutomationAiHint();
 const props = defineProps<{ plugins?: Plugins; taskId: string; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
@@ -21,12 +24,14 @@ const options = computed(() => (Object.keys(actions) as ActionKind[]).map(value 
   const plugin = pluginFor(value);
   return {
     value, label: actions[value],
-    group: desktopStep(value)?.group ?? (value === "openUrl" || value === "fill" ? "网页" : "消息与服务"),
+    group: desktopStep(value)?.group ?? (["openUrl", "fill", "yunxiaoEdit"].includes(value) ? "网页" : "消息与服务"),
     badge: plugin && !props.plugins?.[plugin] ? "未启用" : undefined,
   };
 }));
 const notes: Partial<Record<ActionKind, string>> = {
+  yunxiaoEdit: "使用已登录云效的 Chrome。每步只写一个字段，手动执行后逐步核对并确认。",
   session: "确认后将指令与所选资料发给会话服务，可能产生费用。回复保存在本机执行记录。",
+  feishuDocument: "预览时核对文档、位置和正文，确认后只追加，不覆盖原文。",
   feishuTable: "只填写核对过的空白行。执行时先预览差异，单独确认后写入并回读。",
   draft: "生成后在执行中心复制，到微信核对联系人并发送。",
   openUrl: "在 Google Chrome 中打开此 HTTPS 地址。",
@@ -41,6 +46,9 @@ function changeKind(kind: ActionKind) {
   const fresh = makeStep(kind);
   if (kind === "session") fresh.app = props.defaultService;
   step.value = fresh;
+}
+function changeField(field: string) {
+  if (step.value.field !== field) step.value = { ...makeStep("yunxiaoEdit"), url: step.value.url, field };
 }
 function insertVariable(variable: string) {
   const value = "{{" + variable + "}}";
@@ -61,7 +69,9 @@ function insertVariable(variable: string) {
     </div>
     <p v-if="inactive" class="caution">请从「执行中心 → 插件」启用对应插件，再编辑此步骤。</p>
     <AutomationDesktop v-else-if="spec" v-model="step" :permission-revision="permissionRevision"/>
-    <AutomationSession v-else-if="step.kind==='session' || step.kind==='feishuTable'" v-model="step" :task-id="taskId" :previous="previous"/>
+    <AutomationSession v-else-if="step.kind==='session' || step.kind==='feishuTable' || step.kind==='feishuDocument'"
+      v-model="step" :task-id="taskId" :previous="previous"/>
+    <p v-if="aiHint && needsProvider(step)" class="ai-setup">{{ aiHint }}</p>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
       <input type="url" required v-model.trim="step.url" placeholder="https://" maxlength="4096" pattern="[Hh][Tt][Tt][Pp][Ss]://.+">
     </label>
@@ -73,7 +83,25 @@ function insertVariable(variable: string) {
       <label>工作项类型 ID<input required v-model.trim="step.typeId" maxlength="128" pattern="[A-Za-z0-9_\-]+"></label>
       <label>负责人用户 ID<input required v-model.trim="step.assignee" maxlength="128" pattern="[A-Za-z0-9_\-]+"></label>
     </template>
-    <template v-if="step.kind==='pipeline'">
+    <template v-if="step.kind==='yunxiaoEdit'">
+      <label>云效任务或缺陷链接
+        <input type="url" required v-model.trim="step.url" placeholder="https://devops.aliyun.com/projex/project/…" maxlength="4096">
+      </label>
+      <label>云效字段
+        <UiSelect label="云效字段" :model-value="step.field" :options="yunxiaoEditFields" @update:model-value="changeField"/>
+      </label>
+      <label v-if="step.field==='effort'">工时登记日
+        <input type="date" v-model="step.target" min="0001-01-01" max="9999-12-31" required>
+      </label>
+      <label :key="step.field">{{ step.field==='status' ? '状态标签' : yunxiaoEditFieldLabel(step.field) }}
+        <input v-if="step.field==='status'" v-model.trim="step.text" placeholder="与云效页面的状态名称一致" maxlength="128" required>
+        <input v-else-if="step.field==='effort'" v-model="step.text" inputmode="numeric" placeholder="例如 30" maxlength="10" required>
+        <input v-else-if="step.field==='plannedStart' || step.field==='plannedFinish'" type="date" v-model="step.text"
+          min="0001-01-01" max="9999-12-31" required>
+        <textarea v-else v-model="step.text" placeholder="仅支持纯文本" rows="3" maxlength="2000" required></textarea>
+      </label>
+    </template>
+    <template v-else-if="step.kind==='pipeline'">
       <label>流水线 ID<input required v-model.trim="step.pipelineId" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="20"></label>
       <label>代码库地址<input type="url" required v-model.trim="step.repo" placeholder="https://" maxlength="2048" pattern="[Hh][Tt][Tt][Pp][Ss]://.+"></label>
       <label>发布标签<input required v-model.trim="step.tag" placeholder="例如 v1.8.0" maxlength="255"></label>

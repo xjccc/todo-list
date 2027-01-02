@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { refreshBrowser, type YunxiaoBrowser } from "./yunxiaoBrowser";
 import { validCalendarDate } from "./tasks";
 
 export interface BugLink {
@@ -13,10 +14,9 @@ export type BugVia = "chrome" | "api";
 export interface BugPreview {
   via: BugVia;
   opened?: boolean;
-  account?: string | null;
-  accountUnavailable?: true;
   blocked?: string | null;
   effortMinutes?: number | null;
+  pasteWorklog?: boolean;
   token: string;
   title: string;
   number: string;
@@ -34,13 +34,19 @@ export interface BugStart {
 }
 
 // Reject alternate hosts, ports, credentials, escaped paths and query strings.
+export function yunxiaoType(value: string) {
+  const match = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(bug|task)\/[a-zA-Z0-9_-]{1,128}$/.exec(value);
+  if (!match) return;
+  return match[1] === "task" ? "任务" : "缺陷";
+}
+
 export function isBugUrl(value: string) {
-  return /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/bug\/[a-zA-Z0-9_-]{1,128}$/.test(value);
+  return yunxiaoType(value) !== undefined;
 }
 
 // Only an intentional full-link paste can authorize automatic linking. Draft restoration and
 // inserting a URL into other text must never contact the browser.
-export function takeBugPaste(event: ClipboardEvent): string | undefined {
+export function takeBugPaste(event: ClipboardEvent) {
   const input = event.currentTarget;
   if (!navigator.platform.startsWith("Mac") || !event.isTrusted || event.defaultPrevented
       || !event.cancelable || document.visibilityState !== "visible" || !document.hasFocus()
@@ -50,7 +56,7 @@ export function takeBugPaste(event: ClipboardEvent): string | undefined {
   const url = event.clipboardData?.getData("text/plain").trim();
   if (!url || !isBugUrl(url)) return;
   event.preventDefault();
-  return url;
+  return { url, browser: refreshBrowser() };
 }
 
 function text(value: unknown): value is string {
@@ -73,16 +79,13 @@ function isPreview(value: unknown, via: BugVia): value is BugPreview {
   if ("windows" in value || "requestId" in value || "partial" in value) return false;
   if ("opened" in value && (via !== "chrome" || typeof value.opened !== "boolean")) return false;
   const blocked = "blocked" in value ? value.blocked : null;
-  const account = "account" in value ? value.account : null;
   const effort = "effortMinutes" in value ? value.effortMinutes : null;
-  const unnamed = "accountUnavailable" in value;
-  if (unnamed && (value.accountUnavailable !== true || via !== "chrome" || account !== "")) return false;
-  if (account != null && typeof account !== "string") return false;
   if (effort != null && (typeof effort !== "number" || !Number.isSafeInteger(effort) || effort < 0)) return false;
+  if ("pasteWorklog" in value && (typeof value.pasteWorklog !== "boolean" || via !== "chrome"
+    || (value.pasteWorklog && (effort == null || blocked != null)))) return false;
   if (blocked != null) {
     if (via !== "chrome" || !text(blocked) || value.token !== "") return false;
-  } else if (!text(value.token) || !/^[0-9a-f]{32}$/.test(value.token)
-      || (via === "chrome" && !text(account))) {
+  } else if (!text(value.token) || !/^[0-9a-f]{32}$/.test(value.token)) {
     return false;
   }
   return "title" in value && text(value.title) && "number" in value && text(value.number)
@@ -151,21 +154,29 @@ function isWindowPrompt(value: unknown): value is WindowPrompt {
 
 type BugFlow = "manual" | "mainPaste" | "quickPaste";
 
-export async function previewBug(url: string, via: BugVia, choice?: WindowChoice, flow: BugFlow = "manual") {
-  if (!isBugUrl(url)) throw "请粘贴完整的云效缺陷地址。";
-  if (flow !== "manual" && via !== "chrome") throw "粘贴联动仅支持 Chrome。";
-  const target = choice ? { windowChoice: { requestId: choice.requestId, index: choice.index } } : {};
+export async function previewBug(url: string, via: BugVia, browser: YunxiaoBrowser | null, choice?: WindowChoice, flow: BugFlow = "manual") {
+  const type = yunxiaoType(url);
+  if (!type) throw "请粘贴完整的云效任务或缺陷地址。";
+  if (flow !== "manual" && via !== "chrome") throw "粘贴联动仅支持浏览器。";
+  if (via === "chrome" && !browser) throw "请先选择云效浏览器。";
+  const target = {
+    ...(choice && { windowChoice: { requestId: choice.requestId, index: choice.index } }),
+    ...(via === "chrome" && browser !== "chrome" && { browser }),
+  };
   const result = flow === "mainPaste"
     ? await invoke<unknown>("main_yunxiao_preview", { url, ...target })
     : await invoke<unknown>("quick_yunxiao_preview", { url, via, ...target, ...(flow === "quickPaste" && { paste: true }) });
   if (via === "chrome" && !choice && isWindowPrompt(result)) return result;
   if (!isPreview(result, via) || (choice?.existingTab && (result.opened !== false || !result.blocked))) {
-    throw "云效缺陷信息不完整，请重新读取。";
+    throw `云效${type}信息不完整，请重新读取。`;
   }
-  if (flow !== "manual" && !result.blocked &&
-      (typeof result.opened !== "boolean" || result.startStatus !== "处理中" || result.doneStatus !== "已完成"
-        || result.status === result.doneStatus || !("plannedStart" in result) || !("plannedFinish" in result))) {
-    throw "未能核对缺陷状态、日期或来源，本次未联动。";
+  if (flow === "manual" && result.pasteWorklog !== undefined) throw "云效授权范围异常，请重新读取。";
+  if (result.blocked) return result;
+  const validStart = result.startStatus === "处理中" || (type === "任务" && result.startStatus === "进行中");
+  const incompletePaste = flow !== "manual" && (typeof result.opened !== "boolean" || typeof result.pasteWorklog !== "boolean"
+    || !("plannedStart" in result) || !("plannedFinish" in result));
+  if (!validStart || result.doneStatus !== "已完成" || result.status === result.doneStatus || incompletePaste) {
+    throw `未能核对${type}状态、日期或来源，本次未联动。`;
   }
   return result;
 }

@@ -3,8 +3,130 @@ import assert from "node:assert/strict";
 export async function checkPortableTemplates(server) {
   const { exportTemplate, parseTemplate, newTemplate, isTemplateDescription, summarizeStep } =
     await server.ssrLoadModule("/src/templateTransfer.ts");
-  const { makeRule, makeStep, actions } = await server.ssrLoadModule("/src/automation.ts");
-  const { weeklyDraft } = await server.ssrLoadModule("/src/sessionSteps.ts");
+  const { makeRule, makeStep, actions, yunxiaoEditIssue, mustConfirm, needsConnection, acceptsPrevious } =
+    await server.ssrLoadModule("/src/automation.ts");
+  const { pluginIssue } = await server.ssrLoadModule("/src/automationPlugins.ts");
+  const url = "https://devops.aliyun.com/projex/project/proj_1/task/T-9";
+  const edit = { ...makeStep("yunxiaoEdit"), url, text: "进行中" };
+  assert.deepEqual([edit.field, edit.confirm, edit.via, edit.target], ["status", true, "chrome", ""]);
+  assert.equal(mustConfirm(edit.kind), true);
+  assert.equal(acceptsPrevious(edit.kind, "session"), false);
+  assert.equal(needsConnection({ steps: [edit], workitemId: "" }), false);
+  assert.equal(pluginIssue({ desktop: false, session: false, feishu: false }, [edit]), "");
+  const log = { ...edit, field: "effort", text: "35", target: "2028-02-29" };
+  const edits = [edit, log, { ...edit, field: "plannedStart", text: "2028-02-29" },
+    { ...edit, field: "plannedFinish", text: "2028-03-01" }, { ...edit, field: "description", text: "验收\n清单" },
+    { ...edit, field: "comment", text: "联调通过", url: url.replace("/task/", "/bug/") }];
+  for (const step of edits) assert.equal(yunxiaoEditIssue(step), "");
+  for (const patch of [{ confirm: false }, { via: "edge" }, { field: "title" }, { field: "constructor" },
+    { app: "Chrome" }, { target: log.target }, { text: "状态\n评论" }, { text: "字".repeat(129) },
+    { field: "plannedFinish", text: "2027-02-29" }, { field: "description", text: "{{待办.标题}}" },
+    { field: "comment", text: "a\u0000b" }, { field: "comment", text: " a" }, { field: "comment", text: "a".repeat(2001) },
+    { url: url + "?query" }, { url: url + "#x" }, { url: url.replace("aliyun.com", "aliyun.com.example") },
+    { url: url.replace("/task/", "/story/") }, { source: "week" }]) assert.ok(yunxiaoEditIssue({ ...edit, ...patch }));
+  for (const text of ["0", "-1", "01", "1.5", "1e2", "4294967296", 22]) assert.ok(yunxiaoEditIssue({ ...log, text }));
+  for (const target of ["", "2027-02-29", "2026-1-2"]) assert.ok(yunxiaoEditIssue({ ...log, target }));
+  const rule = { ...makeRule(null), trigger: "manual", steps: edits };
+  for (const withText of [false, true]) {
+    const content = exportTemplate(rule, withText);
+    assert.doesNotMatch(content, /devops\.aliyun|"confirm"/);
+    if (!withText) assert.doesNotMatch(content, /进行中|联调通过|2028|"target"|"text"/);
+    const plan = parseTemplate(content);
+    assert.deepEqual(plan.steps, edits.map(step => ({ ...step, url: "", text: withText ? step.text : "", target: withText ? step.target : "" })));
+    const summary = summarizeStep(plan.steps[1]);
+    assert.match(summary.title, /Chrome.*登记工时/);
+    assert.ok(summary.missing.includes("云效任务或缺陷链接"));
+    assert.equal(summary.missing.includes("工时登记日"), !withText);
+  }
+  const shared = JSON.parse(exportTemplate(rule, true));
+  assert.throws(() => parseTemplate(JSON.stringify({ ...shared, trigger: "due" })), /手动/);
+  for (const patch of [{ url }, { confirm: true }, { via: "edge" }, { target: log.target }, { field: undefined },
+    { field: "unexpected" }, { field: "plannedStart", text: "2027-02-29" }, { field: "effort", text: "-1" }]) {
+    const steps = [{ ...shared.steps[0], ...patch }];
+    assert.throws(() => parseTemplate(JSON.stringify({ ...shared, steps })));
+  }
+  const { builtinDraft, defaultTableChannel, weeklyDraft, sessionIssue } = await server.ssrLoadModule("/src/sessionSteps.ts");
+  const doc = { ...makeStep("feishuDocument"), url: "https://team.feishu.cn/docx/demo", text: "进度\n联调" };
+  assert.equal(defaultTableChannel(), "cli", "Node SSR can report MacIntel without a browser window");
+  assert.ok(!Object.hasOwn(doc, "via"));
+  assert.equal(sessionIssue(doc), "");
+  assert.match(sessionIssue({...doc, text:"甲\n".repeat(50)}), /50 段/);
+  assert.match(sessionIssue({...doc, text:"甲\t乙"}), /控制字符/);
+  const wiki = "https://team.feishu.cn/wiki/demo";
+  const fixed = builtinDraft("fixed", "provider", "cli");
+  assert.equal(fixed.trigger, "manual");
+  assert.deepEqual(fixed.steps, [{ ...makeStep("feishuTable", "chrome"), field: weeklyDraft("codex", "cli").steps[1].field }]);
+  const local = { ...fixed.steps[0], url: wiki, text: "本周工作|示例甲||接口联调|\n下周计划|示例甲||验收|" };
+  assert.equal(pluginIssue({ desktop: false, session: false, feishu: true }, [local]), "");
+  assert.equal(sessionIssue(local), "");
+  assert.ok(sessionIssue(local, "session"));
+  for (const patch of [{ via: undefined }, { confirm: false }, { text: "" }, { text: "本周工作|示例甲||缺列" },
+    { text: "本周工作||||" }, { text: "其他|甲|||" }, { text: "本周工作|甲||{{待办.标题}}|" },
+    { text: "本周工作|甲||＝1|" }, { text: "本周工作|甲|||\n本周工作|甲|||" }])
+    assert.ok(sessionIssue({ ...local, ...patch }));
+  for (const withText of [false, true])
+    assert.throws(() => exportTemplate({ ...makeRule(null), ...fixed, steps: [local] }, withText), /固定内容/);
+  const injected = { kind: local.kind, via: local.via, field: local.field, text: local.text };
+  for (const steps of [[injected], [{ kind: "session", app: "provider" }, injected]])
+    assert.throws(() => parseTemplate(JSON.stringify({ ...shared, steps })), /不支持的字段/);
+  const sheet = { ...makeStep("feishuTable"), via: "chrome", url: wiki, field: "事项|进展\n会议结论" };
+  assert.equal(sessionIssue(sheet, "session"), "");
+  assert.match(sessionIssue({ ...sheet, url: doc.url }, "session"), /知识库/);
+  for (const url of [wiki, doc.url]) assert.equal(sessionIssue({ ...doc, via: "chrome", url }), "");
+  for (const url of [doc.url + "?x=1", wiki + "#link", "https://team.feishu.cn/sheets/demo"])
+    assert.match(sessionIssue({ ...doc, via: "chrome", url }), /链接/);
+  assert.match(sessionIssue({ ...doc, via: "edge" }), /写入方式/);
+
+  // Keep browser mocks synchronous and scoped to creation and import.
+  assert.equal(typeof window, "undefined");
+  try {
+    globalThis.window = { navigator: { platform: "Win32" } };
+    assert.equal(defaultTableChannel(), "cli");
+    window.navigator.platform = "MacIntel";
+    assert.equal(defaultTableChannel(), "chrome");
+    for (const kind of ["feishuDocument", "feishuTable"]) assert.equal(makeStep(kind).via, "chrome");
+    assert.ok(!Object.hasOwn(makeStep("session"), "via"));
+    assert.ok(!Object.hasOwn(makeRule(null, { ...makeRule(null), steps: [doc] }).steps[0], "via"));
+    for (const channel of ["chrome", "cli"]) {
+      const document = builtinDraft("document", "provider", channel);
+      const table = builtinDraft("table", "provider", channel);
+      const weekly = builtinDraft("weekly", "provider", channel);
+      assert.deepEqual(document.steps.map(step => step.kind), ["feishuDocument"]);
+      assert.equal(document.steps[0].text, "");
+      assert.deepEqual(table.steps.map(step => step.kind), ["session", "feishuTable"]);
+      assert.deepEqual(table.steps[0], { ...makeStep("session"), app: "provider" });
+      assert.equal(table.steps[1].app, "");
+      assert.equal(table.steps[1].target, "");
+      assert.deepEqual(weekly, weeklyDraft("provider", channel));
+      assert.equal(weekly.steps[0].source, "week");
+      Object.assign(document.steps[0], { url: doc.url, app: "私有标题", text: doc.text });
+      for (const draft of [document, table, weekly]) {
+        assert.equal(draft.trigger, "manual");
+        assert.ok(draft.steps.every(step => step.confirm));
+        for (const withText of [false, true]) {
+          const content = exportTemplate({ ...makeRule(null), ...draft }, withText);
+          assert.doesNotMatch(content, /team\.feishu|私有标题/);
+          const last = parseTemplate(content).steps.at(-1);
+          for (const step of [draft.steps.at(-1), JSON.parse(content).steps.at(-1), last]) {
+            if (channel === "chrome") assert.equal(step.via, "chrome");
+            else assert.ok(!Object.hasOwn(step, "via"));
+          }
+          assert.match(summarizeStep(last).title, channel === "chrome" ? /Chrome/ : /飞书 CLI/);
+          if (draft === document) assert.equal(last.text, withText ? doc.text : "");
+        }
+      }
+    }
+  } finally {
+    delete globalThis.window;
+  }
+  const portable = JSON.parse(exportTemplate({ ...makeRule(null), steps: [doc] }, false));
+  for (const via of ["cli", "edge", null]) {
+    portable.steps[0].via = via;
+    assert.throws(() => parseTemplate(JSON.stringify(portable)), /写入方式/);
+  }
+  portable.steps = [{ kind: "openUrl", via: "chrome" }];
+  assert.throws(() => parseTemplate(JSON.stringify(portable)), /不支持的字段/);
+
   for (const text of ["每周五按业务成果整理周报", "在「笔记」填入{{待办.标题}}", "打开 https://example.org",
     "打开[https://example.org/task](https://example.org/task)", "整理{{周日}}-周报"]) {
     assert.equal(isTemplateDescription(text), true, text);
@@ -33,6 +155,7 @@ export async function checkPortableTemplates(server) {
     }
     for (const kind of Object.keys(actions)) {
       const rule = { ...makeRule(null), workitemId: "original-item", requireStatus: "原状态", steps: [makeStep(kind)] };
+      if (kind === "yunxiaoEdit") rule.trigger = "manual";
       if (kind === "feishuTable") rule.steps.unshift(makeStep("session"));
       const content = exportTemplate(rule, withText);
       assert.doesNotMatch(content, /original-item|原状态/);
@@ -76,7 +199,9 @@ export async function exerciseTemplateTransfer(page, modal, button, fits) {
     const preview = await modal.locator("section").innerText();
     assert.match(preview, /用 Codex CLI 新建会话/);
     assert.match(preview, /通过 Chrome 填写飞书表格/);
-    assert.match(preview, /需补充飞书链接、文档内标题/);
+    assert.match(preview, /需补充飞书链接/);
+    assert.match(preview, /定位标题可选，留空时须有唯一表格/);
+    assert.doesNotMatch(preview, /需补充飞书链接、文档内标题/);
     assert.doesNotMatch(preview, /内部关键词|本周私有资料|原成员姓名|team\.feishu|2026-12-27/);
     assert.equal(preview.includes(original.steps[0].text), includeText);
     assert.equal(preview.includes("需补充会话指令"), !includeText);

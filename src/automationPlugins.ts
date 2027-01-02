@@ -11,7 +11,7 @@ export const pluginLabels = {
 export function pluginFor(kind: ActionKind): keyof Plugins | undefined {
   if (isDesktop(kind)) return "desktop";
   if (kind === "session") return "session";
-  if (kind === "feishuTable") return "feishu";
+  if (kind === "feishuTable" || kind === "feishuDocument") return "feishu";
 }
 
 export function pluginIssue(plugins: Plugins | undefined, steps: readonly Step[]) {

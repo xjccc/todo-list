@@ -1,21 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AiConfig } from "./assistant";
-import { operationId, wallMinutes, type Task } from "./tasks";
+import { operationId, validCalendarDate, wallMinutes, type Task } from "./tasks";
 
 import { desktopLabels, desktopStep, isDesktop, type DesktopKind } from "./desktopSteps";
-import { isBugLink, type BugLink } from "./yunxiao";
+import { isBugLink, isBugUrl, type BugLink } from "./yunxiao";
 export { isDesktop, type DesktopKind };
 
 export const actions = {
   openUrl: "打开网页", fill: "Chrome 预填表单", ...desktopLabels,
   draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
-  session: "新建 AI 会话", feishuTable: "填写飞书表格",
+  session: "新建 AI 会话", feishuTable: "填写飞书表格", feishuDocument: "追加飞书正文", yunxiaoEdit: "编辑云效工作项",
   createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
 } as const;
 export type ActionKind = keyof typeof actions;
 const textLabels: Partial<Record<ActionKind, string>> = {
-  draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词", session: "会话指令",
+  feishuDocument: "追加内容", draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词", session: "会话指令",
   createWorkitem: "工作项标题", fill: "填写内容",
 };
 export function textLabel(kind: ActionKind) {
@@ -142,8 +142,11 @@ export const automation = {
     return result;
   },
   pending: () => invoke<number>("automation_pending"),
-  save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null) =>
-    invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask }),
+  save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null, runNow = false) =>
+    invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask, ...(runNow && { executionId: operationId() }) }),
+  runYunxiao: (rule: Rule) => invoke<void>("automation_start", {
+    ruleId: rule.id, expected: rule, executionId: operationId(),
+  }),
   remove: (expected: Rule) => invoke<void>("automation_delete", { expected }),
   async recheck(run: Run) {
     const result = await invoke<unknown>("automation_recheck", { id: run.id, expectedDetail: run.detail });
@@ -202,7 +205,7 @@ export function needsDesktopPermission(step: Step) {
 }
 
 export function acceptsPrevious(kind: ActionKind, previous?: ActionKind) {
-  if (!previous || kind === "feishuTable") return false;
+  if (!previous || kind === "feishuTable" || kind === "yunxiaoEdit") return false;
   if (previous === "appRead") return kind === "appFill" || kind === "appRequire" || kind === "session";
   return !isDesktop(kind) || !!desktopStep(kind)?.parameter?.variables;
 }
@@ -259,14 +262,72 @@ async function desktopPreflight(plan: readonly (Step | undefined)[]): Promise<(D
 
 export function mustConfirm(kind: ActionKind) {
   return isDesktop(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill"
-    || kind === "ai" || kind === "session" || kind === "feishuTable";
+    || kind === "ai" || kind === "session" || kind === "feishuTable" || kind === "feishuDocument" || kind === "yunxiaoEdit";
 }
 
-export function makeStep(kind: ActionKind): Step {
-  const useTitle = kind !== "session" && (textLabels[kind] || kind === "appFill");
+export const yunxiaoEditFields = [
+  { value: "status", label: "状态" },
+  { value: "plannedStart", label: "计划开始日期" },
+  { value: "plannedFinish", label: "计划完成日期" },
+  { value: "effort", label: "登记工时（分钟）" },
+  { value: "description", label: "追加描述" },
+  { value: "comment", label: "发布评论" },
+] as const;
+
+export function yunxiaoEditFieldLabel(field: string) {
+  return yunxiaoEditFields.find(item => item.value === field)?.label ?? "云效字段";
+}
+
+export function canRunYunxiaoTogether(rule: Rule): boolean {
+  return rule.enabled && !!rule.taskId && rule.trigger === "manual" && rule.offsetMinutes === 0
+    && !rule.workitemId && !rule.requireStatus && rule.steps.length > 0 && rule.steps.length <= 8
+    && rule.steps.every(step => step.kind === "yunxiaoEdit" && step.url === rule.steps[0].url && !yunxiaoEditIssue(step))
+    && new Set(rule.steps.map(step => step.field)).size === rule.steps.length;
+}
+
+export function yunxiaoEditIssue(step: Step, portable = false): string {
+  if (step.kind !== "yunxiaoEdit") return "";
+  if (step.confirm !== true) return "云效编辑必须逐步确认";
+  if (!portable && (typeof step.url !== "string" || !isBugUrl(step.url)))
+    return "请粘贴完整的云效任务或缺陷链接，不含参数或锚点";
+  if (!yunxiaoEditFields.some(item => item.value === step.field)) return "请选择云效字段";
+  if ((step.via !== undefined && step.via !== "chrome") || step.source !== undefined || step.sourceIds !== undefined || step.material
+    || step.app || step.projectId || step.typeId || step.assignee || step.pipelineId || step.repo || step.tag)
+    return "云效编辑包含无关参数";
+  if (step.field === "effort") {
+    if (!(portable && step.target === "") && (typeof step.target !== "string" || !validCalendarDate(step.target)))
+      return "请填写有效的工时登记日（YYYY-MM-DD）";
+  } else if (step.target !== "") return "只有登记工时可以填写登记日";
+  const value = step.text;
+  if (portable && value === "") return "";
+  if (typeof value !== "string" || !value.trim() || Array.from(value).length > 2000
+    || /\{\{|[\p{Cc}\p{Cs}\u2028-\u202e\u2066-\u2069]/u.test(value.replace(/[\n\t]/g, "")))
+    return "请填写 1 至 2000 字的纯文本，不支持变量或控制字符";
+  if (step.field === "status" && (value !== value.trim() || /[\n\t]/.test(value) || Array.from(value).length > 128))
+    return "请填写单行状态标签，最多 128 字";
+  if ((step.field === "description" || step.field === "comment") && value.trim() !== value)
+    return "请移除描述或评论首尾的空白";
+  if ((step.field === "plannedStart" || step.field === "plannedFinish") && !validCalendarDate(value))
+    return "请填写有效的计划日期（YYYY-MM-DD）";
+  if (step.field === "effort" && (!/^[1-9][0-9]*$/.test(value) || Number(value) > 4294967295))
+    return "登记工时需为正整数分钟";
+  return "";
+}
+
+export type TableChannel = "chrome" | "cli";
+
+export function defaultTableChannel(): TableChannel {
+  return typeof window !== "undefined" && window.navigator?.platform?.startsWith("Mac") ? "chrome" : "cli";
+}
+
+export function makeStep(kind: ActionKind, channel?: TableChannel): Step {
+  const useTitle = kind !== "session" && kind !== "feishuDocument" && (textLabels[kind] || kind === "appFill");
+  const useChrome = kind === "yunxiaoEdit" || ((kind === "feishuDocument" || kind === "feishuTable")
+    && (channel ?? defaultTableChannel()) === "chrome");
   return {
     kind, confirm: kind !== "draft", text: useTitle ? "{{待办.标题}}" : "",
-    app: kind === "session" ? "codex" : "", target: "", url: "", field: "",
+    ...(useChrome ? { via: "chrome" } : {}),
+    app: kind === "session" ? "codex" : "", target: "", url: "", field: kind === "yunxiaoEdit" ? "status" : "",
     projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
   };
 }

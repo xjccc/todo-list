@@ -2,7 +2,7 @@
 //! sequence when a clause is ambiguous, and never fall back to a network call.
 use crate::{
     automation_ai::Draft,
-    automation_plan::{Kind, SessionSource, Step, Trigger},
+    automation_plan::{Kind, SessionSource, Step, TableChannel, Trigger},
     storage::Result,
 };
 
@@ -74,6 +74,20 @@ fn unquoted(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
         quote = closing(c);
         quote.is_none()
     })
+}
+
+// Never concatenate the parts around a quoted literal into a new destination.
+pub(crate) fn outside_quotes(input: &str) -> String {
+    let mut result = String::new();
+    let mut next = 0;
+    for (i, c) in unquoted(input) {
+        if i != next {
+            result.push(' ');
+        }
+        result.push(c);
+        next = i + c.len_utf8();
+    }
+    result
 }
 
 fn clauses(input: &str) -> Vec<&str> {
@@ -396,6 +410,31 @@ fn session_action(input: &str) -> Result<Option<Step>> {
             return Ok(Some(step));
         }
     }
+    let chrome_doc = input.strip_prefix("用 Chrome 追加飞书正文");
+    let cli_doc = input.strip_prefix("用飞书 CLI 追加飞书正文");
+    if let Some(params) = chrome_doc
+        .or(cli_doc)
+        .or_else(|| input.strip_prefix("追加飞书正文"))
+    {
+        let (url, mut rest) = quoted(params)?;
+        let mut step = new_step(Kind::FeishuDocument);
+        if chrome_doc.is_some() || (cfg!(target_os = "macos") && cli_doc.is_none()) {
+            step.via = Some(crate::automation_plan::TableChannel::Chrome);
+        }
+        step.url = url.into();
+        if let Some(value) = rest.strip_prefix("标题") {
+            let (heading, tail) = quoted(value)?;
+            step.app = heading.into();
+            rest = tail;
+        }
+        let (body, tail) = quoted(rest.strip_prefix("内容").ok_or(UNRECOGNIZED)?)?;
+        if !tail.is_empty() {
+            return Err(UNRECOGNIZED.into());
+        }
+        step.text = body.into();
+        step.validate()?;
+        return Ok(Some(step));
+    }
     let chrome = input.strip_prefix("用 Chrome 填写飞书表格");
     if let Some(params) = chrome.or_else(|| input.strip_prefix("填写飞书表格")) {
         let (url, mut rest) = quoted(params)?;
@@ -407,12 +446,15 @@ fn session_action(input: &str) -> Result<Option<Step>> {
             step.target = title.into();
             rest = tail;
         }
-        let (heading, tail) = quoted(rest.strip_prefix("标题").ok_or(UNRECOGNIZED)?)?;
-        step.app = heading.into();
-        step.field = if tail.is_empty() {
+        if let Some(value) = rest.strip_prefix("标题") {
+            let (heading, tail) = quoted(value)?;
+            step.app = heading.into();
+            rest = tail;
+        }
+        step.field = if rest.is_empty() {
             "项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划".into()
         } else {
-            let (headers, tail) = quoted(tail.strip_prefix("列").ok_or(UNRECOGNIZED)?)?;
+            let (headers, tail) = quoted(rest.strip_prefix("列").ok_or(UNRECOGNIZED)?)?;
             let (sections, tail) = quoted(tail.strip_prefix("分区").ok_or(UNRECOGNIZED)?)?;
             if !tail.is_empty() {
                 return Err(UNRECOGNIZED.into());
@@ -425,12 +467,238 @@ fn session_action(input: &str) -> Result<Option<Step>> {
     Ok(None)
 }
 
+fn yunxiao_action(url: &str, input: &str) -> Result<Step> {
+    let mut step = new_step(Kind::YunxiaoEdit);
+    step.via = Some(TableChannel::Chrome);
+    step.url = url.into();
+    let input = input
+        .strip_prefix("然后")
+        .or_else(|| input.strip_prefix('再'))
+        .unwrap_or(input)
+        .trim_start();
+    let (field, raw) = [
+        ("在描述中添加", "description"),
+        ("追加描述", "description"),
+        ("点击评论也添加", "comment"),
+        ("点击评论添加", "comment"),
+        ("添加评论", "comment"),
+        ("状态改为", "status"),
+        ("计划开始日期设为", "plannedStart"),
+        ("计划完成日期设为", "plannedFinish"),
+        ("登记工时", "effort"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, field)| input.strip_prefix(prefix).map(|s| (field, s.trim())))
+    .ok_or(UNRECOGNIZED)?;
+    step.field = field.into();
+    step.text = match field {
+        "effort" => {
+            let (minutes, rest) = raw.split_once("分钟").ok_or(UNRECOGNIZED)?;
+            let day = rest
+                .trim_start()
+                .strip_prefix("登记日")
+                .ok_or(UNRECOGNIZED)?;
+            step.target = value(day)?.into();
+            value(minutes)?
+        }
+        "plannedStart" | "plannedFinish" => value(raw)?,
+        _ => {
+            let (literal, rest) = quoted(raw)?;
+            if !rest.is_empty() {
+                return Err(UNRECOGNIZED.into());
+            }
+            literal
+        }
+    }
+    .into();
+    step.validate_yunxiao()?;
+    Ok(step)
+}
+
+// AI may recognize additional wording, but every value must be independently
+// recoverable from its own clause. Never search the whole prompt for a value.
+fn requested_edit(url: &str, clause: &str) -> Result<Step> {
+    if let Ok(step) = yunxiao_action(url, clause) {
+        return Ok(step);
+    }
+    let clause = clause
+        .strip_prefix("然后")
+        .or_else(|| clause.strip_prefix('再'))
+        .unwrap_or(clause)
+        .trim_start();
+    let mut step = new_step(Kind::YunxiaoEdit);
+    step.via = Some(TableChannel::Chrome);
+    step.url = url.into();
+    if let Some(rest) = clause.strip_prefix("登记")
+        && let Some((day, minutes)) = rest.split_once("的工时")
+    {
+        step.field = "effort".into();
+        step.target = value(day)?.into();
+        step.text = value(minutes.strip_suffix("分钟").ok_or(UNRECOGNIZED)?)?.into();
+    } else {
+        let (field, raw) = [
+            ("在描述中添加", "description"),
+            ("在描述里添加", "description"),
+            ("描述中添加", "description"),
+            ("描述里添加", "description"),
+            ("追加描述", "description"),
+            ("描述追加", "description"),
+            ("点击评论也添加", "comment"),
+            ("点击评论添加", "comment"),
+            ("添加评论", "comment"),
+            ("发表评论", "comment"),
+            ("评论", "comment"),
+            ("状态改为", "status"),
+            ("状态设为", "status"),
+            ("计划开始日期改为", "plannedStart"),
+            ("计划开始设为", "plannedStart"),
+            ("计划完成日期改为", "plannedFinish"),
+            ("计划完成设为", "plannedFinish"),
+        ]
+        .into_iter()
+        .find_map(|(verb, field)| {
+            clause
+                .strip_prefix(verb)
+                .map(|raw| (field, raw.trim_start()))
+        })
+        .ok_or(UNRECOGNIZED)?;
+        let raw = raw.strip_prefix(['：', ':']).unwrap_or(raw).trim_start();
+        step.field = field.into();
+        step.text = value(raw)?.into();
+    }
+    step.validate_yunxiao()?;
+    Ok(step)
+}
+
+// Both a bare URL and a Markdown destination are checked by mentions_link.
+// Consume only the leading target, leaving quoted text (including URLs) intact.
+fn after_item<'a>(input: &'a str, url: &str) -> Option<&'a str> {
+    let input = input.trim_start();
+    let input = [
+        "请帮我在",
+        "请帮我给",
+        "帮我在",
+        "帮我给",
+        "请在",
+        "请给",
+        "打开",
+        "在",
+        "给",
+        "请",
+    ]
+    .into_iter()
+    .find_map(|p| input.strip_prefix(p))
+    .unwrap_or(input)
+    .trim_start();
+    let rest = if let Some(label) = input.strip_prefix('[') {
+        label
+            .split_once("](")?
+            .1
+            .strip_prefix(url)?
+            .strip_prefix(')')?
+    } else {
+        input.strip_prefix(url)?
+    }
+    .trim_start();
+    Some(rest.strip_prefix('中').unwrap_or(rest).trim_start())
+}
+
+pub(crate) fn check_yunxiao_literals(description: &str, steps: &[Step]) -> Result<()> {
+    const MISMATCH: &str = "无法逐项核对云效原文，请按顺序明确字段、内容和登记日，或手动编排";
+    let first = steps
+        .iter()
+        .find(|s| s.kind == Kind::YunxiaoEdit)
+        .ok_or(MISMATCH)?;
+    let url = first.url.as_str();
+    let body = after_item(description, url).ok_or(MISMATCH)?;
+    let mut proposed = steps.iter();
+    let mut parts = clauses(body).into_iter();
+    while let Some(clause) = parts.next() {
+        if clause
+            .strip_prefix("目标仍为")
+            .is_some_and(|s| s.trim() == url)
+        {
+            continue;
+        }
+        let Some(step) = proposed.next() else {
+            return Err(MISMATCH.into());
+        };
+        if step.kind == Kind::Session {
+            let table = proposed
+                .next()
+                .filter(|s| s.kind == Kind::FeishuTable)
+                .ok_or(MISMATCH)?;
+            let report = match clause.strip_prefix('再').unwrap_or(clause) {
+                "整理本周待办" | "整理本周工作" => parts.next().ok_or(MISMATCH)?,
+                _ => clause,
+            };
+            let intent = outside_quotes(report);
+            if table.url.is_empty()
+                || !intent.contains(&table.url)
+                || !crate::automation_ai::requests_table(&intent)
+                || ["描述", "评论", "登记", "状态", "计划开始", "计划完成"]
+                    .iter()
+                    .any(|word| intent.contains(word))
+            {
+                return Err(MISMATCH.into());
+            }
+            continue;
+        }
+        let expected = requested_edit(url, clause).map_err(|_| MISMATCH)?;
+        if *step != expected {
+            return Err(MISMATCH.into());
+        }
+    }
+    if proposed.next().is_some() {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
+}
+
+// Consume the complete edit request before the general URL and desktop grammars.
+// In particular, “点击评论” must never become a separate click on the active app.
+fn yunxiao_draft(body: &str, trigger: Trigger) -> Result<Option<Draft>> {
+    let body = body.trim_start_matches([' ', '，', '。', '\n', '；']);
+    let body = body.strip_prefix("打开").unwrap_or(body).trim_start();
+    if !body.starts_with("https://devops.aliyun.com/") {
+        return Ok(None);
+    }
+    let Some(end) = body.find(|c: char| c.is_whitespace() || "，。；→".contains(c)) else {
+        return Ok(None);
+    };
+    let (url, rest) = body.split_at(end);
+    let parts = clauses(rest);
+    if parts.is_empty() || parts.iter().all(|part| part.starts_with("https://")) {
+        return Ok(None);
+    }
+    if trigger != Trigger::Manual {
+        return Err("编辑云效工作项仅支持手动执行，请调整描述或选择用 AI 起草。".into());
+    }
+    if parts.len() > 8 {
+        return Err("每个操作最多 8 步".into());
+    }
+    let steps = parts
+        .into_iter()
+        .map(|part| yunxiao_action(url, part))
+        .collect::<Result<Vec<_>>>()
+        .map_err(|_| UNRECOGNIZED)?;
+    Ok(Some(Draft {
+        name: "编辑云效工作项".into(),
+        trigger,
+        offset_minutes: 0,
+        steps,
+    }))
+}
+
 pub fn parse(prompt: &str) -> Result<Draft> {
     let input = prompt.trim();
     if input.is_empty() || input.chars().count() > 2000 || input.contains('\0') {
         return Err("描述需为 1 至 2000 字".into());
     }
     let (trigger, offset_minutes, body) = timing(input)?;
+    if let Some(draft) = yunxiao_draft(body, trigger)? {
+        return Ok(draft);
+    }
     let mut current = "";
     let mut steps = Vec::new();
     for clause in clauses(body) {
@@ -484,6 +752,7 @@ pub fn parse(prompt: &str) -> Result<Draft> {
         }
         Kind::Session if first.app == "codex" => "新建 Codex 会话".into(),
         Kind::Session => "新建 AI 会话".into(),
+        Kind::FeishuDocument => "追加飞书正文".into(),
         Kind::OpenUrl => "打开网页".into(),
         Kind::AppClipboardSet => "写入剪贴板".into(),
         Kind::AppClipboardClear => "清空剪贴板".into(),
@@ -505,6 +774,58 @@ pub fn parse(prompt: &str) -> Result<Draft> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yunxiao_notes_keep_the_same_url_order_and_literal_text() {
+        for category in ["task", "bug"] {
+            let url = format!("https://devops.aliyun.com/projex/project/p/{category}/a-1");
+            let prompt = format!("{url} 在描述中添加「测试」，点击评论也添加「测试」");
+            let draft = parse(&prompt).unwrap();
+            assert_eq!((draft.trigger, draft.offset_minutes), (Trigger::Manual, 0));
+            assert_eq!(draft.steps.len(), 2);
+            for (step, field) in draft.steps.iter().zip(["description", "comment"]) {
+                assert_eq!(step.kind, Kind::YunxiaoEdit);
+                assert_eq!(step.via, Some(TableChannel::Chrome));
+                assert!(step.confirm && step.target.is_empty() && step.app.is_empty());
+                assert_eq!(step.url, url);
+                assert_eq!(step.field, field);
+                assert_eq!(step.text, "测试");
+            }
+            let ai = crate::automation_ai::parse(&serde_json::to_string(&draft).unwrap()).unwrap();
+            ai.check_request(&prompt).unwrap();
+            assert_eq!(ai.steps, draft.steps);
+            assert_eq!(parse(&url).unwrap().steps[0].kind, Kind::OpenUrl);
+            let draft = parse(&format!(
+                "手动执行，{url}\n追加描述“保存，再点击。”；再添加评论「待办标题」"
+            ))
+            .unwrap();
+            assert_eq!(draft.steps[0].text, "保存，再点击。");
+            assert_eq!(draft.steps[1].text, "待办标题");
+        }
+    }
+
+    #[test]
+    fn yunxiao_edits_do_not_fall_back_to_clicks_or_partial_drafts() {
+        let url = "https://devops.aliyun.com/projex/project/p/bug/b";
+        let draft = parse(&format!("{url} 状态改为「处理中」，计划开始日期设为2026-01-01，计划完成日期设为2026-01-02，登记工时30分钟 登记日2026-01-02")).unwrap();
+        assert_eq!(draft.steps[3].target, "2026-01-02");
+        assert_eq!(draft.steps[3].text, "30");
+        for bad in [
+            format!("截止时{url} 添加评论「测试」"),
+            format!("{url}?q=1 添加评论「测试」"),
+            format!("{url} 在描述中添加「测试」，点击保存"),
+            format!("{url} 在描述中添加「测试」，点击评论也添加"),
+            format!("{url} 在描述中添加「测试」并删除"),
+            format!("{url} 登记工时20分钟"),
+            format!("{url} 添加评论「测试」，在浏览器点击「保存」"),
+        ] {
+            assert!(
+                parse(&bad).err().is_some_and(|e| e.contains("AI 起草")),
+                "{bad}"
+            );
+        }
+        assert!(parse(&format!("{url} {}", "添加评论「测试」，".repeat(9))).is_err());
+    }
 
     #[test]
     fn weekly_sources_are_explicit_and_manual_material_stays_user_provided() {

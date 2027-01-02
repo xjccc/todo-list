@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
@@ -9,12 +10,16 @@ import { exerciseParkedDraft } from "./automation-drafts.mjs";
 import { exerciseNaturalTemplate } from "./template-composer.mjs";
 
 const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:15",completed:false,createdOrder:1}];
-const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false}, logLevel:"error" });
+const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+assert.equal(config.app.windows.find(win => win.label === "main").acceptFirstMouse, true);
+// A Vue hot reload remounts the dialog and discards the preview under test.
+const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false}, logLevel:"error" });
 let browser;
 
 function installAutomation() {
   const state = window.automationFixture = {
     plugins:{desktop:true,session:false,feishu:false}, pluginWrites:[],
+    worklog:{enabled:false,revision:0}, worklogWrites:[],
     rules:[], runs:[], writes:[], decisions:[], rechecks:[], proposals:[], searches:[], saves:[],
     parses:[], aiSettingsReads:0, desktopReads:0, targetReads:[], preflights:[], delayTargets:false, materialReads:[],
     permission:{state:"denied",detail:"在「隐私与安全 → 系统与 App 保护覆盖」中为待办清单允许目标应用。未列出时点「＋」查看最近请求。"},
@@ -24,7 +29,11 @@ function installAutomation() {
   const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
   api.invoke = async (cmd, args) => {
     switch (cmd) {
-      case "read_smart_prefs": return {ready:window.todoFixture.aiConfig.enabled && !!window.todoFixture.aiConfig.model};
+      case "read_smart_prefs": {
+        if (state.prefsError) throw Error("本机设置读取失败");
+        const config=window.todoFixture.aiConfig;
+        return {ready:config.enabled && !!config.model,profileRevision:config.revision};
+      }
       case "read_ai_settings":
         state.aiSettingsReads++;
         return invoke(cmd,args);
@@ -66,7 +75,18 @@ function installAutomation() {
         if (args.keyword==="无效回执") return {...week,matched:1,eligible:[{id:args.taskId,title:"当前任务"}],excluded:0,inRange:4};
         return {...week,inRange:4,matched:eligible.length+excluded,eligible,excluded};
       }
-      case "integration_profile": return structuredClone(state.profile);
+      case "read_paste_worklog": return structuredClone(state.worklog);
+      case "set_paste_worklog": {
+        state.worklogWrites.push(structuredClone(args));
+        if (state.holdWorklog) {
+          state.holdWorklog=false;
+          await new Promise(resolve=>state.releaseWorklog=resolve);
+        }
+        if (args.expectedRevision!==state.worklog.revision) throw "工时设置已变化";
+        state.worklog={enabled:args.enabled,revision:args.expectedRevision+1};
+        return structuredClone(state.worklogReceipt ?? state.worklog);
+      }
+      case "integration_profile": state.profileReads=(state.profileReads??0)+1; return structuredClone(state.profile);
       case "integration_save":
         state.saves.push(structuredClone(args));
         return;
@@ -92,9 +112,11 @@ function installAutomation() {
         const rule = state.rules.find(r=>r.id===args.ruleId);
         if (JSON.stringify(rule)!==JSON.stringify(args.expected)) throw "操作已更改，请重新核对";
         state.starts.push(structuredClone(args));
+        if (args.executionId) return;
         state.runs.push({
           id:state.runs.length+1,ruleId:rule.id,taskId:rule.taskId,name:rule.name,scheduledAt:"2026-12-28 23:45",
-          status:"pending",stepIndex:0,detail:rule.steps[0].app || "生成个人微信草稿，需自行发送 · BMS 联调",output:""
+          status:"pending",stepIndex:0,output:"",
+          detail:rule.steps[0].kind === "yunxiaoEdit" ? "" : rule.steps[0].app || "生成个人微信草稿，需自行发送 · BMS 联调"
         });
         return;
       }
@@ -220,6 +242,394 @@ async function assertBlockedAfterGuard(page, save) {
   assert.equal(await save.isDisabled(),true);
 }
 
+async function exerciseAiSetup(page, modal, button) {
+  await page.evaluate(()=>{
+    Object.assign(window.todoFixture.aiConfig,{enabled:true,model:"test-model",revision:20});
+    window.todoFixture.credential=false;
+  });
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  const input = modal.getByLabel("描述自动化需求");
+  await input.fill("测试草稿");
+  const toggle = modal.getByText("用 AI 起草操作",{exact:true});
+  await toggle.click();
+  const missing=modal.getByText(/保存当前服务商的密钥/);
+  await missing.waitFor();
+  assert.equal(await button("确认发送并起草").count(),0);
+  await page.evaluate(()=>{
+    window.todoFixture.credential=true;
+    window.todoFixture.aiConfig.revision++;
+    window.dispatchEvent(new Event("smart-prefs-changed"));
+  });
+  await missing.waitFor({state:"hidden"});
+  assert.equal(await input.inputValue(),"测试草稿");
+  assert.equal(await page.evaluate(()=>window.automationFixture.aiSettingsReads),1);
+  await toggle.click();
+  await button("确认发送并起草").waitFor();
+  await modal.getByText(/可能产生费用/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.proposals),[]);
+}
+
+async function bindTask(modal) {
+  const picker = modal.getByRole("combobox", {name:"绑定待办"});
+  assert.equal(await picker.getAttribute("value"), "");
+  await picker.click();
+  await modal.getByRole("option", {name:"BMS 联调", exact:true}).click();
+  assert.equal(await picker.getAttribute("value"), "local");
+}
+
+async function exerciseYunxiaoEdit(page, modal, button, addStep, fits) {
+  await page.evaluate(() => {
+    window.automationFixture.plugins.desktop = false;
+    window.todoFixture.credential = true;
+    Object.assign(window.todoFixture.aiConfig, { enabled:true, model:"mock" });
+  });
+  const url = "https://devops.aliyun.com/projex/project/example/task/T-9";
+  const prompt = url + "，状态改为「进行中」，添加评论「开始联调」";
+  const data = () => page.evaluate(() => window.automationFixture);
+  await button("更多设置").click();
+  await button("AI 助手").click();
+  const input = page.getByLabel("待办内容和要求");
+  await input.fill(prompt);
+  await button("预览发送内容").waitFor();
+  await button("起草网页操作").press("Enter");
+  const description = modal.getByLabel("描述自动化需求");
+  assert.equal(await description.inputValue(), prompt);
+  assert.equal(await page.evaluate(() => window.todoFixture.aiCalls.length), 0);
+  const initial = await data();
+  assert.deepEqual([initial.parses, initial.proposals, initial.writes, initial.starts], [[], [], [], []]);
+  await description.fill("");
+  await button("编辑云效工作项").click();
+  await modal.getByText("请选择要绑定的待办。").waitFor();
+  assert.equal(await button("预览操作").isDisabled(), true);
+  await bindTask(modal);
+  const trigger = modal.getByRole("combobox", {name:"触发方式"});
+  assert.equal(await trigger.getAttribute("value"), "manual");
+  assert.equal(await trigger.isDisabled(), true);
+  const link = modal.getByLabel("云效任务或缺陷链接");
+  await link.fill(url + "?unexpected");
+  await modal.getByLabel("状态标签").fill("进行中");
+  assert.equal(await button("预览操作").isDisabled(), true);
+  await link.fill(url);
+  await addStep(2,"编辑云效工作项");
+  const second = modal.getByRole("region", {name:"操作 2"});
+  await second.getByLabel("云效任务或缺陷链接").fill(url);
+  const choose = async name => {
+    await second.getByRole("combobox", {name:"云效字段"}).click();
+    await modal.getByRole("option", {name,exact:true}).click();
+  };
+  await choose("登记工时（分钟）");
+  await second.getByLabel("工时登记日").fill("2026-12-27");
+  await second.getByLabel("登记工时（分钟）", {exact:true}).fill("1.5");
+  assert.equal(await button("预览操作").isDisabled(), true);
+  await second.getByLabel("登记工时（分钟）", {exact:true}).fill("35");
+  await button("预览操作").click();
+  await modal.getByText("工时登记日 · 2026-12-27").waitFor();
+  await modal.getByText("35 分钟", {exact:true}).waitFor();
+  await button("返回修改").click();
+  await choose("发布评论");
+  assert.equal(await second.getByLabel("工时登记日").count(), 0);
+  const comment = second.getByRole("textbox", {name:"发布评论"});
+  assert.equal(await comment.inputValue(), "");
+  await comment.fill("开始联调");
+  await fits("yunxiao-form");
+  await button("预览操作").click();
+  await modal.getByText("Chrome · 发布评论").waitFor();
+  await button("保存并执行本次").waitFor();
+  await modal.getByText(/不再逐步确认/).waitFor();
+  await fits("yunxiao-review");
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const saved = await data();
+  assert.deepEqual([saved.permissionReads, saved.profileReads ?? 0, saved.preflights, saved.pluginWrites, saved.starts], [0,0,[],[],[]]);
+  const {rule, expectedTask, expectedRevision} = saved.writes[0];
+  assert.deepEqual([rule.taskId, expectedTask.id, expectedRevision, rule.trigger, rule.offsetMinutes], ["local","local",null,"manual",0]);
+  assert.deepEqual(rule.steps.map(s => [s.kind,s.via,s.confirm,s.url,s.field,s.text,s.target]), [
+    ["yunxiaoEdit","chrome",true,url,"status","进行中",""], ["yunxiaoEdit","chrome",true,url,"comment","开始联调",""]
+  ]);
+  assert.equal(saved.writes[0].executionId, undefined);
+  const card = modal.getByRole("article");
+  await card.getByText(url, {exact:true}).waitFor();
+  assert.deepEqual(await card.getByRole("listitem").allTextContents(), ["1. 状态：进行中", "2. 发布评论：开始联调"]);
+  await card.getByText(/公开发布，可能通知相关人员/).waitFor();
+  await fits("yunxiao-saved");
+  const together = button("授权并执行本次");
+  await together.click({trial:true});
+  await together.evaluate(el => { el.click(); el.click(); });
+  await modal.getByText(/已授权本次执行/).waitFor();
+  const batch = await data();
+  assert.equal(batch.starts.length, 1);
+  assert.deepEqual(batch.starts[0].expected, rule);
+  assert.match(batch.starts[0].executionId, /^[a-f0-9]{32}$/);
+  assert.deepEqual(batch.decisions, []);
+  await button("操作").click();
+  await button("手动执行").click();
+  const approve = button("确认写入云效");
+  await approve.waitFor();
+  await modal.getByText("请重新核对云效操作和预览。").waitFor();
+  await assertBlockedAfterGuard(page,approve);
+  assert.deepEqual((await data()).decisions, []);
+  const detail = "通过 Chrome 编辑云效工作项 · 修改状态\n" + url + "\n进行中";
+  await page.evaluate(detail => {
+    const f = window.automationFixture;
+    f.acceptDecision = true;
+    Object.assign(f.runs[0], {detail, foregroundAvailable:true, backgroundOnlyAvailable:true,
+      flowOffer:{token:"a".repeat(32),steps:["第 1 步 · 修改状态","第 2 步 · 发布评论"]}});
+  },detail);
+  await button("刷新执行中心").click();
+  await modal.getByText(/通过 Chrome 编辑云效工作项 · 修改状态/).waitFor();
+  assert.equal(await button("确认执行 2 步").count(), 0);
+  assert.equal(await modal.locator(".input-options").count(), 0);
+  await fits("yunxiao-confirm");
+  await approve.click({trial:true});
+  // The first click arrives before the focus refresh. A changed preview cancels it.
+  const clickOnReturn = () => approve.evaluate(el => {
+    const f = window.automationFixture;
+    f.holdList = true;
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    return Promise.resolve().then(() => {
+      if (el.disabled || f.holdList) throw Error("稳定确认卡无法接受首击");
+      el.click(); el.click();
+      if (f.decisions.length) throw Error("刷新结束前不应提交确认");
+    });
+  });
+  await clickOnReturn();
+  await page.evaluate(() => {
+    const f = window.automationFixture;
+    f.runs[0].detail += "（已变化）";
+    f.releaseList();
+  });
+  await modal.getByText(/（已变化）/).waitFor();
+  assert.deepEqual((await data()).decisions, []);
+  await page.evaluate(detail => window.automationFixture.runs[0].detail = detail, detail);
+  await button("刷新执行中心").click();
+  await modal.getByText(/（已变化）/).waitFor({state:"hidden"});
+  await approve.click({trial:true});
+  await clickOnReturn();
+  await page.evaluate(() => window.automationFixture.releaseList());
+  await modal.getByText("已确认", {exact:true}).waitFor();
+  const nextDetail = "通过 Chrome 编辑云效工作项 · 发布评论\n" + url + "\n开始联调";
+  await page.evaluate(detail => {
+    const f = window.automationFixture;
+    Object.assign(f.runs[0], {status:"succeeded",output:"已更新状态"});
+    f.runs.push({...f.runs[0],id:2,stepIndex:1,status:"pending",detail,output:""});
+  },nextDetail);
+  await button("刷新执行中心").click();
+  await modal.getByText("已更新状态").waitFor();
+  assert.deepEqual((await data()).decisions, [{id:1,approve:true,expectedDetail:detail}]);
+  await button("跳过").click();
+  await modal.getByText("已跳过", {exact:true}).waitFor();
+  assert.deepEqual((await data()).decisions.at(-1), {id:2,approve:false,expectedDetail:nextDetail});
+  await button("操作").click();
+  await button("编辑").click();
+  const secondUrl = second.getByLabel("云效任务或缺陷链接");
+  await secondUrl.fill(url + "0");
+  await button("预览操作").click();
+  await button("保存并启用").waitFor();
+  assert.equal(await button("保存并执行本次").count(), 0);
+  await button("返回修改").click();
+  await secondUrl.fill(url);
+  await button("预览操作").click();
+  const saveAndRun = button("保存并执行本次");
+  await saveAndRun.click({trial:true});
+  await saveAndRun.evaluate(el => { el.click(); el.click(); });
+  await modal.getByText(/操作已保存，已请求本次执行/).waitFor();
+  const executed = await data();
+  assert.equal(executed.writes.length, 2);
+  assert.deepEqual(executed.writes[1].expected, rule);
+  assert.deepEqual(executed.writes[1].rule.steps, rule.steps);
+  assert.equal(executed.writes[1].expectedRevision, null);
+  assert.deepEqual(executed.writes[1].expectedTask, expectedTask);
+  assert.match(executed.writes[1].executionId, /^[a-f0-9]{32}$/);
+  assert.notEqual(executed.writes[1].executionId, batch.starts[0].executionId);
+  assert.equal(executed.starts.length, 2);
+  assert.equal(executed.starts[1].executionId, undefined);
+  assert.equal(executed.decisions.length, 2);
+  await button("关闭执行中心").click();
+  assert.equal(await input.inputValue(), prompt);
+}
+
+async function exerciseBuiltins(page, modal, button, fits) {
+  const state = () => page.evaluate(() => window.automationFixture);
+  await page.evaluate(() => Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable:true }));
+  await button("更多设置").click();
+  await button("执行中心").click();
+  await button("模板").click();
+  const cards = modal.getByRole("region", {name:"内置操作模板"});
+  await cards.waitFor();
+  assert.equal(await cards.getByRole("button").count(), 3);
+  const doc = cards.getByRole("button", {name:/追加飞书正文/});
+  await page.clock.fastForward(900);
+  const hint = modal.getByText(/应用设置 → AI 助手/);
+  await hint.waitFor();
+  assert.equal(await doc.getByText("需要 AI").count(), 0);
+  assert.equal(await cards.getByText("需要 AI", {exact:true}).count(), 2);
+  assert.ok(await hint.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest(".panel-scroll").getBoundingClientRect().bottom));
+  await fits("builtin-first");
+  await page.evaluate(()=>{
+    window.automationFixture.prefsError=true;
+    window.dispatchEvent(new Event("smart-prefs-changed"));
+  });
+  await modal.getByText(/暂时无法确认 AI 配置/).waitFor();
+  await page.evaluate(()=>{
+    window.automationFixture.prefsError=false;
+    Object.assign(window.todoFixture.aiConfig,{enabled:true,model:"mock",revision:1});
+    window.todoFixture.credential=true;
+    window.dispatchEvent(new Event("smart-prefs-changed"));
+  });
+  await hint.waitFor({state:"detached"});
+  assert.equal(await cards.getByText("需要 AI").count(),0);
+  assert.equal((await state()).aiSettingsReads,0);
+  await fits("builtin-configured");
+  await doc.click();
+  await modal.getByText(/插件已启用/).waitFor();
+  assert.deepEqual((await state()).plugins, {desktop:true,session:false,feishu:true});
+  await doc.click();
+  const channel = modal.getByRole("combobox", {name:"写入方式"});
+  await channel.waitFor();
+  await bindTask(modal);
+  assert.equal(await channel.getAttribute("value"), "chrome");
+  assert.equal(await modal.getByLabel("追加内容").inputValue(), "");
+  await page.evaluate(()=>{
+    window.todoFixture.aiConfig.enabled=false;
+    window.dispatchEvent(new Event("smart-prefs-changed"));
+  });
+  await modal.getByLabel("飞书文档链接").fill("https://team.feishu.cn/docx/demo");
+  assert.equal(await hint.count(),0);
+  await modal.getByLabel("追加内容").fill("发布记录");
+  await button("预览操作").click();
+  await modal.getByText(/使用 Mac 上已登录飞书的 Chrome/).waitFor();
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  assert.equal((await state()).writes[0].rule.steps[0].via,"chrome");
+  await button("打开并预览").waitFor();
+  await button("模板").click();
+  const table = cards.getByRole("button",{name:/自定义填表/});
+  await table.click();
+  await modal.getByText(/插件已启用/).waitFor();
+  await page.clock.fastForward(900);
+  await fits("builtin-ready");
+  await table.click();
+  await channel.waitFor();
+  assert.equal(await channel.getAttribute("value"), "chrome");
+  assert.equal(await modal.getByLabel("按周选取待办").isChecked(),false);
+  assert.equal(await modal.getByLabel("文档内标题").inputValue(), "");
+  await hint.waitFor();
+  await modal.getByLabel("会话指令").fill("保留我的指令");
+  await page.evaluate(()=>{
+    window.todoFixture.aiConfig.enabled=true;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await hint.waitFor({state:"detached"});
+  assert.equal(await modal.getByLabel("会话指令").inputValue(),"保留我的指令");
+  const f = await state();
+  assert.deepEqual([f.writes.length,f.pluginWrites.length,f.proposals,f.starts,f.decisions,f.materialReads],[1,2,[],[],[],[]]);
+}
+
+async function exerciseFeishuDocument(page, modal, button, fits) {
+  await page.evaluate(()=>window.automationFixture.plugins={desktop:false,session:false,feishu:true});
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  await button("追加飞书正文").click();
+  await modal.getByLabel("飞书文档链接").fill("https://team.feishu.cn/docx/example");
+  await modal.getByLabel("追加内容").fill("变更记录 · {{待办.标题}}");
+  await button("预览操作").click();
+  await modal.getByText("追加至链接所指文档末尾").waitFor();
+  await modal.getByText("变更记录 · BMS 联调").waitFor();
+  await button("返回修改").click();
+  await modal.getByLabel("定位标题").fill("发布记录");
+  await button("预览操作").click();
+  await modal.getByText("追加至「发布记录」章节末尾").waitFor();
+  await fits("feishu-document");
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const state = await page.evaluate(()=>window.automationFixture);
+  assert.deepEqual([state.proposals,state.materialReads,state.starts,state.decisions],[[],[],[],[]]);
+  const {steps}=state.writes[0].rule;
+  assert.equal(steps.length,1);
+  assert.deepEqual([steps[0].kind,steps[0].app,steps[0].confirm,steps[0].text],
+    ["feishuDocument","发布记录",true,"变更记录 · {{待办.标题}}"]);
+}
+
+async function exerciseFixedCells(page, modal, button, fits) {
+  const data = () => page.evaluate(() => window.automationFixture);
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.plugins.feishu=true;
+    f.copies=[];
+    Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{
+      f.copies.push(text);
+      if (f.denyCopy) throw Error("denied");
+    }}});
+  });
+  await button("任务操作：BMS 联调").click();
+  await button("自定义操作…").click();
+  await button("固定内容填表").click();
+  await modal.getByLabel("飞书链接").fill("https://team.feishu.cn/wiki/example");
+  await modal.getByLabel("固定内容",{exact:true}).fill(
+    "本周工作|示例甲||接口联调|\n下周计划|示例乙||验证修复|\n本周工作|示例丙|||周五\n");
+  await button("预览操作").click();
+  await button("保存并启用").click();
+  await modal.getByText("操作已保存").waitFor();
+  const history=await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.runs=[{id:1,ruleId:f.rules[0].id,taskId:"local",name:"旧操作",stepIndex:0,status:"failed",
+      scheduledAt:"2026-12-27 10:00",detail:"旧记录未写入",output:""}];
+    return f.runs;
+  });
+  const summary=modal.getByText("逐格复制固定内容",{exact:true});
+  const cells=modal.getByRole("button",{name:/^复制.*第 .* 列/});
+  assert.equal(await cells.count(),0);
+  await summary.press("Enter");
+  const firstCopy=modal.getByRole("button",{name:"复制本周工作 · 第 1 行 · 第 1 列 · 项目名称",exact:true,disabled:false});
+  await firstCopy.waitFor();
+  assert.deepEqual(await cells.evaluateAll(nodes=>nodes.map(el=>el.getAttribute("aria-label"))),[
+    "复制本周工作 · 第 1 行 · 第 1 列 · 项目名称","复制本周工作 · 第 1 行 · 第 3 列 · 工作内容/计划",
+    "复制本周工作 · 第 2 行 · 第 1 列 · 项目名称","复制本周工作 · 第 2 行 · 第 4 列 · 任务完成时间",
+    "复制下周计划 · 第 1 行 · 第 1 列 · 项目名称","复制下周计划 · 第 1 行 · 第 3 列 · 工作内容/计划",
+  ]);
+  await summary.evaluate(el=>el.scrollIntoView({block:"start"}));
+  await fits("fixed-cells");
+  assert.deepEqual((await data()).copies,[]);
+  await firstCopy.press("Enter");
+  await modal.getByText("已复制，请核对后自行使用").waitFor();
+  assert.deepEqual((await data()).runs,history);
+  await cells.nth(1).click();
+  await cells.nth(3).click();
+  await page.evaluate(()=>window.automationFixture.denyCopy=true);
+  await cells.last().click();
+  await modal.getByText(/选中结果手动复制/).waitFor();
+  assert.deepEqual((await data()).runs,history);
+  const value=modal.getByText("验证修复",{exact:true});
+  await value.selectText();
+  assert.equal(await value.evaluate(el=>getComputedStyle(el).userSelect),"text");
+  assert.equal(await page.evaluate(()=>getSelection().toString()),"验证修复");
+  await fits("fixed-cells-manual");
+  await page.evaluate(()=>window.automationFixture.denyCopy=false);
+  await cells.last().click();
+  await modal.getByText("已复制，请核对后自行使用").waitFor();
+  assert.deepEqual((await data()).runs,history);
+  await button("执行记录").click();
+  await modal.getByText("旧记录未写入").waitFor();
+  assert.equal(await summary.count(),0);
+  assert.equal(await modal.getByText("接口联调").count(),0);
+  await page.evaluate(()=>{
+    const f=window.automationFixture, saved=f.rules[0];
+    f.rules=["甲\t乙","甲\r乙","甲\u2028乙","甲\u2029乙","甲\u0000乙","＝1","﹢1"].map((cell,i)=>({
+      ...saved,id:"bad-"+i,steps:[{...saved.steps[0],text:"本周工作|正常|||\n下周计划|异常||"+cell+"|"}],
+    }));
+  });
+  await button("操作").click();
+  await summary.nth(6).waitFor();
+  for (const item of await summary.all()) await item.click();
+  assert.equal(await modal.getByText(/已停用复制/).count(),7);
+  assert.equal(await cells.count(),0);
+  const f=await data();
+  assert.deepEqual(f.copies,["示例甲","接口联调","周五","验证修复","验证修复"]);
+  assert.deepEqual([f.writes.length,f.starts,f.decisions,f.proposals,f.materialReads,f.runs],[1,[],[],[],[],history]);
+}
+
 async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   const data = () => page.evaluate(() => window.automationFixture);
   const wiki = "https://team.feishu.cn/wiki/example";
@@ -234,10 +644,14 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   });
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
-  await button("Chrome 周报").click();
+  await button("飞书周报").click();
   const channel=modal.getByRole("combobox",{name:"写入方式"});
+  if (await channel.getAttribute("value") !== "chrome") await pick("写入方式", "Google Chrome（Mac）");
   assert.equal(await channel.getAttribute("value"),"chrome");
-  assert.equal(await modal.getByRole("combobox",{name:"会话服务"}).getAttribute("value"),"codex");
+  assert.equal(await modal.getByRole("combobox",{name:"会话服务"}).getAttribute("value"),"provider");
+  await modal.getByText(/应用设置 → AI 助手/).waitFor();
+  await pick("会话服务","Codex CLI");
+  assert.equal(await modal.getByText(/应用设置 → AI 助手/).count(),0);
   await pick("写入方式","飞书 CLI");
   await modal.getByText(/请先登录飞书 CLI/).waitFor();
   await pick("写入方式","Google Chrome（Mac）");
@@ -285,6 +699,11 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
     await button("返回修改").click();
   }
   await link.fill(wiki);
+  await modal.getByLabel("文档内标题").fill("");
+  await button("预览操作").click();
+  await rows.last().getByText(/页面中唯一的表格/).waitFor();
+  await button("返回修改").click();
+  await modal.getByLabel("文档内标题").fill("演示成员");
   await button("预览操作").click();
   await rows.last().getByText("20261227-周报 · 演示成员").waitFor();
   await rows.last().getByText(/待办清单直接控制 Mac/).waitFor();
@@ -441,8 +860,9 @@ async function exerciseSessions(page, modal, button, pick, fits) {
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
   await button("飞书周报").click();
-  assert.equal(await modal.getByRole("combobox",{name:"写入方式"}).getAttribute("value"),"cli");
-  await pick("写入方式","Google Chrome（Mac）");
+  const preferred = await page.evaluate(() => navigator.platform.startsWith("Mac") ? "chrome" : "cli");
+  assert.equal(await modal.getByRole("combobox",{name:"写入方式"}).getAttribute("value"),preferred);
+  if (preferred !== "chrome") await pick("写入方式","Google Chrome（Mac）");
   await pick("写入方式","飞书 CLI");
   assert.equal(await modal.getByRole("combobox",{name:"会话服务"}).getAttribute("value"),"provider");
   assert.equal((await data()).aiSettingsReads,0,"weekly draft defaults must not inspect Keychain");
@@ -534,7 +954,7 @@ async function exercisePlugins(page, modal, button, fits) {
     expected:{desktop:true,session:false,feishu:false},plugins:{desktop:false,session:false,feishu:false},
   }]);
   await plugin("飞书表格").click();
-  await modal.getByText("填写前还需启用「新建会话」。").waitFor();
+  await modal.getByText(/直接追加正文无需启用/).waitFor();
   await fits("plugins");
   // The UI must not apply a stale toggle if another window changed the settings.
   await page.evaluate(()=>window.automationFixture.plugins.feishu=false);
@@ -544,8 +964,9 @@ async function exercisePlugins(page, modal, button, fits) {
   assert.equal(await plugin("飞书表格").isChecked(),false);
   await button("操作").click();
   await button("添加操作").click();
+  await bindTask(modal);
   await modal.getByText(/使用周报前/).waitFor();
-  assert.equal(await button("Chrome 周报").isDisabled(),true);
+  assert.equal(await button("自定义填表").isDisabled(),true);
   assert.equal(await button("飞书周报").isDisabled(),true);
   assert.equal(await button("新建会话").count(),0);
   await modal.getByLabel("描述自动化需求").fill("截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」");
@@ -818,15 +1239,17 @@ async function exerciseAiPreflight(page, modal, button, fits) {
   // its own protection against a click already headed for the footer.
   await assertBlockedAfterGuard(page,save);
   const {x,y,width,height}=await save.boundingBox();
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+1000));
   await page.evaluate(()=>window.automationFixture.resume());
   await rows.nth(1).getByText(/已就绪/).waitFor();
-  // Keep pressing beyond the first guard interval. Each press must renew it.
-  for (let press=0;press<6;press++) {
-    if (press) await page.waitForTimeout(180);
-    await page.mouse.click(x+width/2,y+height/2);
-  }
+  // Pressing while locked must neither submit nor extend the transition guard.
+  await page.clock.runFor(350);
+  await page.mouse.click(x+width/2,y+height/2);
   assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),0);
   assert.equal(await save.isDisabled(),true);
+  await page.clock.runFor(350);
+  assert.equal(await save.isEnabled(),true);
+  await page.clock.resume();
   assert.equal(await rows.filter({hasText:"已就绪"}).count(),2);
   assert.equal(await rows.filter({hasText:"需确认"}).count(),2);
   assert.match(await rows.first().innerText(),/#entry[\s\S]*TL-080/);
@@ -1279,6 +1702,7 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
   await button("确认执行").first().waitFor();
   await button("操作").click();
   await button("添加操作").click();
+  await bindTask(modal);
   const description=modal.getByLabel("描述自动化需求");
   const prompt="截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」";
   await description.fill(prompt);
@@ -1623,11 +2047,18 @@ async function exerciseApprovalRecheck(page, modal, button, fits) {
   assert.equal(await alert.count(),0);
   await assertOnlyReads(2);
   await choice.check();
+  await card.getByRole("button",{name:"确认前台输入"}).click({trial:true});
   await page.evaluate(error=>{
     window.automationFixture.checkError=error;
+    window.automationFixture.holdCheck=true;
     window.dispatchEvent(new Event("blur"));
     window.dispatchEvent(new Event("focus"));
   },error);
+  await page.waitForFunction(()=>window.automationFixture.rechecks.length===3);
+  await card.getByRole("button",{name:"确认前台输入"}).evaluate(el=>el.click());
+  await card.getByText("正在核对本次确认…").waitFor();
+  await assertOnlyReads(3);
+  await page.evaluate(()=>window.automationFixture.releaseCheck());
   await alert.waitFor();
   assert.match(await alert.innerText(),/OUTER_CONTEXT_CHANGED.*恢复原窗口/);
   assert.equal(await choice.isChecked(),false);
@@ -1716,8 +2147,19 @@ async function exerciseApprovalRecheck(page, modal, button, fits) {
   }
   await fits("recheck-background-only");
   assert.equal(await page.evaluate(()=>window.automationFixture.decisions.length),1);
-  await confirm.click();
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.holdCheck=true;
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(()=>!window.automationFixture.holdCheck);
+  await confirm.evaluate(el=>{el.click();el.click();});
+  await card.getByText("正在核对本次确认…").waitFor();
+  assert.equal(await page.evaluate(()=>window.automationFixture.decisions.length),1);
+  await page.evaluate(()=>window.automationFixture.releaseCheck());
   await card.getByText("已执行",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.automationFixture.decisions.length),2);
   assert.deepEqual(await page.evaluate(()=>window.automationFixture.decisions.at(-1)),
     {id:10,approve:true,expectedDetail:detail});
   await button("关闭执行中心").click();
@@ -1888,6 +2330,73 @@ async function exerciseForegroundReturn(page, modal, button, fits) {
   await button("关闭执行中心").click();
 }
 
+async function exercisePasteWorklog(page, modal, button, fits) {
+  // The platform gate is evaluated when the browser preference module loads.
+  await page.addInitScript(()=>Object.defineProperty(navigator,"platform",{value:"MacIntel"}));
+  await page.reload();
+  await button("更多设置").click();
+  await button("执行中心").click();
+  await button("连接").click();
+  const toggle=modal.getByRole("checkbox",{name:"粘贴联动时登记工时",exact:true});
+  const ready=async enabled=>{
+    await toggle.and(modal.locator("input:enabled")).waitFor();
+    assert.equal(await toggle.isChecked(),enabled);
+  };
+  const retry=button("重新读取工时设置");
+  const failed=modal.getByText(/无法确认粘贴工时设置是否已保存/);
+  await ready(false);
+  await modal.getByText(/只影响之后在主窗口或快速录入粘贴的云效链接。请保留原标签页/).waitFor();
+  await modal.getByText(/首次完成，包含夜间，按分钟向上取整。预览时若无法核实工时合计，只同步日期和状态/).waitFor();
+  await page.evaluate(()=>window.automationFixture.holdWorklog=true);
+  await toggle.click();
+  await modal.getByText("正在保存粘贴工时设置…").waitFor();
+  assert.equal(await toggle.isDisabled(),true);
+  assert.equal(await toggle.isChecked(),false);
+  await page.evaluate(()=>window.automationFixture.releaseWorklog());
+  await ready(true);
+  assert.equal(await page.evaluate(()=>window.automationFixture.profileReads??0),0);
+  await fits("paste-worklog");
+
+  await button("操作").click();
+  await button("连接").click();
+  await ready(true);
+  await button("配置 API 和 Webhook").click();
+  const webhook=modal.getByLabel("通用 Webhook 地址",{exact:true});
+  await webhook.fill("https://example.org/draft");
+  await toggle.click();
+  await ready(false);
+  await page.evaluate(()=>window.automationFixture.worklog.revision++);
+  await toggle.click();
+  await failed.waitFor();
+  assert.equal(await toggle.isDisabled(),true);
+  assert.equal(await toggle.isChecked(),false);
+  await fits("paste-worklog-conflict");
+
+  await page.evaluate(()=>window.automationFixture.worklog={enabled:true,revision:2**32});
+  await retry.click();
+  await modal.getByText("无法读取粘贴工时设置。").waitFor();
+  assert.equal(await toggle.isDisabled(),true);
+  await page.evaluate(()=>{
+    const f=window.automationFixture;
+    f.worklog={enabled:false,revision:3};
+    f.worklogReceipt={enabled:true,revision:3}; // Persisted, but the receipt is stale.
+  });
+  await retry.click();
+  await ready(false);
+  await toggle.click();
+  await failed.waitFor();
+  assert.equal(await toggle.isChecked(),false);
+  await retry.click();
+  await ready(true);
+  assert.equal(await webhook.inputValue(),"https://example.org/draft");
+  assert.equal(await button("保存连接").isEnabled(),true);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.saves),[]);
+  assert.deepEqual(await page.evaluate(()=>window.automationFixture.worklogWrites),[
+    {enabled:true,expectedRevision:0},{enabled:false,expectedRevision:1},
+    {enabled:true,expectedRevision:2},{enabled:true,expectedRevision:3},
+  ]);
+}
+
 async function exercise(width, height, material, colorScheme) {
   const page = await browser.newPage({viewport:{width,height},colorScheme,timezoneId:"Asia/Shanghai"});
   const errors = [];
@@ -1927,7 +2436,17 @@ async function exercise(width, height, material, colorScheme) {
   };
   try {
     await page.goto(server.resolvedUrls.local[0]);
+    await exerciseYunxiaoEdit(page,modal,button,addStep,fits);
+    await page.reload();
+    await exerciseBuiltins(page,modal,button,fits);
+    await page.reload();
+    await exerciseAiSetup(page,modal,button);
+    await page.reload();
     await exercisePlugins(page,modal,button,fits);
+    await page.reload();
+    await exerciseFeishuDocument(page,modal,button,fits);
+    await page.reload();
+    await exerciseFixedCells(page,modal,button,fits);
     await page.reload();
     await exerciseChromeWeekly(page,modal,button,pick,fits);
     await page.reload();
@@ -2059,6 +2578,7 @@ async function exercise(width, height, material, colorScheme) {
     await button("更多设置").click();
     await button("执行中心").click();
     await button("连接").click();
+    if (await page.evaluate(()=>navigator.platform.startsWith("Mac"))) await button("配置 API 和 Webhook").click();
     await modal.getByLabel("通用 Webhook 地址",{exact:true}).fill("https://example.org/hook");
     await button("保存连接").click();
     await modal.getByText("连接已保存").waitFor();
@@ -2090,6 +2610,7 @@ async function exercise(width, height, material, colorScheme) {
     assert.equal(finished.rule.steps[2].text,"");
     assert.equal(finished.rule.offsetMinutes,0);
     await button("添加操作").click();
+    await bindTask(modal);
     const intent=modal.getByLabel("描述自动化需求");
     await intent.fill("提前45分钟准备催办消息");
     await button("生成预览").click();
@@ -2117,6 +2638,16 @@ async function exercise(width, height, material, colorScheme) {
     await modal.getByLabel("网页地址").last().fill("https://example.org");
     await modal.getByLabel("表单字段").fill("weeklyReport");
     await addStep(3,"AI 生成内容");
+    await page.evaluate(()=>{
+      window.todoFixture.aiConfig.enabled=false;
+      window.dispatchEvent(new Event("smart-prefs-changed"));
+    });
+    await modal.getByText(/应用设置 → AI 助手/).waitFor();
+    await page.evaluate(()=>{
+      window.todoFixture.aiConfig.enabled=true;
+      window.dispatchEvent(new Event("smart-prefs-changed"));
+    });
+    await modal.getByText(/应用设置 → AI 助手/).waitFor({state:"detached"});
     await addStep(4,"通知企微群");
     await modal.getByText("插入变量").last().click();
     await button("上一步.结果").click();
@@ -2144,6 +2675,7 @@ async function exercise(width, height, material, colorScheme) {
 
     await page.evaluate(()=>window.todoFixture.credential=false);
     await button("添加操作").click();
+    await bindTask(modal);
     // A valid local command can still lack the required task schedule.
     const followUp="跟进时打开 https://example.org/later";
     await intent.fill(followUp);
@@ -2238,6 +2770,7 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseDeferredPreflight(page,modal,button,fits);
     await button("关闭执行中心").click();
     await exercisePermissionRecovery(page,modal,button,fits);
+    await exercisePasteWorklog(page,modal,button,fits);
     assert.deepEqual(errors,[]);
     console.log("PASS: local and AI drafts, desktop permissions, preflight, controls, templates, credentials, approval and lost reply",width,height);
   } catch (error) {

@@ -1,5 +1,5 @@
 //! Center edition GetWorkitem, GetWorkitemWorkflowInfo, GetWorkitemTypeFieldConfig,
-//! UpdateWorkitem and CreateEffortRecord. A user link is only a pair of IDs.
+//! UpdateWorkitem and CreateEffortRecord.
 use super::{
     Connections, Identifier, Item, Method, RequestBuilder, Status, Workitem, check_id, decode,
     json, send,
@@ -9,14 +9,31 @@ use serde::{Deserialize, Serialize};
 
 const LINK: &str = "https://devops.aliyun.com/projex/project/";
 
-pub fn parse_bug_url(url: &str) -> Result<(String, String)> {
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Category {
+    Bug,
+    Task,
+}
+
+fn workitem_link(url: &str) -> Result<(&str, Category, &str)> {
     // Inspect raw segments. URL normalization could otherwise remove ../ or :443.
-    let (project, item) = url
+    let invalid = "请粘贴云效中心版项目中的完整任务或缺陷链接";
+    let (project, path) = url
         .strip_prefix(LINK)
-        .and_then(|s| s.split_once("/bug/"))
-        .ok_or("请粘贴云效中心版项目中的完整缺陷链接")?;
+        .and_then(|s| s.split_once('/'))
+        .ok_or(invalid)?;
+    let (category, item) = match path.split_once('/') {
+        Some(("bug", item)) => (Category::Bug, item),
+        Some(("task", item)) => (Category::Task, item),
+        _ => return Err(invalid.into()),
+    };
     check_id(project)?;
     check_id(item)?;
+    Ok((project, category, item))
+}
+
+pub fn parse_bug_url(url: &str) -> Result<(String, String)> {
+    let (project, _, item) = workitem_link(url)?;
     Ok((project.into(), item.into()))
 }
 
@@ -60,6 +77,8 @@ pub struct BugPreview {
     pub detail: String,
     organization_id: String,
     revision: String,
+    // Older previews were Bug-only and always wrote the creation day at start.
+    category: Option<Category>,
     type_id: String,
     modified: Option<Modified>,
     start_field: String,
@@ -79,7 +98,7 @@ pub struct BugReceipt {
 struct Bug {
     #[serde(flatten)]
     workitem: Workitem,
-    category_id: String,
+    category_id: Category,
     workitem_type: Identifier,
     gmt_modified: Option<Modified>,
     custom_field_values: Option<Vec<CustomField>>,
@@ -128,6 +147,18 @@ impl Status {
 }
 
 impl Workflow {
+    fn start_status(&self, category: Category) -> Result<&'static str> {
+        if category == Category::Bug {
+            return Ok("处理中");
+        }
+        unique(
+            ["进行中", "处理中"]
+                .into_iter()
+                .filter(|label| self.statuses.iter().any(|s| s.label() == Some(*label))),
+            "云效任务工作流须能唯一匹配「进行中」或「处理中」",
+        )
+    }
+
     fn id_for(&self, label: &str) -> Result<String> {
         let status = unique(
             self.statuses.iter().filter(|s| s.label() == Some(label)),
@@ -185,17 +216,17 @@ fn date_field(fields: &[Field], names: &[&str]) -> Result<String> {
 }
 
 impl Bug {
-    fn check(&self, project: &str, id: &str) -> Result<()> {
+    fn check(&self, project: &str, category: Category, id: &str) -> Result<()> {
         if self.workitem.id != id
             || self
                 .workitem
                 .space
                 .as_ref()
                 .is_none_or(|space| space.id != project)
-            || self.category_id != "Bug"
+            || self.category_id != category
             || self.workitem.logical_status.as_deref() != Some("normal")
         {
-            return Err("云效缺陷与链接的项目、类型、编号不符或已归档".into());
+            return Err("云效工作项与链接的项目、类型、编号不符或已归档".into());
         }
         check_id(&self.workitem_type.id)?;
         self.workitem.status.checked_id()?;
@@ -249,6 +280,22 @@ impl Bug {
 }
 
 impl BugPreview {
+    pub(crate) fn matches_url(&self, url: &str) -> Result<bool> {
+        let (project, category, item) = workitem_link(url)?;
+        Ok(project == self.project_id && category == self.category() && item == self.item.id)
+    }
+
+    pub fn effective_start(&self) -> &str {
+        if self.category.is_none() && self.action == BugAction::Start {
+            return &self.date;
+        }
+        self.planned_start.as_deref().unwrap_or(&self.date)
+    }
+
+    fn category(&self) -> Category {
+        self.category.unwrap_or(Category::Bug)
+    }
+
     pub(crate) fn revision(&self) -> &str {
         &self.revision
     }
@@ -257,10 +304,13 @@ impl BugPreview {
         self.organization_id == other.organization_id
             && self.revision == other.revision
             && self.project_id == other.project_id
+            && self.category() == other.category()
             && self.item.id == other.item.id
             && self.item.title == other.item.title
             && self.item.number == other.item.number
             && self.type_id == other.type_id
+            && self.start_status == other.start_status
+            && self.done_status == other.done_status
             && self.start_id == other.start_id
             && self.done_id == other.done_id
             && self.start_field == other.start_field
@@ -281,12 +331,21 @@ impl BugPreview {
             minutes,
         } = change;
         let current_id = bug.workitem.status.checked_id()?.to_owned();
-        let start_status = "处理中";
+        let start_status = workflow.start_status(bug.category_id)?;
         let done_status = "已完成";
         let start_id = workflow.id_for(start_status)?;
         let done_id = workflow.id_for(done_status)?;
         let start_field = date_field(&fields, &["计划开始时间", "计划开始日期", "计划开始"])?;
-        let finish_field = date_field(&fields, &["计划完成时间", "计划完成日期", "计划完成"])?;
+        let finish_field = date_field(
+            &fields,
+            &[
+                "计划完成时间",
+                "计划完成日期",
+                "计划完成",
+                "计划结束时间",
+                "计划结束日期",
+            ],
+        )?;
         let planned_start = bug.date(&start_field)?;
         let planned_finish = bug.date(&finish_field)?;
         let item = bug.workitem.checked()?;
@@ -294,18 +353,31 @@ impl BugPreview {
             return Err("云效工作项状态与工作流不一致，请重新核对".into());
         }
         if current_id == done_id || (action == BugAction::Finish && current_id != start_id) {
-            return Err("缺陷状态已变化，未修改状态或登记工时，请在云效中核对".into());
+            return Err("工作项状态已变化，未修改状态或登记工时，请在云效中核对".into());
         }
-        let (target_status, field, previous) = match action {
-            BugAction::Start => (start_status, "计划开始", &planned_start),
-            BugAction::Finish => (done_status, "计划完成", &planned_finish),
+        let (target_status, dates) = match action {
+            BugAction::Start => {
+                let start = planned_start.as_deref().unwrap_or(date);
+                if planned_finish.as_deref().is_some_and(|end| end < start) {
+                    return Err("计划完成日期早于计划开始日期，请核对".into());
+                }
+                let detail = match &planned_start {
+                    Some(day) => format!("保留计划开始日期 {day}"),
+                    None => format!("计划开始 未设置 → {date}"),
+                };
+                (start_status, detail)
+            }
+            BugAction::Finish => {
+                if planned_start.as_deref().is_none_or(|start| start > date) {
+                    return Err("计划开始日期缺失或晚于完成日期，请核对".into());
+                }
+                let previous = planned_finish.as_deref().unwrap_or("未设置");
+                (done_status, format!("计划完成 {previous} → {date}"))
+            }
         };
         let mut detail = format!(
-            "云效缺陷 {} · {}\n{} → {target_status}\n{field} {} → {date}",
-            item.number,
-            item.title,
-            item.status,
-            previous.as_deref().unwrap_or("未设置")
+            "云效工作项 {} · {}\n{} → {target_status}\n{dates}",
+            item.number, item.title, item.status
         );
         if let Some(minutes) = minutes {
             detail.push_str(&format!("\n按 {date} 登记一笔实际工时，共 {minutes} 分钟"));
@@ -327,6 +399,7 @@ impl BugPreview {
             detail,
             organization_id: connection.0.organization_id.clone(),
             revision: connection.revision().into(),
+            category: Some(bug.category_id),
             type_id: bug.workitem_type.id,
             modified: bug.gmt_modified,
             start_field,
@@ -334,16 +407,16 @@ impl BugPreview {
         })
     }
 
-    fn target(&self) -> (&str, &str) {
+    fn target(&self) -> (&str, &str, &str) {
         match self.action {
-            BugAction::Start => (&self.start_id, &self.start_field),
-            BugAction::Finish => (&self.done_id, &self.finish_field),
+            BugAction::Start => (&self.start_id, &self.start_field, self.effective_start()),
+            BugAction::Finish => (&self.done_id, &self.finish_field, &self.date),
         }
     }
 
     fn verify(&self, updated: Bug) -> Result<()> {
-        updated.check(&self.project_id, &self.item.id)?;
-        let (status, field) = self.target();
+        updated.check(&self.project_id, self.category(), &self.item.id)?;
+        let (status, field, day) = self.target();
         // A workflow transition can change the other date as a side effect.
         // Never register effort if the confirmed interval was not preserved.
         let (other_field, unchanged) = match self.action {
@@ -354,7 +427,7 @@ impl BugPreview {
             || updated.workitem.subject != self.item.title
             || updated.workitem.serial_number != self.item.number
             || updated.workitem.status.checked_id()? != status
-            || updated.date(field)?.as_deref() != Some(self.date.as_str())
+            || updated.date(field)?.as_deref() != Some(day)
             || &updated.date(other_field)? != unchanged
             || updated.workitem.checked()?.status != self.target_status
         {
@@ -392,10 +465,10 @@ impl Connections {
         {
             return Err("计划日期或实际工时无效，请核对后手动处理".into());
         }
-        let (project, id) = parse_bug_url(url)?;
+        let (project, category, id) = workitem_link(url)?;
         let path = format!("workitems/{id}");
         let bug: Bug = decode(&dispatch(self.request("projex", &path, None)?).await?)?;
-        bug.check(&project, &id)?;
+        bug.check(project, category, id)?;
         let workflow = dispatch(
             self.request("projex", &format!("{path}/workflow"), None)?
                 .header("X-Tenant-Id", self.0.organization_id.as_str()),
@@ -408,7 +481,7 @@ impl Connections {
         let fields = dispatch(self.request("projex", &config, None)?).await?;
         BugPreview::build(
             self,
-            project,
+            project.into(),
             bug,
             decode(&workflow)?,
             decode(&fields)?,
@@ -449,7 +522,11 @@ impl Connections {
         {
             return Err("云效组织或连接已变化，未提交，请重新核对".into());
         }
-        let url = format!("{LINK}{}/bug/{}", preview.project_id, preview.item.id);
+        let kind = match preview.category() {
+            Category::Bug => "bug",
+            Category::Task => "task",
+        };
+        let url = format!("{LINK}{}/{kind}/{}", preview.project_id, preview.item.id);
         let fresh = self
             .read_bug_preview(
                 &url,
@@ -460,13 +537,17 @@ impl Connections {
             )
             .await?;
         if &fresh != preview {
-            return Err("云效缺陷、状态、日期或连接已变化，未提交，请重新核对".into());
+            return Err("云效工作项、状态、日期或连接已变化，未提交，请重新核对".into());
         }
         let path = format!("workitems/{}", fresh.item.id);
-        let (status, field) = fresh.target();
+        let (status, field, day) = fresh.target();
+        let mut payload = json!({"status":status});
+        if fresh.action == BugAction::Finish || fresh.planned_start.is_none() {
+            payload[field] = json!(day);
+        }
         let put = self
             .api_request(Method::PUT, "projex", &path)?
-            .json(&json!({"status":status,(field):fresh.date}));
+            .json(&payload);
         let read = self.request("projex", &path, None)?;
         let effort = fresh
             .minutes
@@ -499,8 +580,8 @@ impl Connections {
             updated: true,
             effort_id: None,
             message: format!(
-                "已核对云效缺陷 {} 的状态「{}」及计划日期 {}",
-                fresh.item.number, fresh.target_status, fresh.date
+                "已核对云效工作项 {} 的状态「{}」及计划日期 {}",
+                fresh.item.number, fresh.target_status, day
             ),
         };
         if let Some((request, minutes)) = effort {
@@ -594,8 +675,18 @@ mod tests {
     }
 
     fn preview(item: Value, flow: Value, config: Value, action: BugAction) -> Result<BugPreview> {
+        preview_on(item, flow, config, action, DAY)
+    }
+
+    fn preview_on(
+        item: Value,
+        flow: Value,
+        config: Value,
+        action: BugAction,
+        date: &str,
+    ) -> Result<BugPreview> {
         let bug: Bug = decode(item.to_string().as_bytes())?;
-        bug.check("my-project", "issue-7")?;
+        bug.check("my-project", Category::Bug, "issue-7")?;
         BugPreview::build(
             &connection(),
             "my-project".into(),
@@ -604,24 +695,31 @@ mod tests {
             decode(config.to_string().as_bytes())?,
             Change {
                 action,
-                date: DAY,
+                date,
                 minutes: (action == BugAction::Finish).then_some(90),
             },
         )
     }
 
     #[test]
-    fn accepts_only_canonical_bug_links() {
-        assert_eq!(
-            parse_bug_url(URL).unwrap(),
-            ("my-project".into(), "issue-7".into())
-        );
+    fn accepts_only_canonical_bug_and_task_links() {
+        for url in [URL.to_owned(), URL.replace("/bug/", "/task/")] {
+            assert_eq!(
+                parse_bug_url(&url).unwrap(),
+                ("my-project".into(), "issue-7".into())
+            );
+        }
         for link in [
             URL.replace("https", "http"),
             URL.replace(".com/", ".com:443/"),
             URL.replace(".com/", ".com.evil/"),
             URL.replace("devops", "user@devops"),
-            URL.replace("/bug/", "/task/"),
+            URL.replace("/bug/", "/Task/"),
+            URL.replace("/bug/", "/req/"),
+            URL.replace("/bug/", "/task/extra/bug/"),
+            URL.replace("/bug/", "/task//"),
+            URL.replace("/bug/", "/task/../"),
+            URL.replace("/bug/", "/task/") + "?x=y",
             URL.replace("/bug/", "/../bug/"),
             format!("{URL}?x=y"),
             format!("{URL}#more"),
@@ -652,6 +750,20 @@ mod tests {
     }
 
     #[test]
+    fn planned_end_aliases_still_require_a_unique_field() {
+        for name in ["计划结束时间", "计划结束日期"] {
+            let mut config = fields();
+            config[0]["name"] = json!(name);
+            assert!(preview(open(), workflow(), config.clone(), BugAction::Start).is_ok());
+            config
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"计划完成日期","id":"extra","format":"date"}));
+            assert!(preview(open(), workflow(), config, BugAction::Start).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_mappings_and_unreadable_dates() {
         let mut flow = workflow();
         flow["statuses"][2]["displayName"] = json!("处理中");
@@ -672,6 +784,40 @@ mod tests {
         let mut bug = active();
         bug["customFieldValues"][0]["values"][0]["displayValue"] = json!("2026-02-29");
         assert!(preview(bug, workflow(), fields(), BugAction::Finish).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_reversed_intervals_before_writing() {
+        for values in [json!([]), json!([{"identifier":"2026-12-30"}])] {
+            let mut bug = active();
+            bug["customFieldValues"][0]["values"] = values;
+            assert!(preview(bug, workflow(), fields(), BugAction::Finish).is_err());
+        }
+        let mut bug = open();
+        bug["customFieldValues"][1]["values"] = json!([{"identifier":"2026-12-28"}]);
+        assert!(preview(bug.clone(), workflow(), fields(), BugAction::Start).is_err());
+        bug["customFieldValues"][0]["values"] = json!([{"identifier":"2026-12-27"}]);
+        let plan = preview(bug, workflow(), fields(), BugAction::Start).unwrap();
+        assert_eq!(plan.effective_start(), "2026-12-27");
+        assert_eq!(plan.date, DAY);
+    }
+
+    #[tokio::test]
+    async fn legacy_bug_start_used_creation_day_even_when_a_date_was_already_set() {
+        let plan = preview(active(), workflow(), fields(), BugAction::Start).unwrap();
+        let mut saved = serde_json::to_value(&plan).unwrap();
+        assert_eq!(plan.effective_start(), "2026-12-28");
+        saved.as_object_mut().unwrap().remove("category");
+        let old: BugPreview = serde_json::from_value(saved).unwrap();
+        assert_eq!(old.effective_start(), DAY);
+        // An unexecuted old approval must not silently switch date policies.
+        let (reply, calls) = exercise(&old, active(), vec![]).await;
+        assert!(reply.is_err() && calls.iter().all(|c| c.0 == Method::GET));
+        let mut current = active();
+        current["customFieldValues"][0]["values"][0]["displayValue"] = json!(DAY);
+        let finish = preview(current, workflow(), fields(), BugAction::Finish).unwrap();
+        assert!(old.same_binding(&finish));
+        assert_eq!(finish.planned_start.as_deref(), Some(old.effective_start()));
     }
 
     #[tokio::test]
@@ -732,6 +878,87 @@ mod tests {
     }
 
     type Call = (Method, String, Option<Value>);
+
+    async fn task_preview(item: Value, flow: Value, action: BugAction) -> Result<BugPreview> {
+        let replies = RefCell::new([item, flow, fields()].into_iter());
+        connection()
+            .read_bug_preview(
+                &URL.replace("/bug/", "/task/"),
+                action,
+                DAY,
+                (action == BugAction::Finish).then_some(90),
+                &async |_| {
+                    Ok(replies
+                        .borrow_mut()
+                        .next()
+                        .unwrap()
+                        .to_string()
+                        .into_bytes())
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn task_workflow_requires_a_unique_start_and_consistent_status_id() {
+        let mut task = open();
+        task["categoryId"] = json!("Task");
+        let mut flow = workflow();
+        flow["statuses"][1]["displayName"] = json!("进行中");
+        let plan = task_preview(task.clone(), flow.clone(), BugAction::Start)
+            .await
+            .unwrap();
+        assert_eq!(plan.target_status, "进行中");
+        assert_eq!(plan.effective_start(), DAY);
+        assert!(preview(open(), flow.clone(), fields(), BugAction::Start).is_err());
+        flow["statuses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"another", "name":"处理中"}));
+        assert!(
+            task_preview(task.clone(), flow, BugAction::Start)
+                .await
+                .is_err()
+        );
+        task["status"]["id"] = json!("doing");
+        assert!(
+            task_preview(task, workflow(), BugAction::Start)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn task_category_must_match_at_preview_before_put_and_before_effort() {
+        assert!(
+            task_preview(active(), workflow(), BugAction::Finish)
+                .await
+                .is_err()
+        );
+        let mut task = active();
+        task["categoryId"] = json!("Task");
+        let plan = task_preview(task.clone(), workflow(), BugAction::Finish)
+            .await
+            .unwrap();
+        let plan: BugPreview = serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
+        let bug = preview(active(), workflow(), fields(), BugAction::Start).unwrap();
+        assert!(!plan.same_binding(&bug));
+        let (reply, calls) = exercise(&plan, active(), vec![]).await;
+        assert!(reply.is_err() && calls.iter().all(|c| c.0 == Method::GET));
+        for (category, expected) in [("Bug", false), ("Task", true)] {
+            let mut after = done();
+            after["categoryId"] = json!(category);
+            let mut replies = vec![Ok(vec![]), Ok(after.to_string().into_bytes())];
+            if expected {
+                replies.push(Ok(br#"{"id":"record-42"}"#.to_vec()));
+            }
+            let (reply, calls) = exercise(&plan, task.clone(), replies).await;
+            let receipt = reply.unwrap();
+            assert_eq!(receipt.updated, expected);
+            assert_eq!(receipt.effort_id.is_some(), expected);
+            assert_eq!(calls[3].2, Some(json!({"status":"done","plan-b":DAY})));
+        }
+    }
 
     async fn exercise(
         plan: &BugPreview,
@@ -819,6 +1046,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_omits_an_existing_date_and_verifies_it_was_preserved() {
+        let mut before = open();
+        before["customFieldValues"] = active()["customFieldValues"].take();
+        let plan = preview(before.clone(), workflow(), fields(), BugAction::Start).unwrap();
+        assert_eq!(plan.date, DAY);
+        for (day, expected) in [("2026-12-28", true), (DAY, false)] {
+            let mut after = active();
+            after["customFieldValues"][0]["values"][0]["displayValue"] = json!(day);
+            let (reply, calls) = exercise(
+                &plan,
+                before.clone(),
+                vec![Ok(vec![]), Ok(after.to_string().into_bytes())],
+            )
+            .await;
+            assert_eq!(calls[3].2, Some(json!({"status":"doing"})));
+            let receipt = reply.unwrap();
+            assert_eq!(receipt.updated, expected);
+            if expected {
+                assert!(receipt.message.contains(day));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_day_finish_replaces_the_previous_end_and_logs_on_the_checked_day() {
+        let mut before = active();
+        before["customFieldValues"][1]["values"] = json!([{"identifier":"2026-12-31"}]);
+        let plan = preview(before.clone(), workflow(), fields(), BugAction::Finish).unwrap();
+        let mut start = before.clone();
+        start["status"] = json!({"id":"open","name":"待处理"});
+        let start =
+            preview_on(start, workflow(), fields(), BugAction::Start, "2026-12-28").unwrap();
+        assert!(start.date < plan.date);
+        assert!(start.same_binding(&plan));
+        assert_eq!(plan.planned_start.as_deref(), Some(start.effective_start()));
+        let (reply, calls) = exercise(
+            &plan,
+            before,
+            vec![
+                Ok(vec![]),
+                Ok(done().to_string().into_bytes()),
+                Ok(br#"{"id":"record-42"}"#.to_vec()),
+            ],
+        )
+        .await;
+        assert!(reply.unwrap().updated);
+        assert_eq!(calls[3].2, Some(json!({"status":"done","plan-b":DAY})));
+        assert_eq!(
+            calls[5].2,
+            Some(json!({"actualTime":1.5,"gmtStart":DAY,"gmtEnd":DAY}))
+        );
+    }
+
+    #[tokio::test]
     async fn complete_logs_one_total_on_finish_day_after_readback() {
         let plan = preview(active(), workflow(), fields(), BugAction::Finish).unwrap();
         assert_eq!(plan.planned_start.as_deref(), Some("2026-12-28"));
@@ -880,8 +1161,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_dates_stop_before_update_or_effort_even_when_previously_unset() {
-        let mut before = active();
-        before["customFieldValues"][0]["values"] = json!([]);
+        let before = active();
         let plan = preview(before.clone(), workflow(), fields(), BugAction::Finish).unwrap();
         let mut incomplete = before.clone();
         incomplete["customFieldValues"][1]["values"] = Value::Null;

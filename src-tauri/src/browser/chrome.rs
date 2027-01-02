@@ -1,11 +1,73 @@
 //! Private native bridge shared by trusted, bundled page adapters. No general
 //! JavaScript execution or browser state is exposed to the renderer.
 use crate::storage::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
 const INVALID: &str = "Chrome 没有返回可核对的页面，请检查目标标签与自动化权限";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "String")]
+pub(crate) enum BrowserTarget {
+    #[default]
+    Chrome,
+    Edge,
+    EdgeDev,
+    Brave,
+    Chromium,
+}
+
+// Accept strings only. Serde's default enum format also accepts {"edge":null}.
+impl TryFrom<String> for BrowserTarget {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        match value.as_str() {
+            "chrome" => Ok(Self::Chrome),
+            "edge" => Ok(Self::Edge),
+            "edgeDev" => Ok(Self::EdgeDev),
+            "brave" => Ok(Self::Brave),
+            "chromium" => Ok(Self::Chromium),
+            _ => Err("不支持的浏览器"),
+        }
+    }
+}
+
+impl BrowserTarget {
+    pub(crate) fn is_chrome(&self) -> bool {
+        *self == Self::Chrome
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Chrome => "Chrome",
+            Self::Edge => "Microsoft Edge",
+            Self::EdgeDev => "Microsoft Edge Dev",
+            Self::Brave => "Brave",
+            Self::Chromium => "Chromium",
+        }
+    }
+
+    pub(crate) fn request(self, mut input: Value) -> Result<Value> {
+        let allowed = if input["op"] == "check" {
+            input.get("site").is_none()
+        } else {
+            input["site"] == "yunxiao"
+        };
+        if !allowed || input.get("browser").is_some() {
+            return Err("浏览器请求无效".into());
+        }
+        if !self.is_chrome() {
+            input["browser"] = serde_json::json!(self);
+        }
+        Ok(input)
+    }
+
+    pub(crate) fn message(self, text: &str) -> String {
+        text.replace("Chrome", self.name())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,16 +113,23 @@ pub(crate) fn invoke(input: Value) -> Result<Reply> {
 
 // Request window access only. Page JavaScript is verified separately on the
 // exact user-selected tab, never by probing an unrelated active tab.
-pub(crate) fn check_access() -> Result<()> {
-    let reply = invoke_with_timeout(
-        serde_json::json!({ "op": "check" }),
-        Duration::from_secs(20),
-    )?;
+pub(crate) fn check_access(browser: BrowserTarget) -> Result<()> {
+    check_access_with(browser, |input| {
+        invoke_with_timeout(input, Duration::from_secs(20))
+    })
+}
+
+fn check_access_with(
+    browser: BrowserTarget,
+    dispatch: impl FnOnce(Value) -> Result<Reply>,
+) -> Result<()> {
+    let reply = dispatch(browser.request(serde_json::json!({ "op": "check" }))?)
+        .map_err(|reason| browser.message(&reason))?;
     if let Some(error) = reply.error {
         return Err(error);
     }
     if reply.result.as_deref() != Some("ready") || !reply.tab.is_empty() || reply.opened {
-        return Err(INVALID.into());
+        return Err(browser.message(INVALID));
     }
     Ok(())
 }
@@ -155,6 +224,43 @@ fn invoke_with_timeout(input: Value, timeout: Duration) -> Result<Reply> {
 #[cfg(not(target_os = "macos"))]
 fn invoke_with_timeout(_: Value, _: Duration) -> Result<Reply> {
     Err("此 Chrome 操作目前仅支持 macOS".into())
+}
+
+#[test]
+fn only_the_selected_browser_is_checked_and_other_sites_cannot_select_one() {
+    use serde_json::json;
+    for key in ["chrome", "edge", "edgeDev", "brave", "chromium"] {
+        let browser: BrowserTarget = serde_json::from_value(json!(key)).unwrap();
+        assert_eq!(json!(browser), key);
+        check_access_with(browser, |input| {
+            let expected = if key == "chrome" {
+                json!({"op":"check"})
+            } else {
+                json!({"op":"check","browser":key})
+            };
+            assert_eq!(input, expected);
+            Ok(Reply {
+                tab: String::new(),
+                opened: false,
+                result: Some("ready".into()),
+                error: None,
+            })
+        })
+        .unwrap();
+        for request in [
+            json!({"op":"open"}),
+            json!({"site":"link","op":"read"}),
+            json!({"site":"link","op":"check"}),
+            json!({"site":"yunxiao","op":"open","browser":"chrome"}),
+        ] {
+            assert!(browser.request(request).is_err());
+        }
+    }
+    let error = check_access_with(BrowserTarget::EdgeDev, |_| {
+        Err(timeout_message(b"windows").into())
+    })
+    .unwrap_err();
+    assert!(error.contains("Microsoft Edge Dev") && !error.contains("Chrome"));
 }
 
 #[test]
@@ -292,7 +398,7 @@ function run() {
   if (pid <= 0) throw new Error("Missing process ID");
   const fields = { processIdentifier: pid, activationPolicy: 0, terminated: 0 };
   const record = {
-    bundleIdentifier: $(chromeBundle),
+    bundleIdentifier: $(browser.bundle),
     valueForKey: key => $.NSNumber.numberWithInt(fields[key]),
   };
   if (chromePID(record) !== pid) throw new Error("Boxed process ID mismatch");

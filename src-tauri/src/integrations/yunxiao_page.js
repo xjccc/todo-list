@@ -1,4 +1,4 @@
-function yunxiaoPage(r) {
+function yunxiaoPage(r, noteTarget) {
   // Synchronous expression for a single, already bound Chrome tab. The host
   // supplies the previous snapshot and checks the local approval at each step.
   const check = (ok, code = "BLOCKED") => { if (!ok) throw code; };
@@ -69,29 +69,21 @@ function yunxiaoPage(r) {
     return onlyOrNone(fieldCandidates(root, names, () => true));
   }
 
-  function account() {
-    const names = new Set();
-    // A generic avatar in the issue header may belong to the assignee or
-    // project. Only use an explicit current-account label or topbar profile.
-    const explicit = '[aria-label^="当前用户"],[aria-label^="当前账号"],[title^="当前账号"],[title^="当前用户"],[aria-label^="登录账号"]';
+  function checkLogin() {
+    check(!all(document, 'input[type=password],form[action*="login"]').length, "LOGIN_REQUIRED");
     const bar = ':is(header,[role=banner],nav,[class*=topbar i],[class*=top-bar i],[class*=global-header i])';
-    const profile = ':is([class*=user-avatar i],[class*=userAvatar i],[class*=account-avatar i],[class*=profile-avatar i],[class*=user-profile i],[class*=user-menu i])';
-    check(!all(document, bar + " :is(a,button,[role=button])").some(el =>
-      /^(?:未登录|登录|请登录|立即登录)$/.test(caption(el))), "LOGIN_REQUIRED");
-    const selector = [explicit, bar + ' :is([class*=user-name i],[class*=userName i],[class*=account-name i])',
-      bar + ' ' + profile + ':is([title],[aria-label],img[alt])', bar + ' ' + profile + ' img[alt]'].join(",");
-    for (const el of all(document, selector)) {
-      if (el.closest(foreign) || el.closest('.comment,.description,[role=log],[contenteditable=true],[class*=assignee i],[class*=owner i]')) continue;
-      if (!el.matches(explicit) && el.closest('article,main,[role=dialog],' + itemSelector)) continue;
-      const label = el.getAttribute("aria-label");
-      const text = [label,el.title].find(s => /^(?:当前用户|当前账号|登录账号)/.test(s))
-        || (el.matches("img") ? el.alt : el.title || label || caption(el));
-      const name = text.replace(/^(?:当前用户|当前账号|登录账号)[\s:：]*/, "").trim();
-      check(!/^(?:未登录|登录|请登录|立即登录)$/.test(name), "LOGIN_REQUIRED");
-      if (name && name.length <= 128 && !/^(?:用户|头像|avatar|user|个人中心|个人设置|账号设置|用户中心|用户头像|默认头像|登录账号|[A-Za-z])$/i.test(name)) names.add(name);
+    const explicit = '[aria-label^="当前用户"],[aria-label^="当前账号"],[title^="当前账号"],[title^="当前用户"],[aria-label^="登录账号"]';
+    const buttons = 'a,button,[role=button]';
+    const prompts = bar + ' :is(' + buttons + ',span,div,[aria-label],[title],img[alt]),' + explicit;
+    const login = /^(?:(?:当前用户|当前账号|登录账号)[\s:：]*)?(?:未登录|登录|请登录|立即登录)$/;
+    for (const el of document.querySelectorAll(prompts)) {
+      const button = el.matches(buttons);
+      const label = ["aria-label", "title", "alt"].some(attr => login.test(el.getAttribute(attr)?.trim() || ""));
+      if (!button && !label && (el.childElementCount || !login.test(el.textContent.trim()))) continue;
+      if (!visible(el) || el.closest(foreign + ',.comment,.description,[role=log],[contenteditable=true]')) continue;
+      if (!button && !el.matches(explicit) && el.closest('article,main,[role=dialog],' + itemSelector)) continue;
+      check(!label && !login.test(caption(el)), "LOGIN_REQUIRED");
     }
-    // A hidden display name is distinct from conflicting identities.
-    return names.size > 1 ? null : [...names][0] ?? "";
   }
 
   function iso(text) {
@@ -109,25 +101,33 @@ function yunxiaoPage(r) {
     return /^(?:|[-—]+|未设置|暂无|请选择日期|选择日期|请选择)$/.test(text) ? null : iso(text);
   }
   function totalMinutes(box, root, belongs) {
+    if (!box) return null;
     const totals = new Set();
-    const sources = box ? [caption(box), box.title, box.getAttribute("aria-label")] : [];
+    // A conflicting summary elsewhere can veto a reading, but a value must
+    // originate in the same field that contains the registration control.
+    const sources = [caption(box), box.title, box.getAttribute("aria-label")];
+    const outside = [];
     const candidates = outsideActivity('span,div,p,[title^="实际工时"],[aria-label^="实际工时"]');
     for (const el of root.querySelectorAll(candidates)) {
       const text = el.childElementCount < 3 && el.textContent.length < 32 && /^\s*实际(?:工时)?\s*[:：]?\s*\d/.test(el.textContent);
       const title = /^实际工时/.test(el.title);
       const label = /^实际工时/.test(el.getAttribute("aria-label"));
       if (!(text || title || label) || !belongs(el) || !visible(el) || el.querySelector(foreign)) continue;
-      if (text) sources.push(caption(el));
-      if (title) sources.push(el.title);
-      if (label) sources.push(el.getAttribute("aria-label"));
+      const target = box.contains(el) ? sources : outside;
+      if (text) target.push(caption(el));
+      if (title) target.push(el.title);
+      if (label) target.push(el.getAttribute("aria-label"));
     }
-    for (const source of sources) {
+    let inField = false;
+    for (const [index, source] of sources.concat(outside).entries()) {
       const match = /^(?:实际(?:工时)?)?(\d+(?:\.\d+)?)(小时|h|分钟|min)(?:[+＋]?登记)?$/i.exec(compact(source || ""));
       if (!match) continue;
       const value = Math.round(Number(match[1]) * (/^(h|小时)$/i.test(match[2]) ? 60 : 1));
-      if (Number.isSafeInteger(value)) totals.add(value);
+      if (!Number.isSafeInteger(value)) return null;
+      if (index < sources.length) inField = true;
+      totals.add(value);
     }
-    if (totals.size === 1) return [...totals][0];
+    if (inField && totals.size === 1) return [...totals][0];
     return null;
   }
 
@@ -158,7 +158,7 @@ function yunxiaoPage(r) {
     const candidates = exact.length ? exact : types;
     const detail = unique([...new Set(candidates.map(detailRoot))], "DETAIL");
     const type = checkedBox(unique(candidates, "TYPE"));
-    check(type && caption(type) === "缺陷", "NOT_FOUND");
+    check(type && caption(type) === (isTask ? "任务" : "缺陷"), "NOT_FOUND");
     const owner = type.closest(itemSelector);
     const wrapper = type.closest(detailWrapper);
     const others = outer(all(document, panels).filter(p => !p.contains(type)));
@@ -167,24 +167,27 @@ function yunxiaoPage(r) {
     return { detail, others, belongs, wrapper };
   }
 
-  const bugURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/bug\/[\w-]{1,128}$/;
-  function otherBugLink(el) {
+  const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/(?:bug|task)\/[\w-]{1,128}$/;
+  const isTask = typeof r.url === "string" && r.url.split("/").at(-2) === "task";
+  const single = Object.hasOwn(r, "singleField") && r.singleField === true;
+  const activeStatuses = isTask ? ["进行中", "处理中"] : ["处理中"];
+  function otherItemLink(el) {
     const href = el.closest("a[href]")?.href;
-    return typeof href === "string" && bugURL.test(href) && href !== r.url;
+    return typeof href === "string" && workItemURL.test(href) && href !== r.url;
   }
 
   function metadata(detail, belongs, wrapper) {
     const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
-    const explicit = '[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
+    const explicit = '[aria-label="任务标题"],[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
     const styled = '[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i]';
-    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
+    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[aria-label="任务编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
     const semantic = [explicit, editor, serial].join(",");
     const content = semantic + "," + styled;
     function elements(css) {
-      const matches = [...detail.querySelectorAll(css)].filter(el => belongs(el) && visible(el) && !otherBugLink(el));
+      const matches = [...detail.querySelectorAll(css)].filter(el => belongs(el) && visible(el) && !otherItemLink(el));
       return outer(matches).map(el => {
         // Ignore a separate related-item link. Never flatten one into a title.
-        check(!all(el, "a[href]").some(otherBugLink), "CHANGED");
+        check(!all(el, "a[href]").some(otherItemLink), "CHANGED");
         return checkedBox(el);
       });
     }
@@ -304,15 +307,13 @@ function yunxiaoPage(r) {
     const plannedFinish = locate("FINISH", ["计划完成时间","计划完成日期","计划完成","计划结束时间","计划结束日期"]);
     const start = dateValue(plannedStart), finish = dateValue(plannedFinish);
     const effort = locate("EFFORT", ["实际工时"]);
-    const name = account();
     const current = {
       title, number, status: state, plannedStart: start ?? null, plannedFinish: finish ?? null,
-      account: name ?? "", effortMinutes: totalMinutes(effort, detail, belongs), stamp: String(performance.timeOrigin),
+      effortMinutes: totalMinutes(effort, detail, belongs), stamp: String(performance.timeOrigin),
     };
-    if (name === "") current.accountUnavailable = true;
-    if (name === null) current.blocked = "ACCOUNT";
-    else if (start === undefined || finish === undefined) current.blocked = "DATES";
-    else if ([status, selected, plannedStart, plannedFinish].some(el => el && !enabled(el))) current.blocked = "READ_ONLY";
+    if (start === undefined || finish === undefined) current.blocked = "DATES";
+    else if (!enabled(status) || (selected && !enabled(selected))
+      || dateReadOnly(plannedStart) || dateReadOnly(plannedFinish)) current.blocked = "READ_ONLY";
     return { current, status, selected, plannedStart, plannedFinish, effort, others };
   }
   function onlyOrNone(nodes) {
@@ -372,15 +373,64 @@ function yunxiaoPage(r) {
   function popups(selector) {
     return all(document, selector).filter(el => !el.closest(ignored + ',aside,[role=navigation]'));
   }
+  function usableOption(el, option) {
+    return enabled(option) && !option.closest("[hidden],[aria-hidden=true],optgroup:disabled")
+      && option.value && [...el.options].filter(o => o.value === option.value).length === 1;
+  }
   function nativeStatusValue(el, status) {
     check(!el.multiple && el.size <= 1, "STATUS_UNSUPPORTED");
     const option = only([...el.options].filter(o => o.label.trim() === status), "STATUS_UNSUPPORTED");
-    check(enabled(option) && !option.hidden && option.value && [...el.options].filter(o => o.value === option.value).length === 1);
+    check(usableOption(el, option));
     return option.value;
   }
+  function taskStart(ctx) {
+    // A closed custom menu exposes no verifiable options. Never open it to probe.
+    const el = ctx.selected;
+    if (!el || el.multiple || el.size > 1) return;
+    const active = activeStatuses.includes(ctx.current.status);
+    const targets = active ? ["已完成"] : activeStatuses;
+    const choices = [...el.options].filter(o => targets.includes(o.label.trim()));
+    if (choices.length !== 1 || !usableOption(el, choices[0])) return;
+    return active ? ctx.current.status : choices[0].label.trim();
+  }
+  const pendingStatus = Symbol.for("todo-list.yunxiao.pendingStatus");
+  function singleStatusMenu(box) {
+    const selector = '.next-menu-btn[aria-haspopup=true]';
+    const trigger = box.matches(selector) ? box : onlyOrNone(all(box, selector));
+    if (!r.phase) {
+      check(trigger && !trigger.matches('[aria-expanded=true],.next-disabled'), "STATUS_UNSUPPORTED");
+      check(!popup(box, menus));
+      click(trigger);
+      trigger[pendingStatus] = r.status;
+      return { next: "statusOption" };
+    }
+    check(r.phase === "statusOption" && trigger?.[pendingStatus] === r.status, "CHANGED");
+    ready(trigger);
+    check(!trigger.matches('.next-disabled,[aria-expanded=false]'));
+    const panel = popup(box, menus);
+    if (!panel) return { wait: true };
+    const menu = panel.matches(".next-menu") ? panel : only(all(panel, ".next-menu"), "STATUS_UNSUPPORTED");
+    check(!menu.closest(ignored + ',aside,[role=navigation]') && !menu.querySelector(".next-menu"));
+    check(!menu.closest(detailWrapper + ',' + itemSelector) || detailRoot(menu) === detailRoot(box), "CHANGED");
+    const items = all(menu, 'li.next-menu-item[role=option]').filter(item => {
+      const tag = onlyOrNone(all(item, ".projex-color-tag-workitemStatus"));
+      return tag && caption(tag) === r.status;
+    });
+    const item = only(items, "STATUS_UNSUPPORTED");
+    check(!item.closest(".next-disabled,.next-menu-item-disabled") && !item.querySelector('button,a[href],input,[role=button]'));
+    delete trigger[pendingStatus];
+    click(item);
+    return { sent: true };
+  }
   function statusChange(ctx) {
-    check(["处理中", "已完成"].includes(r.status) && ctx.current.status !== r.status
-      && ctx.current.status !== "已完成" && (r.status !== "已完成" || ctx.current.status === "处理中"), "INVALID");
+    const active = activeStatuses.includes(ctx.current.status);
+    if (single) {
+      check(typeof r.status === "string" && r.status && r.status === normalized(r.status)
+        && [...r.status].length <= 128 && r.status !== ctx.current.status, "INVALID");
+      if (!ctx.selected) return singleStatusMenu(ctx.status);
+    } else {
+      check(ctx.current.status !== "已完成" && (active ? r.status === "已完成" : activeStatuses.includes(r.status)), "INVALID");
+    }
     if (ctx.selected) {
       check(!r.phase, "STATUS_UNSUPPORTED");
       set(ctx.selected, nativeStatusValue(ctx.selected, r.status));
@@ -396,14 +446,28 @@ function yunxiaoPage(r) {
     return { sent: true };
   }
 
+  function nativeDate(box) {
+    return box.matches('input[type=date]') ? box : onlyOrNone(all(box, 'input[type=date]'));
+  }
+  function dateReadOnly(box) {
+    const input = nativeDate(box);
+    return !enabled(box) || (input && (input.readOnly || !enabled(input)));
+  }
   function dateChange(ctx) {
     check(["plannedStart","plannedFinish"].includes(r.field) && typeof r.date === "string"
       && iso(r.date) === r.date && ctx.current[r.field] !== r.date, "INVALID");
+    if (r.field === "plannedStart") {
+      check(single || ctx.current.plannedStart === null, "INVALID");
+      check(ctx.current.plannedFinish === null || r.date <= ctx.current.plannedFinish, "INVALID");
+    } else {
+      check(single || (activeStatuses.includes(ctx.current.status) && ctx.current.plannedStart), "INVALID");
+      check(ctx.current.plannedStart === null || ctx.current.plannedStart <= r.date, "INVALID");
+    }
     // A native select exposes its workflow before we change the first field.
     if (r.requiredStatus && ctx.selected) nativeStatusValue(ctx.selected, r.requiredStatus);
     const box = ctx[r.field];
     if (!r.phase) {
-      const native = box.matches('input[type=date]') ? box : onlyOrNone(all(box, 'input[type=date]'));
+      const native = nativeDate(box);
       if (!native) return open(box, "dateOption");
       set(native, r.date);
     } else {
@@ -429,11 +493,35 @@ function yunxiaoPage(r) {
     return { sent: true };
   }
 
+  // The host only carries the phase between calls. Keep the default on the
+  // amount input so replacing the form invalidates it without exporting names.
+  const effortDefault = Symbol.for("todo-list.yunxiao.effortDefault");
+  function memberDefault(member) {
+    if (!member) return null;
+    // A selector can keep the actual selection in a hidden input while
+    // showing the same label for different people.
+    const controls = [member, ...member.querySelectorAll('input,select,[role=combobox],[aria-checked],[aria-selected],[data-value],[data-user-id]')];
+    const choices = controls.filter(el => el.matches('input[type=radio],input[type=checkbox],[role=radio],[role=checkbox]'));
+    const checked = el => el.matches("input") ? el.checked : el.getAttribute("aria-checked") === "true";
+    check(!choices.length || choices.filter(checked).length === 1, "EFFORT_UNSUPPORTED");
+    const values = controls.map(el => {
+      if (el.matches("select")) check(!el.multiple && el.value.trim(), "EFFORT_UNSUPPORTED");
+      const value = el.matches("input,select") ? el.value : el.getAttribute("value");
+      return { value, checked: checked(el), ariaSelected: el.getAttribute("aria-selected"),
+        selected: el.selectedIndex, label: el.getAttribute("aria-valuetext"),
+        active: el.getAttribute("aria-activedescendant"), data: el.dataset.value, user: el.dataset.userId };
+    });
+    const text = caption(member);
+    check(text || values.some(({value, label}) => value?.trim() || label?.trim()), "EFFORT_UNSUPPORTED");
+    return JSON.stringify([text, values]);
+  }
+
   function effortChange(ctx) {
     const minutes = r.minutes;
-    check(ctx.effort && ctx.current.effortMinutes !== null && ctx.current.status === "已完成"
+    check(ctx.effort && ctx.current.effortMinutes !== null
+      && (single || (ctx.current.status === "已完成" && ctx.current.plannedFinish === r.date))
       && Number.isSafeInteger(minutes) && minutes > 0 && typeof r.date === "string"
-      && iso(r.date) === r.date && ctx.current.plannedFinish === r.date, "EFFORT_UNSUPPORTED");
+      && iso(r.date) === r.date, "EFFORT_UNSUPPORTED");
     if (!r.phase) {
       const buttons = [ctx.effort, ...all(ctx.effort, action + ",a,span,div")];
       const register = only(outer(buttons.filter(el => /^[+＋]?登记(?:工时)?$/.test(compact(caption(el)))
@@ -447,9 +535,10 @@ function yunxiaoPage(r) {
     const named = dialog.getAttribute("aria-label") || all(dialog, 'h1,h2,h3,h4,[role=heading],.ant-modal-title,.next-dialog-header').map(caption).join("");
     check(/^(?:登记(?:实际)?工时|实际工时登记|工时登记)$/.test(named), "EFFORT_UNSUPPORTED");
     const date = field(dialog, ["日期","登记日期","工作日期","工时日期"]);
-    check(dateValue(date) === r.date, "EFFORT_UNSUPPORTED");
+    const day = dateValue(date);
+    const changeDay = single && r.phase === "effortForm" && day !== undefined && day !== r.date;
+    check(changeDay || day === r.date, "EFFORT_UNSUPPORTED");
     const member = field(dialog, ["登记人","成员","工时归属","登记成员","工时登记人"]);
-    check(!member || plain(member) === ctx.current.account, "EFFORT_UNSUPPORTED");
     const amount = field(dialog, ["工时","实际工时","登记工时","工时(小时)","工时（小时）","工时(分钟)","工时（分钟）"]);
     check(amount, "EFFORT_UNSUPPORTED");
     const input = amount.matches("input") ? amount : only(all(amount, "input"), "EFFORT_UNSUPPORTED");
@@ -464,35 +553,63 @@ function yunxiaoPage(r) {
     check(!all(dialog, "textarea,[contenteditable=true]").some(el => plain(el)));
     check(all(dialog, "input,select,[role=combobox]").every(el => el === input || el.contains(input)
       || el.contains(date) || date.contains(el) || member?.contains(el)), "EFFORT_UNSUPPORTED");
+    check(!member?.contains(input) && !member?.contains(submit), "EFFORT_UNSUPPORTED");
+    const currentMember = memberDefault(member);
     if (r.phase === "effortForm") {
       check(input.value.trim() === "" || input.value === "0", "BLOCKED");
+      if (changeDay) {
+        const calendar = nativeDate(date);
+        check(calendar && !member?.contains(calendar) && !date.contains(input), "EFFORT_UNSUPPORTED");
+        set(calendar, r.date);
+        check(dateValue(date) === r.date && memberDefault(member) === currentMember
+          && (input.value.trim() === "" || input.value === "0"), "CHANGED");
+      }
       set(input, String(value));
+      input[effortDefault] = currentMember;
       return { next: "effortSubmit" };
     }
-    check(Number(input.value) === value && input.validity.valid, "CHANGED");
+    check(input[effortDefault] === currentMember && Number(input.value) === value && input.validity.valid, "CHANGED");
     check(enabled(input));
     click(submit, true);
+    delete input[effortDefault];
     return { sent: true };
   }
 
   function run() {
-    check(window === window.top && location.href === r.url && bugURL.test(r.url), "CHANGED");
+    check(window === window.top && location.href === r.url && workItemURL.test(r.url), "CHANGED");
     const [project, , item] = r.url.split("/").slice(-3);
     foreign = `[data-workitem-id]:not([data-workitem-id="${item}"]),`
       + `[data-work-item-id]:not([data-work-item-id="${item}"]),`
       + `[data-project-id]:not([data-project-id="${project}"])`;
     if (document.readyState === "loading" || !document.body) return { wait: true };
-    check(!all(document, 'input[type=password],form[action*="login"]').length, "LOGIN_REQUIRED");
+    checkLogin();
     const ctx = inspect();
+    if (noteTarget) {
+      const { detail, belongs, wrapper } = findDetail();
+      check(wrapper && wrapper.contains(noteTarget) && detail.contains(noteTarget) && belongs(noteTarget)
+        && !noteTarget.querySelector(foreign + ',' + detailWrapper) && !otherItemLink(noteTarget), 'CHANGED');
+    }
     if (r.op === "read") {
       if (ctx.others.length) ctx.current.blocked = "BLOCKED";
+      if (r.preview && isTask && !ctx.current.blocked && ctx.current.status !== "已完成") {
+        const start = taskStart(ctx);
+        if (start) ctx.current.taskStart = start;
+        else ctx.current.blocked = "TASK_STATUS";
+      }
       return ctx.current;
     }
-    check(!ctx.current.accountUnavailable, "CHANGED");
     check(r.expected && !r.expected.blocked && !ctx.current.blocked
       && Object.keys(ctx.current).every(k => ctx.current[k] === r.expected[k]), "CHANGED");
     if (r.op !== "effort" || !r.phase) check(!ctx.others.length);
     if (!r.phase) check(!popups(menus + "," + calendars).length);
+    // The control may have changed since the host's last read, even if the
+    // displayed status is identical. Check again before any interaction.
+    if (!single && isTask && (r.op === "date" || r.op === "status")) {
+      const start = taskStart(ctx);
+      const target = activeStatuses.includes(ctx.current.status) ? "已完成" : start;
+      check(start && (!r.requiredStatus || r.requiredStatus === target)
+        && (r.op !== "status" || r.status === target), "STATUS_UNSUPPORTED");
+    }
     if (r.op === "status") return statusChange(ctx);
     if (r.op === "date") return dateChange(ctx);
     if (r.op === "effort") return effortChange(ctx);

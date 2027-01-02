@@ -1,10 +1,11 @@
-// Intercept every request before navigating. No real account, network or data.
+// Intercept every request before navigating. No real session, network or data.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
 
 const code = readFileSync(new URL("../src-tauri/src/integrations/yunxiao_page.js", import.meta.url), "utf8").trim();
 const url = "https://devops.aliyun.com/projex/project/demo/bug/task";
+const taskUrl = url.replace("/bug/", "/task/");
 const today = "2026-12-29", tomorrow = "2026-12-30";
 const native = `<select><option value="opened">再次打开</option>
   <option value="doing">处理中</option><option value="done">已完成</option></select>`;
@@ -28,7 +29,7 @@ const custom = markup('<button aria-haspopup="listbox" aria-controls="options">�
 const browser = await chromium.launch({ executablePath: process.env.BROWSER_EXECUTABLE || undefined });
 try {
   const context = await browser.newContext({serviceWorkers: "block"});
-  await context.route("**/*", route => route.request().url() === url
+  await context.route("**/*", route => [url, taskUrl].includes(route.request().url())
     ? route.fulfill({contentType: "text/html", body: "<!doctype html><html lang=zh-CN></html>"})
     : route.abort());
   const page = await context.newPage();
@@ -69,7 +70,7 @@ try {
   const sent = {sent:true};
   await render();
   const snapshot = await invoke();
-  assert.deepEqual(snapshot, {title:"验收示例",number:"TEST-123",status:"再次打开",account:"成员甲",
+  assert.deepEqual(snapshot, {title:"验收示例",number:"TEST-123",status:"再次打开",
     plannedStart:null,plannedFinish:null,effortMinutes:0,stamp:await page.evaluate(()=>String(performance.timeOrigin))});
   assert.deepEqual(await events(), []);
   await untouched({url:url+"?stale"}, "CHANGED");
@@ -99,10 +100,10 @@ try {
   await untouched(effort(complete,"effortForm"),"EFFORT_UNSUPPORTED");
   await changeWhen(tomorrow);
   const dialog = page.locator('[role="dialog"]');
-  await dialog.evaluate(el=>el.insertAdjacentHTML("beforeend",'<div id="member"><span>登记人</span><span>成员乙</span></div>'));
-  await untouched(effort(complete,"effortForm"),"EFFORT_UNSUPPORTED");
-  await page.locator("#member").evaluate(el=>el.remove());
   assert.deepEqual(await invoke(effort(complete,"effortForm")),{next:"effortSubmit"});
+  await dialog.evaluate(el=>el.insertAdjacentHTML("beforeend",'<div id="member"><span>登记人</span><span>成员乙</span></div>'));
+  await untouched(effort(complete,"effortSubmit"),"CHANGED");
+  await page.locator("#member").evaluate(el=>el.remove());
   await untouched(effort(complete,"effortForm"),"BLOCKED");
   await dialog.evaluate(el=>el.insertAdjacentHTML("beforeend",'<button id="duplicate">确定</button>'));
   await untouched(effort(complete,"effortSubmit"),"AMBIGUOUS");
@@ -119,6 +120,64 @@ try {
   await untouched(effort(complete),"CHANGED");
   assert.deepEqual(await page.evaluate(()=>window.submissions),[1.5]);
   assert.deepEqual((await events()).filter(([type])=>type==="click"),[["click","log"],["click","save"]]);
+
+  // A default may differ from the header. Never select or edit it, and
+  // compare live control values even when their rendered text is unchanged.
+  const completedPage = markup(native.replace('value="done"', 'selected value="done"'))
+    .replace('<input type="date">', '<input type="date" value="' + today + '">')
+    .replace('<input type="date">', '<input type="date" value="' + tomorrow + '">');
+  async function openEffort(member, body = completedPage) {
+    await render(body);
+    assert.deepEqual(await invoke(), complete);
+    assert.deepEqual(await invoke(effort(complete)), {next:"effortForm"});
+    await dialog.evaluate((el, html) => el.insertAdjacentHTML("beforeend", html), member);
+  }
+  const defaultMember = '<div><span>登记人</span><span id="member">成员乙</span></div>';
+  await openEffort(defaultMember);
+  assert.deepEqual(await invoke(effort(complete,"effortForm")), {next:"effortSubmit"});
+  assert.equal(await page.locator("#member").textContent(), "成员乙");
+  assert.deepEqual(await invoke(effort(complete,"effortSubmit")), sent);
+  assert.deepEqual(await page.evaluate(()=>window.submissions), [1.5]);
+  assert.equal((await events()).some(([,id])=>id==="member"), false);
+
+  const radios = '<div><span>登记人</span><div><input type="radio" name="person" checked value="b">乙'
+    + '<input type="radio" name="person" id="member" value="c">丙</div></div>';
+  for (const [html, mutate] of [
+    [radios, el => { el.checked = true; }],
+    [defaultMember, el => { el.textContent = "成员丙"; }],
+    [defaultMember, el => el.parentElement.remove()],
+    [defaultMember, () => {
+      const input = document.querySelector("#amount");
+      input.replaceWith(input.cloneNode(true));
+    }],
+    ['<div><span>成员</span><div>成员乙<input type="hidden" id="member" value="b"></div></div>',
+      el => { el.value = "c"; }],
+    ['<input aria-label="成员" id="member" value="成员乙">', el => { el.value = "成员丙"; }],
+    ['<select aria-label="工时归属" id="member"><option value="b">成员乙</option><option value="c">成员乙</option></select>',
+      el => { el.selectedIndex = 1; }],
+  ]) {
+    await openEffort(html);
+    assert.deepEqual(await invoke(effort(complete,"effortForm")), {next:"effortSubmit"});
+    await page.locator("#member").evaluate(mutate);
+    await untouched(effort(complete,"effortSubmit"), "CHANGED");
+    assert.deepEqual(await page.evaluate(()=>window.submissions), []);
+    assert.equal((await events()).some(([,id])=>id==="member"), false);
+  }
+  for (const empty of [radios.replace(' checked', ''), '<input aria-label="登记人">', '<select aria-label="成员"><option value="">请选择</option></select>']) {
+    await openEffort(empty);
+    await untouched(effort(complete,"effortForm"), "EFFORT_UNSUPPORTED");
+  }
+  await openEffort("", completedPage.replace(/<header>.*<\/header>/, ""));
+  assert.deepEqual(await invoke(effort(complete,"effortForm")), {next:"effortSubmit"});
+  assert.deepEqual(await invoke(effort(complete,"effortSubmit")), sent);
+  assert.deepEqual(await invoke(), {...complete,effortMinutes:90});
+  await openEffort(defaultMember);
+  await page.locator("#amount").evaluate(el => {
+    el.oninput = () => { document.querySelector("#member").textContent = "成员丙"; };
+  });
+  assert.deepEqual(await invoke(effort(complete,"effortForm")), {next:"effortSubmit"});
+  await untouched(effort(complete,"effortSubmit"), "CHANGED");
+  assert.deepEqual(await page.evaluate(()=>window.submissions), []);
 
   await render(custom);
   await page.evaluate(() => {
@@ -151,8 +210,7 @@ try {
   assert.deepEqual(await invoke(status(dated,"处理中","statusOption")),sent);
   assert.deepEqual(await invoke(),active);
 
-  // A profile in global navigation is separate from the assignee in the
-  // issue header. A permanent navigation menu is not a status picker.
+  // A permanent navigation menu is not a status picker.
   const dashboard = markup('<div style="cursor:pointer">再次打开<i></i></div>',
       '<div style="cursor:pointer"><span>请选择日期</span><i></i></div>')
     .replace(/<header>.*<\/header>/, `<nav class="global-header"><div role="menu">工作项</div>
@@ -197,9 +255,9 @@ try {
   assert.deepEqual(await invoke(),active);
   assert.equal((await events()).some(([,id])=>id==="otherIssue"),false);
   await render(dashboard.replace('alt="成员甲"','alt="用户头像"'));
-  assert.equal((await invoke()).accountUnavailable,true);
+  assert.deepEqual(await invoke(),snapshot);
   await render(dashboard.replace('alt="成员甲"','alt="用户头像"').replace('class="avatar"','class="user-avatar"'));
-  assert.equal((await invoke()).accountUnavailable,true);
+  assert.deepEqual(await invoke(),snapshot);
   await render(dashboard.replace('data-workitem-id="task"','data-project-id="other"'));
   await untouched({}, "CHANGED");
   // Reading a long history should not run a layout check on every activity
@@ -285,9 +343,9 @@ try {
   assert.deepEqual(await invoke(),snapshot);
   await render(inside('<div data-workitem-id="other"><span aria-label="当前账号：成员乙"></span></div>')
     .replace("当前账号：成员甲","头像"));
-  assert.equal((await invoke()).accountUnavailable, true);
-  await untouched(date(snapshot),"CHANGED");
+  assert.deepEqual(await invoke(), snapshot);
   assert.deepEqual(await events(),[]);
+  assert.deepEqual(await invoke(date(snapshot)),sent);
 
   async function conflict(body, field, count = 2) {
     await render(body);
@@ -400,31 +458,33 @@ try {
   await untouched(date(snapshot), "CHANGED");
   await render(fullPage.replace("ST-123", "ST-456"));
   await untouched(date(snapshot), "CHANGED");
-  await render(fullPage.replace('<span aria-label="当前账号：成员甲">头像</span>', '<div class="nav-avatar"><img></div>'));
-  const unnamed = {...snapshot, account:"", accountUnavailable:true};
-  assert.deepEqual(await invoke(), unnamed);
-  await untouched(effort(unnamed), "CHANGED");
+  for (const attr of ["readonly", "disabled"]) {
+    await render(markup(native, '<input type="date" ' + attr + '>'));
+    assert.deepEqual(await invoke(), {...snapshot, blocked:"READ_ONLY"});
+    await untouched(date(snapshot), "CHANGED");
+  }
+  const unnamed = fullPage.replace("当前账号：成员甲", "头像");
+  for (const body of [unnamed, fullPage.replace(/<header>.*<\/header>/, ""),
+    fullPage.replace("</header>", '<span aria-label="当前账号：成员乙">头像</span></header>')]) {
+    await render(body);
+    assert.deepEqual(await invoke(), snapshot);
+    assert.deepEqual(await invoke(date(snapshot)), sent);
+    assert.deepEqual(await invoke(status(dated, "处理中")), sent);
+    assert.deepEqual(await invoke(), active);
+  }
+  await render(unnamed.replace("计划完成时间", "其他字段"));
+  assert.deepEqual(await invoke(), {...snapshot, blocked:"DATES"});
   await untouched(date(snapshot), "CHANGED");
-  await render(fullPage);
-  await untouched(date(unnamed), "CHANGED");
-  await render(fullPage.replace("</header>", '<span aria-label="当前账号：成员乙">头像</span></header>'));
-  assert.equal((await invoke()).blocked, "ACCOUNT");
-  await untouched(date(unnamed), "CHANGED");
-  await render(fullPage.replace("当前账号：成员甲", "头像").replace("计划完成时间", "其他字段"));
-  assert.equal((await invoke()).blocked, "DATES");
-  await render(fullPage.replace("当前账号：成员甲", "头像").replace('id="state"', 'id="state" aria-disabled="true"'));
-  assert.equal((await invoke()).blocked, "READ_ONLY");
-  await render(fullPage.replace("当前账号：成员甲", "当前账号：未登录"));
-  await untouched({}, "LOGIN_REQUIRED");
-  await render(fullPage.replace("当前账号：成员甲", "头像").replace("</header>", "<button>登录</button></header>"));
-  await untouched({}, "LOGIN_REQUIRED");
-  await render(fullPage.replace("当前账号：成员甲", "头像").replace("</header>", '<form action="/login"><input type="password"></form></header>'));
-  await untouched({}, "LOGIN_REQUIRED");
-  await render(fullPage.replace("当前账号：成员甲", "头像"));
-  await untouched(date(unnamed), "CHANGED");
-  await untouched(status(unnamed, "处理中"), "CHANGED");
-  await render(fullPage.replace("当前账号：成员甲", "头像"));
-  await untouched(date(snapshot), "CHANGED");
+  await render(unnamed.replace('id="state"', 'id="state" aria-disabled="true"'));
+  assert.deepEqual(await invoke(), {...snapshot, blocked:"READ_ONLY"});
+  await untouched(status(snapshot,"处理中"), "CHANGED");
+  for (const login of ['<span aria-label="当前账号：未登录">头像</span>', '<button>登录</button>',
+    '<form action="/login"><input type="password"></form>', '<img alt="请登录" class="user-avatar">',
+    '<span class="user-name">未登录</span>']) {
+    await render(unnamed.replace("</header>", login + "</header>"));
+    await untouched({}, "LOGIN_REQUIRED");
+    await untouched(date(snapshot), "LOGIN_REQUIRED");
+  }
   for (const incomplete of [
     fullPage.replace(/<textarea.*?<\/textarea>/, ""),
     fullPage.replace('class="workitemDetailContent"', 'class="workitemDetailWrapper workitemDetailContent"'),
@@ -507,15 +567,20 @@ try {
   await conflict(inside(Array.from({length:103}, (_,i) => `<h1>其他标题${i}</h1>`).join('')), "TITLE",99);
   await render(markup().replace('id="task"','id="other"'));
   await untouched({}, "CHANGED");
-  await render(markup().replace("当前账号：成员甲","当前账号：成员乙"));
-  await untouched(date(snapshot), "CHANGED");
-  await render(markup().replace("当前账号：成员甲","头像"));
-  assert.equal((await invoke()).accountUnavailable,true);
-  await untouched(date(snapshot), "CHANGED");
+  await render();
+  assert.deepEqual(await invoke(),snapshot);
+  await page.locator("header span").evaluate(el=>el.setAttribute("aria-label", "当前账号：成员乙"));
+  assert.deepEqual(await invoke(date(snapshot)), sent);
   await render(markup().replace("计划完成时间","其他时间"));
   assert.equal((await invoke()).blocked,"DATES");
   await render(markup().replace("0h",""));
   assert.equal((await invoke()).effortMinutes,null);
+  for (const unrelated of ['<p>实际工时 2h</p>', '<span title="实际工时：2h">汇总</span>', '<div aria-label="实际工时：2h"></div>']) {
+    await render(inside(unrelated).replace("0h", ""));
+    assert.equal((await invoke()).effortMinutes, null, "工时字段外的文字不能补足缺失的合计");
+    await untouched(date({...snapshot, effortMinutes:120}), "CHANGED");
+    assert.deepEqual(await events(), []);
+  }
   await render(markup() + '<div style="position:fixed;inset:0;z-index:9;background:white"></div>');
   await untouched(date(snapshot), "BLOCKED");
   await render(markup() + '<div role=dialog>尚未保存</div>');
@@ -528,7 +593,160 @@ try {
   assert.deepEqual(await invoke(status(dated,"处理中")), sent);
   await untouched({...date(active,"plannedFinish"), requiredStatus:"已完成"}, "STATUS_UNSUPPORTED");
   assert.deepEqual(await invoke(), active);
-  console.log("云效本地页面通过只读预览、原生与弹层编辑、日期和状态回读、一次工时登记及变更保护。");
+  await untouched(status(active, "进行中"), "INVALID");
+  await untouched({ ...date(active, "plannedFinish"), date:"2026-12-28" }, "INVALID");
+  await render();
+  await page.locator("#finish input").fill("2026-12-28");
+  await untouched(date(await invoke()), "INVALID");
+  await render();
+  await page.locator("#start input").fill("2026-12-20");
+  await untouched({ ...date(await invoke()), legacy:true }, "INVALID");
+  await render(markup().replace("缺陷", "任务"));
+  await untouched({}, "NOT_FOUND");
+  await page.evaluate(address => history.replaceState(null, "", address), taskUrl);
+  const task = args => ({ url:taskUrl, ...args });
+  const readTask = () => invoke(task());
+  for (const type of ["缺陷", "子任务", "任务组", "需求"]) {
+    await render(markup().replace("缺陷", type));
+    await untouched(task(), "NOT_FOUND");
+    await untouched(task(status(snapshot, "处理中")), "NOT_FOUND");
+  }
+  const taskMarkup = state => markup(state).replace("缺陷", "任务")
+    .replace("<h1>TEST-123 验收示例</h1>", '<span aria-label="任务编号">TEST-123</span>'
+      + '<input aria-label="任务标题" value="验收示例">'
+      + '<a href="' + url + '"><span class="workitem-title">关联缺陷</span></a>');
+  for (const doing of ["进行中", "处理中"]) {
+    await render(taskMarkup(native.replace("处理中", doing)).replace('<input type="date">',
+      '<input type="date" value="2026-12-20">'));
+    const original = { ...snapshot, plannedStart:"2026-12-20" };
+    assert.deepEqual(await invoke(task({ preview:true })), { ...original, taskStart:doing });
+    assert.deepEqual(await readTask(), original);
+    await untouched(task(date(original)), "INVALID");
+    assert.deepEqual(await invoke(task(status(original, doing))), sent);
+    const started = { ...original, status:doing };
+    assert.deepEqual(await readTask(), started);
+    await untouched(task(date({ ...started, plannedStart:today }, "plannedFinish")), "CHANGED");
+    await untouched(task({ ...date(started, "plannedFinish"), date:"2026-12-19" }), "INVALID");
+    assert.deepEqual(await invoke(task(date(started, "plannedFinish"))), sent);
+    const finished = { ...started, plannedFinish:tomorrow };
+    assert.deepEqual(await invoke(task(status(finished, "已完成"))), sent);
+    assert.deepEqual(await readTask(), { ...finished, status:"已完成" });
+    assert.deepEqual(await page.evaluate(() => window.submissions), []);
+  }
+  const pending = native.replace("再次打开", "未开始");
+  const pendingState = { ...snapshot, status:"未开始" };
+  const previewTask = () => invoke(task({ preview:true }));
+  await render(taskMarkup(pending));
+  assert.deepEqual(await previewTask(), { ...pendingState, taskStart:"处理中" });
+  assert.deepEqual(await invoke(task({ ...date(pendingState), requiredStatus:"处理中" })), sent);
+  assert.deepEqual(await invoke(task(status({ ...pendingState, plannedStart:today }, "处理中"))), sent);
+  assert.deepEqual(await readTask(), active);
+  for (const control of [
+    '<button aria-haspopup="listbox">未开始</button>',
+    pending.replace("</select>", "<option>进行中</option></select>"),
+    pending.replace('<option value="doing">处理中</option>', ""),
+    pending.replace('value="doing"', 'disabled value="doing"'),
+    pending.replace('value="doing"', 'hidden value="doing"'),
+  ]) {
+    await render(taskMarkup(control));
+    assert.deepEqual(await previewTask(), { ...pendingState, blocked:"TASK_STATUS" });
+    await untouched(task({ ...date(pendingState), requiredStatus:"处理中" }), "STATUS_UNSUPPORTED");
+    await untouched(task(status(pendingState, "处理中")), "STATUS_UNSUPPORTED");
+    assert.deepEqual(await events(), []);
+  }
+  for (const control of [
+    '<button aria-haspopup="listbox">处理中</button>',
+    pending.replace('value="doing"', 'selected value="doing"').replace('value="done"','disabled value="done"'),
+  ]) {
+    await render(taskMarkup(control).replace('<input type="date">', '<input type="date" value="2026-12-29">'));
+    assert.deepEqual(await previewTask(), { ...active, blocked:"TASK_STATUS" });
+    await untouched(task({ ...date(active, "plannedFinish"), requiredStatus:"已完成" }), "STATUS_UNSUPPORTED");
+    assert.deepEqual(await events(), []);
+  }
+  // Single-field approval does not authorize a lifecycle transition or vice versa.
+  const single = args => task({ ...args, singleField:true });
+  const trigger = '<button class="next-menu-btn" aria-haspopup="true" id="trigger">未开始</button>';
+  const statusEntry = '<li role="option" class="next-menu-item"><span class="projex-color-tag-workitemStatus">待验收</span><small>可流转</small></li>';
+  const choose = phase => single(status(pendingState, "待验收", phase));
+  const chooseOption = choose("statusOption");
+  await render(taskMarkup(trigger));
+  assert.deepEqual(await readTask(), pendingState);
+  assert.deepEqual(await previewTask(), { ...pendingState, blocked:"TASK_STATUS" });
+  await untouched(task(status(pendingState, "处理中")), "STATUS_UNSUPPORTED");
+  await untouched(chooseOption, "CHANGED");
+  assert.deepEqual(await events(), []);
+  assert.deepEqual(await invoke(choose()), { next:"statusOption" });
+  assert.deepEqual(await invoke(chooseOption), { wait:true });
+  await page.evaluate(html => {
+    document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu">' + html + html + '</ul></div>');
+  }, statusEntry);
+  await untouched(chooseOption, "AMBIGUOUS");
+  await page.locator("li").last().evaluate(el => el.remove());
+  await page.locator(".next-overlay-inner").evaluate(el => { el.dataset.workitemId = "other"; });
+  await untouched(chooseOption, "CHANGED");
+  await page.locator(".next-overlay-inner").evaluate(el => { delete el.dataset.workitemId; });
+  await page.locator("li span").evaluate(el => { el.textContent = "待验收中"; });
+  await untouched(chooseOption, "STATUS_UNSUPPORTED");
+  await page.locator("li span").evaluate(el => { el.textContent = "待验收"; });
+  await untouched({ ...chooseOption, status:"其他" }, "CHANGED");
+  await untouched({ ...chooseOption, expected:{ ...pendingState, effortMinutes:1 } }, "CHANGED");
+  await page.locator("#trigger").evaluate(el => { el.disabled = true; });
+  await untouched(chooseOption, "BLOCKED");
+  await page.locator("#trigger").evaluate(el => { el.disabled = false; });
+  await page.locator("li").evaluate(el => el.setAttribute("aria-disabled", "true"));
+  await untouched(chooseOption, "BLOCKED");
+  await page.locator("li").evaluate(el => el.removeAttribute("aria-disabled"));
+  // A blocked option consumed the attempt. A new approval must open a fresh menu.
+  await untouched(chooseOption, "CHANGED");
+  await page.locator(".next-overlay-inner").evaluate(el => el.remove());
+  assert.deepEqual(await invoke(choose()), { next:"statusOption" });
+  await page.locator("#trigger").evaluate(el => el.replaceWith(el.cloneNode(true)));
+  await untouched(chooseOption, "CHANGED");
+  await page.locator("#trigger").evaluate((el, html) => {
+    el.onclick = () => {
+      document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu">' + html + '</ul></div>');
+      document.querySelector("li").onclick = () => {
+        el.textContent = "待验收";
+        document.querySelector(".next-overlay-inner").remove();
+      };
+    };
+  }, statusEntry);
+  assert.deepEqual(await invoke(choose()), { next:"statusOption" });
+  assert.deepEqual(await invoke(chooseOption), sent);
+  assert.deepEqual(await readTask(), { ...pendingState, status:"待验收" });
+  await untouched(chooseOption, "CHANGED");
+
+  await render(taskMarkup(pending));
+  assert.deepEqual(await invoke(single(status(pendingState, "已完成"))), sent);
+  const closed = { ...pendingState, status:"已完成" };
+  assert.deepEqual(await readTask(), closed);
+  assert.deepEqual(await invoke(single(date(closed, "plannedFinish"))), sent);
+  const withFinish = { ...closed, plannedFinish:tomorrow };
+  await untouched(single({ ...date(withFinish), date:"2026-12-31" }), "INVALID");
+  assert.deepEqual(await invoke(single(date(withFinish))), sent);
+  assert.deepEqual(await readTask(), complete);
+  assert.deepEqual(await invoke(single({ ...date(complete), date:tomorrow })), sent);
+  const changedStart = { ...complete, plannedStart:tomorrow };
+  await untouched(single({ ...date(changedStart, "plannedFinish"), date:today }), "INVALID");
+  assert.deepEqual(await readTask(), changedStart);
+
+  await render(taskMarkup(trigger));
+  const register = phase => single({ ...effort(pendingState, phase), date:today });
+  await untouched(task(effort(pendingState)), "EFFORT_UNSUPPORTED");
+  assert.deepEqual(await invoke(register()), { next:"effortForm" });
+  await page.locator("#when").evaluate(el => { el.readOnly = true; });
+  await untouched(register("effortForm"), "BLOCKED");
+  await page.locator("#when").evaluate(el => { el.readOnly = false; });
+  assert.deepEqual(await invoke(register("effortForm")), { next:"effortSubmit" });
+  assert.equal(await page.locator("#when").inputValue(), today);
+  await changeWhen(tomorrow);
+  await untouched(register("effortSubmit"), "EFFORT_UNSUPPORTED");
+  await changeWhen(today);
+  assert.deepEqual(await invoke(register("effortSubmit")), sent);
+  assert.deepEqual(await readTask(), { ...pendingState, effortMinutes:90 });
+  await untouched(register("effortSubmit"), "CHANGED");
+  assert.deepEqual(await page.evaluate(() => window.submissions), [1.5]);
+  console.log("云效隔离页面通过联动保护、单字段状态菜单、计划日期和默认成员工时登记检查。");
 } finally {
   await browser.close();
 }

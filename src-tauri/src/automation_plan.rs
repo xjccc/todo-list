@@ -73,6 +73,8 @@ pub enum Kind {
     Ai,
     Session,
     FeishuTable,
+    FeishuDocument,
+    YunxiaoEdit,
     CreateWorkitem,
     Pipeline,
     Finish,
@@ -239,7 +241,7 @@ impl Kind {
     }
 
     pub fn accepts_template(self) -> bool {
-        !self.is_desktop()
+        (self != Self::YunxiaoEdit && !self.is_desktop())
             || matches!(
                 self,
                 Self::AppFill | Self::AppRequire | Self::AppClipboardSet
@@ -339,6 +341,8 @@ impl Kind {
                     | Self::Ai
                     | Self::Session
                     | Self::FeishuTable
+                    | Self::FeishuDocument
+                    | Self::YunxiaoEdit
             )
     }
 }
@@ -374,9 +378,20 @@ impl Rule {
         }
         let mut can_read_item = !self.workitem_id.is_empty();
         for (i, step) in self.steps.iter().enumerate() {
-            if step.kind == Kind::FeishuTable && (i == 0 || self.steps[i - 1].kind != Kind::Session)
-            {
-                return Err("填写飞书表格的前一步必须是新建会话".into());
+            if step.kind == Kind::YunxiaoEdit && self.trigger != Trigger::Manual {
+                return Err("编辑云效工作项仅支持手动执行".into());
+            }
+            if step.kind == Kind::FeishuTable {
+                if step.text.is_empty() {
+                    if i == 0 || self.steps[i - 1].kind != Kind::Session {
+                        return Err("填写飞书表格的前一步必须是新建会话".into());
+                    }
+                } else if self.trigger != Trigger::Manual
+                    || self.steps.len() != 1
+                    || !self.workitem_id.is_empty()
+                {
+                    return Err("固定内容填表仅支持手动单步执行，不能关联云效工作项".into());
+                }
             }
             if step.kind == Kind::Finish
                 && (i + 1 != self.steps.len()
@@ -453,20 +468,87 @@ impl Step {
         Ok(())
     }
 
+    // The Chrome adapter can recheck an individual step without a Rule.
+    pub(crate) fn validate_yunxiao(&self) -> Result<()> {
+        if self.kind != Kind::YunxiaoEdit || !self.confirm {
+            return Err("编辑云效工作项必须逐步确认".into());
+        }
+        integrations::parse_bug_url(&self.url)?;
+        if self.source.is_some()
+            || self.source_ids.is_some()
+            || !self.material.is_empty()
+            || !self.app.is_empty()
+            || !self.project_id.is_empty()
+            || !self.type_id.is_empty()
+            || !self.assignee.is_empty()
+            || !self.pipeline_id.is_empty()
+            || !self.repo.is_empty()
+            || !self.tag.is_empty()
+        {
+            return Err("云效编辑步骤包含无关参数".into());
+        }
+        if self.field != "effort" && !self.target.is_empty() {
+            return Err("仅登记工时可填写登记日".into());
+        }
+        check_text(&self.text)?;
+        match self.field.as_str() {
+            "status" if valid_label(&self.text, 128) => Ok(()),
+            "status" => Err("请填写准确的云效状态标签，最多 128 字".into()),
+            "plannedStart" | "plannedFinish" => {
+                if !crate::storage::valid_date(&self.text) {
+                    return Err("计划日期需为有效的 YYYY-MM-DD".into());
+                }
+                Ok(())
+            }
+            "effort" => {
+                if !crate::storage::valid_date(&self.target)
+                    || !self
+                        .text
+                        .parse::<u32>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == self.text)
+                {
+                    return Err("请填写正整数分钟和有效的登记日 YYYY-MM-DD".into());
+                }
+                Ok(())
+            }
+            "description" | "comment" => {
+                if self.text.trim() != self.text {
+                    return Err("请移除云效描述或评论首尾的空白字符".into());
+                }
+                if self.text.contains("{{")
+                    || self.text.chars().any(|c| {
+                        (c.is_control() && !matches!(c, '\n' | '\t'))
+                            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+                {
+                    return Err("云效描述和评论仅支持纯文本，请勿使用变量或控制字符".into());
+                }
+                Ok(())
+            }
+            _ => Err("每步请选择一个支持的云效字段".into()),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.kind == Kind::YunxiaoEdit {
+            return self.validate_yunxiao();
+        }
         if self.kind != Kind::Session
             && (self.source.is_some() || self.source_ids.is_some() || !self.material.is_empty())
         {
             return Err("仅新建会话可指定待办来源或补充材料".into());
         }
-        if self.via.is_some() && self.kind != Kind::FeishuTable {
-            return Err("仅飞书表格可指定填写渠道".into());
+        if self.via.is_some() && !matches!(self.kind, Kind::FeishuTable | Kind::FeishuDocument) {
+            return Err("仅飞书表格或正文可指定填写渠道".into());
         }
         if self.kind.required_confirmation() && !self.confirm {
             return Err("此操作必须逐次确认".into());
         }
         if !self.kind.is_desktop()
-            && !matches!(self.kind, Kind::Session | Kind::FeishuTable)
+            && !matches!(
+                self.kind,
+                Kind::Session | Kind::FeishuTable | Kind::FeishuDocument
+            )
             && (!self.app.is_empty() || !self.target.is_empty())
         {
             return Err("仅应用操作可设置应用和控件".into());
@@ -487,6 +569,15 @@ impl Step {
             return Err("参数长度超限".into());
         }
         match self.kind {
+            Kind::FeishuDocument => {
+                if !self.target.is_empty()
+                    || !self.repo.is_empty()
+                    || extra_fields.iter().any(|s| !s.is_empty())
+                {
+                    return Err("飞书正文只能设置链接、定位标题和内容".into());
+                }
+                crate::feishu::document::validate(&self.url, &self.app, &self.text)
+            }
             Kind::Session | Kind::FeishuTable => {
                 if !self.repo.is_empty() || extra_fields[1..].iter().any(|v| !v.is_empty()) {
                     return Err("会话或表格步骤包含无关参数".into());
@@ -501,11 +592,14 @@ impl Step {
                     }
                     return check_text(&self.text);
                 }
-                if !self.text.is_empty() {
-                    return Err("表格只接收上一步会话的结构化结果".into());
-                }
                 if self.via == Some(TableChannel::Chrome) {
                     crate::feishu::validate_chrome(&self.url)?;
+                }
+                if !self.text.is_empty() {
+                    if self.via != Some(TableChannel::Chrome) {
+                        return Err("固定内容填表仅支持 Chrome".into());
+                    }
+                    crate::feishu::validate_fixed_rows(&self.field, &self.text)?;
                 }
                 crate::feishu::validate(&self.url, &self.target, &self.app, &self.field)
             }
@@ -650,6 +744,22 @@ impl Step {
             Kind::Ai => format!("发送到 AI，可能收费\n{text}"),
             Kind::Session => format!("新建独立会话，可能收费，以下内容将发给模型\n{text}"),
             Kind::FeishuTable => "核对后填写飞书表格空行".into(),
+            Kind::FeishuDocument => "确认后追加正文，保留已有内容".into(),
+            Kind::YunxiaoEdit => {
+                let action = match self.field.as_str() {
+                    "status" => "修改状态".into(),
+                    "plannedStart" => "设置计划开始日期".into(),
+                    "plannedFinish" => "设置计划完成日期".into(),
+                    "effort" => format!("登记工时（{}，单位为分钟）", self.target),
+                    "description" => "追加描述".into(),
+                    "comment" => "发布评论".into(),
+                    _ => "未知字段".into(),
+                };
+                format!(
+                    "通过 Chrome 编辑云效工作项 · {action}\n{}\n{text}",
+                    self.url
+                )
+            }
             Kind::CreateWorkitem => format!(
                 "创建云效工作项 · 项目 {} · 类型 {} · 负责人 {}\n{text}",
                 self.project_id, self.type_id, self.assignee
@@ -676,6 +786,147 @@ fn expand<'a>(mut template: &str, resolve: impl Fn(&str) -> Result<&'a str>) -> 
     }
     rendered.push_str(template);
     Ok(rendered)
+}
+
+#[test]
+fn fixed_feishu_rows_require_a_manual_confirmed_chrome_step() {
+    use serde_json::json;
+    let text = "本周工作|示例甲||接口联调|\r\n下周计划|示例甲||验收|";
+    let step = json!({
+        "kind":"feishuTable", "via":"chrome", "url":"https://team.feishu.cn/wiki/demo",
+        "field":"项目名称|项目阶段|工作内容/计划|任务完成时间\n本周工作|下周计划",
+        "text":text, "confirm":true, "target":"{{周日}}-周报"
+    });
+    let mut rule: Rule = serde_json::from_value(json!({
+        "id":"fixed", "taskId":"task", "name":"填表", "enabled":true, "trigger":"manual",
+        "offsetMinutes":0, "workitemId":"", "requireStatus":"", "steps":[step]
+    }))
+    .unwrap();
+    rule.validate().unwrap();
+    assert!(!rule.connected());
+    assert_eq!(
+        crate::feishu::fixed_rows(text).unwrap(),
+        r#"[["本周工作","示例甲","","接口联调",""],["下周计划","示例甲","","验收",""]]"#
+    );
+    for trigger in [Trigger::Due, Trigger::FollowUp, Trigger::Complete] {
+        rule.trigger = trigger;
+        assert!(rule.validate().is_err());
+    }
+    rule.trigger = Trigger::Manual;
+    for (key, value) in [
+        ("confirm", json!(false)),
+        ("via", json!(null)),
+        ("source", json!("week")),
+        ("text", json!("")),
+        ("text", json!("本周工作|甲||缺列")),
+        ("text", json!("其他|甲|||")),
+        ("text", json!("本周工作||||")),
+        ("text", json!("本周工作|甲||=1|")),
+        ("text", json!("本周工作|甲||{{待办.标题}}|")),
+        ("text", json!("本周工作|甲|||\n本周工作|甲|||")),
+    ] {
+        let mut invalid = step.clone();
+        invalid[key] = value;
+        rule.steps[0] = serde_json::from_value(invalid).unwrap();
+        assert!(rule.validate().is_err(), "{key}");
+    }
+    let draft = crate::automation_ai::parse(
+        &json!({"name":"填表", "trigger":"manual", "steps":[step]}).to_string(),
+    )
+    .unwrap();
+    assert!(draft.steps[0].text.is_empty());
+    rule.steps = vec![
+        serde_json::from_value(json!({"kind":"session", "app":"provider", "text":"整理"})).unwrap(),
+        serde_json::from_value(step).unwrap(),
+    ];
+    assert!(rule.validate().is_err());
+    rule.steps[1].text.clear();
+    rule.validate().unwrap();
+}
+
+#[test]
+fn yunxiao_edits_are_manual_confirmed_and_single_field() {
+    use serde_json::json;
+    let url = "https://devops.aliyun.com/projex/project/p_1/task/item-2";
+    let raw = json!({"kind":"yunxiaoEdit","url":url,"field":"comment","text":"核对"});
+    let mut rule: Rule = serde_json::from_value(json!({
+        "id":"edit","taskId":"task","name":"编辑工作项","enabled":true,"trigger":"manual",
+        "offsetMinutes":0,"workitemId":"","requireStatus":"","steps":[raw]
+    }))
+    .unwrap();
+    assert!(Kind::YunxiaoEdit.required_confirmation());
+    assert!(!Kind::YunxiaoEdit.accepts_template());
+    assert!(Kind::YunxiaoEdit.connection().is_none());
+    for (field, text, target) in [
+        ("status", "进行中", ""),
+        ("plannedStart", "2028-02-29", ""),
+        ("plannedFinish", "2028-03-01", ""),
+        ("effort", "30", "2028-02-29"),
+        ("description", "第一行\n第二行", ""),
+        ("comment", "核对", ""),
+    ] {
+        let mut step = rule.steps[0].clone();
+        step.field = field.into();
+        step.text = text.into();
+        step.target = target.into();
+        step.validate_yunxiao().unwrap();
+        let preview = step.describe(text);
+        assert!(preview.contains(url) && preview.contains(text) && preview.contains(target));
+        rule.steps.push(step);
+    }
+    rule.validate().unwrap();
+    for trigger in [Trigger::Due, Trigger::Complete, Trigger::FollowUp] {
+        rule.trigger = trigger;
+        assert!(rule.validate().is_err());
+    }
+    rule.trigger = Trigger::Manual;
+    rule.steps[1].confirm = false;
+    assert!(rule.validate().is_err());
+    for (key, value) in [
+        ("confirm", json!(false)),
+        ("target", json!("2026-12-31")),
+        ("field", json!("comment|status")),
+        ("app", json!("Chrome")),
+        ("source", json!("week")),
+        ("sourceIds", json!([])),
+        ("material", json!("资料")),
+        ("projectId", json!("p")),
+        ("repo", json!(url)),
+        ("url", json!(format!("{url}?x=1"))),
+        ("url", json!(format!("{url}#a"))),
+        ("url", json!(url.replace("/task/", "/story/"))),
+        ("url", json!(url.replace(".com/", ".com.evil/"))),
+        ("text", json!("{{待办.标题}}")),
+        ("text", json!("\u{202e}正文")),
+        ("text", json!("x".repeat(2001))),
+    ] {
+        let mut invalid = raw.clone();
+        invalid[key] = value;
+        let step: Step = serde_json::from_value(invalid).unwrap();
+        assert!(
+            step.validate_yunxiao().is_err() && step.validate().is_err(),
+            "{key}"
+        );
+    }
+    for (field, value, day) in [
+        ("status", "进行\n中", ""),
+        ("status", " 已完成", ""),
+        ("description", "  ", ""),
+        ("plannedStart", "2026-02-29", ""),
+        ("plannedFinish", "2026-1-01", ""),
+        ("effort", "15", ""),
+        ("effort", "15", "2026-04-31"),
+        ("effort", "0", "2026-01-01"),
+        ("effort", "+5", "2026-01-01"),
+        ("effort", "1.5", "2026-01-01"),
+        ("effort", "4294967296", "2026-01-01"),
+    ] {
+        let mut step = rule.steps[0].clone();
+        step.field = field.into();
+        step.text = value.into();
+        step.target = day.into();
+        assert!(step.validate().is_err(), "{field} {value} {day}");
+    }
 }
 
 #[test]

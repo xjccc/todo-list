@@ -74,6 +74,8 @@
     "allow-install-update",
     "allow-shortcut-status",
     "allow-save-shortcut",
+    "allow-read-paste-worklog",
+    "allow-set-paste-worklog",
     "allow-main-yunxiao-preview",
     "allow-main-yunxiao-start",
     "allow-show-quick-entry",

@@ -12,9 +12,11 @@ const ROWS: &str =
 
 struct Fake {
     auth: Value,
+    root: Value,
     nodes: Vec<Value>,
     blocks: Vec<Value>,
     tab: Value,
+    extra_tabs: Vec<Value>,
     data: RefCell<Vec<Value>>,
     write_count: Cell<usize>,
     revision: Cell<u64>,
@@ -29,6 +31,8 @@ struct Fake {
 fn server() -> Fake {
     Fake {
         auth: json!({"brand":"feishu","appId":"cli_ab","identity":"user","identities":{"user":{"available":true,"openId":"ou_user","userName":"甲"}}}),
+        root: json!({"node_type":"origin","space_id":"9","node_token":"parent","title":"入口",
+            "obj_type":"docx","obj_token":"document"}),
         nodes: vec![
             json!({"title":PAGE,"space_id":"9","parent_node_token":"parent","node_type":"origin","node_token":"child","obj_type":"docx","obj_token":"document"}),
         ],
@@ -42,6 +46,7 @@ fn server() -> Fake {
             "grid_properties":{"row_count":7,"column_count":5},
             "merges":[{"start_row_index":1,"end_row_index":5,"start_column_index":0,"end_column_index":1},
                       {"start_row_index":3,"end_row_index":4,"start_column_index":2,"end_column_index":4}]}),
+        extra_tabs: vec![],
         data: RefCell::new(vec![
             json!([null, "事项", "阶段", "详情", "时间"]),
             json!(["交付", "已有", "通过", "当前事项", "2026-12-29"]),
@@ -112,7 +117,7 @@ impl Api for Fake {
         Ok(match path {
             "/open-apis/wiki/v2/spaces/get_node" => {
                 assert_eq!(params["token"], "parent");
-                json!({"node":{"node_type":"origin","space_id":"9","node_token":"parent","title":"入口"}})
+                json!({"node":self.root})
             }
             "/open-apis/wiki/v2/spaces/9/nodes" => {
                 assert_eq!(params["parent_node_token"], "parent");
@@ -128,7 +133,11 @@ impl Api for Fake {
             "/open-apis/sheets/v3/spreadsheets/book" => {
                 json!({"spreadsheet":{"title":PAGE,"token":"book"}})
             }
-            "/open-apis/sheets/v3/spreadsheets/book/sheets/query" => json!({"sheets":[self.tab]}),
+            "/open-apis/sheets/v3/spreadsheets/book/sheets/query" => {
+                let mut tabs = vec![self.tab.clone()];
+                tabs.extend_from_slice(&self.extra_tabs);
+                json!({"sheets":tabs})
+            }
             "/open-apis/sheets/v2/spreadsheets/book/dataValidation" => {
                 if self.unscoped {
                     let lists = match params["range"].as_str().unwrap() {
@@ -177,6 +186,111 @@ fn paginated_wiki_exact_heading_batch_skip_formula_merged_and_duplicates() {
     let again = api.plan().unwrap();
     assert!(again.writes.is_empty());
     commit(&api, again).unwrap();
+    assert_eq!(api.write_count.get(), 1);
+}
+
+#[test]
+fn arbitrary_heading_is_exact_and_independent_of_the_embedded_tab_name() {
+    let mut api = server();
+    api.blocks[0]["heading2"]["elements"] = json!([
+        {"text_run":{"content":"发布"}}, {"text_run":{"content":"清单 (Q1)"}}
+    ]);
+    let plan = prepare(&api, URL, "", "发布清单 (Q1)", LAYOUT, ROWS).unwrap();
+    assert!(plan.detail.contains("入口 · 发布清单 (Q1)"));
+    assert_eq!(plan.target.tab, MEMBER);
+    for heading in ["发布清单", "", " ", "{{周日}}"] {
+        assert!(prepare(&api, URL, "", heading, LAYOUT, ROWS).is_err());
+    }
+    assert_eq!(api.write_count.get(), 0);
+}
+
+#[test]
+fn unique_embedded_sheet_binds_the_block_and_verifies_the_protected_rows() {
+    let mut api = server();
+    api.blocks = vec![api.blocks[1].clone()];
+    let direct = |api: &Fake| prepare(api, URL, "", "", LAYOUT, ROWS);
+    let first = direct(&api).unwrap();
+    assert!(first.detail.contains("入口 · 页面唯一表格"));
+    assert!(first.detail.contains("交付 · 第 5 行新增"));
+    assert!(prepare(&api, URL, PAGE, "", LAYOUT, ROWS).is_ok());
+    assert!(prepare(&api, URL, "", "缺失", LAYOUT, ROWS).is_err());
+    api.blocks[0]["block_id"] = json!("moved");
+    assert_ne!(direct(&api).unwrap().detail, first.detail);
+    api.blocks[0]["block_id"] = json!("s");
+    let fresh = direct(&api).unwrap();
+    assert_eq!(fresh.detail, first.detail);
+    assert_eq!(api.write_count.get(), 0);
+    assert!(commit(&api, fresh).unwrap().contains("核对 2 行"));
+    assert_eq!(api.data.borrow()[2][3], "=1+1");
+    assert!(direct(&api).unwrap().writes.is_empty());
+    assert_eq!(api.write_count.get(), 1);
+}
+
+#[test]
+fn page_wide_selection_never_guesses_by_layout_or_an_empty_heading() {
+    let mut api = server();
+    let direct = |api: &Fake| prepare(api, URL, "", "", LAYOUT, ROWS);
+    api.blocks[0]["heading2"]["elements"] = json!([{"mention_user":{}}]);
+    assert!(direct(&api).is_err());
+    api.blocks.pop();
+    assert!(direct(&api).is_ok());
+    for kind in [18, 31] {
+        api.blocks
+            .push(json!({"parent_id":"document","block_type":kind}));
+        assert!(direct(&api).is_err());
+        api.blocks.pop();
+    }
+    for (row, col) in [(0, 1), (1, 0), (4, 4)] {
+        let original = api.data.borrow()[row][col].clone();
+        api.data.borrow_mut()[row][col] = json!("变化");
+        assert!(direct(&api).is_err());
+        api.data.borrow_mut()[row][col] = original;
+    }
+    api.blocks.clear();
+    assert!(direct(&api).is_err());
+    assert_eq!(api.write_count.get(), 0);
+}
+
+#[test]
+fn page_wide_selection_stops_when_a_second_sheet_can_be_nested() {
+    let mut api = server();
+    let nested_sheet = api.blocks.pop().unwrap();
+    let direct = |api: &Fake| prepare(api, URL, "", "", LAYOUT, ROWS);
+    api.blocks[2]["children"] = json!([]);
+    assert!(direct(&api).is_ok());
+
+    // The top-level children response only exposes the nested sheet's ID.
+    api.blocks[2]["children"] = json!([nested_sheet["block_id"]]);
+    assert!(direct(&api).is_err());
+    assert!(api.plan().is_ok());
+    api.blocks[2]["children"] = json!("malformed");
+    assert!(direct(&api).is_err());
+    assert_eq!(api.write_count.get(), 0);
+}
+
+#[test]
+fn unnamed_tab_requires_a_single_visible_sheet_and_rechecks_after_dispatch() {
+    let mut api = server();
+    api.root["obj_type"] = json!("sheet");
+    api.root["obj_token"] = json!("book");
+    let url = "https://example.feishu.cn/sheets/book";
+    let direct = |api: &Fake, url| prepare(api, url, "", "", LAYOUT, ROWS);
+    let plan = direct(&api, url).unwrap();
+    assert!(direct(&api, URL).is_ok());
+    api.tab["hidden"] = json!(true);
+    assert!(direct(&api, url).is_err());
+    api.tab["hidden"] = json!(false);
+    api.extra_tabs
+        .push(json!({"sheet_id":"other","title":"另表","hidden":true}));
+    assert!(direct(&api, url).is_err());
+    assert!(direct(&api, URL).is_err());
+    assert!(prepare(&api, url, "", MEMBER, LAYOUT, ROWS).is_ok());
+    assert_eq!(api.write_count.get(), 0);
+    let other = api.extra_tabs.pop().unwrap();
+    api.submit(json!({"valueRanges":plan.ranges})).unwrap();
+    assert!(verify(&api, &plan).is_ok());
+    api.extra_tabs.push(other);
+    assert!(verify(&api, &plan).is_err());
     assert_eq!(api.write_count.get(), 1);
 }
 

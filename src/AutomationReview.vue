@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { acceptsPrevious, actions, automation, isDesktop, isDesktopState, missingConnections, needsConnection,
-  needsDesktopPermission, textLabel, triggerLabel,
+import { acceptsPrevious, actions, automation, canRunYunxiaoTogether, isDesktop, isDesktopState, missingConnections, needsConnection,
+  needsDesktopPermission, textLabel, triggerLabel, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
@@ -13,9 +14,11 @@ import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
 const AutomationMaterials = defineAsyncComponent(() => import("./AutomationMaterials.vue"));
-const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean }>();
+const aiHint = useAutomationAiHint();
+const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean; templateMode: boolean }>();
 const rule = defineModel<Rule>({ required: true });
-const emit = defineEmits<{ share: [rule: Rule]; modify: []; save: [revision: string | null] }>();
+const emit = defineEmits<{ share: [rule: Rule]; modify: []; save: [revision: string | null, runNow?: boolean] }>();
+const runTogether = computed(() => canRunYunxiaoTogether(rule.value));
 const { locked, guard } = useActivationGuard();
 const scroller = ref<HTMLElement>();
 const profile = shallowRef<Profile>();
@@ -26,11 +29,11 @@ const failure = ref("");
 const checks = shallowRef<(DesktopCheck | undefined)[]>([]);
 const hasDesktop = computed(() => props.plugins?.desktop && rule.value.steps.some(step => isDesktop(step.kind)));
 const outgoing = computed(() => rule.value.steps.filter(step =>
-  ["wecom", "webhook", "ai", "session", "feishuTable", "createWorkitem", "pipeline"].includes(step.kind)));
+  ["wecom", "webhook", "ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit", "createWorkitem", "pipeline"].includes(step.kind)));
 const tableTargets = computed(() => rule.value.steps.map((step, index) => {
   if (step.kind !== "feishuTable") return "";
   const date = rule.value.steps[index - 1]?.target || props.task?.dueDate;
-  return pagePreview(step.target, date) + " · " + step.app;
+  return pagePreview(step.target, date) + " · " + (step.app || "页面中唯一的表格");
 }));
 let version = 0;
 let closed = false;
@@ -38,6 +41,7 @@ let closed = false;
 // AI suggestions may omit fields that the manual form normally requires.
 function missingField(step: Step, index: number) {
   const kind = step.kind;
+  if (kind === "yunxiaoEdit") return yunxiaoEditIssue(step);
   const previous = rule.value.steps[index - 1]?.kind;
   const handoff = sessionIssue(step, previous);
   if (handoff) return handoff;
@@ -119,7 +123,8 @@ function stepResult(step: Step, index: number) {
   const inactive = pluginIssue(props.plugins, [step]);
   if (inactive) return { label: "未启用", detail: inactive, warning: true };
   if (!isDesktop(step.kind)) {
-    if (!rule.value.enabled || step.kind === "ai" || step.kind === "session" || step.kind === "feishuTable") return { label: "执行时检查" };
+    if (!rule.value.enabled || ["ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit"].includes(step.kind))
+      return { label: "执行时检查" };
     const plan = { steps: [step], workitemId: step.kind === "finish" ? rule.value.workitemId : "" };
     if (needsConnection(plan)) {
       if (reading.value) return { label: "预检中…" };
@@ -143,10 +148,11 @@ const blocked = computed(() => {
   if (!rule.value.enabled) return false;
   return !!failure.value || (rule.value.trigger === "manual" && firstProblem.value >= 0);
 });
-function save(event: MouseEvent) {
-  if (blocked.value || event.detail > 1) return;
+function save(event: MouseEvent, runNow = false) {
+  if (blocked.value || event.detail > 1 || (runNow && !runTogether.value)) return;
   guard();
-  emit("save", profile.value?.revision ?? null);
+  if (runNow) emit("save", null, true);
+  else emit("save", profile.value?.revision ?? null);
 }
 function sample(value: string) {
   return value.replace(/\{\{待办\.(标题|截止时间)\}\}/g, (token, key: string) => {
@@ -172,8 +178,9 @@ function sample(value: string) {
           <span v-if="firstProblem >= 0" class="warning">第 {{ firstProblem + 1 }} 步{{ results[firstProblem].label }}</span>
           <span v-else>{{ rule.steps.length }} 步</span>
         </div>
-        <p>{{ rule.taskId ? task?.title || "原待办已移除" : "仅存为模板" }} · {{ triggerLabel(rule, task) }}{{ rule.taskId && !rule.enabled ? " · 已停用" : "" }}</p>
+        <p>{{ templateMode ? "仅存为模板" : rule.taskId ? task?.title || "原待办已移除" : "待选择绑定待办" }} · {{ triggerLabel(rule, task) }}{{ rule.taskId && !rule.enabled ? " · 已停用" : "" }}</p>
         <p v-for="(target, index) in tableTargets.filter(Boolean)" :key="index" class="target">飞书 · {{ target }}</p>
+        <p v-if="aiHint && rule.steps.some(needsProvider)" class="ai-setup">{{ aiHint }}</p>
         <p v-if="outgoing.length" class="warning">以下步骤会向外部服务发送数据，请核对目标和内容。{{ outgoing.map(step => actions[step.kind]).join("、") }}</p>
         <p v-if="rule.workitemId">工作项 {{ rule.workitemId }}{{ rule.requireStatus ? " · 仅 " + rule.requireStatus : "" }}</p>
         <p v-if="profile?.organizationId && (rule.workitemId || rule.steps.some(s => s.kind==='pipeline' || s.kind==='createWorkitem'))">云效组织 {{ profile.organizationId }}</p>
@@ -183,7 +190,7 @@ function sample(value: string) {
       <section v-for="(step, index) in rule.steps" :key="index" class="preview-step">
         <div class="row">
           <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
-          <span>{{ step.confirm ? '需确认' : '自动执行' }}</span>
+          <span>{{ runTogether ? '可合并授权' : step.confirm ? '需确认' : '自动执行' }}</span>
         </div>
         <template v-if="isDesktop(step.kind)">
           <p v-if="step.app" class="target">{{ step.app }}{{ step.target ? " · " + step.target : "" }}</p>
@@ -194,7 +201,7 @@ function sample(value: string) {
         <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
         <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
         <template v-if="step.kind==='session'">
-          <p class="target">{{ sessionOptions.find(option => option.value === step.app)?.label }} · {{ step.target || task?.dueDate || "执行日" }} 所在周</p>
+          <p class="target">{{ sessionOptions.find(option => option.value === step.app)?.label }}<template v-if="step.source || step.field || step.target"> · {{ step.target || task?.dueDate || "执行日" }} 所在周</template></p>
           <AutomationMaterials v-if="plugins?.session" :model-value="step" :task-id="rule.taskId" readonly/>
           <p v-if="rule.steps[index-1]?.kind==='appRead' && step.text.includes('{{上一步.结果}}')" class="warning">会发送上一步读取的控件原文。请在执行时单独核对。</p>
           <p>确认后发送给模型，可能产生费用。{{ rule.steps[index+1]?.kind==='feishuTable' ? "会话将按下一步的列名和分区整理内容。" : "" }}</p>
@@ -205,14 +212,31 @@ function sample(value: string) {
           <p>列名 · {{ step.field.split("\n")[0].replaceAll("|", "、") }}</p>
           <p>分区 · {{ step.field.split("\n")[1]?.replaceAll("|", "、") }}</p>
           <template v-if="step.via==='chrome'">
-            <p>待办清单直接控制 Mac 上已登录的 Chrome，模型只整理内容。无法定位单元格时可在执行记录核对原表、分区复制。</p>
+            <p v-if="step.text">固定内容填表 · 通过 Mac 上已登录的 Chrome 写入以下内容。无需 AI，不读取其他待办。</p>
+            <p v-else>待办清单直接控制 Mac 上已登录的 Chrome，模型只整理内容。无法定位单元格时可在执行记录核对原表、分区复制。</p>
             <p class="warning">若需按分区粘贴到网格，须启用「桌面操作」。单独确认后会激活 Chrome，无需系统剪贴板。</p>
           </template>
           <p v-else>用飞书 CLI 读取目标表格。</p>
           <p>核对差异并单独确认后，只写空白行。</p>
         </template>
+        <template v-else-if="step.kind==='feishuDocument'">
+          <p class="target">{{ step.app ? '追加至「' + step.app + '」章节末尾' : '追加至链接所指文档末尾' }}</p>
+          <p>{{ step.url }}</p>
+          <p v-if="step.via==='chrome'">使用 Mac 上已登录飞书的 Chrome，无需 lark-cli。{{ rule.trigger==='manual' ? '点「打开并预览」后可新开文档。' : '定时或完成时仅复用已打开的文档。' }}无法定位时保留正文供复制。</p>
+          <p v-else>使用飞书 CLI（lark-cli）追加正文。</p>
+          <p>写入前单独确认，不覆盖已有内容。</p>
+        </template>
+        <template v-else-if="step.kind==='yunxiaoEdit'">
+          <p class="target">Chrome · {{ yunxiaoEditFieldLabel(step.field) }}</p>
+          <p>{{ step.url }}</p>
+          <p v-if="step.field==='effort'">工时登记日 · {{ step.target }}</p>
+          <p v-if="step.field==='comment'" class="warning">评论将公开发布，可能通知相关人员。</p>
+          <p v-if="step.field==='description'">追加到现有描述末尾，保留原文。</p>
+          <div class="sample">{{ step.text }}{{ step.field==='effort' ? ' 分钟' : '' }}</div>
+          <p v-if="!runTogether">手动执行后，请在执行记录中单独确认本次写入。</p>
+        </template>
         <p v-else-if="step.url">{{ step.url }} {{ step.field }}</p>
-        <div class="sample" v-if="step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ sample(step.text) }}</div>
+        <div class="sample" v-if="step.kind!=='yunxiaoEdit' && step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ step.kind==='feishuTable' ? step.text : sample(step.text) }}</div>
         <div role="status">
           <p class="result" :class="{ warning: results[index].warning }">
             <UiIcon :name="results[index].warning ? 'circle-alert' : results[index].ready ? 'check' : 'clock'" :size="14"/>
@@ -223,7 +247,7 @@ function sample(value: string) {
         <AutomationChoices v-if="checks[index]?.choices.length" :items="checks[index].choices" @choose="selectApp(index, $event)"/>
         <template v-if="desktopStep(step.kind)?.target==='control' && checks[index]?.targets?.length">
           <p>选择本机控件替换并重新预检。候选项不会发送给 AI。</p>
-          <div class="targets" @pointerdown.capture="locked && guard()">
+          <div class="targets">
             <button v-for="name in checks[index]?.targets" :key="name" type="button" :disabled="locked || saving"
               @click="selectTarget(index, name, $event)">{{ name }}</button>
           </div>
@@ -234,16 +258,19 @@ function sample(value: string) {
         <p>预检只在本机检查目标，不执行操作。可连续执行的步骤会列在同一张确认卡上，敏感步骤另行确认。</p>
         <p v-if="rule.steps.some(s=>isDesktopState(s.kind))">控件已处于目标状态时不会重复操作，无法核实时停止。</p>
       </template>
-      <p>已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>
+      <p v-if="!runTogether">已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>
       <p v-if="rule.steps.some(step => /\{\{(云效|上一步)\./.test(step.text))">云效和上一步的变量将在执行时替换。</p>
     </div>
     <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
-    <footer @pointerdown.capture="locked && guard()">
-      <button v-if="!rule.taskId" type="button" :disabled="locked || saving || checking || reading"
+    <p v-if="runTogether" id="yunxiao-save-note" class="warning">「保存并执行本次」将通过 Chrome 按顺序写入以上 {{ rule.steps.length }} 项，不再逐步确认。仅保存请选「保存并启用」。</p>
+    <footer>
+      <button v-if="templateMode" type="button" :disabled="locked || saving || checking || reading"
         @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
-      <button type="button" class="primary" :disabled="blocked" @click="save">
-        {{ !rule.taskId ? "保存模板" : rule.enabled ? "保存并启用" : "保存为停用" }}
+      <button type="button" :class="{ primary: !runTogether }" :disabled="blocked" @click="save">
+        {{ templateMode ? "保存模板" : rule.enabled ? "保存并启用" : "保存为停用" }}
       </button>
+      <button v-if="runTogether" type="button" class="primary" :disabled="blocked" aria-describedby="yunxiao-save-note"
+        @click="save($event, true)">保存并执行本次</button>
     </footer>
   </div>
 </template>
@@ -260,7 +287,7 @@ function sample(value: string) {
 .sample { white-space: pre-wrap; user-select: text; }
 .targets { display: flex; flex-wrap: wrap; gap: 4px; }
 .targets button { max-width: 100%; overflow-wrap: anywhere; font-size: 12px; color: var(--brand-ink); }
-.preview .warning, .preview-step .warning { color: var(--warning); }
+.review .warning { color: var(--warning); }
 .review .preview { background: var(--brand-soft); }
 .review .preview, .review .preview-step { gap: 3px; padding: 7px 10px; }
 @media (max-height: 380px) {

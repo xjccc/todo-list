@@ -29,6 +29,7 @@ function save() {
 <template>
   <form class="connections" autocomplete="off" @submit.prevent="save">
     <div class="panel-scroll" :inert="saving">
+      <slot/>
       <p>仅保存在本机系统凭据库。留空保留原值，更改连接后请重新核对并保存相关操作。</p>
       <section>
         <label>云效中心版组织 ID<input v-model.trim="org" maxlength="128"></label>

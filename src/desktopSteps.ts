@@ -31,7 +31,7 @@ const keyNote = "Mac 使用 cmd，Windows 使用 ctrl。回车等按键可能直
 
 const catalog = {
   appFill: { ...control, label: "填入应用内容", parameter: { label: "填入内容", variables: true },
-    note: "默认后台填写，不主动聚焦或切窗。无法核对目标时停止。仅本次明确授权前台输入后才切窗模拟按键。「后台替换」会覆盖原值，应用可能自动保存。" },
+    note: "默认后台填写，不主动聚焦或切窗。无法核对目标时停止。仅本次明确授权前台输入后才切窗模拟按键。仅后台操作只会填入已核实的空框。关闭仅后台后，「后台替换」会覆盖原值，应用可能自动保存。" },
   appClick: { ...control, label: "点击应用控件", note: clickNote },
   appClear: { ...control, label: "清空输入框", note: "将清空原有文字，应用可能自动保存。" },
   appSelect: { ...control, label: "选择选项", parameter: option, note: "后台选择，无法确认选项时停止。" },

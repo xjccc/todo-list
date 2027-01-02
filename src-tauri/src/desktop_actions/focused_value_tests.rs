@@ -443,7 +443,7 @@ fn sequence(d: &WebField) -> Vec<Step> {
 }
 
 fn offered(d: &WebField, steps: &[Step]) -> Preview {
-    prepare_scope(d, &steps[0], TEXT, 0, steps, None).unwrap()
+    prepare_scope(d, &steps[0], TEXT, 0, steps, None, false).unwrap()
 }
 
 #[test]
@@ -523,7 +523,7 @@ fn batch_rejects_a_reused_ref_before_reading_back_the_field() {
     d.app.snapshot["tree"]["children"][1]["children"][0]["ref_id"] = json!("@s123:e2");
     let preview = offered(&d, &steps);
     assert!(!preview.background_available && preview.plan.is_none());
-    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(result.err().unwrap().contains("FLOW_FIELD_CHANGED"));
     assert!(!d.focused.get() && !d.sent.get());
 }
@@ -544,7 +544,7 @@ fn batch_stops_before_reading_a_different_field_with_the_same_name() {
     fields[2]["available_actions"] = fields[0]["available_actions"].take();
     fields[0]["available_actions"] = json!([]);
     assert_eq!(locate(&d, &steps[0]).unwrap().1.reference, "@s123:e4");
-    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let result = prepare_scope(&d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(result.err().unwrap().contains("FLOW_CONTEXT_CHANGED"));
     assert!(!d.focused.get() && !d.sent.get());
 }
@@ -564,7 +564,7 @@ fn batch_checks_the_document_and_exact_value_again_after_form_feedback() {
     d.focused.set(true);
     d.sent.set(true);
     d.app.snapshot["tree"]["children"][0]["children"][2]["children"][0]["name"] = json!("已填写");
-    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.clone()));
+    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.clone()), false);
     assert!(check(&d).is_ok());
     d.change = "partial";
     assert!(check(&d).err().unwrap().contains("FLOW_VALUE_CHANGED"));
@@ -646,7 +646,7 @@ fn grants_are_session_scoped_one_use_and_only_move_to_the_next_confirmed_row() -
         assert_eq!(continuation.is_some(), case != "restart");
         d.focused.set(true);
         d.sent.set(true);
-        let next = prepare_scope(&d, &steps[1], "", 1, &[], continuation)?;
+        let next = prepare_scope(&d, &steps[1], "", 1, &[], continuation, false)?;
         assert_eq!(
             store.authorize_preview(&second, "检查", &now, false, Some(&next))?,
             case != "restart"
@@ -671,7 +671,7 @@ fn every_completed_value_condition_is_read_again_before_a_flow_click() {
     let plan = offered(&d, &steps).plan.unwrap();
     d.focused.set(true);
     d.sent.set(true);
-    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let check = |d: &WebField| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(check(&d).is_ok());
     d.change = "partial";
     assert!(check(&d).err().unwrap().contains("FLOW_VALUE_CHANGED"));

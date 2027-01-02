@@ -459,7 +459,7 @@ impl Preview {
 
 #[cfg(test)]
 fn prepare_preview(driver: &impl Driver, step: &Step, text: &str) -> Result<Preview> {
-    prepare_scope(driver, step, text, 0, &[], None)
+    prepare_scope(driver, step, text, 0, &[], None, false)
 }
 
 fn prepare_scope(
@@ -469,6 +469,7 @@ fn prepare_scope(
     index: usize,
     remaining: &[Step],
     continuation: Option<flow::Plan>,
+    background_only: bool,
 ) -> Result<Preview> {
     step.validate()?;
     if !step.kind.is_control() || step.kind == Kind::AppWait {
@@ -518,7 +519,7 @@ fn prepare_scope(
         state::check(driver, &control)?;
     }
     if step.kind == Kind::AppFill {
-        let choice = input::choice(driver, &control, Some(text))?;
+        let choice = input::choice(driver, &control, Some(text), background_only)?;
         preview.fill = Some(choice.method);
         preview.foreground_available = step.confirm && choice.foreground;
     }
@@ -536,8 +537,17 @@ pub(crate) fn preview(
     index: usize,
     remaining: &[Step],
     continuation: Option<flow::Plan>,
+    background_only: bool,
 ) -> Result<Preview> {
-    prepare_scope(&Session::new()?, step, text, index, remaining, continuation)
+    prepare_scope(
+        &Session::new()?,
+        step,
+        text,
+        index,
+        remaining,
+        continuation,
+        background_only,
+    )
 }
 
 #[derive(Deserialize)]

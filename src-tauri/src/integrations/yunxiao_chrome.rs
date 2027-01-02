@@ -301,13 +301,6 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn reopen(driver: Driver<'a>, url: &'a str, previous_tab: &str) -> Result<Self> {
-        parse_bug_url(url)?;
-        let args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true,"previousTab":previous_tab});
-        let reply = send(driver, args)?;
-        Ok(Self::from_reply(driver, url, reply))
-    }
-
     fn from_reply(driver: Driver<'a>, url: &'a str, reply: Reply) -> Self {
         if reply.opened {
             pause();
@@ -495,7 +488,7 @@ fn preview_bound(
     browser: BrowserTarget,
 ) -> Result<PreviewResult> {
     let (project_id, id) = parse_bug_url(url)?;
-    let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":true});
+    let mut args = json!({"site":"yunxiao","op":"open","url":url,"allowOpen":false});
     let selected_tab = match anchor {
         Some(windows::Anchor::Tab(id) | windows::Anchor::PartialTab(id)) => {
             args["tabAnchor"] = json!(id);
@@ -514,32 +507,16 @@ fn preview_bound(
         }
         return windows::Candidates::parse(text).map(PreviewResult::Choose);
     }
-    let reply = checked_reply(reply, selected_tab, selected_tab.is_some())?;
+    let reply = checked_reply(reply, selected_tab, true)?;
     if let Some(windows::Anchor::Window(id)) = anchor
         && id.rsplit_once('/').map(|v| v.0) != reply.tab.rsplit_once('/').map(|v| v.0)
     {
         return Err(CHANGED.into());
     }
-    let opened = reply.opened;
-    // A new tab's visible URL may commit before the extension renderer leaves.
-    // Only this preview can wait for the transition, never a later edit.
-    let read_preview = |mut input: Value| {
-        if opened && input["op"] == "read" {
-            input["newTabPreview"] = json!(true);
-        }
-        driver(input)
-    };
-    let page = Page::from_reply(&read_preview, url, reply);
+    let page = Page::from_reply(driver, url, reply);
     let s = page
         .read_with(true, json!({"op":"read","preview":true}))
-        .map_err(|reason| {
-            let origin = if opened {
-                "本次新开标签"
-            } else {
-                "已复用原标签"
-            };
-            format!("{origin}。{reason}")
-        })?;
+        .map_err(|reason| format!("已复用原标签。{reason}"))?;
     let blocked = s.blocker();
     let workflow = match (is_task_url(url), s.task_start.as_deref()) {
         (false, None) => Workflow::Bug,
@@ -580,7 +557,7 @@ fn preview_bound(
     }
     Ok(PreviewResult::Ready {
         preview: Box::new(Preview { plan, blocked }),
-        opened,
+        opened: false,
     })
 }
 
@@ -637,15 +614,12 @@ fn apply_bound(
         (plan.effective_start(), plan.start_status(), "plannedStart")
     };
     let worklog = finish.filter(|_| logs_work);
-    // Worklog permission never extends a paste beyond its original tab.
-    let page = if finish.is_some() && !plan.dates_only {
-        Page::reopen(driver, url, &plan.tab)?
-    } else {
-        Page {
-            driver,
-            url,
-            tab: plan.tab.clone(),
-        }
+    // Even an approved worklog may only use the original, inactive tab.
+    // Never follow a matching URL into a new tab, profile or window.
+    let page = Page {
+        driver,
+        url,
+        tab: plan.tab.clone(),
     };
     let mut current = if plan.workflow.is_task() {
         page.read_with(finish.is_some(), json!({"op":"read","preview":true}))?

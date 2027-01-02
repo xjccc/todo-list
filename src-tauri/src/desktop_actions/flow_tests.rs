@@ -109,11 +109,11 @@ fn flow_click_cannot_follow_a_label_to_another_button() {
     buttons[0]["native_id"] = json!({"kind":"automation_id","value":"first"});
     buttons.push(json!({"role":"button","name":"核对","ref_id":"@s123:e4",
         "native_id":{"kind":"automation_id","value":"second"}}));
-    let plan = prepare_scope(&d, &steps[0], "", 0, &steps, None)
+    let plan = prepare_scope(&d, &steps[0], "", 0, &steps, None, false)
         .unwrap()
         .plan
         .unwrap();
-    let next = |d: &Fixture| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)));
+    let next = |d: &Fixture| prepare_scope(d, &steps[1], "", 1, &[], Some(plan.before(1)), false);
     assert!(next(&d).is_ok());
 
     let buttons = &mut d.snapshot["tree"]["children"];

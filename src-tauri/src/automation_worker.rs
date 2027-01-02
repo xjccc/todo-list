@@ -306,14 +306,22 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         // confirmation. Never infer the method by parsing user-supplied text.
         let payload = text.clone();
         let index = work.run.step_index;
-        let remaining = if work.rule.background_only || work.rule.connected() {
+        let background_only = work.rule.background_only;
+        let remaining = if background_only || work.rule.connected() {
             vec![]
         } else {
             work.rule.steps[index..].to_vec()
         };
         let continuation = work.grant.as_ref().and_then(|g| g.continuation(index));
         let preview = tokio::task::spawn_blocking(move || {
-            desktop_actions::preview(&target, &payload, index, &remaining, continuation)
+            desktop_actions::preview(
+                &target,
+                &payload,
+                index,
+                &remaining,
+                continuation,
+                background_only,
+            )
         })
         .await
         .map_err(|_| "读取应用控件失败")??;
@@ -324,6 +332,10 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         None
     };
     match desktop_preview.as_ref().and_then(|p| p.fill) {
+        Some(desktop_actions::FillMethod::Replace) if work.rule.background_only => {
+            detail.push_str("仅后台填写，只写入已核实为空的文本框，应用可能自动保存\n");
+            detail.push_str(&text);
+        }
         Some(desktop_actions::FillMethod::FocusedValue) if work.rule.background_only => {
             detail.push_str("目标窗口在前台或无法核实焦点时停止，不会切换窗口或模拟按键\n");
             detail.push_str(&text);

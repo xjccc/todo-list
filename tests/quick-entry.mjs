@@ -483,7 +483,7 @@ async function checkChromePaste(browser) {
   assert.equal(await page.getByText("登录页提交校验").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.quickFixture.bugs.starts), [], "旧预览返回时不能启动联动");
 
-  const invalid = [{ opened: false, token: "invalid" }, { opened: false, token: "" },
+  const invalid = [{ opened: true }, { opened: false, token: "invalid" }, { opened: false, token: "" },
     { opened: false, blocked: "页面只读" }, { opened: false, token: "", blocked: " " },
     { opened: false, startStatus: "进行中" }, { opened: false, doneStatus: "已关闭" },
     { opened: false, status: "已完成" },

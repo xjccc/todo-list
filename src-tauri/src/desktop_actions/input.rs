@@ -27,12 +27,19 @@ struct Observation {
 }
 
 pub(super) fn empty(driver: &impl Driver, control: &Control) -> bool {
+    empty_ref(driver, &control.reference)
+}
+
+pub(super) const NOT_EMPTY: &str =
+    "仅后台填写要求文本框为空。内容非空或无法核实，未发送正文（FIELD_NOT_EMPTY）";
+
+pub(super) fn empty_ref(driver: &impl Driver, reference: &str) -> bool {
     // A missing value is not an empty string. Only accept a live match for
     // this ref, never an omitted or redacted value in a snapshot.
     let Ok(check) = driver.read::<ValueCheck>(&[
         "wait",
         "--element",
-        &control.reference,
+        reference,
         "--predicate",
         "value",
         "--value",
@@ -43,7 +50,7 @@ pub(super) fn empty(driver: &impl Driver, control: &Control) -> bool {
         return false;
     };
     check.found
-        && check.reference == control.reference
+        && check.reference == reference
         && check.predicate == "value"
         && check.observed.matched
         && check.observed.value_present
@@ -77,8 +84,9 @@ pub(super) fn choice(
     driver: &impl Driver,
     control: &Control,
     text: Option<&str>,
+    background_only: bool,
 ) -> Result<Choice> {
-    let focus = text.is_some_and(|value| can_focus_for_typing(control, value));
+    let focus = !background_only && text.is_some_and(|value| can_focus_for_typing(control, value));
     // On a web text field AXSelectedText can be advertised but ignored.
     // Verify the existing focus or a zero-length selection before one value write.
     if super::focused_value::supported(control) && text.is_none_or(single_line) {
@@ -91,7 +99,10 @@ pub(super) fn choice(
     let can_insert = control.can_insert
         && text.is_none_or(single_line)
         && preflight::actionable(driver, "type", &control.reference).is_ok();
-    let blank = (focus || can_insert) && empty(driver, control);
+    let blank = (background_only || focus || can_insert) && empty(driver, control);
+    if background_only && !blank {
+        return Err(NOT_EMPTY.into());
+    }
     let insert = can_insert && blank;
     if !insert && !control.can_replace {
         return Err("无法核实控件支持后台插入且内容为空，不能替换内容".into());

@@ -277,42 +277,67 @@ fn offscreen_scroll_target_and_its_parent_remain_bound_to_the_approval() {
     assert!(locate(&d, &step).is_err());
 }
 
-#[test]
-fn background_only_checks_the_native_window_immediately_before_and_after_writing() -> Result<()> {
-    use std::cell::Cell;
-    struct Desktop {
-        app: Fixture,
-        active_at: usize,
-        reads: Cell<usize>,
-    }
-    impl Driver for Desktop {
-        fn invoke<T: DeserializeOwned>(
-            &self,
-            args: &[&str],
-            input: Option<&str>,
-        ) -> native::Reply<T> {
-            if args != ["list-windows"] {
-                return self.app.invoke(args, input);
-            }
-            self.reads.set(self.reads.get() + 1);
-            let active = self.reads.get() >= self.active_at;
-            let mut target = self.app.windows[0].clone();
-            target["is_focused"] = json!(active);
-            let windows = json!([target, {
-                "id":"w-42", "pid":13, "process_instance":"editor", "is_focused":!active
-            }]);
-            Ok(serde_json::from_value(windows).unwrap())
+struct BackgroundDesktop {
+    app: Fixture,
+    active_at: usize,
+    reads: std::cell::Cell<usize>,
+}
+
+impl BackgroundDesktop {
+    fn new(app: &str, active_at: usize) -> Self {
+        let mut app = Fixture::new(app);
+        app.snapshot["tree"]["children"][1]["value"] = json!("");
+        Self {
+            app,
+            active_at,
+            reads: std::cell::Cell::new(0),
         }
     }
+}
+
+impl Driver for BackgroundDesktop {
+    fn invoke<T: DeserializeOwned>(&self, args: &[&str], input: Option<&str>) -> native::Reply<T> {
+        if let [
+            "wait",
+            "--element",
+            reference,
+            "--predicate",
+            "value",
+            "--value",
+            "",
+            "--timeout",
+            "1500",
+        ] = args
+        {
+            assert!(input.is_none());
+            let value = self.app.snapshot["tree"]["children"][1]["value"].as_str();
+            let blank = value == Some("");
+            let response = json!({"found":blank, "ref":reference, "predicate":"value",
+                "observed":{"matched":blank,"value_present":value.is_some(),
+                "value_chars":value.unwrap_or_default().chars().count(),"expected_chars":0}});
+            return Ok(serde_json::from_value(response).unwrap());
+        }
+        if args != ["list-windows"] {
+            return self.app.invoke(args, input);
+        }
+        self.reads.set(self.reads.get() + 1);
+        let active = self.reads.get() >= self.active_at;
+        let mut target = self.app.windows[0].clone();
+        target["is_focused"] = json!(active);
+        let windows = json!([target, {
+            "id":"w-42", "pid":13, "process_instance":"editor", "is_focused":!active
+        }]);
+        Ok(serde_json::from_value(windows).unwrap())
+    }
+}
+
+#[test]
+fn background_only_checks_the_native_window_immediately_before_and_after_writing() -> Result<()> {
     for app in ["笔记", "Editor.exe"] {
         for active_at in 1..=4 {
-            let d = Desktop {
-                app: Fixture::new(app),
-                active_at,
-                reads: Cell::new(0),
-            };
+            let d = BackgroundDesktop::new(app, active_at);
             let step = d.app.step(Kind::AppFill, "标题");
-            let preview = prepare_preview(&d, &step, "测试")?;
+            let preview = prepare_scope(&d, &step, "测试", 0, &[], None, true)?;
             let result = background::fill(&d, &step, "测试", &preview);
             match active_at {
                 1 | 2 => assert!(matches!(result, Err(DispatchError::Blocked(_)))),
@@ -328,6 +353,35 @@ fn background_only_checks_the_native_window_immediately_before_and_after_writing
                     .flatten()
                     .all(|arg| !matches!(arg.as_str(), "--headed" | "focus" | "click"))
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn background_set_value_only_fills_a_proven_empty_field_even_after_approval() -> Result<()> {
+    for app in ["笔记", "Editor.exe"] {
+        for value in [json!("用户新写的内容"), json!(" "), Value::Null] {
+            let mut d = BackgroundDesktop::new(app, usize::MAX);
+            let step = d.app.step(Kind::AppFill, "标题");
+            let preview = prepare_scope(&d, &step, "测试", 0, &[], None, true)?;
+            assert_eq!(preview.fill, Some(FillMethod::Replace));
+            assert!(!preview.foreground_available);
+            d.app.snapshot["tree"]["children"][1]["value"] = value;
+            let refusal = prepare_scope(&d, &step, "测试", 0, &[], None, true);
+            assert_eq!(refusal.err().as_deref(), Some(input::NOT_EMPTY));
+            // A change after the last preview must be caught at the write boundary too.
+            assert!(matches!(background::fill(&d, &step, "测试", &preview),
+                Err(DispatchError::Blocked(reason)) if reason == input::NOT_EMPTY));
+            assert!(d.app.writes.borrow().is_empty());
+            // Explicitly opting out of background-only still allows the reviewed replacement.
+            let unrestricted = prepare_preview(&d, &step, "测试")?;
+            assert_eq!(unrestricted.fill, Some(FillMethod::Replace));
+            assert!(matches!(
+                execute(&d, &step, "测试", &unrestricted, false),
+                Ok(Outcome::Done(_))
+            ));
+            assert_eq!(d.app.writes.borrow().len(), 1);
         }
     }
     Ok(())

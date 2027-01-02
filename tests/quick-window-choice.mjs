@@ -76,7 +76,7 @@ export async function checkWindowChoice(browser, base, fixture, width) {
   await page.evaluate(() => {
     const { bugs } = window.quickFixture;
     bugs.dates = true;
-    bugs.override = { opened: true };
+    bugs.override = { opened: false };
   });
   await page.evaluate(url => navigator.clipboard.writeText(url), taskRequest.url);
   await input.press("ControlOrMeta+v");
@@ -110,8 +110,9 @@ export async function checkWindowChoice(browser, base, fixture, width) {
     delete bugs.override;
   });
   await input.fill(request.url);
+  await page.getByText(/请先打开缺陷详情，再切到同一窗口的其他标签/).waitFor();
   await selectSecond();
-  await page.getByText("将在所选窗口后台打开缺陷详情。", { exact: true }).waitFor();
+  await page.getByText("只读取所选窗口里已打开的后台缺陷详情页。", { exact: true }).waitFor();
   assert.match(await select.innerText(), /实例 2.*6 个标签.*同项目/);
   await checkLayout("window-choice");
   await input.press("Enter");
@@ -122,11 +123,11 @@ export async function checkWindowChoice(browser, base, fixture, width) {
   assert.equal(await input.inputValue(), request.url);
   assert.deepEqual(await requests(), [request]);
 
-  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: true }; });
+  await page.evaluate(() => { window.quickFixture.bugs.override = { opened: false }; });
   await selectSecond();
   await useWindow.click();
   await page.getByRole("heading", { name: /BMS-218.*登录页提交校验/ }).waitFor();
-  await page.getByText("本次新开标签").waitFor();
+  await page.getByText("已复用原标签").waitFor();
   await approve.waitFor();
   await checkLayout("window-preview");
   assert.deepEqual(await requests(), [request, request, chosen]);

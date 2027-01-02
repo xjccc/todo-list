@@ -58,6 +58,11 @@ impl BrowserTarget {
         if !allowed || input.get("browser").is_some() {
             return Err("浏览器请求无效".into());
         }
+        // Linked work items run outside the custom automation worker. Apply
+        // its same constraints to the initial preview and every later edit.
+        if input["site"] == "yunxiao" {
+            input = background_request(input)?;
+        }
         if !self.is_chrome() {
             input["browser"] = serde_json::json!(self);
         }
@@ -111,19 +116,21 @@ pub(crate) fn invoke(input: Value) -> Result<Reply> {
     invoke_with_timeout(input, LIMIT)
 }
 
+fn background_request(mut input: Value) -> Result<Value> {
+    match input["op"].as_str() {
+        Some("open") if input["allowOpen"] == false => {}
+        Some("read" | "write") => {}
+        _ => return Err("仅后台执行不允许打开页面或前台粘贴".into()),
+    }
+    input["backgroundOnly"] = Value::Bool(true);
+    Ok(input)
+}
+
 // A function pointer is local to each blocking operation. Neither concurrent
 // previews in another window nor future jobs inherit a worker's restrictions.
 pub(crate) fn worker_driver(background_only: bool) -> fn(Value) -> Result<Reply> {
     if background_only {
-        |mut input| {
-            match input["op"].as_str() {
-                Some("open") if input["allowOpen"] == false => {}
-                Some("read" | "write") => {}
-                _ => return Err("仅后台执行不允许打开页面或前台粘贴".into()),
-            }
-            input["backgroundOnly"] = Value::Bool(true);
-            invoke(input)
-        }
+        |input| invoke(background_request(input)?)
     } else {
         invoke
     }
@@ -176,13 +183,19 @@ fn preview_with(
         }
         // Poll the original tab even if a different account opens the same
         // defect later. This flag never reaches write or completion drivers.
-        if reading && input["site"] == "yunxiao" {
-            input["pinnedPreview"] = Value::Bool(true);
+        if input["site"] == "yunxiao" {
+            if input["backgroundOnly"] != true || (!reading && input["allowOpen"] != false) {
+                return Err(INVALID.into());
+            }
+            if reading {
+                input["pinnedPreview"] = Value::Bool(true);
+            } else {
+                // Offer verified duplicate tabs as read-only choices.
+                input["background"] = Value::Bool(true);
+            }
         }
         if reading && !probed.get() {
             input["probe"] = Value::Bool(true);
-        } else if !reading && input["site"] == "yunxiao" {
-            input["background"] = Value::Bool(true);
         }
         let timeout = if reading {
             remaining.min(Duration::from_secs(8))
@@ -341,7 +354,7 @@ fn timeout_hints_use_only_known_stages() {
 }
 
 #[test]
-fn preview_opens_in_background_and_probes_only_once() {
+fn linked_previews_only_reuse_background_tabs_and_probe_once() {
     use serde_json::json;
     let requests = std::cell::RefCell::new(Vec::new());
     let read = preview_with(|input, timeout| {
@@ -355,12 +368,36 @@ fn preview_opens_in_background_and_probes_only_once() {
     });
     assert!(read(json!({"site":"yunxiao","op":"write"})).is_err());
     assert!(read(json!({"site":"other","op":"read"})).is_err());
-    read(json!({"site":"yunxiao","op":"open"})).unwrap();
+    assert!(read(json!({"site":"yunxiao","op":"open","allowOpen":true})).is_err());
+    assert!(read(json!({"site":"yunxiao","op":"read"})).is_err());
+    let browser = BrowserTarget::Chrome;
+    assert!(
+        browser
+            .request(json!({"site":"yunxiao","op":"open","allowOpen":true}))
+            .is_err()
+    );
+    read(
+        browser
+            .request(json!({"site":"yunxiao","op":"open","allowOpen":false}))
+            .unwrap(),
+    )
+    .unwrap();
     for _ in 0..2 {
-        read(json!({"site":"yunxiao","op":"read"})).unwrap();
+        read(
+            browser
+                .request(json!({"site":"yunxiao","op":"read"}))
+                .unwrap(),
+        )
+        .unwrap();
     }
     let calls = requests.borrow();
     assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|(request, _)| request["backgroundOnly"] == true)
+    );
+    assert_eq!(calls[0].0["allowOpen"], false);
     assert_eq!(calls[0].0["background"], true);
     assert!(calls[0].0.get("pinnedPreview").is_none());
     assert_eq!(calls[1].0["pinnedPreview"], true);

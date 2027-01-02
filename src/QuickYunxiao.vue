@@ -73,7 +73,7 @@ function switchVia(next: BugVia) {
   via.value = next;
 }
 function blur() {
-  // Chrome may open the requested tab. The parent keys this component by URL.
+  // Keep an in-flight background read when the user switches applications.
   if (via.value !== "chrome") discard();
 }
 function focus() {
@@ -139,7 +139,7 @@ async function read(event?: MouseEvent, fromPaste = false) {
     } else if (link && !value.blocked) {
       if (props.disabled || props.day !== localDay()) throw "日期或输入状态已变化，本次未联动。";
       retainLink.value = false;
-      const source = `${browserLabel.value} · 云效${itemType.value} ${value.number} · ${value.opened ? "本次新开标签" : "已复用原标签"}`;
+      const source = `${browserLabel.value} · 云效${itemType.value} ${value.number} · 已复用原标签`;
       const scope = value.pasteWorklog ? "首次完成时登记工时，请保留原标签"
         : value.effortMinutes == null ? "未读到工时合计，本次不登记工时" : "不登记工时";
       emit("start", props.url, value.token, props.day, source + "。已建待办，状态和日期等待同步，" + scope + "。");
@@ -218,7 +218,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
     </div>
     <div v-if="preview" class="bug-heading">
       <h3><span>{{ preview.number }}</span> {{ preview.title }}</h3>
-      <small v-if="preview.opened !== undefined">{{ preview.opened ? "本次新开标签" : "已复用原标签" }}</small>
+      <small v-if="preview.opened === false">已复用原标签</small>
     </div>
     <template v-if="preview?.blocked">
       <p v-if="inline">当前状态「{{ preview.status }}」</p>
@@ -262,7 +262,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
       <p v-if="windows.partial">只读已匹配的标签，不会新开页面或更新云效。</p>
       <p v-else-if="choosingTab">只预览所选标签，不会新开页面或更新云效。</p>
       <p v-else-if="linkingPaste">选定后将在后台读取{{ itemType }}，创建待办并同步状态和日期。工时按粘贴设置处理。</p>
-      <p v-else>将在所选窗口后台打开{{ itemType }}详情。</p>
+      <p v-else>只读取所选窗口里已打开的后台{{ itemType }}详情页。</p>
     </template>
     <template v-else-if="needsConnection">
       <p class="read-error" role="alert">云效 API 尚未连接。请填写组织 ID 和个人访问令牌。<br><small>{{ error }}</small></p>
@@ -275,7 +275,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
     <p v-else-if="error" class="read-error" role="alert">{{ error }}</p>
     <p v-else-if="reading && linkingPaste" role="status">正在后台读取云效{{ itemType }}，核对后自动创建待办并同步状态和日期。工时按粘贴设置处理。</p>
     <p v-else-if="reading" role="status">正在读取云效{{ itemType }}…<template v-if="via==='chrome'">请留意系统自动化授权提示。</template></p>
-    <p v-else-if="via==='chrome'" role="status">优先后台读取已打开的{{ itemType }}详情，缺少时可能新开标签。授权后才更新云效。</p>
+    <p v-else-if="via==='chrome'" role="status">请先打开{{ itemType }}详情，再切到同一窗口的其他标签。联动期间请保留原标签并让它保持在后台。</p>
     <p v-else role="status">回车读取云效{{ itemType }}，确认后才会更新云效。</p>
     <div v-if="windows" class="choices">
       <button type="button" :disabled="unavailable" @click="discard(); guard()">取消选择</button>

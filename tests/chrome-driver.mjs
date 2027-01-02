@@ -529,16 +529,12 @@ test("failed, incomplete and stale URL snapshots never open or execute a neighbo
   }
 });
 
-test("a new defect tab is opened only once while its URL is pending", () => {
+test("old direct defect opens cannot create or activate a foreground tab", () => {
   const bug = "https://devops.aliyun.com/projex/project/my-p_1/bug/issue-1";
-  const many = Array(300).fill(other);
-  const { send, events, queries } = browser({
-    windows: [many],
-    urls: n => n === 2 ? [...many, "about:blank"] : undefined,
-  });
-  assert.deepEqual(send({ ...open, site: "yunxiao", url: bug }), { tab: "770/100/401", opened: true });
-  assert.deepEqual(queries, { windows: 3, single: 1 });
-  assert.deepEqual(events, ["open 100", "delay"]);
+  const b = browser({ windows: [Array(300).fill(other)], front: 555 });
+  assert.match(b.send({ ...open, site: "yunxiao", url: bug }).error, /无效/);
+  assert.deepEqual(b.events, []);
+  assert.equal(b.front, 555);
 });
 
 test("Spotlight links bind only the exact, already open HTTPS page and permit only reading", () => {
@@ -606,7 +602,7 @@ test("only a unique live Chrome GUI process is used despite duplicate or inactiv
       {}, {},
     ],
   });
-  assert.deepEqual(send({ ...open, site: "yunxiao", url: bug }), { tab, opened: false });
+  assert.deepEqual(send({ ...open, site: "yunxiao", url: bug, allowOpen: false }), { tab, opened: false });
   assert.equal(send({ ...read, site: "yunxiao", url: bug }).tab, tab);
   assert.deepEqual(connections, [770, 770]);
   assert.deepEqual(events, ["execute 101", "page 101"]);
@@ -799,7 +795,7 @@ test("defect tabs are isolated from the wiki adapter and bind every operation to
   const request = { ...read, url: bug, site: "yunxiao" };
   const opts = { windows: [[bug]] };
   const { send, events } = browser(opts);
-  assert.equal(send({ ...open, url: bug, site: "yunxiao" }).tab, tab);
+  assert.equal(send({ ...open, url: bug, site: "yunxiao", allowOpen: false }).tab, tab);
   assert.equal(send(request).tab, tab);
   assert.deepEqual(events, ["execute 101", "page 101"]);
   for (const address of [url, bug + "?x", bug + "#a", bug + "/..", bug + "/",
@@ -823,6 +819,42 @@ const firstRead = { ...read, site: "yunxiao", url: defect, probe: true };
 const boundWrite = { ...write, site: "yunxiao", url: defect };
 const workbench = "https://devops.aliyun.com/workbench?_userId=private";
 const sameProject = "https://devops.aliyun.com/projex/project/acme/bug/T-2";
+
+test("linked Yunxiao previews never open, restore or navigate tabs and require a hidden renderer", () => {
+  const lookup = { ...initial, allowOpen: false, backgroundOnly: true };
+  const preview = { ...firstRead, pinnedPreview: true, backgroundOnly: true };
+  const hidden = { windows: [[defect, other]], activeTab: 1, front: 555 };
+  for (const windows of [[[workbench]], [[sameProject], [workbench]]]) {
+    const b = browser({ windows, front: 555 });
+    assert.match(b.send(lookup).error, /相同地址.*普通窗口/);
+    assert.deepEqual(b.events, []);
+    assert.equal(b.front, 555);
+  }
+  const b = browser(hidden);
+  assert.deepEqual(b.send(lookup), { tab, opened: false });
+  assert.equal(b.send(preview).tab, tab);
+  assert.deepEqual(b.events, ["execute 101", "execute 101", "page 101"]);
+  assert.equal(b.front, 555);
+  const duplicate = browser({ windows: [[defect, other], [defect]], activeTab: 1 });
+  assert.equal(JSON.parse(duplicate.send(lookup).result).windows.length, 2);
+  assert.equal(duplicate.send({ ...lookup, tabAnchor: tab }).tab, tab);
+  assert.equal(duplicate.send(preview).tab, tab);
+  for (const job of [lookup, preview, { ...boundWrite, backgroundOnly: true }]) {
+    assert.match(rejected(job, { windows: [[defect, other]], activeTab: 0, front: 770 }), /标签页正在使用/);
+  }
+  assert.match(rejected(preview, { ...hidden, rendererVisibility: "visible" }, ["execute 101"]), /标签页正在使用/);
+  rejected({ ...lookup, allowOpen: true }, { windows: [[workbench]] });
+  rejected({ ...boundWrite, backgroundOnly: true }, { windows: [[other, defect]] });
+});
+
+test("a tab selected inside the same Chrome process stops the probe or invalidates the write receipt", () => {
+  const opts = { windows: [[defect, other]], activeTab: 1, front: 770 };
+  const takeover = { ...opts, selection: n => n <= 2 ? 2 : 1 };
+  const preview = { ...firstRead, pinnedPreview: true, backgroundOnly: true };
+  assert.match(rejected(preview, takeover, ["execute 101"]), /标签页正在使用/);
+  const write = { ...boundWrite, backgroundOnly: true };
+  assert.match(rejected(write, takeover, ["execute 101", "page 101"]), /核对.*勿重复/);
+});
 
 test("custom actions use only existing tabs and do not activate Chrome or select a tab", () => {
   for (const target of [
@@ -1235,25 +1267,25 @@ test("only a newly selected preview tab can restore the previous selection, neve
   assert.deepEqual(moved.send(initial), { tab: "770/100/103", opened: true });
   assert.deepEqual(moved.events, ["open 100", "navigate 103"]);
   assert.match(rejected(initial, { ...opts, reordered: true }, ["open 100"]), /C08/);
-  const completion = browser(opts);
-  assert.equal(completion.send({ ...open, site: "yunxiao", url: defect }).opened, true);
-  assert.deepEqual(completion.events, ["open 100"]);
 });
 
-test("completion with concurrent Chrome instances requires the approved tab", () => {
-  const finish = { ...open, site:"yunxiao", url:defect, previousTab:tab };
-  const second = { instances: [[[other]], [[defect]]] };
-  rejected(finish, second);
-  rejected({ ...finish, previousTab:"771/100/103" }, second);
-  rejected({ ...finish, previousTab:"771/100/101" }, { instances: [[[other]], [[other]]] });
-  const b = browser(second);
-  assert.deepEqual(b.send({ ...finish, previousTab:"771/100/101" }), {tab:"771/100/101", opened:false});
-  assert.deepEqual(b.events, []);
+test("Yunxiao completion cannot rebind or reopen after a restart, tab closure or profile change", () => {
+  const old = { ...open, site: "yunxiao", url: defect, previousTab: tab };
+  const finish = { ...boundWrite, backgroundOnly: true };
+  for (const opts of [
+    { windows: [[other]] },
+    { pid: 800, windows: [[defect, other]], activeTab: 1 },
+    { instances: [[[other]], [[defect, other]]], activeTab: 1 },
+  ]) {
+    rejected(old, opts);
+    rejected(finish, opts);
+  }
+  const current = browser({instances: [[[other]], [[defect, other]]], activeTab: 1});
+  assert.equal(current.send({ ...finish, tab: "771/100/101" }).tab, "771/100/101");
+  assert.deepEqual(current.events, ["execute 101", "page 101"]);
   rejected({ ...initial, previousTab:tab }, {windows:[[defect]]});
   rejected({ ...boundWrite, previousTab:tab }, {windows:[[defect]]});
-  rejected({ ...finish, previousTab:"invalid" }, {windows:[[defect]]});
-  // Preserve the existing single-instance rebind after a browser restart.
-  assert.equal(browser({ pid:800, windows:[[defect]] }).send(finish).tab,"800/100/101");
+  rejected({ ...old, previousTab:"invalid" }, {windows:[[defect]]});
 });
 
 const pinnedRead = { ...firstRead, pinnedPreview: true };

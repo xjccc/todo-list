@@ -18,6 +18,7 @@ const DAY: &str = "2026-12-29";
 struct Browser {
     url: &'static str,
     task_start: Option<&'static str>,
+    custom_menu: bool,
     state: RefCell<Value>,
     phases: RefCell<Vec<String>>,
     required_statuses: RefCell<Vec<Value>>,
@@ -30,6 +31,7 @@ impl Browser {
         Self {
             url: URL,
             task_start: None,
+            custom_menu: false,
             state: RefCell::new(json!({
                 "title":"示例缺陷","number":"BUG-1","status":"再次打开",
                 "plannedStart":null,"plannedFinish":null,"effortMinutes":60,"stamp":"1798390623.5"
@@ -85,16 +87,23 @@ impl Browser {
             "date" => {
                 if let Some(status) = args.get("requiredStatus") {
                     self.required_statuses.borrow_mut().push(status.clone());
+                    if self.custom_menu {
+                        reply.result = Some(json!({"next":"checkStatus"}).to_string());
+                        return Ok(reply);
+                    }
                 }
                 json!({"next":"dateOption"})
             }
+            "checkStatus" => json!({"next":"dateReady"}),
+            "dateReady" => json!({"next":"dateOption"}),
             "dateOption" => {
                 if !self.date_ignored.get() {
                     state[args["field"].as_str().unwrap()] = args["date"].clone();
                 }
                 json!({"sent":true})
             }
-            "status" => {
+            "status" if self.custom_menu => json!({"next":"statusOption"}),
+            "status" | "statusOption" => {
                 state["status"] = args["status"].clone();
                 json!({"sent":true})
             }
@@ -427,6 +436,60 @@ fn task_start_is_bound_to_the_approved_workflow_and_tab() -> Result<()> {
             );
             assert!(b.run(&plan, Some((DAY, 15))).is_err());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn active_menu_task_links_without_writes_and_checks_completion_before_changing_dates() -> Result<()>
+{
+    for status in ["进行中", START] {
+        let b = Browser {
+            url: TASK,
+            task_start: Some(status),
+            custom_menu: true,
+            ..Browser::new()
+        };
+        let original = json!({
+            "title":"示例任务","number":"TEST-123","status":status,
+            "plannedStart":"2026-12-22","plannedFinish":"2026-12-22",
+            "effortMinutes":null,"stamp":"1798390623.5"
+        });
+        *b.state.borrow_mut() = original.clone();
+        let plan = b.paste_plan()?;
+        assert!(b.run(&plan, None)?.updated);
+        assert!(b.phases.borrow().is_empty());
+        assert_eq!(*b.state.borrow(), original);
+
+        let finish = Some((DAY, 0));
+        let stopped = apply_with(&|r| b.send(r), TASK, &plan, finish, || {
+            if b.phases.borrow().len() == 2 {
+                Err("已撤销".into())
+            } else {
+                Ok(())
+            }
+        })?;
+        assert!(!stopped.updated);
+        assert_eq!(*b.phases.borrow(), ["date", "checkStatus"]);
+        assert_eq!(*b.state.borrow(), original);
+        b.phases.borrow_mut().clear();
+
+        assert!(b.run(&plan, finish)?.updated);
+        assert_eq!(
+            *b.phases.borrow(),
+            [
+                "date",
+                "checkStatus",
+                "dateReady",
+                "dateOption",
+                "status",
+                "statusOption"
+            ]
+        );
+        assert_eq!(b.state.borrow()["status"], DONE);
+        assert_eq!(b.state.borrow()["plannedFinish"], DAY);
+        assert_eq!(b.state.borrow()["plannedStart"], "2026-12-22");
+        assert!(b.state.borrow()["effortMinutes"].is_null());
     }
     Ok(())
 }

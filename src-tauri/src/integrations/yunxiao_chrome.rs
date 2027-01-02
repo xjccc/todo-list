@@ -83,6 +83,7 @@ impl Snapshot {
         match self.blocked.as_deref() {
             Some("DATES") => Some("无法识别两个计划日期，请展开基础字段后重新读取"),
             Some("READ_ONLY") => Some("状态或计划日期为只读，无法操作"),
+            Some("TASK_CANCELLED") => Some("该任务已取消，无法开始联动"),
             Some("TASK_STATUS") => Some("无法唯一确认可用的任务状态选项，请在云效核对工作流"),
             Some(_) => Some(BUSY),
             None if self.status == DONE => Some("该工作项已完成，无法开始联动"),
@@ -379,7 +380,7 @@ impl<'a> Page<'a> {
         guard: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         args["expected"] = json!(before);
-        let phases: &[&str] = match args["op"].as_str() {
+        let mut phases: &[&str] = match args["op"].as_str() {
             Some("date") => &["dateOption"],
             Some("status") => &["statusOption"],
             Some("effort") => &["effortForm", "effortSubmit"],
@@ -390,10 +391,22 @@ impl<'a> Page<'a> {
             guard()?;
             let response = self.call(args.clone())?;
             if response == json!({"sent":true}) {
-                if args["op"] == "effort" && stage != phases.len() {
+                if (args["op"] == "effort" && stage != phases.len())
+                    || args["phase"] == "checkStatus"
+                {
                     return Err(INVALID.into());
                 }
                 return Ok(());
+            }
+            // A custom task menu must attest to the requested transition
+            // before the date picker can open. Native selects need no probe.
+            if stage == 0
+                && args["op"] == "date"
+                && args["requiredStatus"].is_string()
+                && is_task_url(self.url)
+                && response == json!({"next":"checkStatus"})
+            {
+                phases = &["checkStatus", "dateReady", "dateOption"];
             }
             if let Some(next) = phases
                 .get(stage)

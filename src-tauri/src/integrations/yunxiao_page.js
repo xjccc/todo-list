@@ -380,18 +380,109 @@ function yunxiaoPage(r, noteTarget) {
   function nativeStatusValue(el, status) {
     check(!el.multiple && el.size <= 1, "STATUS_UNSUPPORTED");
     const option = only([...el.options].filter(o => o.label.trim() === status), "STATUS_UNSUPPORTED");
-    check(usableOption(el, option));
+    check(usableOption(el, option), isTask && !single ? "STATUS_UNSUPPORTED" : "BLOCKED");
     return option.value;
   }
+  // Resolve one trigger inside the already verified status field, never a
+  // matching word in another work item, description or activity feed.
+  function taskControls(box) {
+    const controls = box.matches(action) ? [box] : all(box, action);
+    if (controls.length) return controls;
+    return outer([box, ...all(box, "div,span")].filter(el =>
+      getComputedStyle(el).cursor === "pointer" && caption(el) === caption(box)));
+  }
+  function taskTrigger(ctx, controls) {
+    if (controls.length !== 1) return;
+    const trigger = controls[0];
+    if (caption(trigger) !== ctx.current.status || !enabled(trigger)
+      || trigger.closest('a[href],.next-disabled,[contenteditable=true]')
+      || (trigger.matches('button:not([type=button])') && trigger.form)
+      || all(trigger, 'a[href],button,input,[role=button]').length) return;
+    return trigger;
+  }
   function taskStart(ctx) {
-    // A closed custom menu exposes no verifiable options. Never open it to probe.
     const el = ctx.selected;
-    if (!el || el.multiple || el.size > 1) return;
-    const active = activeStatuses.includes(ctx.current.status);
-    const targets = active ? ["已完成"] : activeStatuses;
-    const choices = [...el.options].filter(o => targets.includes(o.label.trim()));
-    if (choices.length !== 1 || !usableOption(el, choices[0])) return;
-    return active ? ctx.current.status : choices[0].label.trim();
+    const current = ctx.current.status;
+    if (!el) {
+      const controls = taskControls(ctx.status);
+      // A plain active label plus an existing start date needs no write.
+      // Do not treat a disabled or ambiguous control as a plain label.
+      if (!controls.length && r.op === "read" && ctx.current.plannedStart && activeStatuses.includes(current)
+        && ctx.status.matches("span,div,td,dd")
+        && !ctx.status.closest('a,.next-disabled')
+        && !ctx.status.querySelector('a,input,select,textarea,[role],[aria-disabled],[aria-readonly],.next-disabled')) return current;
+      const trigger = taskTrigger(ctx, controls);
+      if (!trigger || (!r.phase && trigger.matches('[aria-expanded=true]'))) return;
+      // A preview must not open a menu. This is the intended transition,
+      // not proof that the entry exists; check it on the authorized edit.
+      if (activeStatuses.includes(current)) return current;
+      return current === "待处理" ? "处理中" : undefined;
+    }
+    if (el.multiple || el.size > 1) return;
+    if (activeStatuses.includes(current)) return current;
+    const choices = [...el.options].filter(o => activeStatuses.includes(o.label.trim()));
+    if (choices.length === 1 && usableOption(el, choices[0])) return choices[0].label.trim();
+  }
+
+  function taskOption(ctx, trigger, menu, target) {
+    check(!menu.closest(ignored + ',aside,[role=navigation]') && !menu.contains(trigger));
+    check(!menu.closest(detailWrapper + ',' + itemSelector) || detailRoot(menu) === detailRoot(ctx.status), "CHANGED");
+    // A detached, unlabelled popup may belong to another control. Only
+    // accept it if the bound trigger expanded or it is a Yunxiao status menu.
+    if (!ctx.status.contains(menu) && !trigger.hasAttribute("aria-controls")
+      && !trigger.matches('[aria-expanded=true]')) {
+      check(trigger.matches('.next-menu-btn[aria-haspopup=true]') && menu.querySelector(".projex-color-tag-workitemStatus"), "CHANGED");
+    }
+    const targets = target === "已完成" ? [target] : activeStatuses;
+    const tag = item => onlyOrNone(all(item, ".projex-color-tag-workitemStatus")) || item;
+    const label = item => caption(tag(item));
+    const options = all(menu, '[role=option],[role=menuitem],.next-menu-item,.ant-select-item-option,li,button');
+    const item = only(outer(options.filter(el => targets.includes(label(el)))), "STATUS_UNSUPPORTED");
+    check(label(item) === target, "STATUS_UNSUPPORTED");
+    checkedBox(item);
+    check(!item.closest('.next-disabled,.next-menu-item-disabled,' + ignored)
+      && !item.querySelector('button,a[href],input,[role=button],[role=option],[role=menuitem]'));
+    check(!item.closest("button:not([type=button])")?.form && !tag(item).closest(".next-disabled"));
+    ready(tag(item));
+    ensureHit(item);
+    return item;
+  }
+
+  const taskMenu = Symbol.for("todo-list.yunxiao.taskMenu");
+  function taskMenuStep(ctx, target) {
+    const trigger = taskTrigger(ctx, taskControls(ctx.status));
+    check(trigger, "STATUS_UNSUPPORTED");
+    const checking = r.op === "date";
+    const phase = checking ? "checkStatus" : "statusOption";
+    const key = JSON.stringify([phase, target, r.field, r.date, ctx.current]);
+    if (!r.phase) {
+      check(!popup(ctx.status, menus));
+      click(trigger);
+      trigger[taskMenu] = key;
+      return { next:phase };
+    }
+    if (checking && r.phase === "dateReady") {
+      check(trigger[taskMenu] === "closed:" + key, "CHANGED");
+      if (trigger.matches('[aria-expanded=true]') || popups(menus).length) return { wait:true };
+      delete trigger[taskMenu];
+      return;
+    }
+    check(r.phase === phase && trigger[taskMenu] === key, "CHANGED");
+    ready(trigger);
+    check(!trigger.matches('[aria-expanded=false]'), "CHANGED");
+    const menu = popup(ctx.status, menus);
+    if (!menu) return { wait:true };
+    const item = taskOption(ctx, trigger, menu, target);
+    delete trigger[taskMenu];
+    if (!checking) {
+      click(item);
+      return { sent:true };
+    }
+    // Before changing a date, verify the subsequent transition without
+    // selecting it. Re-open and recheck the live options at status commit.
+    click(trigger);
+    trigger[taskMenu] = "closed:" + key;
+    return { next:"dateReady" };
   }
   const pendingStatus = Symbol.for("todo-list.yunxiao.pendingStatus");
   function singleStatusMenu(box) {
@@ -435,6 +526,7 @@ function yunxiaoPage(r, noteTarget) {
       check(!r.phase, "STATUS_UNSUPPORTED");
       set(ctx.selected, nativeStatusValue(ctx.selected, r.status));
     } else {
+      if (isTask) return taskMenuStep(ctx, r.status);
       if (!r.phase) return open(ctx.status, "statusOption");
       check(r.phase === "statusOption", "INVALID");
       const menu = popup(ctx.status, menus);
@@ -465,8 +557,16 @@ function yunxiaoPage(r, noteTarget) {
     }
     // A native select exposes its workflow before we change the first field.
     if (r.requiredStatus && ctx.selected) nativeStatusValue(ctx.selected, r.requiredStatus);
+    const transition = r.field === "plannedFinish" || !activeStatuses.includes(ctx.current.status);
+    if (isTask && !single && !ctx.selected && transition && r.phase !== "dateOption") {
+      check(r.requiredStatus, "STATUS_UNSUPPORTED");
+      const step = taskMenuStep(ctx, r.requiredStatus);
+      if (step) return step;
+    } else {
+      check(r.phase !== "dateReady", "CHANGED");
+    }
     const box = ctx[r.field];
-    if (!r.phase) {
+    if (!r.phase || r.phase === "dateReady") {
       const native = nativeDate(box);
       if (!native) return open(box, "dateOption");
       set(native, r.date);
@@ -593,7 +693,8 @@ function yunxiaoPage(r, noteTarget) {
       if (ctx.others.length) ctx.current.blocked = "BLOCKED";
       if (r.preview && isTask && !ctx.current.blocked && ctx.current.status !== "已完成") {
         const start = taskStart(ctx);
-        if (start) ctx.current.taskStart = start;
+        if (ctx.current.status === "已取消") ctx.current.blocked = "TASK_CANCELLED";
+        else if (start) ctx.current.taskStart = start;
         else ctx.current.blocked = "TASK_STATUS";
       }
       return ctx.current;

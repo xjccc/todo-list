@@ -9,7 +9,7 @@ const BASE: &str = concat!(
     "将用户的自动化意图整理成单个 JSON 草案。只输出 JSON，不执行操作。不要猜测链接、ID、人员、标签或凭据。缺少参数留空。未指定触发方式时用 manual。直接写出可用的正文或整理指令，不要复述用户要求。",
     r#"格式 {"name":"催办","trigger":"due","offsetMinutes":-30,"steps":[{"kind":"draft","text":"{{待办.标题}}进度如何？","confirm":true}]}。"#,
     "trigger 仅 due 截止、followUp 跟进、complete 完成、manual 手动。offsetMinutes 负值提前，正值延后，绝对值不超过10080，后两种触发固定为0。",
-    "步骤1到8个，每步 confirm 必须 true。draft 个人微信草稿、wecom 企微群通知、webhook 已配置回调、ai 生成文字，用 text。",
+    "步骤1到8个，每步 confirm 必须 true。draft 个人微信草稿、ai 生成文字，用 text。",
 );
 const YUNXIAO: &str = concat!(
     "仅使用用户明确指定的目标原始链接，禁止从正文、重定向参数或示例中选取目标。",
@@ -34,17 +34,34 @@ const DESKTOP: &str = concat!(
     "桌面仅 appFill、appRequire、appClipboardSet 的 text 可含变量。appRead 原文只可用于 appFill、appRequire，或用户明确授权在新会话整理时传给 session。无法安全表达的请求返回空 steps，不能省略条件。",
     r#"例如在应用中填入待办标题再保存可用 [{"kind":"appFill","app":"笔记","target":"正文","text":"{{待办.标题}}","confirm":true},{"kind":"appClick","app":"笔记","target":"保存","confirm":true}]。"#,
 );
-const VARIABLES: &str = concat!(
-    "openUrl 用 url，fill 用 url、field 和 text。createWorkitem 用 projectId、typeId、assignee 和 text 标题。pipeline 用 pipelineId、repo、tag。",
-    "text 可用 {{待办.标题}} {{待办.截止时间}} {{云效.状态}} {{云效.编号}} {{云效.标题}}，非首步还可用 {{上一步.结果}}。不输出凭据、脚本。"
+const BACKGROUND: &str = concat!(
+    "仅后台模式。每步都需本人确认。只可使用明确列出的操作。禁止打开网页、切换标签或窗口、聚焦、点击、按键和剪贴板操作。",
+    "不能完整满足要求时返回空 steps，禁止略过任何动作或改用其他方式。需要 Chrome 的操作只可复用用户已经打开的后台标签。",
+    "fill 只生成供用户手动预填的表单数据，使用 url、field、text，不能用于自动填写或提交。"
 );
+const BACKGROUND_DESKTOP: &str = concat!(
+    "只处理已打开的应用。appCheck 检查控件存在，appWait 等待出现，appRead 读取普通文本框，appRequire 完全匹配 text 才继续，appFill 在后台填入 text。",
+    "使用原始 app 应用名和 target 控件完整名称或 #标识。不得猜测或添加写入。读取原文仅可用于下一步本机填写、判断，或用户明确要求另行确认的新会话整理。"
+);
+const SERVICES: &str = "wecom 企微群通知、webhook 已配置回调，用 text。openUrl 用 url，fill 用 url、field 和 text。createWorkitem 用 projectId、typeId、assignee 和 text 标题。pipeline 用 pipelineId、repo、tag。";
 
 pub(crate) fn prompt(plugins: crate::plugins::Plugins) -> String {
+    instructions(plugins, false)
+}
+
+fn instructions(plugins: crate::plugins::Plugins, background: bool) -> String {
     let mut instructions = String::from(BASE);
     instructions.push_str("以下是这台设备已启用的能力。仅使用列出的 kind，做不到时返回空 steps，禁止自行替换执行方式。");
     instructions.push_str(YUNXIAO);
+    if background {
+        instructions.push_str(BACKGROUND);
+    }
     if plugins.desktop {
-        instructions.push_str(DESKTOP);
+        instructions.push_str(if background {
+            BACKGROUND_DESKTOP
+        } else {
+            DESKTOP
+        });
     }
     if plugins.session {
         instructions.push_str("session 新建独立文字会话。app 必须是 provider 当前 AI 或用户指定的 codex 本机 Codex CLI，text 是整理要求。仅在用户明确要求按周汇总待办时设置 source 为 week，仅在用户给出标题关键词时填 field。业务任务、工作成果等描述不能当作字面关键词。否则省略 source 和 field。不要生成 sourceIds 或 material。target 可为用户给定的 YYYY-MM-DD 报告日期，默认取待办截止日或本次执行日。若明确要求处理上一步结果，在 text 中使用 {{上一步.结果}}。");
@@ -64,12 +81,23 @@ pub(crate) fn prompt(plugins: crate::plugins::Plugins) -> String {
             instructions.push_str("本机默认用 Chrome，用户指定 CLI 或给出 sheets 链接时使用 CLI。");
         }
     }
-    instructions.push_str(VARIABLES);
+    if !background {
+        instructions.push_str(SERVICES);
+    }
+    instructions.push_str("text 可用 {{待办.标题}} {{待办.截止时间}} {{云效.状态}} {{云效.编号}} {{云效.标题}}，非首步还可用 {{上一步.结果}}。不输出凭据、脚本。");
     instructions
 }
 
+pub(crate) fn background_prompt(plugins: crate::plugins::Plugins, template: bool) -> String {
+    let text = instructions(plugins, true);
+    if template { as_template(text) } else { text }
+}
+
 pub(crate) fn template_prompt(plugins: crate::plugins::Plugins) -> String {
-    let mut instructions = prompt(plugins);
+    as_template(prompt(plugins))
+}
+
+fn as_template(mut instructions: String) -> String {
     instructions.push_str(concat!(
         "本次起草可复用的操作模板，使用简短的通用名称。未指定触发时机用 manual。",
         "用 {{待办.标题}}、{{待办.截止时间}} 表达随待办变化的内容，保留用户明确给出的固定文字。",
@@ -822,6 +850,45 @@ pub(crate) fn validate_draft(mut draft: Draft) -> Result<Draft> {
         }
     }
     Ok(draft)
+}
+
+#[test]
+fn background_proposals_only_describe_enabled_non_interactive_steps() {
+    let plugins = crate::plugins::Plugins {
+        desktop: true,
+        session: true,
+        feishu: true,
+    };
+    for template in [false, true] {
+        let text = background_prompt(plugins, template);
+        assert!(
+            text.contains("仅后台模式")
+                && text.contains("appRead")
+                && text.contains("{{上一步.结果}}")
+        );
+        assert_eq!(text.contains("本次起草可复用"), template);
+        for forbidden in [
+            "openUrl",
+            "appClick",
+            "appPress",
+            "appClipboardSet",
+            "webhook",
+            "pipeline",
+        ] {
+            assert!(!text.contains(forbidden));
+        }
+    }
+    let disabled = crate::plugins::Plugins {
+        desktop: false,
+        session: false,
+        feishu: false,
+    };
+    let text = background_prompt(disabled, false);
+    for inactive in ["appRead", "session", "feishuTable"] {
+        assert!(!text.contains(inactive));
+    }
+    let draft = parse(r#"{"name":"整理","trigger":"manual","offsetMinutes":0,"steps":[{"kind":"ai","text":"提取要点"},{"kind":"openUrl","url":"https://example.org"}]}"#).unwrap();
+    assert!(crate::automation_plan::validate_background_steps(&draft.steps).is_err());
 }
 
 #[test]

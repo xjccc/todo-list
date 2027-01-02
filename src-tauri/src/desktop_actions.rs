@@ -43,6 +43,8 @@ use discovery::{Owner, Problem};
 mod approval;
 pub(crate) use approval::{change_reason, recheck_reason};
 
+#[path = "desktop_actions/background.rs"]
+mod background;
 #[path = "desktop_actions/flow.rs"]
 pub(crate) mod flow;
 #[path = "desktop_actions/focused_value.rs"]
@@ -664,6 +666,15 @@ pub(crate) enum Outcome {
     Done(String),
     TargetActive(String),
     Stop(String),
+}
+
+pub(crate) fn background_fill(
+    step: &Step,
+    text: &str,
+    preview: &Preview,
+) -> native::Reply<Outcome> {
+    let session = Session::new().map_err(DispatchError::Blocked)?;
+    background::fill(&session, step, text, preview)
 }
 
 pub(crate) fn perform(

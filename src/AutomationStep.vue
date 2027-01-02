@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent } from "vue";
-import { acceptsPrevious, actions, isDesktopState, isFeishuEdit, makeStep, mustConfirm, textLabel, yunxiaoEditFields,
+import { acceptsPrevious, actions, isDesktopState, isFeishuEdit, makeStep, mustConfirm, supportsBackground, textLabel, yunxiaoEditFields,
   yunxiaoEditFieldLabel, type ActionKind, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 import { pluginFor, type Plugins } from "./automationPlugins";
@@ -11,7 +11,7 @@ import UiSelect from "./UiSelect.vue";
 const AutomationSession = defineAsyncComponent(() => import("./AutomationSession.vue"));
 const AutomationDesktop = defineAsyncComponent(() => import("./AutomationDesktop.vue"));
 const aiHint = useAutomationAiHint();
-const props = defineProps<{ plugins?: Plugins; templateMode: boolean; taskId: string; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
+const props = defineProps<{ plugins?: Plugins; backgroundOnly?: boolean; templateMode: boolean; taskId: string; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
 const inactive = computed(() => {
@@ -20,7 +20,7 @@ const inactive = computed(() => {
 });
 const spec = computed(() => desktopStep(step.value.kind));
 const parameter = computed(() => spec.value?.parameter);
-const options = computed(() => (Object.keys(actions) as ActionKind[]).filter(kind =>
+const options = computed(() => (Object.keys(actions) as ActionKind[]).filter(kind => !props.backgroundOnly || supportsBackground(kind)).filter(kind =>
   !isFeishuEdit(kind) || (props.count === 1 && !props.templateMode && !props.linked)).map(value => {
   const plugin = pluginFor(value);
   return {
@@ -45,6 +45,7 @@ const notes: Partial<Record<ActionKind, string>> = {
 };
 function changeKind(kind: ActionKind) {
   const fresh = makeStep(kind);
+  if (props.backgroundOnly) fresh.confirm = true;
   if (kind === "session") fresh.app = props.defaultService;
   if (isFeishuEdit(kind) && isFeishuEdit(step.value.kind)) {
     const current = step.value;
@@ -82,7 +83,7 @@ function insertVariable(variable: string) {
     <p v-if="inactive" class="caution">请从「执行中心 → 插件」启用对应插件，再编辑此步骤。</p>
     <AutomationDesktop v-else-if="spec" v-model="step" :permission-revision="permissionRevision"/>
     <AutomationSession v-else-if="isFeishuEdit(step.kind) || step.kind==='session' || step.kind==='feishuTable' || step.kind==='feishuDocument'"
-      v-model="step" :task-id="taskId" :previous="previous"/>
+      v-model="step" :task-id="taskId" :previous="previous" :background-only="backgroundOnly"/>
     <p v-if="aiHint && needsProvider(step)" class="ai-setup">{{ aiHint }}</p>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
       <input type="url" required v-model.trim="step.url" placeholder="https://" maxlength="4096" pattern="[Hh][Tt][Tt][Pp][Ss]://.+">
@@ -135,9 +136,10 @@ function insertVariable(variable: string) {
     </template>
     <p v-if="previous==='session' && step.text.includes('{{上一步.结果}}') && !step.confirm" class="caution">使用会话结果时，请打开执行前确认。</p>
     <p v-if="isDesktopState(step.kind)">确认后核对控件状态。已符合要求时不重复操作，无法核实时停止。</p>
+    <p v-else-if="backgroundOnly && step.kind==='appFill'">仅在后台写入，目标应用在前台或无法核对时停止。应用可能自动保存。</p>
     <p v-else-if="spec?.note || notes[step.kind]">{{ spec?.note || notes[step.kind] }}</p>
     <p v-if="spec?.foreground" class="caution">前台操作，可能切换窗口或移动指针。</p>
-    <div v-if="mustConfirm(step.kind)" class="required"><UiIcon name="lock" :size="14"/> 执行前需确认</div>
+    <div v-if="backgroundOnly || mustConfirm(step.kind)" class="required"><UiIcon name="lock" :size="14"/> 执行前需确认</div>
     <label v-else class="checklabel"><input type="checkbox" class="switch" v-model="step.confirm">执行前确认</label>
     <p v-if="!step.confirm && (step.kind==='wecom'||step.kind==='webhook')" class="caution">触发后自动发送，保存前请核对连接和正文。</p>
   </section>

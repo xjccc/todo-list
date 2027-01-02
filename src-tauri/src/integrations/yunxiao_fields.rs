@@ -1,5 +1,5 @@
 //! One manually confirmed change, independent of the start/finish workflow.
-use super::{CHANGED, Driver, INVALID, Page, Snapshot, invoke, send};
+use super::{CHANGED, Driver, INVALID, Page, Snapshot, send};
 use crate::{automation_plan::Step, storage::Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -21,8 +21,8 @@ impl Plan {
     }
 }
 
-pub(crate) fn preview(step: &Step, allow_open: bool) -> Result<Plan> {
-    inspect(&invoke, step, allow_open)
+pub(crate) fn preview(step: &Step, driver: Driver) -> Result<Plan> {
+    inspect(driver, step, false)
 }
 
 fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
@@ -108,8 +108,8 @@ fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
     })
 }
 
-pub(crate) fn apply(plan: Plan, guard: impl Fn() -> Result<()>) -> Result<String> {
-    commit(&invoke, plan, guard)
+pub(crate) fn apply(plan: Plan, driver: Driver, guard: impl Fn() -> Result<()>) -> Result<String> {
+    commit(driver, plan, guard)
 }
 
 fn commit(driver: Driver, plan: Plan, guard: impl Fn() -> Result<()>) -> Result<String> {

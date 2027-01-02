@@ -75,6 +75,10 @@ function browser(options = {}) {
         events.push("execute " + id);
         if (options.denied) throw Object.assign(new Error("private data"), { number: options.denied });
         const value = runInNewContext(javascript, {
+          document: {
+            visibilityState: options.rendererVisibility ?? "hidden",
+            hasFocus: () => options.rendererFocused ?? false,
+          },
           location: {
             get href() { return renderer; },
             get protocol() { return new URL(renderer).protocol; },
@@ -476,6 +480,27 @@ test("a single exact tab is reused even in a different normal window", () => {
   assert.deepEqual(send({ ...open, allowOpen: false }), { tab: target, opened: false });
   assert.deepEqual(send({ ...read, tab: target }), { tab: target, result: JSON.stringify({ title: "模拟表格" }) });
   assert.deepEqual(events, ["execute 201", "page 201"]);
+});
+
+test("background-only actions require an existing inactive tab and a hidden renderer on every call", () => {
+  const hidden = { windows: [[url, other]], activeTab: 1 };
+  for (const request of [{ ...open, allowOpen: false }, read, write]) {
+    const job = { ...request, backgroundOnly: true };
+    assert.match(rejected(job, {}), /标签页正在使用/);
+    const app = browser(hidden);
+    assert.equal(app.send(job).tab, tab);
+    assert.deepEqual(app.events, request.op === "open" ? [] : ["execute 101", "page 101"]);
+    if (job.op !== "open") {
+      for (const option of [{ rendererVisibility: "visible" }, { rendererFocused: true }]) {
+        assert.match(rejected(job, { ...hidden, ...option }, ["execute 101"]), /标签页正在使用/);
+      }
+    }
+  }
+  for (const operation of [open, { ...write, op: "select" }, { ...read, op: "grid" }]) {
+    rejected({ ...operation, backgroundOnly: true }, hidden);
+  }
+  // A foreground action without this restriction keeps its existing contract.
+  assert.equal(browser().send(write).tab, tab);
 });
 
 test("large windows use one URL query each and verify only the bound tab", () => {
@@ -1128,6 +1153,19 @@ test("explicit permission check only contacts verified Chrome windows, never tab
   assert.match(rejected(check, { incognito: 0 }), /普通窗口/);
   assert.match(rejected(check, { windowsError: -1743 }), /隐私与安全性.*自动化/);
   assert.match(rejected(check, { windowsError: -1744 }), /隐私与安全性.*自动化/);
+});
+
+test("background-only checks the same tab in a second Chrome process and fails closed on selection changes", () => {
+  const instances = [[[other]], [[other, defect]]];
+  const req = { ...write, site: "yunxiao", url: defect, tab: "771/100/102", backgroundOnly: true };
+  for (const idSelectorError of [undefined, -1708]) {
+    const b = browser({ instances, textIds: true, idSelectorError });
+    assert.equal(b.send(req).tab, req.tab);
+    assert.deepEqual(b.events, ["execute 102", "page 102"]);
+    assert.match(rejected(req, { instances, activeTab: 1, idSelectorError }), /标签页正在使用/);
+  }
+  rejected(req, { instances, selection: n => n === 1 ? 1 : 2 });
+  rejected(req, { instances, rendererVisibility: "visible" }, ["execute 102"]);
 });
 
 test("a unique exact background page in a second Chrome process works without activating a window", () => {

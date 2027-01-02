@@ -33,6 +33,8 @@ function request() {
   // Yunxiao tab. No page script, alternate browser or new tab is accepted.
   if (r.op === "login") return r.site === "yunxiao" && workItemURL.test(r.url)
     && Object.keys(r).every(key => ["op","site","url"].includes(key)) ? r : null;
+  if (r.backgroundOnly !== undefined && (r.backgroundOnly !== true ||
+      !(r.op === "read" || r.op === "write" || (r.op === "open" && r.allowOpen === false)))) return null;
   if (r.background !== undefined &&
       (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
   if (r.pinnedPreview !== undefined &&
@@ -707,7 +709,7 @@ function dispatch(r) {
   if (discovery.error) return discovery;
   const targets = discovery.targets;
   const reuseOnly = r.op === "open" && r.allowOpen === false && r.site !== "link";
-  const front = r.background || r.pinnedPreview || reuseOnly ? frontPID() : null;
+  const front = r.backgroundOnly || r.background || r.pinnedPreview || reuseOnly ? frontPID() : null;
   // The wiki/grid adapters also control native selection. Keep their stricter
   // single-process and ordinary-window contract.
   const wiki = r.op !== "check" && (!r.site || r.site === "feishuDocument");
@@ -782,6 +784,16 @@ function dispatch(r) {
     return { error: "多开 Chrome 时需保留原授权的工作项标签页，未更新云效" };
   }
   if (gainedFocus(front, pid)) return focusChanged;
+  const inUse = { error: "目标标签页正在使用。请切到其他标签，再回到执行中心核对并继续。" };
+  if (r.backgroundOnly) {
+    // The PID-bound ScriptingBridge exposes the selected index, not an
+    // activeTab getter. Verify stable ids on both sides of the selection.
+    const active = match.win.activeTabIndex();
+    const ids = previewIds(match.win);
+    if (!Number.isInteger(active) || !ids[active - 1] || active !== match.win.activeTabIndex()
+        || ids[match.tabIndex - 1] !== chromeId(match.tab.id()) || new Set(ids).size !== ids.length) return changed;
+    if (active === match.tabIndex) return inUse;
+  }
   if (r.op === "login") {
     const tabs = match.win.tabs();
     if (chromeId(tabs[match.tabIndex-1].id()) !== chromeId(match.tab.id()) || match.tab.url() !== r.url) return changed;
@@ -810,7 +822,10 @@ function dispatch(r) {
   const [, windowId, tabId] = tab.split("/");
   if (windowId !== match.id) return changed;
   const exact = "location.href === " + JSON.stringify(r.url);
-  const javascript = exact + " ? (\n" + r.code + '\n) : "different-url"';
+  // Recheck inside the renderer in case the user switched tabs after the
+  // Apple event was sent. Never submit a second script to recover a write.
+  const guard = r.backgroundOnly ? 'document.visibilityState === "hidden" && !document.hasFocus() ? ' : "";
+  const javascript = guard + exact + " ? (\n" + r.code + '\n) : "different-url"' + (guard ? ' : "tab-in-use"' : "");
   const pendingExtension = r.newTabPreview ? 'location.protocol === "chrome-extension:" || ' : "";
   const loading = r.site === "yunxiao" && r.op === "read"
     ? "(" + pendingExtension + '"about:blank" === location.href || ' + JSON.stringify(newTabPages())
@@ -828,6 +843,7 @@ function dispatch(r) {
   mark("execute");
   const result = executeTabScript(match, tabId, loading + javascript);
   mark("receipt");
+  if (r.backgroundOnly && result === "tab-in-use") return inUse;
   if (result === "different-url" || tabKey(match) !== tab || match.tab.url() !== r.url) return changed;
   if (gainedFocus(front, pid)) return focusChanged;
   if (sheetCommand) {

@@ -188,8 +188,12 @@ pub fn automation_unlink_bug(
 pub fn automation_parse(
     database: State<Database>,
     prompt: String,
+    background_only: Option<bool>,
 ) -> Result<crate::automation_ai::Draft> {
     let draft = crate::automation_language::parse(&prompt)?;
+    if background_only.unwrap_or_default() {
+        crate::automation_plan::validate_background_steps(&draft.steps)?;
+    }
     automation_plugins(database)?.check(&draft.steps)?;
     Ok(draft)
 }

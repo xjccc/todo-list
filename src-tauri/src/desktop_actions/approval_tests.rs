@@ -42,6 +42,7 @@ fn web_form_approvals_survive_unrelated_toolbar_updates_and_use_fresh_refs_once(
             task_id: "case".into(),
             name: draft.name,
             enabled: true,
+            background_only: false,
             trigger: draft.trigger,
             offset_minutes: draft.offset_minutes,
             workitem_id: String::new(),
@@ -274,4 +275,60 @@ fn offscreen_scroll_target_and_its_parent_remain_bound_to_the_approval() {
     }
     d.snapshot["tree"]["children"][0]["states"] = json!(["hidden", "offscreen"]);
     assert!(locate(&d, &step).is_err());
+}
+
+#[test]
+fn background_only_checks_the_native_window_immediately_before_and_after_writing() -> Result<()> {
+    use std::cell::Cell;
+    struct Desktop {
+        app: Fixture,
+        active_at: usize,
+        reads: Cell<usize>,
+    }
+    impl Driver for Desktop {
+        fn invoke<T: DeserializeOwned>(
+            &self,
+            args: &[&str],
+            input: Option<&str>,
+        ) -> native::Reply<T> {
+            if args != ["list-windows"] {
+                return self.app.invoke(args, input);
+            }
+            self.reads.set(self.reads.get() + 1);
+            let active = self.reads.get() >= self.active_at;
+            let mut target = self.app.windows[0].clone();
+            target["is_focused"] = json!(active);
+            let windows = json!([target, {
+                "id":"w-42", "pid":13, "process_instance":"editor", "is_focused":!active
+            }]);
+            Ok(serde_json::from_value(windows).unwrap())
+        }
+    }
+    for app in ["笔记", "Editor.exe"] {
+        for active_at in 1..=4 {
+            let d = Desktop {
+                app: Fixture::new(app),
+                active_at,
+                reads: Cell::new(0),
+            };
+            let step = d.app.step(Kind::AppFill, "标题");
+            let preview = prepare_preview(&d, &step, "测试")?;
+            let result = background::fill(&d, &step, "测试", &preview);
+            match active_at {
+                1 | 2 => assert!(matches!(result, Err(DispatchError::Blocked(_)))),
+                3 => assert!(matches!(result, Err(DispatchError::Uncertain(_)))),
+                _ => assert!(matches!(result, Ok(Outcome::Done(_)))),
+            }
+            assert_eq!(d.app.writes.borrow().len(), usize::from(active_at > 2));
+            assert!(
+                d.app
+                    .commands
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .all(|arg| !matches!(arg.as_str(), "--headed" | "focus" | "click"))
+            );
+        }
+    }
+    Ok(())
 }

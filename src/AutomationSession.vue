@@ -5,7 +5,7 @@ import { sessionOptions, sundayToken, tableChannels, type TableChannel } from ".
 import AutomationMaterials from "./AutomationMaterials.vue";
 import UiSelect from "./UiSelect.vue";
 
-const props = defineProps<{ taskId: string; previous?: ActionKind }>();
+const props = defineProps<{ taskId: string; previous?: ActionKind; backgroundOnly?: boolean }>();
 const step = defineModel<Step>({ required: true });
 const fixedTable = computed(() => step.value.kind === "feishuTable" && !props.previous && step.value.via === "chrome");
 const channel = computed<TableChannel>({
@@ -126,8 +126,9 @@ const sections = computed({
     </template>
     <template v-if="channel==='chrome'">
       <p>核对后可填写原生 HTML 表格，包括同源内嵌表格。</p>
-      <p>可逐格定位的无障碍网格支持分区粘贴。需启用「桌面操作」，单独确认后会激活 Chrome，向目标单元格发送粘贴事件。不会使用系统剪贴板。</p>
-      <p v-if="!fixedTable">若画布无法读取单元格，可在执行记录粘入原表，核对空行后分区复制。</p>
+      <p v-if="backgroundOnly">仅使用已经打开的后台标签，遇到画布或需要前台粘贴的网格时会停止。</p>
+      <p v-else>可逐格定位的无障碍网格支持分区粘贴。需启用「桌面操作」，单独确认后会激活 Chrome，向目标单元格发送粘贴事件。不会使用系统剪贴板。</p>
+      <p v-if="!fixedTable && !backgroundOnly">若画布无法读取单元格，可在执行记录粘入原表，核对空行后分区复制。</p>
     </template>
     <p v-else>请先登录飞书 CLI（lark-cli），允许读取文档和编辑目标表格。</p>
   </template>

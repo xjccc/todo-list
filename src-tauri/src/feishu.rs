@@ -11,6 +11,7 @@ mod sheet_edit;
 mod tests;
 
 use crate::automation_plan::{Step, TableChannel};
+use crate::browser::chrome::Driver;
 use crate::storage::Result;
 use api::{Api, Live, Target};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -151,10 +152,10 @@ pub(crate) fn locate(url: String, title: String, heading: String, layout: &str) 
     ))
 }
 
-pub(crate) fn preview_edit(step: &Step, allow_open: bool) -> Result<Delivery> {
+pub(crate) fn preview_edit(step: &Step, driver: Driver) -> Result<Delivery> {
     edit::validate(step)?;
     match step.via {
-        Some(TableChannel::Chrome) => match chrome::preview_edit(step, allow_open) {
+        Some(TableChannel::Chrome) => match chrome::preview_edit(step, driver) {
             Ok(plan) => Ok(Delivery::BrowserEdit(Box::new(plan))),
             Err(message) if message == "FEISHU_EDIT_CANVAS" => Err("此表格由画布绘制，Chrome 无法核对原值。未写入，请在编辑页改选飞书 CLI 并重新预览。".into()),
             Err(message) => Err(message),
@@ -163,30 +164,36 @@ pub(crate) fn preview_edit(step: &Step, allow_open: bool) -> Result<Delivery> {
     }
 }
 
-pub(crate) fn preview_document(step: &Step, text: &str, allow_open: bool) -> Result<Delivery> {
+pub(crate) fn preview_document(step: &Step, text: &str, driver: Driver) -> Result<Delivery> {
     match step.via {
-        Some(TableChannel::Chrome) => {
-            document_chrome::preview(&step.url, &step.app, text, allow_open)
-                .map(|plan| Delivery::BrowserDocument(Box::new(plan)))
-        }
+        Some(TableChannel::Chrome) => document_chrome::preview(&step.url, &step.app, text, driver)
+            .map(|plan| Delivery::BrowserDocument(Box::new(plan))),
         None => document::preview(&step.url, &step.app, text)
             .map(|plan| Delivery::Document(Box::new(plan))),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PastePolicy {
+    BackgroundOnly,
+    DesktopDisabled,
+    Grid,
+    GridAndCanvas,
 }
 
 pub(crate) fn preview(
     step: &Step,
     title: &str,
     rows: &str,
-    allow_open: bool,
-    desktop: bool,
-    canvas: bool,
+    driver: Driver,
+    paste: PastePolicy,
 ) -> Result<Delivery> {
+    if !step.confirm {
+        return Err("填写飞书表格需要本次确认".into());
+    }
     let request = from_rows(&step.url, title, &step.app, &step.field, rows)?;
     match step.via {
-        Some(TableChannel::Chrome) => {
-            chrome::preview(request, allow_open, desktop, canvas && step.confirm)
-        }
+        Some(TableChannel::Chrome) => chrome::preview(request, driver, paste),
         None => inspect(&Live, request).map(|p| Delivery::Direct(Box::new(p))),
     }
 }
@@ -267,14 +274,18 @@ fn inspect(api: &impl Api, request: Request) -> Result<Plan> {
     })
 }
 
-pub(crate) fn apply(plan: Delivery, grid_active: impl Fn() -> Result<()>) -> Result<String> {
+pub(crate) fn apply(
+    plan: Delivery,
+    driver: Driver,
+    grid_active: impl Fn() -> Result<()>,
+) -> Result<String> {
     match plan {
         Delivery::SheetEdit(plan) => sheet_edit::apply(*plan),
-        Delivery::BrowserEdit(plan) => chrome::apply_edit(*plan),
+        Delivery::BrowserEdit(plan) => chrome::apply_edit(*plan, driver),
         Delivery::Document(plan) => document::apply(*plan),
-        Delivery::BrowserDocument(plan) => document_chrome::apply(*plan),
+        Delivery::BrowserDocument(plan) => document_chrome::apply(*plan, driver),
         Delivery::Direct(plan) => commit(&Live, *plan),
-        Delivery::Chrome(plan) => chrome::apply(*plan, grid_active),
+        Delivery::Chrome(plan) => chrome::apply(*plan, driver, grid_active),
         Delivery::Canvas(plan) => plan.apply(grid_active),
     }
 }

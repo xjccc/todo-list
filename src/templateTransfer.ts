@@ -1,4 +1,4 @@
-import { actions, isFeishuEdit, makeRule, makeStep, textLabel, triggers, yunxiaoEditFieldLabel, yunxiaoEditIssue,
+import { actions, backgroundIssue, isFeishuEdit, makeRule, makeStep, textLabel, triggers, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type ActionKind, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 
@@ -11,6 +11,7 @@ const privateText = /:\/\/|www\.|@|密码|口令|密钥|令牌|验证码|私钥|
 type PortableStep = Pick<Step, "kind"> & Partial<Pick<Step, "app" | "target" | "field" | "text" | "via" | "source">>;
 type Link = "item" | "status";
 export interface Transfer {
+  backgroundOnly?: boolean;
   name: string;
   trigger: Rule["trigger"];
   offsetMinutes: number;
@@ -57,7 +58,7 @@ export function prepareTemplate(rule: Rule, withText: boolean) {
   if (rule.steps.some(step => step.kind === "feishuTable" && step.text))
     throw Error("固定内容填表仅供本机手动使用，不能复制为共享模板。");
   const content = JSON.stringify({
-    format, version: 1,
+    format, version: 1, ...(rule.backgroundOnly && { backgroundOnly: true }),
     name: withText ? rule.name : rule.steps.map(step => actions[step.kind]).join(" → ").slice(0, 80).trim(),
     trigger: rule.trigger, offsetMinutes: rule.offsetMinutes,
     link: rule.requireStatus ? "status" : rule.workitemId ? "item" : undefined,
@@ -129,7 +130,8 @@ export function parseTemplate(content: string): Transfer {
   try { value = JSON.parse(content); }
   catch { throw Error("请粘贴完整的待办操作模板，或输入 2000 字以内的操作描述。"); }
   if (!record(value) || value.format !== format || value.version !== 1) throw Error("模板格式或版本不支持。");
-  checkKeys(value, ["format", "version", "name", "trigger", "offsetMinutes", "link", "steps"]);
+  checkKeys(value, ["format", "version", "name", "trigger", "offsetMinutes", "link", "steps", "backgroundOnly"]);
+  if (value.backgroundOnly !== undefined && value.backgroundOnly !== true) throw Error("无法识别模板的后台执行设置。");
   const { trigger, offsetMinutes, link } = value;
   if (!isTrigger(trigger) || typeof offsetMinutes !== "number" || !Number.isInteger(offsetMinutes)
     || Math.abs(offsetMinutes) > 10080 || ((trigger === "complete" || trigger === "manual") && offsetMinutes !== 0))
@@ -143,13 +145,14 @@ export function parseTemplate(content: string): Transfer {
     if (step.kind === "finish" && (link !== "status" || trigger === "complete" || i + 1 !== steps.length))
       throw Error("完成待办需放在末步，并指定云效状态与有效触发方式。");
   }
-  return { name: label(value.name, 80), trigger, offsetMinutes, steps, link };
+  if (value.backgroundOnly && backgroundIssue(steps)) throw Error("模板含有无法仅在后台执行的步骤。");
+  return { name: label(value.name, 80), trigger, offsetMinutes, steps, link, ...(value.backgroundOnly && { backgroundOnly: true }) };
 }
 
 export function newTemplate(data: Transfer, item: string, status: string): Rule {
   const { name, trigger, offsetMinutes, steps, link } = data;
   return {
-    ...makeRule(null), name, trigger, offsetMinutes, steps,
+    ...makeRule(null), name, trigger, offsetMinutes, steps, ...(data.backgroundOnly && { backgroundOnly: true }),
     workitemId: link ? item : "", requireStatus: link === "status" ? status : "",
   };
 }

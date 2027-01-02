@@ -111,6 +111,24 @@ pub(crate) fn invoke(input: Value) -> Result<Reply> {
     invoke_with_timeout(input, LIMIT)
 }
 
+// A function pointer is local to each blocking operation. Neither concurrent
+// previews in another window nor future jobs inherit a worker's restrictions.
+pub(crate) fn worker_driver(background_only: bool) -> fn(Value) -> Result<Reply> {
+    if background_only {
+        |mut input| {
+            match input["op"].as_str() {
+                Some("open") if input["allowOpen"] == false => {}
+                Some("read" | "write") => {}
+                _ => return Err("仅后台执行不允许打开页面或前台粘贴".into()),
+            }
+            input["backgroundOnly"] = Value::Bool(true);
+            invoke(input)
+        }
+    } else {
+        invoke
+    }
+}
+
 // Request window access only. Page JavaScript is verified separately on the
 // exact user-selected tab, never by probing an unrelated active tab.
 pub(crate) fn check_access(browser: BrowserTarget) -> Result<()> {

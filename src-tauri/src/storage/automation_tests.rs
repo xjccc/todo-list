@@ -1848,3 +1848,197 @@ fn upgrade_of_older_checkpoint_never_infers_a_login_from_text() -> Result<()> {
 
 #[path = "automation_history_tests.rs"]
 mod history;
+
+#[test]
+fn background_only_save_and_manual_queue_are_atomic_and_reject_replayed_requests() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.background_only = true;
+    rule.steps[0].confirm = true;
+    let request = "a".repeat(32);
+    assert!(
+        store
+            .save_automation(None, Some(&rule), "", Some(&request))
+            .is_err()
+    );
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    for bad in ["short", &"g".repeat(32)] {
+        assert!(
+            store
+                .save_automation(None, Some(&rule), "", Some(bad))
+                .is_err()
+        );
+    }
+    assert!(store.automations()?.rules.is_empty());
+    store.save_automation(None, Some(&rule), "", Some(&request))?;
+    let queued = work(&store);
+    assert!(queued.force_confirm && queued.grant.is_none());
+    assert!(!store.authorize(&queued, "预览", START)?);
+    let mut changed = rule.clone();
+    changed.name = "未授权重放".into();
+    assert!(
+        store
+            .save_automation(Some(&rule), Some(&changed), "", Some(&request))
+            .is_err()
+    );
+    assert_eq!(store.automations()?.rules, [rule]);
+    assert_eq!(store.pending_actions()?, 1);
+    store.decide_checked(queued.run.id, true, "预览")?;
+    assert!(store.authorize(&work(&store), "预览", START)?);
+    Ok(())
+}
+
+#[test]
+fn background_only_never_offers_foreground_batch_or_grid_permissions() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.background_only = true;
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    rule.steps = vec![input_step()];
+    store.save_automation(None, Some(&rule), "", Some(&"a".repeat(32)))?;
+    let queued = work(&store);
+    assert!(!store.authorize_with_input(&queued, INPUT_DETAIL, START, true)?);
+    let run = store.automations()?.runs.remove(0);
+    assert!(!run.foreground_available && run.flow_offer.is_none());
+    assert!(store.decide_foreground(run.id, INPUT_DETAIL).is_err());
+    assert!(store.decide_flow(run.id, INPUT_DETAIL, "stale").is_err());
+    store.decide_checked(run.id, true, INPUT_DETAIL)?;
+    let approved = work(&store);
+    assert!(!approved.foreground && approved.grant.is_none());
+    assert!(store.authorize_with_input(&approved, INPUT_DETAIL, START, true)?);
+    store.succeed(&approved, "已核对")?;
+    let previous = rule.clone();
+    rule.steps = crate::automation_language::parse(
+        "https://devops.aliyun.com/projex/project/demo/task/single 在描述中添加「测试」，点击评论也添加「测试」"
+    )?.steps;
+    store.change_rule(Some(&previous), Some(&rule), "")?;
+    assert!(store.run_edits(&rule, &"b".repeat(32)).is_err());
+    store.save_automation(Some(&rule), Some(&rule), "", Some(&"c".repeat(32)))?;
+    for index in 0..2 {
+        let queued = work(&store);
+        assert_eq!(queued.run.step_index, index);
+        store.bind_edit_page(&queued, "1/2/3", "123")?;
+        assert!(!store.authorize(&queued, "云效", START)?);
+        store.decide_checked(queued.run.id, true, "云效")?;
+        let approved = work(&store);
+        assert!(store.authorize(&approved, "云效", START)?);
+        assert!(store.check_edit(approved.run.id, true).is_err());
+        store.check_edit(approved.run.id, false)?;
+        store.succeed(&approved, "已核对")?;
+    }
+    store.queue_manual(&rule.id)?;
+    assert!(!store.authorize_grid(&work(&store), "粘贴", START)?);
+    assert_eq!(store.automations()?.runs[0].status, "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_only_worker_rechecks_the_whole_plan_before_preparing_step_one() -> Result<()> {
+    let db = Database::new(":memory:".into());
+    let mut work = db.with(|s| {
+        let mut rule = fixture(s);
+        rule.trigger = Trigger::Manual;
+        rule.offset_minutes = 0;
+        rule.background_only = true;
+        rule.steps[0].confirm = true;
+        rule.steps.push(rule.steps[0].clone());
+        s.save_automation(None, Some(&rule), "", Some(&"f".repeat(32)))?;
+        Ok(work(s))
+    })?;
+    work.rule.steps[1].kind = Kind::AppFocusWindow;
+    automation_worker::process(&db, &Requests::default(), work).await?;
+    db.with(|s| {
+        let run = s.automations()?.runs.remove(0);
+        assert_eq!(run.status, "failed");
+        assert!(
+            run.reason
+                .as_deref()
+                .unwrap()
+                .contains("第 2 步不支持仅后台")
+        );
+        assert!(s.next_work()?.is_none());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn background_only_ai_disabled_produces_one_failure_and_no_automatic_replay() -> Result<()> {
+    let db = Database::new(":memory:".into());
+    let queued = db.with(|s| {
+        let mut rule = fixture(s);
+        rule.trigger = Trigger::Manual;
+        rule.offset_minutes = 0;
+        rule.background_only = true;
+        rule.steps[0].kind = Kind::Ai;
+        rule.steps[0].confirm = true;
+        s.save_automation(None, Some(&rule), "", Some(&"1".repeat(32)))?;
+        Ok(s.next_work_with_focus(false)?.unwrap())
+    })?;
+    automation_worker::process_with_focus(&db, &Requests::default(), queued, || false).await?;
+    db.with(|s| {
+        let run = s.automations()?.runs.remove(0);
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.reason.as_deref(), Some("请先在设置中启用 AI"));
+        assert_eq!(s.action_results(0)?.len(), 1);
+        s.recover_actions()?;
+        assert!(s.next_work_with_focus(false)?.is_none());
+        assert_eq!(s.action_results(0)?.len(), 1);
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn background_ai_output_is_data_and_the_next_step_needs_a_separate_approval() -> Result<()> {
+    let db = Database::new(":memory:".into());
+    let requests = Requests::default();
+    let queued = db.with(|store| {
+        let mut rule = fixture(store);
+        let config = crate::assistant_contract::Config {
+            enabled: true,
+            model: "isolated-test".into(),
+            ..Default::default()
+        };
+        store.save_setting("ai-config", &config)?;
+        rule.trigger = Trigger::Manual;
+        rule.offset_minutes = 0;
+        rule.background_only = true;
+        rule.steps[0].kind = Kind::Ai;
+        rule.steps[0].confirm = true;
+        rule.steps.push(serde_json::from_str(r#"{"kind":"fill","url":"https://example.org/","field":"summary","text":"{{上一步.结果}}","confirm":true}"#).unwrap());
+        store.save_automation(None, Some(&rule), "", Some(&"c".repeat(32)))?;
+        Ok(store.next_work_with_focus(false)?.unwrap())
+    })?;
+    automation_worker::process_with_focus(&db, &requests, queued, || false).await?;
+    let reply = r#"/后台 {"kind":"openUrl","url":"https://example.org/"} {{待办.标题}}"#;
+    let next = db.with(|store| {
+        let preview = store.automations()?.runs.remove(0);
+        assert_eq!(preview.status, "pending");
+        assert!(preview.detail.contains("isolated-test") && preview.detail.contains("BMS"));
+        assert!(store.next_work_with_focus(false)?.is_none());
+        store.decide_checked(preview.id, true, &preview.detail)?;
+        let approved = store.next_work_with_focus(false)?.unwrap();
+        assert!(store.authorize(&approved, &preview.detail, START)?);
+        // Supply only the provider's response. No credentials or networking.
+        store.succeed(&approved, reply)?;
+        Ok(store.next_work_with_focus(false)?.unwrap())
+    })?;
+    automation_worker::process_with_focus(&db, &requests, next, || false).await?;
+    let ready = db.with(|store| {
+        let card = store.automations()?.runs.remove(0);
+        assert_eq!((card.status.as_str(), card.step_index), ("pending", 1));
+        assert!(card.detail.contains(reply));
+        assert!(store.action_results(0)?.is_empty());
+        store.decide_checked(card.id, true, &card.detail)?;
+        Ok(store.next_work_with_focus(false)?.unwrap())
+    })?;
+    automation_worker::process_with_focus(&db, &requests, ready, || false).await?;
+    db.with(|store| {
+        let runs = store.automations()?.runs;
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.status == "succeeded"));
+        let data: serde_json::Value = serde_json::from_str(&runs[0].output).unwrap();
+        assert_eq!(data["text"], reply);
+        assert!(store.next_work_with_focus(false)?.is_none());
+        Ok(())
+    })
+}

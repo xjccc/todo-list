@@ -1,5 +1,5 @@
 //! Bind a single append or comment to one visible editor and one approval.
-use super::{CHANGED, Driver, INVALID, PAGE, Page, Snapshot, invoke, pause, send};
+use super::{CHANGED, Driver, INVALID, PAGE, Page, Snapshot, pause, send};
 use crate::{automation_plan::Step, storage::Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -48,8 +48,8 @@ impl Plan {
     }
 }
 
-pub(crate) fn preview(step: &Step, allow_open: bool) -> Result<Plan> {
-    inspect(&invoke, step, allow_open)
+pub(crate) fn preview(step: &Step, driver: Driver) -> Result<Plan> {
+    inspect(driver, step, false)
 }
 fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
     step.validate_yunxiao()?;
@@ -103,8 +103,8 @@ fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
     Ok(plan)
 }
 
-pub(crate) fn apply(plan: Plan, guard: impl Fn() -> Result<()>) -> Result<String> {
-    commit(&invoke, plan, guard).map_err(|err| {
+pub(crate) fn apply(plan: Plan, driver: Driver, guard: impl Fn() -> Result<()>) -> Result<String> {
+    commit(driver, plan, guard).map_err(|err| {
         if err == super::LOGIN_REQUIRED {
             err
         } else {

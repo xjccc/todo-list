@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
 import { desktopStep } from "./desktopSteps";
-import { actions, automation, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
+import { actions, automation, backgroundIssue, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
   yunxiaoEditFieldLabel, yunxiaoEditIssue, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { needsProvider, provideAutomationAi } from "./useAutomationAi";
@@ -16,7 +16,7 @@ import AutomationHistory from "./AutomationHistory.vue";
 import { deleteHistory, type HistoryPreview, type HistoryScope } from "./automationHistory";
 import AutomationFixedCells from "./AutomationFixedCells.vue";
 import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from "./automationPlugins";
-import type { Task } from "./tasks";
+import { operationId, type Task } from "./tasks";
 import AutomationEditor, { type DraftFields } from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
 import BrowserExtension from "./BrowserExtension.vue";
@@ -45,7 +45,7 @@ const readingPlugins = ref(false);
 const tabs = { runs: "执行记录", rules: "操作", templates: "模板", connections: "连接", plugins: "插件" };
 type Tab = keyof typeof tabs;
 const tab = ref<Tab>(props.initialConnections ? "connections" : props.taskId || props.initialPrompt !== undefined ? "rules" : "runs");
-type Edit = { initial: Rule; expected: Rule | null; compose: boolean; draft?: DraftFields; canBind: boolean };
+type Edit = { executionId?: string; initial: Rule; expected: Rule | null; compose: boolean; draft?: DraftFields; canBind: boolean };
 const editor = shallowRef<Edit>();
 const form = ref<InstanceType<typeof AutomationEditor>>();
 const parked = shallowRef<{ tab: Tab; edit: Edit }>();
@@ -154,6 +154,11 @@ function disabledRule(run: Run) {
   const rule = runRule(run);
   if (!rule) return "";
   const step = rule.steps[run.stepIndex];
+  if (rule.backgroundOnly) {
+    if (run.requiresForeground) return "此步骤需要前台操作，仅后台模式已阻止。";
+    const problem = backgroundIssue(rule.steps);
+    if (problem) return problem;
+  }
   if (step && isFeishuEdit(step.kind)) {
     if (run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim())
       return "请重新核对飞书表格操作和预览。";
@@ -325,10 +330,13 @@ function select(value: Tab) {
   void refresh();
 }
 function edit(expected: Rule | null, initial: Rule, compose = false, draft?: DraftFields, canBind = false) {
+  beginEdit({ initial, expected, compose, draft, canBind });
+}
+function beginEdit(source: Edit) {
   generation++;
   deferredStart.value = undefined;
   issue.value = notice.value = "";
-  editor.value = { initial, expected, compose, draft, canBind };
+  editor.value = source;
 }
 async function openQuickEntry(event: MouseEvent) {
   if (quickBlocked.value || event.detail > 1) return;
@@ -354,12 +362,12 @@ function parkDraft() {
 }
 function restoreDraft() {
   if (!parked.value || editor.value || transfer.value || restoreBlocked.value) return;
-  const { expected, initial, compose, draft, canBind } = parked.value.edit;
+  const saved = parked.value.edit;
   tab.value = parked.value.tab;
   parked.value = undefined;
   profile.value = undefined;
   foregroundChoice.value = undefined;
-  edit(expected, initial, compose, draft, canBind);
+  beginEdit(saved);
   dirty.value = true;
   guard();
 }
@@ -501,11 +509,22 @@ async function save(rule: Rule, revision: string | null, expectedTask: Task | nu
   const source = editor.value;
   if (!source) return;
   if (runNow) {
-    if (!canRunYunxiaoTogether(rule) || expectedTask?.id !== rule.taskId || task(rule.taskId)?.completed !== false) {
-      issue.value = "待办或云效操作已变化，请返回修改并重新预览。";
+    const background = canQueueBackground(rule);
+    if ((!background && !canRunYunxiaoTogether(rule)) || expectedTask?.id !== rule.taskId || task(rule.taskId)?.completed !== false) {
+      issue.value = "待办或操作已变化，请返回修改并重新预览。";
       return;
     }
-    return write(() => automation.save(rule, source.expected, revision, expectedTask, true), "操作已保存，已请求本次执行", "runs");
+    const message = background ? "已加入后台队列，请在执行记录中逐步确认" : "操作已保存，已请求本次执行";
+    // A missing IPC reply can follow a committed save. Keep the same receipt
+    // id while this editor is open so another click cannot enqueue it twice.
+    const request = source.executionId ??= operationId();
+    return write(async () => {
+      try {
+        await automation.save(rule, source.expected, revision, expectedTask, request);
+      } catch (error) {
+        throw String(error) + "。请先查看执行记录，核对本次请求是否已入队。";
+      }
+    }, message, "runs");
   }
   await write(async () => {
     if (rule.enabled && needsConnection(rule) && revision === null) throw Error("请先读取连接信息再保存。");
@@ -571,7 +590,7 @@ function canUseInput(run: Run, mode: InputMode) {
   const kind = runRule(run)?.steps[run.stepIndex]?.kind;
   if (kind && kind !== "appFill") return false;
   return mode === "backgroundOnly" ? run.backgroundOnlyAvailable === true
-    : run.foregroundAvailable === true && checks.current(run)?.foreground !== false;
+    : !runRule(run)?.backgroundOnly && run.foregroundAvailable === true && checks.current(run)?.foreground !== false;
 }
 function selectedInput(run: Run): InputMode | undefined {
   if (foregroundChoice.value && sameApproval(foregroundChoice.value, run) && canUseInput(run, "foreground"))
@@ -803,6 +822,7 @@ onBeforeUnmount(() => {
             </div>
           </template>
           <template #default="{run}">
+            <p v-if="run.status==='pending' && runRule(run)?.backgroundOnly">仅后台 · 仅授权当前步骤，不切换窗口。</p>
             <p v-if="run.reason && (run.status==='failed' || run.status==='unknown')" class="run-reason">
               <strong>{{ run.status==='failed' ? '失败原因' : '需核对的原因' }}</strong> {{ run.reason }}
             </p>
@@ -905,7 +925,7 @@ onBeforeUnmount(() => {
               <strong>{{ rule.name }}</strong><span>{{ !rule.taskId ? '模板' : rule.enabled ? '已启用' : '已停用' }}</span>
             </div>
             <p v-if="rule.taskId">{{ task(rule.taskId)?.title || "原待办已移除" }}</p>
-            <p>{{ triggerLabel(rule, task(rule.taskId)) }}</p>
+            <p>{{ triggerLabel(rule, task(rule.taskId)) }}{{ rule.backgroundOnly ? " · 仅后台 · 逐步确认" : "" }}</p>
             <p v-if="previewsDocument(rule) && !rule.steps.some(step => isFeishuEdit(step.kind))">请先在 Chrome 打开指定文档。后台核对原标签页，追加正文前会单独确认。</p>
             <template v-if="canRunYunxiaoTogether(rule)">
               <div :id="'yunxiao-'+rule.id" class="flow-preview">

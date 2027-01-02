@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { acceptsPrevious, actions, automation, canRunYunxiaoTogether, mayFillGoal, isDesktop, isDesktopState, isFeishuEdit, missingConnections, mustConfirm, needsConnection,
+import { acceptsPrevious, actions, automation, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isDesktopState, isFeishuEdit, missingConnections, mustConfirm, needsConnection,
   needsDesktopPermission, textLabel, triggerLabel, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
@@ -19,6 +19,7 @@ const aiHint = useAutomationAiHint();
 const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean; templateMode: boolean }>();
 const rule = defineModel<Rule>({ required: true });
 const emit = defineEmits<{ share: [rule: Rule]; modify: []; save: [revision: string | null, runNow?: boolean] }>();
+const queueBackground = computed(() => canQueueBackground(rule.value));
 const runTogether = computed(() => canRunYunxiaoTogether(rule.value));
 const { locked, guard } = useActivationGuard();
 const scroller = ref<HTMLElement>();
@@ -158,9 +159,9 @@ const blocked = computed(() => {
   return !!failure.value || (rule.value.trigger === "manual" && firstProblem.value >= 0);
 });
 function save(event: MouseEvent, runNow = false) {
-  if (blocked.value || event.detail > 1 || (runNow && !runTogether.value)) return;
+  if (blocked.value || event.detail > 1 || (runNow && !runTogether.value && !queueBackground.value)) return;
   guard();
-  if (runNow) emit("save", null, true);
+  if (runNow) emit("save", profile.value?.revision ?? null, true);
   else emit("save", profile.value?.revision ?? null);
 }
 function sample(value: string) {
@@ -188,6 +189,8 @@ function sample(value: string) {
           <span v-else>{{ rule.steps.length }} 步</span>
         </div>
         <p>{{ templateMode ? "仅存为模板" : rule.taskId ? task?.title || "原待办已移除" : "待选择绑定待办" }} · {{ triggerLabel(rule, task) }}{{ rule.taskId && !rule.enabled ? " · 已停用" : "" }}</p>
+        <p v-if="rule.backgroundOnly">仅后台 · 入队后仍需逐步确认，可关闭执行中心继续工作。失败或结果不明时请查看执行记录。</p>
+        <p v-if="rule.backgroundOnly && rule.steps.some(step => step.via==='chrome')" class="warning">请先打开目标页面，再切到其他标签。目标标签可见时会停止，请勿在执行中切回。</p>
         <p v-for="(target, index) in tableTargets.filter(Boolean)" :key="index" class="target">飞书 · {{ target }}</p>
         <template v-if="report && !templateMode">
           <label v-if="needsLink">飞书链接
@@ -213,7 +216,8 @@ function sample(value: string) {
         <template v-if="isDesktop(step.kind)">
           <p v-if="step.app" class="target">{{ step.app }}{{ step.target ? " · " + step.target : "" }}</p>
           <p v-if="desktopStep(step.kind)?.foreground" class="warning">前台操作，可能切换窗口或移动指针。</p>
-          <p v-if="desktopStep(step.kind)?.note">{{ desktopStep(step.kind)?.note }}</p>
+          <p v-if="rule.backgroundOnly && step.kind==='appFill'">后台写入前核对目标窗口和控件。应用可能自动保存。</p>
+          <p v-else-if="desktopStep(step.kind)?.note">{{ desktopStep(step.kind)?.note }}</p>
         </template>
         <p v-if="step.kind==='openUrl'" class="warning">确认后会在 Chrome 中打开网页，可能切到前台。</p>
         <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
@@ -247,8 +251,9 @@ function sample(value: string) {
           <p>分区 · {{ step.field.split("\n")[1]?.replaceAll("|", "、") }}</p>
           <template v-if="step.via==='chrome'">
             <p v-if="step.text">固定内容填表 · 通过 Mac 上已登录的 Chrome 写入以下内容。无需 AI，不读取其他待办。</p>
+            <p v-else-if="rule.backgroundOnly">模型只整理内容。若无法定位原生表格，将停止执行。</p>
             <p v-else>待办清单直接控制 Mac 上已登录的 Chrome，模型只整理内容。无法定位单元格时可在执行记录核对原表、分区复制。</p>
-            <p class="warning">若需按分区粘贴到网格，须启用「桌面操作」。单独确认后会激活 Chrome，无需系统剪贴板。</p>
+            <p v-if="!rule.backgroundOnly" class="warning">若需按分区粘贴到网格，须启用「桌面操作」。单独确认后会激活 Chrome，无需系统剪贴板。</p>
           </template>
           <p v-else>用飞书 CLI 读取目标表格。</p>
           <p>核对差异并单独确认后，只写空白行。</p>
@@ -291,10 +296,11 @@ function sample(value: string) {
       </section>
       <template v-if="hasDesktop">
         <AutomationPermission v-if="rule.steps.some(needsDesktopPermission)" @recheck="checkApps"/>
-        <p>预检只在本机检查目标，不执行操作。可连续执行的步骤会列在同一张确认卡上，敏感步骤另行确认。</p>
+        <p v-if="rule.backgroundOnly">预检只检查本机目标。无法核对时会停止，不会改用前台输入。</p>
+        <p v-else>预检只在本机检查目标，不执行操作。可连续执行的步骤会列在同一张确认卡上，敏感步骤另行确认。</p>
         <p v-if="rule.steps.some(s=>isDesktopState(s.kind))">控件已处于目标状态时不会重复操作，无法核实时停止。</p>
       </template>
-      <p v-if="!runTogether">应用运行期间在后台处理。需要授权时，请在「执行记录」确认。</p>
+      <p v-if="!runTogether && !rule.backgroundOnly">应用运行期间在后台处理。需要授权时，请在「执行记录」确认。</p>
       <p v-if="rule.steps.some(step => /\{\{(云效|上一步)\./.test(step.text))">云效和上一步的变量将在执行时替换。</p>
     </div>
     <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
@@ -302,9 +308,10 @@ function sample(value: string) {
     <footer>
       <button v-if="templateMode" type="button" :disabled="locked || saving || checking || reading"
         @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
-      <button type="button" :class="{ primary: !runTogether }" :disabled="blocked" @click="save">
+      <button type="button" :class="{ primary: !runTogether && !queueBackground }" :disabled="blocked" @click="save">
         {{ templateMode ? "保存模板" : rule.enabled ? "保存并启用" : "保存为停用" }}
       </button>
+      <button v-if="queueBackground" type="button" class="primary" :disabled="blocked" @click="save($event, true)">保存并排队</button>
       <button v-if="runTogether" type="button" class="primary" :disabled="blocked" aria-describedby="yunxiao-save-note"
         @click="save($event, true)">保存并执行本次</button>
     </footer>

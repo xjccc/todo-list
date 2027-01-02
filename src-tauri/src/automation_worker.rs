@@ -62,7 +62,7 @@ struct Prepared {
 // Canvas inspection uses the system clipboard after an explicit table
 // approval. Only direct, manual plans with a known source may request it.
 fn permits_canvas(rule: &Rule, index: usize) -> bool {
-    if rule.trigger != Trigger::Manual || !rule.workitem_id.is_empty() {
+    if rule.background_only || rule.trigger != Trigger::Manual || !rule.workitem_id.is_empty() {
         return false;
     }
     let Some(table) = rule.steps.get(index) else {
@@ -90,6 +90,10 @@ fn canvas_requires_a_manual_table_approval_and_a_confirmed_source() {
     })).unwrap();
     rule.validate().unwrap();
     assert!(permits_canvas(&rule, 1));
+    rule.background_only = true;
+    rule.validate().unwrap();
+    assert!(!permits_canvas(&rule, 1));
+    rule.background_only = false;
     assert!(!permits_canvas(&rule, 0));
     for i in [0, 1] {
         let mut altered = rule.clone();
@@ -108,6 +112,9 @@ fn canvas_requires_a_manual_table_approval_and_a_confirmed_source() {
     assert!(!permits_canvas(&rule, 0));
     rule.steps[0].text = "本周工作|示例甲|联调".into();
     assert!(permits_canvas(&rule, 0));
+    rule.background_only = true;
+    assert!(!permits_canvas(&rule, 0));
+    rule.background_only = false;
     rule.workitem_id = "external".into();
     assert!(!permits_canvas(&rule, 0));
 }
@@ -137,6 +144,9 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         work.run.step_index + 1,
         work.rule.steps.len()
     );
+    if work.rule.background_only {
+        detail.push_str("仅后台执行 · 本次只确认当前步骤\n");
+    }
     if let Some(item) = &item {
         detail.push_str(&format!(
             "云效 {} · {} · {}\n",
@@ -188,14 +198,14 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
     };
     // Reuse a verified tab only. Neither scheduling nor resuming a task
     // authorizes opening a window, switching tabs or navigating a directory.
-    const ALLOW_OPEN: bool = false;
+    let driver = browser::chrome::worker_driver(work.rule.background_only);
     let edit = if step.kind == Kind::YunxiaoEdit {
         let mut target = step.clone();
         target.text = text.clone();
         target.validate_yunxiao()?;
         let plan = tokio::task::spawn_blocking(move || match target.field.as_str() {
-            "description" | "comment" => notes::preview(&target, ALLOW_OPEN).map(Edit::Note),
-            _ => fields::preview(&target, ALLOW_OPEN).map(Edit::Field),
+            "description" | "comment" => notes::preview(&target, &driver).map(Edit::Note),
+            _ => fields::preview(&target, &driver).map(Edit::Field),
         })
         .await
         .map_err(|_| "读取云效工作项失败，未写入")?;
@@ -223,9 +233,9 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
             target.text = text.clone();
             let plan = tokio::task::spawn_blocking(move || {
                 if kind.is_feishu_edit() {
-                    feishu::preview_edit(&target, ALLOW_OPEN)
+                    feishu::preview_edit(&target, &driver)
                 } else {
-                    feishu::preview_document(&target, &target.text, ALLOW_OPEN)
+                    feishu::preview_document(&target, &target.text, &driver)
                 }
             })
             .await
@@ -250,11 +260,18 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
             } else {
                 feishu::fixed_rows(&step.text)?
             };
-            let desktop = db.with(|s| Plugins::read(s))?.desktop;
-            let canvas = permits_canvas(&work.rule, work.run.step_index);
+            let paste = if work.rule.background_only {
+                feishu::PastePolicy::BackgroundOnly
+            } else if !db.with(|s| Plugins::read(s))?.desktop {
+                feishu::PastePolicy::DesktopDisabled
+            } else if permits_canvas(&work.rule, work.run.step_index) {
+                feishu::PastePolicy::GridAndCanvas
+            } else {
+                feishu::PastePolicy::Grid
+            };
             Some(
                 tokio::task::spawn_blocking(move || {
-                    feishu::preview(&target, &title, &rows, ALLOW_OPEN, desktop, canvas)
+                    feishu::preview(&target, &title, &rows, &driver, paste)
                 })
                 .await
                 .map_err(|_| "飞书预览中断，未填写")??,
@@ -275,7 +292,7 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         // confirmation. Never infer the method by parsing user-supplied text.
         let payload = text.clone();
         let index = work.run.step_index;
-        let remaining = if work.rule.connected() {
+        let remaining = if work.rule.background_only || work.rule.connected() {
             vec![]
         } else {
             work.rule.steps[index..].to_vec()
@@ -293,6 +310,10 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         None
     };
     match desktop_preview.as_ref().and_then(|p| p.fill) {
+        Some(desktop_actions::FillMethod::FocusedValue) if work.rule.background_only => {
+            detail.push_str("目标窗口在前台或无法核实焦点时停止，不会切换窗口或模拟按键\n");
+            detail.push_str(&text);
+        }
         Some(desktop_actions::FillMethod::FocusedValue) => {
             detail.push_str(
                 "仅后台填写，不请求聚焦或切窗。无法核实焦点时停止，前台输入需要单独授权\n",
@@ -370,6 +391,7 @@ enum Response {
 
 async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -> Result<Response> {
     let step = work.step();
+    let driver = browser::chrome::worker_driver(work.rule.background_only);
     let client = || p.connection.as_ref().ok_or("缺少连接配置");
     let text = p.text;
     let output = match step.kind {
@@ -378,13 +400,18 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
         kind if kind.is_desktop() => {
             let preview = p.desktop_preview.ok_or("缺少已确认的应用目标")?;
             let target = step.clone();
+            let background_fill = work.rule.background_only && step.kind == Kind::AppFill;
             let foreground = work.foreground;
             let strict = work
                 .grant
                 .as_ref()
                 .is_some_and(|g| g.strict_at(work.run.step_index));
             let delivery = tokio::task::spawn_blocking(move || {
-                desktop_actions::perform(&target, &text, preview, foreground, strict)
+                if background_fill {
+                    desktop_actions::background_fill(&target, &text, &preview)
+                } else {
+                    desktop_actions::perform(&target, &text, preview, foreground, strict)
+                }
             })
             .await
             .map_err(|_| "桌面操作中断，请核对应用内结果")?;
@@ -408,8 +435,8 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             let edit = tokio::task::spawn_blocking(move || {
                 let guard = || db.with(|s| s.check_edit(id, batch));
                 match plan {
-                    Edit::Field(plan) => fields::apply(plan, guard),
-                    Edit::Note(plan) => notes::apply(plan, guard),
+                    Edit::Field(plan) => fields::apply(plan, &driver, guard),
+                    Edit::Note(plan) => notes::apply(plan, &driver, guard),
                 }
             })
             .await
@@ -469,7 +496,7 @@ async fn perform(db: &Database, requests: &Requests, work: &Work, p: Prepared) -
             let id = work.run.id;
             let db = db.clone();
             tokio::task::spawn_blocking(move || {
-                feishu::apply(plan, || db.with(|s| s.check_grid(id)))
+                feishu::apply(plan, &driver, || db.with(|s| s.check_grid(id)))
             })
             .await
             .map_err(|_| "飞书写入中断，请核对目标，勿重复执行")??
@@ -531,6 +558,15 @@ pub async fn process_with_focus(
     still_focused: impl Fn() -> bool,
 ) -> Result<()> {
     let id = work.run.id;
+    if work.rule.background_only {
+        if let Err(reason) = crate::automation_plan::validate_background_steps(&work.rule.steps) {
+            return db.with(|s| s.fail_before_dispatch(&work, &reason, ""));
+        }
+        if work.foreground || work.grant.is_some() || work.run.status == "watching" {
+            return db
+                .with(|s| s.fail_before_dispatch(&work, "仅后台执行需要逐步确认，请重新核对", ""));
+        }
+    }
     if work.run.status == "watching" {
         return poll(db, &work).await;
     }

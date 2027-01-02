@@ -140,6 +140,8 @@ pub struct Rule {
     pub task_id: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_only: bool,
     pub trigger: Trigger,
     pub offset_minutes: i32,
     pub workitem_id: String,
@@ -365,6 +367,40 @@ fn check_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+// This is also used for incomplete, editable AI drafts. The rule validator
+// checks the actual targets and parameters once the user has filled them in.
+pub(crate) fn validate_background_steps(steps: &[Step]) -> Result<()> {
+    if !(1..=8).contains(&steps.len()) {
+        return Err("仅后台执行需要 1 至 8 个步骤".into());
+    }
+    for (index, step) in steps.iter().enumerate() {
+        if !matches!(
+            step.kind,
+            Kind::Ai
+                | Kind::Session
+                | Kind::Draft
+                | Kind::Fill
+                | Kind::AppCheck
+                | Kind::AppWait
+                | Kind::AppRead
+                | Kind::AppRequire
+                | Kind::AppFill
+                | Kind::FeishuTable
+                | Kind::FeishuDocument
+                | Kind::FeishuSetCell
+                | Kind::FeishuAppendCell
+                | Kind::FeishuAddRow
+                | Kind::YunxiaoEdit
+        ) {
+            return Err(format!("第 {} 步不支持仅后台执行，请修改操作", index + 1));
+        }
+        if !step.confirm {
+            return Err(format!("第 {} 步需要单独确认，不能自动执行", index + 1));
+        }
+    }
+    Ok(())
+}
+
 impl Rule {
     pub fn connected(&self) -> bool {
         !self.workitem_id.is_empty() || self.steps.iter().any(|s| s.kind.connection().is_some())
@@ -381,6 +417,9 @@ impl Rule {
             || (self.task_id.is_empty() && self.enabled)
         {
             return Err("请核对操作名称、步骤、绑定任务及触发时间".into());
+        }
+        if self.background_only {
+            validate_background_steps(&self.steps)?;
         }
         if !self.workitem_id.is_empty() {
             integrations::check_id(&self.workitem_id)?;
@@ -1024,4 +1063,62 @@ fn state_actions_are_confirmed_and_bound_only_to_the_named_control() {
         assert!(legacy.is_desktop() && !legacy.is_desktop_state());
         assert_eq!(legacy.uses_text(), legacy == Kind::AppFill);
     }
+}
+
+#[test]
+fn background_only_preserves_old_rules_and_rejects_any_unconfirmed_or_unsupported_step() {
+    use serde_json::json;
+    let mut rule: Rule = serde_json::from_value(json!({
+        "id":"organize", "taskId":"task", "name":"AI 整理", "enabled":true,
+        "trigger":"manual", "offsetMinutes":0, "workitemId":"", "requireStatus":"",
+        "steps":[{"kind":"ai","text":"整理 {{待办.标题}}"}]
+    }))
+    .unwrap();
+    assert!(!rule.background_only);
+    assert!(
+        serde_json::to_value(&rule)
+            .unwrap()
+            .get("backgroundOnly")
+            .is_none()
+    );
+    rule.background_only = true;
+    rule.validate().unwrap();
+    let encoded = serde_json::to_value(&rule).unwrap();
+    assert_eq!(encoded["backgroundOnly"], true);
+    assert_eq!(serde_json::from_value::<Rule>(encoded).unwrap(), rule);
+
+    let mut next = rule.steps[0].clone();
+    for kind in [
+        Kind::AppClick,
+        Kind::AppForegroundClick,
+        Kind::AppMouseClick,
+        Kind::AppMouseMove,
+        Kind::AppPress,
+        Kind::AppForegroundPress,
+        Kind::AppClipboardRead,
+        Kind::AppClipboardSet,
+        Kind::AppFocus,
+        Kind::AppLaunch,
+        Kind::OpenUrl,
+        Kind::Webhook,
+        Kind::Wecom,
+        Kind::CreateWorkitem,
+        Kind::Pipeline,
+        Kind::Finish,
+    ] {
+        next.kind = kind;
+        rule.steps.push(next.clone());
+        assert!(
+            rule.validate()
+                .unwrap_err()
+                .contains("第 2 步不支持仅后台执行")
+        );
+        rule.steps.pop();
+    }
+    next.kind = Kind::Draft;
+    next.confirm = false;
+    rule.steps.push(next);
+    assert!(rule.validate().unwrap_err().contains("第 2 步需要单独确认"));
+    rule.steps[1].confirm = true;
+    rule.validate().unwrap();
 }

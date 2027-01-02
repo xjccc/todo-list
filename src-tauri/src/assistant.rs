@@ -534,6 +534,7 @@ pub async fn automation_propose(
     approved: bool,
     template: Option<bool>,
     image: Option<String>,
+    background_only: Option<bool>,
 ) -> Result<crate::automation_ai::Draft> {
     if !config.enabled || prompt.trim().is_empty() || prompt.chars().count() > 2000 {
         return Err("请先启用 AI，描述需为 1 至 2000 字".into());
@@ -541,7 +542,10 @@ pub async fn automation_propose(
     let _guard = requests.begin(&request_id, approved)?;
     let plugins = database.with(|s| crate::plugins::Plugins::read(s))?;
     let template = template.unwrap_or(false);
-    let instructions = if template {
+    let background_only = background_only.unwrap_or_default();
+    let instructions = if background_only {
+        crate::automation_ai::background_prompt(plugins, template)
+    } else if template {
         crate::automation_ai::template_prompt(plugins)
     } else {
         crate::automation_ai::prompt(plugins)
@@ -570,6 +574,9 @@ pub async fn automation_propose(
         draft.check_template(&prompt)?;
     } else if code.is_none() {
         draft.check_request(&prompt)?;
+    }
+    if background_only {
+        crate::automation_plan::validate_background_steps(&draft.steps)?;
     }
     plugins.check(&draft.steps)?;
     database.with(|s| crate::plugins::Plugins::read(s)?.check(&draft.steps))?;

@@ -389,7 +389,14 @@ impl Store {
                 WHERE rule_id=?1 AND status IN ('queued','approved','pending','running','watching')",[&target.id]))?;
         }
         if let Some(request) = execution {
-            Self::enqueue_edits(&tx, replacement.ok_or("未指定云效操作")?, request)?;
+            let rule = replacement.ok_or("未指定要执行的操作")?;
+            if rule.background_only {
+                // A request queues a preview. It never confers permission to
+                // perform any step, including the first one.
+                Self::enqueue_request(&tx, rule, request, "background")?;
+            } else {
+                Self::enqueue_edits(&tx, rule, request)?;
+            }
         }
         db(tx.commit())
     }
@@ -405,10 +412,7 @@ impl Store {
     fn enqueue_edits(tx: &Transaction<'_>, rule: &Rule, request: &str) -> Result<()> {
         rule.validate()?;
         let mut fields = HashSet::new();
-        if request.len() != 32
-            || !request.bytes().all(|b| b.is_ascii_hexdigit())
-            || rule.trigger != Trigger::Manual
-            || !rule.enabled
+        if rule.background_only
             || rule.connected()
             || !rule.steps.iter().all(|s| {
                 s.kind == Kind::YunxiaoEdit
@@ -420,8 +424,30 @@ impl Store {
         {
             return Err("仅可一次授权同一云效工作项的明确修改，请重新核对".into());
         }
+        let (occurrence, digest) = Self::enqueue_request(tx, rule, request, "edits")?;
+        db(tx.execute("DELETE FROM edit_grants WHERE expires<unixepoch()", []))?;
+        db(tx.execute(
+            "INSERT INTO edit_grants(rule_id,occurrence,digest,expires) VALUES(?1,?2,?3,unixepoch()+300)",
+            params![rule.id, occurrence, digest],
+        ))?;
+        Ok(())
+    }
+
+    fn enqueue_request(
+        tx: &Transaction<'_>,
+        rule: &Rule,
+        request: &str,
+        scope: &str,
+    ) -> Result<(String, String)> {
+        if request.len() != 32
+            || !request.bytes().all(|b| b.is_ascii_hexdigit())
+            || rule.trigger != Trigger::Manual
+            || !rule.enabled
+        {
+            return Err("请使用有效的请求标识并选择已启用的手动操作".into());
+        }
         let digest = serialized_hash(rule)?;
-        let occurrence = format!("edits/{request}");
+        let occurrence = format!("{scope}/{request}");
         if db(tx.execute(
             "INSERT OR IGNORE INTO receipts(id,operation_hash) VALUES(?1,?2)",
             params![occurrence, digest],
@@ -435,12 +461,7 @@ impl Store {
             params![rule.id,rule.task_id,rule.name,occurrence]))?!=1 {
             return Err("待办已变化或操作正在执行，请先查看执行记录".into());
         }
-        db(tx.execute("DELETE FROM edit_grants WHERE expires<unixepoch()", []))?;
-        db(tx.execute(
-            "INSERT INTO edit_grants(rule_id,occurrence,digest,expires) VALUES(?1,?2,?3,unixepoch()+300)",
-            params![rule.id, occurrence, digest],
-        ))?;
-        Ok(())
+        Ok((occurrence, digest))
     }
 
     // Preflight runs without the database lock. Compare the full rule under
@@ -734,7 +755,8 @@ impl Store {
 
     pub fn authorize_grid(&mut self, work: &Work, detail: &str, now: &str) -> Result<bool> {
         let id = work.run.id;
-        if !Plugins::read(self)?.desktop
+        if work.rule.background_only
+            || !Plugins::read(self)?.desktop
             || (work.run.status == "approved"
                 && !db(self.connection.query_row(
                     "SELECT EXISTS (SELECT 1 FROM grid_approvals WHERE id=?1)",
@@ -824,8 +846,10 @@ impl Store {
         let confirmation =
             work.force_confirm || work.step().confirm || late || work.step().kind == Kind::OpenUrl;
         let fill = work.step().kind == Kind::AppFill && work.step().confirm;
-        let available = fill && foreground_available;
-        let refusal = if approved && detail != run.detail {
+        let available = fill && foreground_available && !work.rule.background_only;
+        let refusal = if work.rule.background_only && (work.foreground || work.grant.is_some()) {
+            Some("仅后台执行不接受前台输入或连续授权，已停止".into())
+        } else if approved && detail != run.detail {
             Some(if work.step().kind.is_desktop() {
                 crate::desktop_actions::change_reason(&run.detail, detail)
             } else {
@@ -854,7 +878,7 @@ impl Store {
             ))?;
             return Ok(false);
         }
-        let batch = work.step().kind == Kind::YunxiaoEdit && run.status=="queued" && db(self.connection.query_row(
+        let batch = !work.rule.background_only && work.step().kind == Kind::YunxiaoEdit && run.status=="queued" && db(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM automation_runs a JOIN edit_grants g USING(rule_id,occurrence)
             WHERE a.id=?1 AND g.digest=?2 AND g.expires>unixepoch() AND a.step_index=?3 AND a.stopped=0 AND g.page IS NOT NULL AND g.next_step=a.step_index)",
             params![run.id,serialized_hash(&work.rule)?,i64::try_from(run.step_index).map_err(|_|"无效步骤")?], |row| row.get::<_,bool>(0)))?;
@@ -894,6 +918,7 @@ impl Store {
         }
         if count == 1
             && !dispatch
+            && !work.rule.background_only
             && let Some(preview) = preview
         {
             flow_grants::issue(&tx, work, detail, preview)?;

@@ -49,6 +49,7 @@ export interface Step {
 }
 export const triggers = { due: "截止时", followUp: "跟进时", complete: "完成时", manual: "手动执行" } as const;
 export interface Rule {
+  backgroundOnly?: boolean;
   id: string;
   taskId: string;
   name: string;
@@ -164,15 +165,15 @@ export const automation = {
         || rule.steps[run.stepIndex].confirm !== true) delete run.canReconcile;
       if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim()
         || !validOffer(run.flowOffer, run.stepIndex)
-        || !rule || rule.taskId !== run.taskId
+        || !rule || rule.backgroundOnly || rule.taskId !== run.taskId
         || !run.flowOffer.steps.every((_, i) => isDesktop(rule.steps[run.stepIndex + i]?.kind)))
         run.flowOffer = null;
     }
     return result;
   },
   pending: () => invoke<number>("automation_pending"),
-  save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null, runNow = false) =>
-    invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask, ...(runNow && { executionId: operationId() }) }),
+  save: (rule: Rule, expected: Rule | null, expectedRevision: string | null, expectedTask: Task | null, executionId?: string) =>
+    invoke<void>("automation_save", { rule, expected, expectedRevision, expectedTask, ...(executionId && { executionId }) }),
   runYunxiao: (rule: Rule) => invoke<void>("automation_start", {
     ruleId: rule.id, expected: rule, executionId: operationId(),
   }),
@@ -204,11 +205,11 @@ export const automation = {
   desktopInfo: () => invoke<DesktopInfo>("desktop_info"),
   desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
   desktopPreflight,
-  parse: (prompt: string) => invoke<Proposal>("automation_parse", { prompt }),
+  parse: (prompt: string, backgroundOnly = false) => invoke<Proposal>("automation_parse", { prompt, ...(backgroundOnly && { backgroundOnly }) }),
   imageSupport: (config: AiConfig) => invoke<unknown>("automation_image_support", { config }),
-  propose: (prompt: string, config: AiConfig, template = false, image?: string) =>
+  propose: (prompt: string, config: AiConfig, template = false, image?: string, backgroundOnly = false) =>
     invoke<Proposal>("automation_propose", {
-      prompt, config, requestId: operationId(), approved: true, ...(template ? { template } : {}), ...(image ? { image } : {}),
+      prompt, config, requestId: operationId(), approved: true, ...(backgroundOnly && { backgroundOnly }), ...(template ? { template } : {}), ...(image ? { image } : {}),
     }),
 };
 
@@ -317,8 +318,29 @@ export function mayFillGoal(step: Step) {
     && /^目标：[^\r\n]+$/.test(step.text);
 }
 
+// Keep the picker aligned with automation_plan::validate_background_steps.
+// Rust checks the same constraints for proposals, saves and claimed work.
+const backgroundKinds: ReadonlySet<ActionKind> = new Set<ActionKind>([
+  "ai", "session", "draft", "fill", "appCheck", "appWait", "appRead", "appRequire", "appFill",
+  "feishuTable", "feishuDocument", "feishuSetCell", "feishuAppendCell", "feishuAddRow", "yunxiaoEdit",
+]);
+
+export function supportsBackground(kind: ActionKind) {
+  return backgroundKinds.has(kind);
+}
+
+export function backgroundIssue(steps: Step[]) {
+  const index = steps.findIndex(step => !supportsBackground(step.kind) || step.confirm !== true);
+  return index < 0 ? "" : "第 " + (index + 1) + " 步不符合仅后台要求，请改为支持后台且逐步确认的操作。";
+}
+
+export function canQueueBackground(rule: Rule) {
+  return rule.backgroundOnly === true && rule.enabled && !!rule.taskId
+    && rule.trigger === "manual" && rule.offsetMinutes === 0 && !!rule.steps.length && !backgroundIssue(rule.steps);
+}
+
 export function canRunYunxiaoTogether(rule: Rule): boolean {
-  return rule.enabled && !!rule.taskId && rule.trigger === "manual" && rule.offsetMinutes === 0
+  return !rule.backgroundOnly && rule.enabled && !!rule.taskId && rule.trigger === "manual" && rule.offsetMinutes === 0
     && !rule.workitemId && !rule.requireStatus && rule.steps.length > 0 && rule.steps.length <= 8
     && rule.steps.every(step => step.kind === "yunxiaoEdit" && step.url === rule.steps[0].url && !yunxiaoEditIssue(step))
     && new Set(rule.steps.map(step => step.field)).size === rule.steps.length;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from "vue";
 import type { AiConfig } from "./assistant";
-import { actions, automation, defaultTableChannel, makeStep, type FeishuEditKind, type Proposal } from "./automation";
+import { actions, automation, backgroundIssue, defaultTableChannel, makeStep, type FeishuEditKind, type Proposal } from "./automation";
 import { missingKeyHint, noteAiCredential, setupHint, useAutomationAiHint } from "./useAutomationAi";
 import { feishuLinkKind } from "./sessionSteps";
 import { isBugUrl, isYunxiaoEditUrl } from "./yunxiao";
@@ -12,7 +12,7 @@ import type { Plugins } from "./automationPlugins";
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{
-  plugins?: Plugins; replacing: boolean; templateMode: boolean;
+  plugins?: Plugins; backgroundOnly?: boolean; replacing: boolean; templateMode: boolean;
 }>();
 const prompt = defineModel<string>({ required: true });
 const image = defineModel<string>("image", { required: true });
@@ -196,15 +196,20 @@ async function generate(source: "local" | "ai") {
   generating.value = source;
   error.value = "";
   try {
-    if (source === "local") emit("draft", await automation.parse(text), true);
-    else if (ai.value) {
-      const draft = await automation.propose(text, ai.value, props.templateMode, attachment);
-      if (revision !== aiRead || attachment !== image.value || prompt.value.trim() !== text) {
-        error.value = "AI 设置已变化，请核对服务商后重新生成。";
-        return;
-      }
-      emit("draft", draft, false);
+    if (source === "ai" && !ai.value) return;
+    const draft = source === "ai" && ai.value
+      ? await automation.propose(text, ai.value, props.templateMode, attachment, props.backgroundOnly)
+      : await automation.parse(text, props.backgroundOnly);
+    if (disposed) return;
+    if ((source === "ai" && revision !== aiRead) || attachment !== image.value || prompt.value.trim() !== text) {
+      error.value = source === "ai" ? "AI 设置已变化，请核对服务商后重新生成。" : "内容已变化，请重新核对。";
+      return;
     }
+    if (props.backgroundOnly) {
+      error.value = backgroundIssue(draft.steps);
+      if (error.value) return;
+    }
+    emit("draft", draft, source === "local");
   } catch (reason) {
     if (disposed || (source === "ai" && revision !== aiRead)) return;
     if (source === "ai") guard();
@@ -219,6 +224,7 @@ async function generate(source: "local" | "ai") {
   <form class="composer" @submit.prevent="generate('local')">
     <div class="panel-scroll" :inert="busy">
       <slot v-if="!templateMode"/>
+      <p v-if="backgroundOnly">仅后台 · 可读取控件、用 AI 整理或填写。需要切窗、点击或使用剪贴板的指令会被拦截。</p>
       <section @paste="pasteImage" @dragover.prevent @drop.prevent="attach($event.dataTransfer?.files ?? null)">
         <div class="caption">
           <label :for="inputId"><strong>{{ templateMode ? "用一句话描述模板" : "想让电脑做什么？" }}</strong></label>
@@ -253,7 +259,8 @@ async function generate(source: "local" | "ai") {
               <button type="button" @click="illustrateStatus">修改状态</button>
               <button type="button" @click="illustrate(description + '，添加评论「」', '」', 0)">添加评论</button>
             </div>
-            <p v-if="isBugUrl(description)">只粘贴链接时，本机解析会生成「打开网页」。要联动状态，请在主窗或快速录入粘贴，粘贴即开始联动。</p>
+            <p v-if="backgroundOnly">请补充要修改的字段和内容，后台不会打开网页。</p>
+            <p v-else-if="isBugUrl(description)">只粘贴链接时，本机解析会生成「打开网页」。要联动状态，请在主窗或快速录入粘贴，粘贴即开始联动。</p>
             <p v-else>需求仅支持手动编辑。请核对当前工作流中的状态名称。</p>
           </template>
           <template v-else-if="linkKind && !templateMode">
@@ -281,7 +288,8 @@ async function generate(source: "local" | "ai") {
           <button v-if="!templateMode" type="button" @click="illustrate('飞书链接 在「项目组」下查找「订单导出」，在「备注」追加「已确认」', '飞书链接')">
             <UiIcon name="plus" :size="14"/> 追加到单元格
           </button>
-          <button v-for="item in examples" type="button" :key="item.name" @click="illustrate(item.text)">
+          <button v-if="backgroundOnly" type="button" @click="illustrate('在「笔记」中读取「正文」，然后新建 AI 会话「整理以下资料：{{上一步.结果}}」')">读取后整理</button>
+          <button v-for="item in backgroundOnly ? [] : examples" type="button" :key="item.name" @click="illustrate(item.text)">
             <UiIcon :name="item.icon" :size="14"/> {{ item.name }}
           </button>
           <button v-if="!replacing" type="button" @click="emit('yunxiao')">

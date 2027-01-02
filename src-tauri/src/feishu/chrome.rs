@@ -1,7 +1,7 @@
 //! Chrome is a separate delivery channel. Only the native host decides
 //! where to write. Neither the site nor the model can supply executable code.
 use super::{
-    Delivery, Request, clean,
+    Delivery, PastePolicy, Request, clean,
     edit::{self, CellWrite},
     fingerprint,
     grid::{Sheet, Write},
@@ -188,8 +188,8 @@ pub(crate) struct EditPreview {
     writes: Vec<CellWrite>,
 }
 
-pub(super) fn preview_edit(step: &Step, allow_open: bool) -> Result<EditPreview> {
-    inspect_edit(&invoke, step, allow_open)
+pub(super) fn preview_edit(step: &Step, driver: Driver) -> Result<EditPreview> {
+    inspect_edit(driver, step, false)
 }
 
 fn inspect_edit(driver: Driver, step: &Step, allow_open: bool) -> Result<EditPreview> {
@@ -270,8 +270,8 @@ impl EditPreview {
     }
 }
 
-pub(super) fn apply_edit(plan: EditPreview) -> Result<String> {
-    commit_edit(&invoke, plan)
+pub(super) fn apply_edit(plan: EditPreview, driver: Driver) -> Result<String> {
+    commit_edit(driver, plan)
 }
 
 fn commit_edit(driver: Driver, plan: EditPreview) -> Result<String> {
@@ -321,18 +321,13 @@ pub(crate) struct Preview {
     pub(super) desktop: Option<GridWindow>,
 }
 
-pub(super) fn preview(
-    request: Request,
-    allow_open: bool,
-    desktop: bool,
-    canvas_allowed: bool,
-) -> Result<Delivery> {
-    inspect(&invoke, request, allow_open, desktop, canvas_allowed)
+pub(super) fn preview(request: Request, driver: Driver, paste: PastePolicy) -> Result<Delivery> {
+    inspect(driver, request, false, paste)
 }
 
 #[cfg(test)]
 fn prepare(driver: Driver, request: Request, allow_open: bool) -> Result<Preview> {
-    match inspect(driver, request, allow_open, false, false)? {
+    match inspect(driver, request, allow_open, PastePolicy::DesktopDisabled)? {
         Delivery::Chrome(plan) => Ok(*plan),
         _ => Err(INVALID.into()),
     }
@@ -342,8 +337,7 @@ fn inspect(
     driver: Driver,
     request: Request,
     allow_open: bool,
-    desktop_enabled: bool,
-    canvas_allowed: bool,
+    paste: PastePolicy,
 ) -> Result<Delivery> {
     let (entry, page) = Tab::inspect(driver, &request, &request.url, allow_open)?;
     let (entry, tab, page) = if let Page::Link { link } = page {
@@ -361,8 +355,12 @@ fn inspect(
     };
     // The worker checks the manual plan and its confirmations. Only a
     // directly bound document can be used for a canvas operation.
-    if desktop_enabled
-        && canvas_allowed
+    if paste == PastePolicy::BackgroundOnly
+        && matches!(&page, Page::Error { error } if error == "CANVAS")
+    {
+        return Err("画布表格需要前台操作。仅后台执行已停止，未写入，请手动核对表格。".into());
+    }
+    if paste == PastePolicy::GridAndCanvas
         && entry.is_none()
         && !request.title.is_empty()
         && !request.heading.is_empty()
@@ -399,7 +397,10 @@ fn inspect(
         }
     }
     let desktop = if !writes.is_empty() && before.mode.is_some() {
-        if !desktop_enabled {
+        if paste == PastePolicy::BackgroundOnly {
+            return Err("该网格需要前台粘贴。仅后台执行已停止，未写入，请手动核对表格。".into());
+        }
+        if paste == PastePolicy::DesktopDisabled {
             return Err(
                 "该网格需要桌面操作插件进行分区粘贴，未写入。请在执行中心启用桌面操作后重新预览"
                     .into(),
@@ -461,13 +462,17 @@ fn inspect(
     })))
 }
 
-pub(super) fn apply(plan: Preview, active: impl Fn() -> Result<()>) -> Result<String> {
+pub(super) fn apply(
+    plan: Preview,
+    driver: Driver,
+    active: impl Fn() -> Result<()>,
+) -> Result<String> {
     if let Some(desktop) = &plan.desktop {
         active()?;
         desktop.activate()?;
-        return grid_delivery::paste(&invoke, &plan, active);
+        return grid_delivery::paste(driver, &plan, active);
     }
-    commit(&invoke, plan)
+    commit(driver, plan)
 }
 
 fn commit(driver: Driver, plan: Preview) -> Result<String> {
@@ -777,6 +782,26 @@ mod tests {
     }
 
     #[test]
+    fn background_only_grid_and_canvas_stop_without_suggesting_frontend_permissions() {
+        let mut grid = snapshot(false);
+        grid["mode"] = json!("paste");
+        grid["anchor"] = json!("stable");
+        for result in [grid, json!({"error":"CANVAS"})] {
+            let driver = |input: Value| {
+                assert!(matches!(input["op"].as_str(), Some("open" | "read")));
+                Ok(reply(result.clone()))
+            };
+            let error = preview(request(), &driver, PastePolicy::BackgroundOnly)
+                .err()
+                .unwrap();
+            assert!(
+                error.contains("仅后台执行已停止") && !error.contains("启用桌面"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn weekly_canvas_preview_is_read_only_and_binds_verified_session_rows() {
         let inspect_calls = Cell::new(0);
         let driver = |input: Value| match input["op"].as_str().unwrap() {
@@ -798,12 +823,17 @@ mod tests {
             req.rows = req.layout.parse_rows(&result).unwrap();
             req
         };
-        for (desktop, manual) in [(false, false), (false, true), (true, false)] {
-            assert!(inspect(&driver, weekly("示例甲"), false, desktop, manual).is_err());
+        for paste in [
+            PastePolicy::DesktopDisabled,
+            PastePolicy::Grid,
+            PastePolicy::BackgroundOnly,
+        ] {
+            assert!(inspect(&driver, weekly("示例甲"), false, paste).is_err());
         }
         assert_eq!(inspect_calls.get(), 0);
-        let original = inspect(&driver, weekly("示例甲"), false, true, true).unwrap();
-        let changed = inspect(&driver, weekly("改变"), false, true, true).unwrap();
+        let original =
+            inspect(&driver, weekly("示例甲"), false, PastePolicy::GridAndCanvas).unwrap();
+        let changed = inspect(&driver, weekly("改变"), false, PastePolicy::GridAndCanvas).unwrap();
         assert!(original.needs_desktop());
         assert!(original.detail().contains("当前 · 第 1 行 · 项目 → 示例甲"));
         assert_ne!(original.detail(), changed.detail());

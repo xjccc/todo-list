@@ -12,7 +12,7 @@ export interface DraftFields {
 
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
-import { actions, isFeishuEdit, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
+import { actions, backgroundIssue, isFeishuEdit, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
 import AutomationReview from "./AutomationReview.vue";
 import { builtinDraft, defaultTableChannel, feishuEditRuleIssue } from "./sessionSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
@@ -133,6 +133,10 @@ function showInvalid(event: Event) {
 }
 const reason = computed(() => {
   const draft = rule.value;
+  if (draft.backgroundOnly) {
+    const problem = backgroundIssue(draft.steps);
+    if (problem) return problem;
+  }
   if (!draft.name.trim()) return "请填写操作名称";
   if (props.canBind && !rule.value.taskId) return taskOptions.value.length > 1
     ? "请选择要绑定的待办。" : "请先用「快速录入」创建本地待办，再选择绑定。";
@@ -180,7 +184,7 @@ function move(index: number, delta: number) {
   steps.splice(index + delta, 0, step);
 }
 function add() {
-  rule.value.steps.push(makeStep("openUrl"));
+  rule.value.steps.push(makeStep(rule.value.backgroundOnly ? "ai" : "openUrl"));
   nextTick(() => scroller.value?.scrollTo(0, scroller.value.scrollHeight));
 }
 function confirm(revision: string | null, runNow = false) {
@@ -190,7 +194,7 @@ function confirm(revision: string | null, runNow = false) {
 </script>
 
 <template>
-  <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" v-model:image="image"
+  <AutomationComposer v-if="composing" ref="composer" :background-only="rule.backgroundOnly" :plugins="plugins" v-model="prompt" v-model:image="image"
     v-model:image-rejection="imageRejection" :replacing="replacing" :template-mode="templateMode"
     @edit="edit" @draft="acceptDraft" @link="startProposal"
     @yunxiao="startProposal({ name: actions.yunxiaoEdit, trigger: 'manual', offsetMinutes: 0, steps: [makeStep('yunxiaoEdit')] })"
@@ -210,6 +214,7 @@ function confirm(revision: string | null, runNow = false) {
         <button class="jump" type="button" @click="jumpToSteps">跳至步骤（{{ rule.steps.length }}）<UiIcon name="arrow-down" :size="14"/></button>
       </div>
       <section>
+        <p v-if="rule.backgroundOnly" class="background-note">仅后台 · 逐步确认，不切窗，不占用剪贴板。若无法核对目标，将停止并提醒。</p>
         <label v-if="canBind">绑定待办
           <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
         </label>
@@ -240,7 +245,7 @@ function confirm(revision: string | null, runNow = false) {
         </button>
         <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
         <AutomationStep v-for="(step, index) in rule.steps" :key="index" :model-value="step" @update:model-value="updateStep(index, $event)" :task-id="rule.taskId"
-          :plugins="plugins" :template-mode="templateMode" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
+          :background-only="rule.backgroundOnly" :plugins="plugins" :template-mode="templateMode" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />
       </div>
@@ -255,6 +260,7 @@ function confirm(revision: string | null, runNow = false) {
 </template>
 
 <style scoped>
+.background-note { color: var(--brand-ink); background: var(--brand-soft); border-radius: var(--radius-group); padding: 7px; }
 .editor { display: flex; flex-direction: column; min-height: 0; gap: 7px; }
 .panel-error { flex: none; padding-block: 5px; }
 .trigger, .offset, .row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }

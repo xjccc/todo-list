@@ -6,6 +6,8 @@
 
 ## 下载与版本
 
+[0.8.1](docs/release-notes/v0.8.1.md) 改进清单批量识别、中文输入、改名勾选与提醒设置。恢复备份前可以核对任务差异。
+
 [0.8.0](docs/release-notes/v0.8.0.md) 新增自然语言编排与桌面应用操作。粘贴 HTTPS 链接或描述步骤即可生成预览。Mac 和 Windows 的安装包已包含 [agent-desktop](https://github.com/vercel-labs/agent-desktop/tree/v1.4.1)。[查看使用示例和权限要求](docs/automation.md)。
 
 [0.7.0](docs/release-notes/v0.7.0.md) 增加了[自定义操作与执行中心](docs/automation.md)，支持微信草稿、企业微信群、云效、Chrome 和可选的 AI 步骤。

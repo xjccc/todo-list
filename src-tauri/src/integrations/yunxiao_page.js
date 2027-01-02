@@ -70,6 +70,10 @@ function yunxiaoPage(r, noteTarget) {
   }
 
   function checkLogin() {
+    check(!all(document, panels).some(dialog =>
+      /登录态已过期|登录已过期|登录会话已过期/.test(caption(dialog))
+      && all(dialog, 'button,[role=button]').some(button => caption(button) === "重新登录")
+    ), "LOGIN_REQUIRED");
     check(!all(document, 'input[type=password],form[action*="login"]').length, "LOGIN_REQUIRED");
     const bar = ':is(header,[role=banner],nav,[class*=topbar i],[class*=top-bar i],[class*=global-header i])';
     const explicit = '[aria-label^="当前用户"],[aria-label^="当前账号"],[title^="当前账号"],[title^="当前用户"],[aria-label^="登录账号"]';
@@ -158,7 +162,8 @@ function yunxiaoPage(r, noteTarget) {
     const candidates = exact.length ? exact : types;
     const detail = unique([...new Set(candidates.map(detailRoot))], "DETAIL");
     const type = checkedBox(unique(candidates, "TYPE"));
-    check(type && caption(type) === (isTask ? "任务" : "缺陷"), "NOT_FOUND");
+    check(type && (isRequirement ? ["需求", "产品类需求"].includes(caption(type))
+      : caption(type) === (isTask ? "任务" : "缺陷")), "NOT_FOUND");
     const owner = type.closest(itemSelector);
     const wrapper = type.closest(detailWrapper);
     const others = outer(all(document, panels).filter(p => !p.contains(type)));
@@ -167,8 +172,10 @@ function yunxiaoPage(r, noteTarget) {
     return { detail, others, belongs, wrapper };
   }
 
-  const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/(?:bug|task)\/[\w-]{1,128}$/;
-  const isTask = typeof r.url === "string" && r.url.split("/").at(-2) === "task";
+  const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[\w-]{1,128}\/(?:bug|task|req)\/[\w-]{1,128}$/;
+  const category = typeof r.url === "string" && r.url.split("/").at(-2);
+  const isTask = category === "task";
+  const isRequirement = category === "req";
   const single = Object.hasOwn(r, "singleField") && r.singleField === true;
   const activeStatuses = isTask ? ["进行中", "处理中"] : ["处理中"];
   function otherItemLink(el) {
@@ -178,9 +185,9 @@ function yunxiaoPage(r, noteTarget) {
 
   function metadata(detail, belongs, wrapper) {
     const editor = 'input[type=text],input:not([type]),textarea,[contenteditable=true]';
-    const explicit = '[aria-label="任务标题"],[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
+    const explicit = '[aria-label="需求标题"],[aria-label="任务标题"],[aria-label="缺陷标题"],[aria-label="工作项标题"],textarea[placeholder*="标题"],input[placeholder*="工作项标题"]';
     const styled = '[class*="workitem-title" i],[class*="work-item-title" i],[class*="workitemTitle" i],[class*="workitem-subject" i]';
-    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[aria-label="任务编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
+    const serial = '[aria-label="工作项编号"],[aria-label="缺陷编号"],[aria-label="需求编号"],[aria-label="任务编号"],[class*="workitem-number" i],[class*="workitem-serial" i],[class*="work-item-number" i]';
     const semantic = [explicit, editor, serial].join(",");
     const content = semantic + "," + styled;
     function elements(css) {
@@ -508,9 +515,19 @@ function yunxiaoPage(r, noteTarget) {
       return tag && caption(tag) === r.status;
     });
     const item = only(items, "STATUS_UNSUPPORTED");
-    check(!item.closest(".next-disabled,.next-menu-item-disabled") && !item.querySelector('button,a[href],input,[role=button]'));
+    check(!item.closest(".next-disabled,.next-menu-item-disabled") && !item.querySelector('button,a[href],input,[role=option],[role=menuitem]'));
+    const button = onlyOrNone([...item.querySelectorAll('[role=button]')]);
+    if (button) {
+      // Product requirements render the status tag as the sole button in
+      // its list item. Never delegate to another nested control.
+      check(isRequirement && trigger.matches('[aria-expanded=true]') && menu.matches('[role=listbox]')
+        && button.matches('.projex-color-tag-workitemStatus[aria-disabled=false]')
+        && !button.closest('.next-disabled,[aria-disabled=true]') && caption(item) === r.status
+        && caption(button) === r.status && !button.hasAttribute('aria-haspopup'));
+      ready(item);
+    }
     delete trigger[pendingStatus];
-    click(item);
+    click(button || item);
     return { sent: true };
   }
   function statusChange(ctx) {
@@ -568,6 +585,14 @@ function yunxiaoPage(r, noteTarget) {
     const box = ctx[r.field];
     if (!r.phase || r.phase === "dateReady") {
       const native = nativeDate(box);
+      if (!native && isRequirement) {
+        const trigger = onlyOrNone(all(box, '.next-date-picker .next-date-picker-trigger[aria-haspopup=true]'));
+        if (trigger) {
+          check(trigger.matches('[aria-expanded=false]') && !popup(box, calendars));
+          click(trigger);
+          return { next:"dateOption" };
+        }
+      }
       if (!native) return open(box, "dateOption");
       set(native, r.date);
     } else {
@@ -588,7 +613,8 @@ function yunxiaoPage(r, noteTarget) {
         return monthLabel && Number(caption(el)) === day && !/prev|next-month|outside|other-month/.test(el.className);
       }), "DATE_UNSUPPORTED");
       check(enabled(cell));
-      click(onlyOrNone(all(cell, 'button,[role=button]')) || cell);
+      const dayLabel = isRequirement && cell.matches("td.next-calendar-cell") && onlyOrNone(all(cell,":scope > .next-calendar-date"));
+      click(onlyOrNone(all(cell, 'button,[role=button]')) || dayLabel || cell);
     }
     return { sent: true };
   }
@@ -677,6 +703,7 @@ function yunxiaoPage(r, noteTarget) {
 
   function run() {
     check(window === window.top && location.href === r.url && workItemURL.test(r.url), "CHANGED");
+    check(!isRequirement || (!r.preview && (r.op === "read" || single)), "INVALID");
     const [project, , item] = r.url.split("/").slice(-3);
     foreign = `[data-workitem-id]:not([data-workitem-id="${item}"]),`
       + `[data-work-item-id]:not([data-work-item-id="${item}"]),`

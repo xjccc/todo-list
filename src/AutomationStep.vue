@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent } from "vue";
-import { acceptsPrevious, actions, isDesktopState, makeStep, mustConfirm, textLabel, yunxiaoEditFields,
+import { acceptsPrevious, actions, isDesktopState, isFeishuEdit, makeStep, mustConfirm, textLabel, yunxiaoEditFields,
   yunxiaoEditFieldLabel, type ActionKind, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 import { pluginFor, type Plugins } from "./automationPlugins";
@@ -11,7 +11,7 @@ import UiSelect from "./UiSelect.vue";
 const AutomationSession = defineAsyncComponent(() => import("./AutomationSession.vue"));
 const AutomationDesktop = defineAsyncComponent(() => import("./AutomationDesktop.vue"));
 const aiHint = useAutomationAiHint();
-const props = defineProps<{ plugins?: Plugins; taskId: string; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
+const props = defineProps<{ plugins?: Plugins; templateMode: boolean; taskId: string; defaultService: string; index: number; count: number; previous?: ActionKind; linked: boolean; permissionRevision: number }>();
 const step = defineModel<Step>({ required: true });
 const emit = defineEmits<{ remove: []; move: [by: number] }>();
 const inactive = computed(() => {
@@ -20,7 +20,8 @@ const inactive = computed(() => {
 });
 const spec = computed(() => desktopStep(step.value.kind));
 const parameter = computed(() => spec.value?.parameter);
-const options = computed(() => (Object.keys(actions) as ActionKind[]).map(value => {
+const options = computed(() => (Object.keys(actions) as ActionKind[]).filter(kind =>
+  !isFeishuEdit(kind) || (props.count === 1 && !props.templateMode && !props.linked)).map(value => {
   const plugin = pluginFor(value);
   return {
     value, label: actions[value],
@@ -29,12 +30,12 @@ const options = computed(() => (Object.keys(actions) as ActionKind[]).map(value 
   };
 }));
 const notes: Partial<Record<ActionKind, string>> = {
-  yunxiaoEdit: "使用已登录云效的 Chrome。每步只写一个字段，手动执行后逐步核对并确认。",
+  yunxiaoEdit: "请先在 Chrome 打开目标工作项。后台只复用原标签页，每步只写一个字段。",
   session: "确认后将指令与所选资料发给会话服务，可能产生费用。回复保存在本机执行记录。",
   feishuDocument: "预览时核对文档、位置和正文，确认后只追加，不覆盖原文。",
   feishuTable: "只填写核对过的空白行。执行时先预览差异，单独确认后写入并回读。",
   draft: "生成后在执行中心复制，到微信核对联系人并发送。",
-  openUrl: "在 Google Chrome 中打开此 HTTPS 地址。",
+  openUrl: "确认后会在 Chrome 中打开网页，可能切到前台。",
   fill: "字段填 name 或 id。复制结果到 Chrome 扩展，在同一地址确认后预填空白文本框，不会提交。",
   wecom: "发至已设置的企微群，展开变量后最多 2048 字节。",
   webhook: "向已设置的 HTTPS 地址发送 POST 请求，正文为 JSON 的 text 字段。",
@@ -45,6 +46,17 @@ const notes: Partial<Record<ActionKind, string>> = {
 function changeKind(kind: ActionKind) {
   const fresh = makeStep(kind);
   if (kind === "session") fresh.app = props.defaultService;
+  if (isFeishuEdit(kind) && isFeishuEdit(step.value.kind)) {
+    const current = step.value;
+    if (kind !== "feishuAddRow" && current.kind !== "feishuAddRow") {
+      step.value = { ...current, kind };
+      return;
+    }
+    fresh.app = current.app;
+    fresh.url = current.url;
+    if (current.via) fresh.via = current.via;
+    else delete fresh.via;
+  }
   step.value = fresh;
 }
 function changeField(field: string) {
@@ -69,7 +81,7 @@ function insertVariable(variable: string) {
     </div>
     <p v-if="inactive" class="caution">请从「执行中心 → 插件」启用对应插件，再编辑此步骤。</p>
     <AutomationDesktop v-else-if="spec" v-model="step" :permission-revision="permissionRevision"/>
-    <AutomationSession v-else-if="step.kind==='session' || step.kind==='feishuTable' || step.kind==='feishuDocument'"
+    <AutomationSession v-else-if="isFeishuEdit(step.kind) || step.kind==='session' || step.kind==='feishuTable' || step.kind==='feishuDocument'"
       v-model="step" :task-id="taskId" :previous="previous"/>
     <p v-if="aiHint && needsProvider(step)" class="ai-setup">{{ aiHint }}</p>
     <label v-if="step.kind==='openUrl' || step.kind==='fill'">网页地址
@@ -84,7 +96,7 @@ function insertVariable(variable: string) {
       <label>负责人用户 ID<input required v-model.trim="step.assignee" maxlength="128" pattern="[A-Za-z0-9_\-]+"></label>
     </template>
     <template v-if="step.kind==='yunxiaoEdit'">
-      <label>云效任务或缺陷链接
+      <label>云效需求、任务或缺陷链接
         <input type="url" required v-model.trim="step.url" placeholder="https://devops.aliyun.com/projex/project/…" maxlength="4096">
       </label>
       <label>云效字段

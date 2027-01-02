@@ -892,6 +892,73 @@ try {
   assert.deepEqual(await readTask(), { ...pendingState, effortMinutes:90 });
   await untouched(register("effortSubmit"), "CHANGED");
   assert.deepEqual(await page.evaluate(() => window.submissions), [1.5]);
+  // Requirements can only be changed through manually confirmed edits.
+  const reqUrl = url.replace("/bug/", "/req/");
+  const req = args => ({ url:reqUrl, ...args });
+  await page.evaluate(address => history.replaceState(null, "", address), reqUrl);
+  for (const type of ["任务", "缺陷", "无关需求", "产品类需求说明"]) {
+    await render(markup().replace("缺陷", type));
+    await untouched(req(), "NOT_FOUND");
+    await untouched(req({ ...status(snapshot, "待开发"), singleField:true }), "NOT_FOUND");
+  }
+  const reqMarkup = markup(trigger.replace("未开始","待处理")).replace("缺陷", "产品类需求")
+    .replace("<h1>TEST-123 验收示例</h1>", '<span aria-label="需求编号">TEST-123</span><input aria-label="需求标题" value="验收示例">');
+  await render(reqMarkup);
+  const initialReq = { ...snapshot, status:"待处理" };
+  assert.deepEqual(await invoke(req()), initialReq);
+  await untouched(req({preview:true}), "INVALID");
+  await untouched(req(status(initialReq, "处理中")), "INVALID");
+  await untouched(req(date(initialReq)), "INVALID");
+  await untouched(task(), "CHANGED");
+  await page.locator("#trigger").evaluate((el, html) => {
+    el.onclick = () => {
+      document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu">' + html + '</ul></div>');
+      document.querySelector("li").onclick = () => {
+        el.textContent = "待开发";
+        document.querySelector(".next-overlay-inner").remove();
+      };
+    };
+  }, statusEntry.replace("待验收","待开发"));
+  const editReq = args => req({ ...args, singleField:true });
+  assert.deepEqual(await invoke(editReq(status(initialReq, "待开发"))), { next:"statusOption" });
+  assert.deepEqual(await invoke(editReq(status(initialReq, "待开发", "statusOption"))), sent);
+  const reqState = { ...initialReq, status:"待开发" };
+  assert.deepEqual(await invoke(req()), reqState);
+  await untouched(editReq(date(initialReq)), "CHANGED");
+  assert.deepEqual(await invoke(editReq(date(reqState))), sent);
+  const reqDates = { ...reqState, plannedStart:today };
+  assert.deepEqual(await invoke(editReq({ ...date(reqDates, "plannedFinish"), date:today })), sent);
+  assert.deepEqual(await invoke(req()), { ...reqDates, plannedFinish:today });
+  assert.deepEqual(await page.evaluate(() => window.submissions), []);
+  await render(reqMarkup + '<div class="next-dialog" role="dialog">登录态已过期，请重新登录<button>重新登录</button></div>');
+  await untouched(req(), "LOGIN_REQUIRED");
+  await untouched(editReq(status(initialReq, "待开发")), "LOGIN_REQUIRED");
+  for (const invalid of ["disabled", "extra", "other", ""]) {
+    await render(reqMarkup);
+    await page.locator("#trigger").evaluate((trigger, invalid) => {
+      trigger.onclick = () => {
+        trigger.setAttribute("aria-expanded","true");
+        document.body.insertAdjacentHTML("beforeend", '<div class="next-overlay-inner"><ul class="next-menu" role="listbox"><li class="next-menu-item" role="option"><div role="button" class="projex-color-tag-workitemStatus" aria-disabled="false"><span>待开发</span></div></li></ul></div>');
+        const tag = document.querySelector(".projex-color-tag-workitemStatus");
+        if (invalid==="disabled") tag.setAttribute("aria-disabled","true");
+        if (invalid==="extra") tag.insertAdjacentHTML("afterend",'<div role="button">其他</div>');
+        if (invalid==="other") tag.parentNode.insertAdjacentHTML("beforeend", "另一操作");
+        tag.onclick = () => {
+          trigger.textContent="待开发";
+          document.querySelector(".next-overlay-inner").remove();
+        };
+      };
+    },invalid);
+    assert.deepEqual(await invoke(editReq(status(initialReq,"待开发"))),{next:"statusOption"});
+    const select=editReq(status(initialReq,"待开发","statusOption"));
+    if (invalid) await untouched(select, invalid==="extra" ? "AMBIGUOUS" : "BLOCKED");
+    else {
+      assert.deepEqual(await invoke(select),sent);
+      assert.deepEqual(await invoke(req()),reqState);
+    }
+  }
+  await render(reqMarkup.replace('data-workitem-id="task"', 'data-workitem-id="other"'));
+  await untouched(req(), "CHANGED");
   console.log("云效隔离页面通过联动保护、单字段状态菜单、计划日期和默认成员工时登记检查。");
 } finally {
   await browser.close();

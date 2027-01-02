@@ -91,8 +91,8 @@ beforeEach(async () => {
   assert.equal(item.blocked, undefined);
 });
 
-async function invoke(field, phase, before = "") {
-  const args = JSON.stringify({ url, item, field, phase, before, text });
+async function invoke(field, phase, before = "", address = url) {
+  const args = JSON.stringify({ url:address, item, field, phase, before, text });
   return JSON.parse(await page.evaluate(`(${note}\n)(${args},(${inspect}\n))`));
 }
 async function prepare(field, expected) {
@@ -243,4 +243,78 @@ test("保存后编辑按钮仅悬停时显示，评论正文位于有标识的�
   await timeline.locator('.commentEditor-234').evaluate(el=>el.className='unverified');
   assert.deepEqual(await invoke('comment','verify',JSON.stringify(history)),{ok:false});
   assert.deepEqual(await events(),[]);
+});
+
+
+test("产品类需求的描述与评论沿用原工作项校验和单次提交", async () => {
+  const requirement = url.replace("/bug/", "/req/");
+  await page.evaluate(address => window.history.replaceState(null, "", address), requirement);
+  assert.deepEqual(await invoke("description","read","",requirement), {error:"changed"});
+  await page.getByText("缺陷", {exact:true}).evaluate(el => el.innerText = "产品类需求");
+  for (const field of ["description", "comment"]) {
+    const { before } = await invoke(field, "read", "", requirement);
+    assert.equal(before, field === "description" ? "原描述" : JSON.stringify(history));
+    const change = phase => invoke(field, phase, before, requirement);
+    for (const phase of ["open", "insert"]) assert.deepEqual(await change(phase), {ok:true});
+    await submitAndVerify(change);
+  }
+  assert.equal(await description.innerText(), "原描述\n"+text);
+  assert.deepEqual(await timeline.locator("li").allInnerTexts(), ["成员乙：" + text, ...history]);
+  assert.deepEqual(await clicks(), ["edit", "save", "comment", "submit"]);
+});
+
+test("需求的空目标行在核对光标后补充一次，保留后续 wiki 段落", async () => {
+  const requirement = url.replace("/bug/", "/req/");
+  const before = "目标：\n需求wiki：";
+  await page.evaluate(address => window.history.replaceState(null, "", address), requirement);
+  await page.getByText("缺陷", {exact:true}).evaluate(el => el.innerText = "产品类需求");
+  await description.evaluate(box => {
+    const doc = document.createElement("div");
+    doc.dataset.cangjieEditable = "true";
+    doc.dataset.cangjieKey = "desc";
+    for (const [i, val] of ["目标：", "需求wiki：", "\ufeff"].entries()) {
+      const block = document.createElement("div");
+      block.dataset.type = "paragraph";
+      block.dataset.cangjieLeafBlock = "";
+      const span = document.createElement("span");
+      span.dataset.cangjieLeaf = "true";
+      span.dataset.cangjieKey = "p" + i + ":0";
+      span.textContent = val;
+      block.append(span);
+      doc.append(block);
+    }
+    box.replaceChildren(doc);
+    box.insertAdjacentHTML("beforeend", '<i data-cangjie-caret data-cangjie-point="p2-0"></i>');
+    const input = document.createElement("textarea");
+    input.dataset.cangjieDockey = "desc";
+    document.body.append(input);
+    input.focus();
+    input.onpaste = event => {
+      event.preventDefault();
+      doc.firstElementChild.firstElementChild.textContent += event.clipboardData.getData("text/plain");
+    };
+  });
+  const insert = async () => JSON.parse(await page.evaluate(`(${note}\n)(${JSON.stringify({
+    url:requirement, item, field:"description", phase:"insert", before, text:"目标：完成验收"
+  })},(${inspect}\n))`));
+  assert.deepEqual(await insert(),{wait:true});
+  assert.equal((await events()).filter(e=>e[0]==="paste").length,0);
+  await description.locator("[data-cangjie-caret]").evaluate(el=>el.dataset.cangjiePoint="p0-3");
+  assert.deepEqual(await insert(),{ok:true});
+  assert.deepEqual(await description.locator("[data-cangjie-leaf]").allTextContents(), ["目标：完成验收","需求wiki：","\uFEFF"]);
+  assert.deepEqual(await insert(),{error:"draft"});
+  assert.equal((await events()).filter(e=>e[0]==="paste").length,1);
+  await description.evaluate(box => {
+    const doc = box.querySelector("[data-cangjie-editable]");
+    doc.firstElementChild.firstElementChild.textContent = "目标：";
+    while (doc.children.length > 1) doc.lastElementChild.remove();
+  });
+  const insertSingle = async prior => JSON.parse(await page.evaluate(`(${note}\n)(${JSON.stringify({
+    url:requirement, item, field:"description", phase:"insert", before:prior, text:"目标：完成验收"
+  })},(${inspect}\n))`));
+  assert.deepEqual(await insertSingle("目标："), {ok:true});
+  assert.deepEqual(await description.locator("[data-cangjie-leaf]").allTextContents(), ["目标：完成验收"]);
+  await description.locator("[data-cangjie-caret]").evaluate(el=>el.dataset.cangjiePoint="p0-7");
+  assert.deepEqual(await insertSingle("目标：完成验收"), {ok:true});
+  assert.deepEqual(await description.locator("[data-cangjie-leaf]").allTextContents(), ["目标：完成验收\n目标：完成验收"]);
 });

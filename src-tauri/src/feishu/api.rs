@@ -292,43 +292,66 @@ pub(super) fn check_domain(info: &Value, host: &str) -> Result<()> {
 }
 
 pub(super) fn resolve(api: &impl Api, request: &Request) -> Result<Target> {
-    let Address { host, wiki, key } = address(&request.url)?;
+    let (target, width) = resolve_table(api, &request.url, &request.title, &request.heading)?;
+    if width <= request.layout.headers.len() {
+        return Err("飞书工作表列数不足".into());
+    }
+    Ok(target)
+}
+
+// A link-based edit uses the actual shape of the sheet, with no assumed
+// section column, parent directory, week or preconfigured list of columns.
+pub(super) fn resolve_table(
+    api: &impl Api,
+    url: &str,
+    page_title: &str,
+    heading: &str,
+) -> Result<(Target, usize)> {
     let account = api.account()?;
-    let (page, title, book, embedded_id, section) = if wiki {
-        let node = resolve_node(api, key, &request.title)?;
-        check_domain(&node, host)?;
-        let page = token(&node["node_token"])?.to_string();
-        let title = node["title"]
-            .as_str()
-            .filter(|s| clean(s, 240))
-            .ok_or("飞书页面标题不完整")?
-            .to_string();
-        let obj = token(&node["obj_token"])?;
-        match node["obj_type"].as_str() {
-            Some("sheet") => (page, title, obj.into(), None, String::new()),
-            Some("docx") => {
-                let (book, id, section) = embedded(api, obj, &request.heading)?;
-                (page, title, book, Some(id), format!("{obj}:{section}"))
-            }
-            _ => return Err("该飞书页面需要是新版文档或电子表格".into()),
-        }
-    } else {
-        let response = api.call(
-            "GET",
-            &format!("/open-apis/sheets/v3/spreadsheets/{key}"),
-            json!({}),
-        )?;
-        let info = &response["spreadsheet"];
-        check_domain(info, host)?;
-        let title = info["title"]
-            .as_str()
-            .filter(|s| clean(s, 240))
-            .ok_or("飞书表格缺少标题")?;
-        if info["token"] != key || !request.title.is_empty() && title != request.title {
-            return Err("飞书电子表格的标识或标题不匹配".into());
-        }
-        (key.into(), title.into(), key.into(), None, String::new())
-    };
+    let (host, page, title, book, embedded_id, section) =
+        if page_title.is_empty() && url.contains(".feishu.cn/docx/") {
+            let (host, doc, title) = super::document::linked_document(api, url)?;
+            let (book, id, section) = embedded(api, &doc, heading)?;
+            (host, doc, title, book, Some(id), section)
+        } else {
+            let Address { host, wiki, key } = address(url)?;
+            let (page, title, book, embedded_id, section) = if wiki {
+                let node = resolve_node(api, key, page_title)?;
+                check_domain(&node, host)?;
+                let page = token(&node["node_token"])?.to_string();
+                let title = node["title"]
+                    .as_str()
+                    .filter(|s| clean(s, 240))
+                    .ok_or("飞书页面标题不完整")?
+                    .to_string();
+                let obj = token(&node["obj_token"])?;
+                match node["obj_type"].as_str() {
+                    Some("sheet") => (page, title, obj.into(), None, String::new()),
+                    Some("docx") => {
+                        let (book, id, section) = embedded(api, obj, heading)?;
+                        (page, title, book, Some(id), format!("{obj}:{section}"))
+                    }
+                    _ => return Err("该飞书页面需要是新版文档或电子表格".into()),
+                }
+            } else {
+                let response = api.call(
+                    "GET",
+                    &format!("/open-apis/sheets/v3/spreadsheets/{key}"),
+                    json!({}),
+                )?;
+                let info = &response["spreadsheet"];
+                check_domain(info, host)?;
+                let title = info["title"]
+                    .as_str()
+                    .filter(|s| clean(s, 240))
+                    .ok_or("飞书表格缺少标题")?;
+                if info["token"] != key || !page_title.is_empty() && title != page_title {
+                    return Err("飞书电子表格的标识或标题不匹配".into());
+                }
+                (key.into(), title.into(), key.into(), None, String::new())
+            };
+            (host, page, title, book, embedded_id, section)
+        };
     let data = api.call(
         "GET",
         &format!("/open-apis/sheets/v3/spreadsheets/{book}/sheets/query"),
@@ -338,7 +361,7 @@ pub(super) fn resolve(api: &impl Api, request: &Request) -> Result<Target> {
     let tab = only(
         tabs.iter().filter(|t| match &embedded_id {
             Some(id) => t["sheet_id"] == *id,
-            None => request.heading.is_empty() || t["title"] == request.heading,
+            None => heading.is_empty() || t["title"] == heading,
         }),
         "未定位到唯一的飞书工作表",
     )?;
@@ -352,9 +375,14 @@ pub(super) fn resolve(api: &impl Api, request: &Request) -> Result<Target> {
         .filter(|r| (2..=5000).contains(r))
         .ok_or("飞书工作表需在 2 至 5000 行以内")? as usize;
     let width = size["column_count"].as_u64().ok_or("飞书工作表缺少列数")? as usize;
-    if width <= request.layout.headers.len()
+    let id = token(&tab["sheet_id"])?;
+    if width == 0
         || tab["hidden"] != false
         || tab["resource_type"] != "sheet"
+        || tabs.iter().filter(|entry| entry["sheet_id"] == id).count() != 1
+        || data
+            .get("has_more")
+            .is_some_and(|more| more.as_bool() != Some(false))
     {
         return Err("飞书工作表不可见、类型不符或列数不足".into());
     }
@@ -372,16 +400,41 @@ pub(super) fn resolve(api: &impl Api, request: &Request) -> Result<Target> {
     }) {
         return Err("飞书合并单元格范围异常".into());
     }
-    Ok(Target {
-        account,
-        tenant: host.into(),
-        page,
-        section,
-        title,
-        book,
-        id: token(&tab["sheet_id"])?.into(),
-        tab: title_tab.into(),
-        rows,
-        merges,
+    Ok((
+        Target {
+            account,
+            tenant: host.into(),
+            page,
+            section,
+            title,
+            book,
+            id: id.into(),
+            tab: title_tab.into(),
+            rows,
+            merges,
+        },
+        width,
+    ))
+}
+
+// A failed or lost receipt is not permission to resend. Both callers
+// independently reread the sheet, even when the acknowledgement is invalid.
+pub(super) fn send_ranges(api: &impl Api, target: &Target, ranges: &[Value]) -> bool {
+    let sent = api.call(
+        "POST",
+        &format!(
+            "/open-apis/sheets/v2/spreadsheets/{}/values_batch_update",
+            target.book
+        ),
+        json!({"valueRanges":ranges}),
+    );
+    sent.as_ref().is_ok_and(|v| {
+        v["spreadsheetToken"] == target.book
+            && v["responses"].as_array().is_some_and(|rs| {
+                rs.len() == ranges.len()
+                    && rs.iter().zip(ranges).all(|(r, w)| {
+                        r["spreadsheetToken"] == target.book && r["updatedRange"] == w["range"]
+                    })
+            })
     })
 }

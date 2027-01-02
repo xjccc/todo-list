@@ -19,6 +19,8 @@ import SmartStrip from "./SmartStrip.vue";
 import ReminderCenter from "./ReminderCenter.vue";
 import AutomationCenter from "./AutomationCenter.vue";
 import { automation } from "./automation";
+import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
+import { useActionResults } from "./actionResults";
 import { useEntry, duplicateOf, scheduleFor } from "./useEntry";
 import { recordLead } from "./habits";
 import type { Entry } from "./entryRules";
@@ -81,10 +83,13 @@ function openAutomation(taskId = "") {
   if (automationCenter.value?.resume(taskId)) return;
   automationTask.value = taskId;
 }
+const { summary: actionResult, refresh: refreshResults, dismiss: dismissResults, loginSignals, markResumed } = useActionResults();
+const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
 const pendingActions = ref(0);
 let pendingCheck = 0;
 async function checkPendingActions() {
   if (!available || !loaded.value || document.hidden || automationTask.value !== null || compact.value) return;
+  void refreshResults();
   const generation = ++pendingCheck;
   try {
     const count = await automation.pending();
@@ -570,6 +575,11 @@ const idleBlocked = computed(() => locked.value || settingsPanel.value || aiPane
   !!previewId.value || showSnapshots.value || menu.value || !!issue.value);
 const idle = useWindowIdle(() => prefs.value.display, idleBlocked, message => { issue.value = message; });
 const { collapsed, opacity, restoreFailed } = idle;
+function resumedLogin(id: number) {
+  markResumed(id);
+  if (!notice.value && !undo.value) notice.value = "已请求继续云效操作，请在执行中心核对下一步。";
+  void checkPendingActions();
+}
 const todayCount = computed(() => tasks.value.filter(task => forToday(task, today.value, now.value)).length);
 const completed = computed(() => tasks.value.filter((task) => task.completed));
 watch(() => completed.value.length, count => {
@@ -644,6 +654,7 @@ function cancelCompletionOnEscape(event: KeyboardEvent) {
 function onVisibilityChange() {
   refreshDay();
   if (document.hidden) cancelCompletion();
+  else void checkPendingActions();
 }
 
 function onFocus() {
@@ -670,7 +681,7 @@ onMounted(() => {
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
   window.addEventListener("keydown", visitReminder);
-  if (available) pendingTimer = window.setInterval(checkPendingActions, 10000);
+  if (available) pendingTimer = window.setInterval(checkPendingActions, 3000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", onVisibilityChange);
   void load();
@@ -1327,10 +1338,17 @@ async function confirmRestore() {
           </button>
         </div>
       </AnchoredPopover>
+      <YunxiaoLoginPrompt v-if="available && loginSignals.length && !idleBlocked && !smart.reviewing"
+        ref="loginPrompt" :tasks="tasks" :signals="loginSignals" @resumed="resumedLogin" @refresh="checkPendingActions"/>
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
       <div v-else-if="pendingActions > 0" class="banner" role="status">
         <span>{{ pendingActions }} 项操作待确认</span>
         <button :disabled="locked" aria-label="查看待确认操作" @click="openAutomation()">执行中心</button>
+      </div>
+      <div v-else-if="actionResult && !loginPrompt?.active" class="banner action-result" :class="{ warning: actionResult.warning }" role="status">
+        <span>{{ actionResult.text }}</span>
+        <button :disabled="locked" aria-label="查看操作结果" @click="openAutomation(); dismissResults()">{{ actionResult.warning ? "查看原因" : "查看结果" }}</button>
+        <button aria-label="收起操作结果" @click="dismissResults"><UiIcon name="x" :size="14"/></button>
       </div>
       <section class="new-task" aria-label="添加待办">
         <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy || bugPanel?.reading || bugPanel?.choosingWindow" @click="draft.trim() ? create() : focusInput()">
@@ -1410,7 +1428,7 @@ async function confirmRestore() {
     </template>
 
     <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
-      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null"/>
+      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"
@@ -1622,6 +1640,9 @@ async function confirmRestore() {
 .notice > svg { border-radius: 50%; background: var(--accent-fill); color: var(--accent-text); padding: 2px; stroke-width: 2.7; }
 .notice button:last-child { color: var(--muted); }
 .banner.update { order: -1; }
+.action-result button { flex: none; }
+.action-result button:last-child { color: var(--muted); }
+.action-result span { max-height: 2.9em; line-height: 1.45; }
 .panel .notice, .panel .error { order: 1; }
 .todo[data-platform="windows"] .header { grid-template-columns: 1fr auto; align-items: center; gap: 10px 4px; }
 .todo[data-platform="windows"] .heading { grid-area: 1 / 1; margin-block: 0; }

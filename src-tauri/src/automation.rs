@@ -4,7 +4,7 @@ use crate::{
     automation_plan::{Kind, Rule, Step},
     automation_worker, desktop_actions,
     plugins::Plugins,
-    storage::{Result, Store, Task, automation::Listing},
+    storage::{Result, Store, Task, automation::Listing, automation_activity::ActionResult},
 };
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State, UserAttentionType};
@@ -17,6 +17,40 @@ pub fn automation_list(database: State<Database>) -> Result<Listing> {
 #[tauri::command]
 pub fn automation_pending(database: State<Database>) -> Result<i64> {
     database.with(|s| s.pending_actions())
+}
+
+#[tauri::command]
+pub fn automation_results(database: State<Database>, after: i64) -> Result<Vec<ActionResult>> {
+    database.with(|s| s.action_results(after))
+}
+
+#[tauri::command]
+pub async fn automation_login(
+    database: State<'_, Database>,
+    id: i64,
+    expected_detail: String,
+) -> Result<()> {
+    let db = database.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let url = db.with(|s| s.login_target(id, &expected_detail))?;
+        crate::browser::chrome::send(
+            &crate::browser::chrome::invoke,
+            serde_json::json!({"site":"yunxiao","op":"login","url":url}),
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "无法定位云效登录页面，请在原标签登录")?
+}
+
+#[tauri::command]
+pub fn automation_resume(
+    database: State<Database>,
+    id: i64,
+    expected_detail: String,
+    reconcile: Option<bool>,
+) -> Result<()> {
+    database.with(|s| s.resume_action(id, &expected_detail, reconcile.unwrap_or(false)))
 }
 
 #[tauri::command]

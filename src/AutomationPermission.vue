@@ -81,7 +81,7 @@ onBeforeUnmount(() => {
     </div>
     <p v-if="permission?.detail">{{ permission.detail }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
-    <p v-if="failedRun && state==='granted'">不会自动重试。请核对已执行的步骤后，再到「操作」手动执行。</p>
+    <p v-if="failedRun && state==='granted'">权限已恢复，不会自动重试。请先核对原结果，仅在记录提供继续按钮时从中断处继续。</p>
   </div>
 </template>
 

@@ -15,20 +15,36 @@ enum Category {
     Task,
 }
 
-fn workitem_link(url: &str) -> Result<(&str, Category, &str)> {
+fn workitem_parts<'a>(url: &'a str, invalid: &str) -> Result<(&'a str, &'a str, &'a str)> {
     // Inspect raw segments. URL normalization could otherwise remove ../ or :443.
-    let invalid = "请粘贴云效中心版项目中的完整任务或缺陷链接";
     let (project, path) = url
         .strip_prefix(LINK)
         .and_then(|s| s.split_once('/'))
         .ok_or(invalid)?;
-    let (category, item) = match path.split_once('/') {
-        Some(("bug", item)) => (Category::Bug, item),
-        Some(("task", item)) => (Category::Task, item),
-        _ => return Err(invalid.into()),
-    };
+    let (kind, item) = path.split_once('/').ok_or(invalid)?;
     check_id(project)?;
     check_id(item)?;
+    Ok((project, kind, item))
+}
+
+// Requirements are manual edits only. They must never acquire automatic
+// task/bug start, completion, date or worklog grants by a link paste.
+pub(crate) fn validate_edit_url(url: &str) -> Result<()> {
+    let invalid = "请粘贴完整的云效需求、任务或缺陷链接";
+    match workitem_parts(url, invalid)?.1 {
+        "req" | "task" | "bug" => Ok(()),
+        _ => Err(invalid.into()),
+    }
+}
+
+fn workitem_link(url: &str) -> Result<(&str, Category, &str)> {
+    let invalid = "请粘贴云效中心版项目中的完整任务或缺陷链接";
+    let (project, kind, item) = workitem_parts(url, invalid)?;
+    let category = match kind {
+        "bug" => Category::Bug,
+        "task" => Category::Task,
+        _ => return Err(invalid.into()),
+    };
     Ok((project, category, item))
 }
 
@@ -728,6 +744,25 @@ mod tests {
             format!("{URL}\n"),
         ] {
             assert!(parse_bug_url(&link).is_err(), "{link}");
+        }
+    }
+
+    #[test]
+    fn requirement_links_are_edit_only() {
+        let url = URL.replace("/bug/", "/req/");
+        validate_edit_url(&url).unwrap();
+        assert!(parse_bug_url(&url).is_err());
+        for bad in [
+            format!("{url}?query"),
+            format!("{url}#anchor"),
+            format!("{url}/"),
+            url.replace("/req/", "/Req/"),
+            url.replace("/req/", "/req/../req/"),
+            url.replace(".com/", ".com:443/"),
+            url.replace("issue-7", "%2Fother"),
+            url.replace("my-project", ""),
+        ] {
+            assert!(validate_edit_url(&bad).is_err(), "{bad}");
         }
     }
 

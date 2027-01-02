@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { acceptsPrevious, actions, automation, canRunYunxiaoTogether, isDesktop, isDesktopState, missingConnections, needsConnection,
+import { acceptsPrevious, actions, automation, canRunYunxiaoTogether, mayFillGoal, isDesktop, isDesktopState, isFeishuEdit, missingConnections, mustConfirm, needsConnection,
   needsDesktopPermission, textLabel, triggerLabel, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
-import { pagePreview, sessionIssue, sessionOptions } from "./sessionSteps";
+import { feishuEditIssue, pagePreview, sessionIssue, sessionOptions } from "./sessionSteps";
 import type { Task } from "./tasks";
 import { useActivationGuard } from "./useActivationGuard";
 import AutomationChoices from "./AutomationChoices.vue";
@@ -14,6 +14,7 @@ import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
 const AutomationMaterials = defineAsyncComponent(() => import("./AutomationMaterials.vue"));
+const AutomationSession = defineAsyncComponent(() => import("./AutomationSession.vue"));
 const aiHint = useAutomationAiHint();
 const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; saving: boolean; templateMode: boolean }>();
 const rule = defineModel<Rule>({ required: true });
@@ -29,7 +30,15 @@ const failure = ref("");
 const checks = shallowRef<(DesktopCheck | undefined)[]>([]);
 const hasDesktop = computed(() => props.plugins?.desktop && rule.value.steps.some(step => isDesktop(step.kind)));
 const outgoing = computed(() => rule.value.steps.filter(step =>
-  ["wecom", "webhook", "ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit", "createWorkitem", "pipeline"].includes(step.kind)));
+  isFeishuEdit(step.kind) || ["wecom", "webhook", "ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit", "createWorkitem", "pipeline"].includes(step.kind)));
+// Keep the fields mounted after the first keystroke. A change here only
+// edits the draft and goes through the same validation as the full editor.
+const directEdit = rule.value.steps.length === 1 && isFeishuEdit(rule.value.steps[0].kind);
+const editFields = rule.value.steps.map(step => isFeishuEdit(step.kind) && !!feishuEditIssue(step));
+const report = rule.value.steps.length === 2 && rule.value.steps[0].kind === "session"
+  && rule.value.steps[1].kind === "feishuTable" ? rule.value.steps[1] : undefined;
+const needsLink = report && !report.url;
+const needsHeading = report && !report.app;
 const tableTargets = computed(() => rule.value.steps.map((step, index) => {
   if (step.kind !== "feishuTable") return "";
   const date = rule.value.steps[index - 1]?.target || props.task?.dueDate;
@@ -123,7 +132,7 @@ function stepResult(step: Step, index: number) {
   const inactive = pluginIssue(props.plugins, [step]);
   if (inactive) return { label: "未启用", detail: inactive, warning: true };
   if (!isDesktop(step.kind)) {
-    if (!rule.value.enabled || ["ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit"].includes(step.kind))
+    if (!rule.value.enabled || isFeishuEdit(step.kind) || ["ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit"].includes(step.kind))
       return { label: "执行时检查" };
     const plan = { steps: [step], workitemId: step.kind === "finish" ? rule.value.workitemId : "" };
     if (needsConnection(plan)) {
@@ -180,8 +189,17 @@ function sample(value: string) {
         </div>
         <p>{{ templateMode ? "仅存为模板" : rule.taskId ? task?.title || "原待办已移除" : "待选择绑定待办" }} · {{ triggerLabel(rule, task) }}{{ rule.taskId && !rule.enabled ? " · 已停用" : "" }}</p>
         <p v-for="(target, index) in tableTargets.filter(Boolean)" :key="index" class="target">飞书 · {{ target }}</p>
+        <template v-if="report && !templateMode">
+          <label v-if="needsLink">飞书链接
+            <input type="url" v-model.trim="report.url" maxlength="4096" placeholder="粘贴飞书页面的纯链接">
+          </label>
+          <label v-if="needsHeading">文档内标题或工作表名（可选）
+            <input v-model.trim="report.app" maxlength="80" placeholder="留空时只匹配唯一表格">
+          </label>
+        </template>
         <p v-if="aiHint && rule.steps.some(needsProvider)" class="ai-setup">{{ aiHint }}</p>
-        <p v-if="outgoing.length" class="warning">以下步骤会向外部服务发送数据，请核对目标和内容。{{ outgoing.map(step => actions[step.kind]).join("、") }}</p>
+        <p v-if="directEdit" class="warning">执行时核对原表，确认后才写入飞书。</p>
+        <p v-else-if="outgoing.length" class="warning">以下步骤会向外部服务发送数据，请核对目标和内容。{{ outgoing.map(step => actions[step.kind]).join("、") }}</p>
         <p v-if="rule.workitemId">工作项 {{ rule.workitemId }}{{ rule.requireStatus ? " · 仅 " + rule.requireStatus : "" }}</p>
         <p v-if="profile?.organizationId && (rule.workitemId || rule.steps.some(s => s.kind==='pipeline' || s.kind==='createWorkitem'))">云效组织 {{ profile.organizationId }}</p>
         <p v-if="profile && rule.steps.some(s=>s.kind==='wecom')">企微机器人{{ profile.hasWecom ? '已配置' : '未配置' }}</p>
@@ -190,13 +208,14 @@ function sample(value: string) {
       <section v-for="(step, index) in rule.steps" :key="index" class="preview-step">
         <div class="row">
           <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
-          <span>{{ runTogether ? '可合并授权' : step.confirm ? '需确认' : '自动执行' }}</span>
+          <span>{{ runTogether ? '可合并授权' : (step.confirm || mustConfirm(step.kind)) ? '需确认' : '自动执行' }}</span>
         </div>
         <template v-if="isDesktop(step.kind)">
           <p v-if="step.app" class="target">{{ step.app }}{{ step.target ? " · " + step.target : "" }}</p>
           <p v-if="desktopStep(step.kind)?.foreground" class="warning">前台操作，可能切换窗口或移动指针。</p>
           <p v-if="desktopStep(step.kind)?.note">{{ desktopStep(step.kind)?.note }}</p>
         </template>
+        <p v-if="step.kind==='openUrl'" class="warning">确认后会在 Chrome 中打开网页，可能切到前台。</p>
         <p v-if="step.kind==='createWorkitem'">项目 {{ step.projectId }} · 类型 {{ step.typeId }} · 指派给 {{ step.assignee }}</p>
         <p v-if="step.kind==='pipeline'">流水线 {{ step.pipelineId }} · {{ step.repo }} · {{ step.tag }}</p>
         <p v-if="step.kind==='finish'">触发时若云效状态为「{{ rule.requireStatus }}」，将完成待办。重复待办会生成下一期。</p>
@@ -206,7 +225,22 @@ function sample(value: string) {
           <p v-if="rule.steps[index-1]?.kind==='appRead' && step.text.includes('{{上一步.结果}}')" class="warning">会发送上一步读取的控件原文。请在执行时单独核对。</p>
           <p>确认后发送给模型，可能产生费用。{{ rule.steps[index+1]?.kind==='feishuTable' ? "会话将按下一步的列名和分区整理内容。" : "" }}</p>
         </template>
-        <template v-if="step.kind==='feishuTable'">
+        <template v-if="isFeishuEdit(step.kind)">
+          <AutomationSession v-if="editFields[index] && plugins?.feishu" :model-value="step" :task-id="rule.taskId"/>
+          <template v-else>
+            <template v-if="step.kind==='feishuAddRow'">
+              <p class="sample" v-for="(column, i) in step.field.split('|')" :key="i">{{ column }} → {{ step.text.split('|')[i] }}</p>
+              <p>在末尾空行新增，按「{{ step.field.split('|')[0] }}」查重。</p>
+            </template>
+            <template v-else>
+              <p>查找内容「{{ step.target }}」 · 完整匹配</p>
+              <p class="sample">「{{ step.field }}」{{ step.kind === 'feishuSetCell' ? "改为" : "末尾追加" }}「{{ step.text }}」</p>
+            </template>
+            <p class="target">{{ step.via === 'chrome' ? "Google Chrome（Mac）" : "飞书 CLI" }} · {{ step.app || "链接中的唯一表格" }}</p>
+            <p>{{ step.url }}</p>
+          </template>
+        </template>
+        <template v-else-if="step.kind==='feishuTable'">
           <p class="target">{{ tableTargets[index] }}</p>
           <p>{{ step.url }}</p>
           <p>列名 · {{ step.field.split("\n")[0].replaceAll("|", "、") }}</p>
@@ -222,21 +256,23 @@ function sample(value: string) {
         <template v-else-if="step.kind==='feishuDocument'">
           <p class="target">{{ step.app ? '追加至「' + step.app + '」章节末尾' : '追加至链接所指文档末尾' }}</p>
           <p>{{ step.url }}</p>
-          <p v-if="step.via==='chrome'">使用 Mac 上已登录飞书的 Chrome，无需 lark-cli。{{ rule.trigger==='manual' ? '点「打开并预览」后可新开文档。' : '定时或完成时仅复用已打开的文档。' }}无法定位时保留正文供复制。</p>
+          <p v-if="step.via==='chrome'">使用 Mac 上已登录飞书的 Chrome，在已打开的标签页中后台核对。无法定位时保留正文供复制。</p>
           <p v-else>使用飞书 CLI（lark-cli）追加正文。</p>
           <p>写入前单独确认，不覆盖已有内容。</p>
         </template>
         <template v-else-if="step.kind==='yunxiaoEdit'">
           <p class="target">Chrome · {{ yunxiaoEditFieldLabel(step.field) }}</p>
+          <p>请先打开工作项，后台只使用匹配的标签页。</p>
           <p>{{ step.url }}</p>
           <p v-if="step.field==='effort'">工时登记日 · {{ step.target }}</p>
           <p v-if="step.field==='comment'" class="warning">评论将公开发布，可能通知相关人员。</p>
-          <p v-if="step.field==='description'">追加到现有描述末尾，保留原文。</p>
+          <p v-if="mayFillGoal(step)">若原描述首行只有「目标：」，则补全该行。否则追加到末尾。</p>
+          <p v-else-if="step.field==='description'">追加到现有描述末尾，保留原文。</p>
           <div class="sample">{{ step.text }}{{ step.field==='effort' ? ' 分钟' : '' }}</div>
           <p v-if="!runTogether">手动执行后，请在执行记录中单独确认本次写入。</p>
         </template>
         <p v-else-if="step.url">{{ step.url }} {{ step.field }}</p>
-        <div class="sample" v-if="step.kind!=='yunxiaoEdit' && step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ step.kind==='feishuTable' ? step.text : sample(step.text) }}</div>
+        <div class="sample" v-if="!isFeishuEdit(step.kind) && step.kind!=='yunxiaoEdit' && step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ step.kind==='feishuTable' ? step.text : sample(step.text) }}</div>
         <div role="status">
           <p class="result" :class="{ warning: results[index].warning }">
             <UiIcon :name="results[index].warning ? 'circle-alert' : results[index].ready ? 'check' : 'clock'" :size="14"/>
@@ -258,11 +294,11 @@ function sample(value: string) {
         <p>预检只在本机检查目标，不执行操作。可连续执行的步骤会列在同一张确认卡上，敏感步骤另行确认。</p>
         <p v-if="rule.steps.some(s=>isDesktopState(s.kind))">控件已处于目标状态时不会重复操作，无法核实时停止。</p>
       </template>
-      <p v-if="!runTogether">已启用的操作在应用运行期间生效。手动执行或错过触发时间时需要确认。</p>
+      <p v-if="!runTogether">应用运行期间在后台处理。需要授权时，请在「执行记录」确认。</p>
       <p v-if="rule.steps.some(step => /\{\{(云效|上一步)\./.test(step.text))">云效和上一步的变量将在执行时替换。</p>
     </div>
     <p v-if="issue" role="alert" class="panel-error">{{ issue }}</p>
-    <p v-if="runTogether" id="yunxiao-save-note" class="warning">「保存并执行本次」将通过 Chrome 按顺序写入以上 {{ rule.steps.length }} 项，不再逐步确认。仅保存请选「保存并启用」。</p>
+    <p v-if="runTogether" id="yunxiao-save-note" class="warning">请先在 Chrome 打开工作项。「保存并执行本次」将按顺序写入以上 {{ rule.steps.length }} 项，不再逐步确认。仅保存请选「保存并启用」。</p>
     <footer>
       <button v-if="templateMode" type="button" :disabled="locked || saving || checking || reading"
         @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>

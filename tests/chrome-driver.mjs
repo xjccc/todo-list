@@ -799,6 +799,47 @@ const boundWrite = { ...write, site: "yunxiao", url: defect };
 const workbench = "https://devops.aliyun.com/workbench?_userId=private";
 const sameProject = "https://devops.aliyun.com/projex/project/acme/bug/T-2";
 
+test("custom actions use only existing tabs and do not activate Chrome or select a tab", () => {
+  for (const target of [
+    { url },
+    { site: "feishuDocument", url: url.replace("/wiki/", "/docx/") },
+    { site: "yunxiao", url: defect },
+    { site: "yunxiao", url: defect.replace("/bug/", "/task/") },
+    { site: "yunxiao", url: defect.replace("/bug/", "/req/") },
+  ]) {
+    const lookup = { ...open, ...target, allowOpen: false };
+    const stopped = browser({ count: 0 });
+    assert.match(stopped.send(lookup).error, /未找到.*Chrome/);
+    assert.deepEqual(stopped.connections, []);
+    assert.deepEqual(stopped.events, []);
+    assert.match(rejected(lookup, { windows: [[other]] }), /相同地址.*普通窗口.*继续/);
+    assert.match(rejected(lookup, { windows: [[target.url, target.url]] }), /多个相同链接.*只保留一个/);
+    assert.match(rejected({ ...lookup, allowOpen: undefined }, { windows: [[other]] }), /无效/);
+    assert.match(rejected(lookup, { windows: [[target.url]], focusAt: "verify" }), /前台/);
+    const b = browser({ windows: [[target.url, other]], activeTab: 1, front: 555 });
+    assert.deepEqual(b.send(lookup), { tab, opened: false });
+    for (const command of [read, write]) assert.equal(b.send({ ...command, ...target }).tab, tab);
+    assert.equal(b.front, 555);
+    assert.deepEqual(b.events, ["execute 101", "page 101", "execute 101", "page 101"]);
+  }
+});
+
+test("requirements are limited to manual editing of the existing exact tab", () => {
+  const url = defect.replace("/bug/", "/req/");
+  const opts = { windows:[[url]] };
+  const openExisting = { ...open, site:"yunxiao", url, allowOpen:false };
+  assert.deepEqual(browser(opts).send(openExisting), { tab, opened:false });
+  for (const job of [
+    { ...initial, url }, { ...firstRead, url }, { ...openExisting, allowOpen:true },
+    { ...openExisting, browser:"edge" }, { ...read, site:"yunxiao", url, pinnedPreview:true },
+  ]) rejected(job, opts);
+  for (const address of [url + "?x", url + "#x", url + "/", url.replace("/req/", "/req/../req/"),
+    url.replace("/req/", "/REQ/"), url.replace(".com/", ".com.extra/")])
+    rejected({ ...openExisting, url:address }, {windows:[[address]]});
+  rejected({ ...boundWrite, url }, { windows:[[defect]] });
+  rejected(boundWrite, opts);
+});
+
 test("task and bug bindings stay distinct even for identical project and item IDs", () => {
   const task = defect.replace("/bug/", "/task/");
   const opts = { windows: [[task, defect]] };
@@ -1622,4 +1663,18 @@ test("canvas editing never proceeds with a second ordinary window or a backgroun
   rejected(step,{front:770,windows:[[url,other]],activeTab:1});
   rejected(step,{front:456});
   assert.equal(browser({front:770}).send(step).tab,tab);
+});
+
+test("explicit login only reveals a unique existing work item without executing a script", () => {
+  const job = {site:"yunxiao",op:"login",url:defect.replace("/bug/","/req/")};
+  const b = browser({windows:[[other,job.url]], front:111});
+  assert.deepEqual(b.send(job), {tab:"770/100/102",opened:false});
+  assert.deepEqual(b.events,["restore 2","activate 770"]);
+  for (const invalid of [{code:"document.title"},{allowOpen:true},{url:other},{site:"link"},{browser:"edge"}])
+    rejected({...job,...invalid},{windows:[[job.url]]});
+  rejected(job,{windows:[[job.url,job.url]]});
+  rejected(job,{windows:[[other]]});
+  rejected(job,{instances:[[[job.url]],[[other]]]});
+  rejected(job,{windows:[[other],[job.url]],incognito:0});
+  rejected(job,{windows:[[other],[job.url]]},["restore 1"]);
 });

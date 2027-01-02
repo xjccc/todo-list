@@ -47,7 +47,7 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   await modal.getByText(/无法确认系统凭据/).waitFor();
   assert.equal(await button("AI 生成模板").count(), 0);
   assert.equal(await input.inputValue(), description);
-  await chooseAi.click();
+  await button("取消 AI").click();
   await page.evaluate(() => { window.todoFixture.credentialUnknown = false; });
   await chooseAi.click();
   await modal.getByText(/测试服务 · test-local/).waitFor();

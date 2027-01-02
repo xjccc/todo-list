@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 export async function checkPortableTemplates(server) {
   const { exportTemplate, parseTemplate, newTemplate, isTemplateDescription, summarizeStep } =
     await server.ssrLoadModule("/src/templateTransfer.ts");
-  const { makeRule, makeStep, actions, yunxiaoEditIssue, mustConfirm, needsConnection, acceptsPrevious } =
+  const { makeRule, makeStep, actions, mayFillGoal, yunxiaoEditIssue, mustConfirm, needsConnection, acceptsPrevious } =
     await server.ssrLoadModule("/src/automation.ts");
   const { pluginIssue } = await server.ssrLoadModule("/src/automationPlugins.ts");
   const url = "https://devops.aliyun.com/projex/project/proj_1/task/T-9";
@@ -13,6 +13,15 @@ export async function checkPortableTemplates(server) {
   assert.equal(acceptsPrevious(edit.kind, "session"), false);
   assert.equal(needsConnection({ steps: [edit], workitemId: "" }), false);
   assert.equal(pluginIssue({ desktop: false, session: false, feishu: false }, [edit]), "");
+  const req = url.replace("/task/", "/req/");
+  const { isBugUrl } = await server.ssrLoadModule("/src/yunxiao.ts");
+  assert.equal(isBugUrl(req), false);
+  const goal = { ...edit, field:"description", text:"目标：完成验收" };
+  assert.equal(mayFillGoal({ ...goal, url:req }), true);
+  assert.equal(mayFillGoal({ ...goal, url:url.replace("proj_1","req") }), false);
+  assert.equal(mayFillGoal({ ...goal, url:req, text:"目标：" }), false);
+  assert.equal(yunxiaoEditIssue({...edit, url:req, text:"待开发"}), "");
+  for (const suffix of ["/extra", "?ref=1", "#task"]) assert.ok(yunxiaoEditIssue({...edit, url:req+suffix}));
   const log = { ...edit, field: "effort", text: "35", target: "2028-02-29" };
   const edits = [edit, log, { ...edit, field: "plannedStart", text: "2028-02-29" },
     { ...edit, field: "plannedFinish", text: "2028-03-01" }, { ...edit, field: "description", text: "验收\n清单" },
@@ -35,7 +44,7 @@ export async function checkPortableTemplates(server) {
     assert.deepEqual(plan.steps, edits.map(step => ({ ...step, url: "", text: withText ? step.text : "", target: withText ? step.target : "" })));
     const summary = summarizeStep(plan.steps[1]);
     assert.match(summary.title, /Chrome.*登记工时/);
-    assert.ok(summary.missing.includes("云效任务或缺陷链接"));
+    assert.ok(summary.missing.includes("云效需求、任务或缺陷链接"));
     assert.equal(summary.missing.includes("工时登记日"), !withText);
   }
   const shared = JSON.parse(exportTemplate(rule, true));
@@ -46,6 +55,21 @@ export async function checkPortableTemplates(server) {
     assert.throws(() => parseTemplate(JSON.stringify({ ...shared, steps })));
   }
   const { builtinDraft, defaultTableChannel, weeklyDraft, sessionIssue } = await server.ssrLoadModule("/src/sessionSteps.ts");
+  const cell = { ...makeStep("feishuSetCell", "chrome"), url: "https://team.feishu.cn/docx/demo", target: "张三", field: "状态", text: "已完成" };
+  assert.equal(sessionIssue(cell), "");
+  assert.equal(mustConfirm(cell.kind), true);
+  assert.equal(acceptsPrevious(cell.kind, "session"), false);
+  assert.equal(pluginIssue({ desktop:false, feishu:true, session:false }, [cell]), "");
+  assert.ok(pluginIssue({ desktop:false, feishu:false, session:true }, [cell]));
+  assert.equal(sessionIssue({ ...cell, via:undefined }), "");
+  for (const patch of [{ url:"https://team.feishu.cn/sheets/demo" }, { confirm:false }, { app:"{{周日}}" }, { target:"" },
+    { field:"姓名|状态" }, { text:"＝1" }, { text:"{{待办.标题}}" }, { text:" a" }, { text:"a\tb" },
+    { text:"x".repeat(1001) }, { source:"week" }, { url:cell.url+"?x=1" }])
+    assert.ok(sessionIssue({...cell,...patch}));
+  const entry = { ...cell, kind:"feishuAddRow", target:"", field:"姓名|状态", text:"张三|待处理" };
+  assert.equal(sessionIssue(entry), "");
+  for (const patch of [{ target:"张三" }, { field:"姓名|姓名" }, { text:"张三" }, { text:"张三|=1" }])
+    assert.ok(sessionIssue({...entry,...patch}));
   const doc = { ...makeStep("feishuDocument"), url: "https://team.feishu.cn/docx/demo", text: "进度\n联调" };
   assert.equal(defaultTableChannel(), "cli", "Node SSR can report MacIntel without a browser window");
   assert.ok(!Object.hasOwn(doc, "via"));
@@ -155,6 +179,11 @@ export async function checkPortableTemplates(server) {
     }
     for (const kind of Object.keys(actions)) {
       const rule = { ...makeRule(null), workitemId: "original-item", requireStatus: "原状态", steps: [makeStep(kind)] };
+      if (["feishuSetCell", "feishuAppendCell", "feishuAddRow"].includes(kind)) {
+        assert.throws(() => exportTemplate(rule, withText), /不能复制/);
+        assert.throws(() => parseTemplate(JSON.stringify({ ...shared, steps:[{kind}] })), /不支持导入/);
+        continue;
+      }
       if (kind === "yunxiaoEdit") rule.trigger = "manual";
       if (kind === "feishuTable") rule.steps.unshift(makeStep("session"));
       const content = exportTemplate(rule, withText);

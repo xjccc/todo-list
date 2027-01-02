@@ -74,6 +74,9 @@ pub enum Kind {
     Session,
     FeishuTable,
     FeishuDocument,
+    FeishuSetCell,
+    FeishuAppendCell,
+    FeishuAddRow,
     YunxiaoEdit,
     CreateWorkitem,
     Pipeline,
@@ -149,6 +152,13 @@ fn require_confirmation() -> bool {
 }
 
 impl Kind {
+    pub fn is_feishu_edit(self) -> bool {
+        matches!(
+            self,
+            Self::FeishuSetCell | Self::FeishuAppendCell | Self::FeishuAddRow
+        )
+    }
+
     pub fn is_desktop_state(self) -> bool {
         matches!(
             self,
@@ -241,7 +251,7 @@ impl Kind {
     }
 
     pub fn accepts_template(self) -> bool {
-        (self != Self::YunxiaoEdit && !self.is_desktop())
+        (self != Self::YunxiaoEdit && !self.is_feishu_edit() && !self.is_desktop())
             || matches!(
                 self,
                 Self::AppFill | Self::AppRequire | Self::AppClipboardSet
@@ -332,7 +342,8 @@ impl Kind {
         }
     }
     pub fn required_confirmation(self) -> bool {
-        self.is_desktop()
+        self.is_feishu_edit()
+            || self.is_desktop()
             || matches!(
                 self,
                 Self::CreateWorkitem
@@ -378,6 +389,16 @@ impl Rule {
         }
         let mut can_read_item = !self.workitem_id.is_empty();
         for (i, step) in self.steps.iter().enumerate() {
+            if step.kind.is_feishu_edit()
+                && (self.trigger != Trigger::Manual
+                    || self.steps.len() != 1
+                    || !self.workitem_id.is_empty()
+                    || self.task_id.is_empty())
+            {
+                return Err(
+                    "定位修改和新增记录只支持绑定待办的手动单步操作，不能关联云效或存为模板".into(),
+                );
+            }
             if step.kind == Kind::YunxiaoEdit && self.trigger != Trigger::Manual {
                 return Err("编辑云效工作项仅支持手动执行".into());
             }
@@ -473,7 +494,7 @@ impl Step {
         if self.kind != Kind::YunxiaoEdit || !self.confirm {
             return Err("编辑云效工作项必须逐步确认".into());
         }
-        integrations::parse_bug_url(&self.url)?;
+        integrations::validate_edit_url(&self.url)?;
         if self.source.is_some()
             || self.source_ids.is_some()
             || !self.material.is_empty()
@@ -530,6 +551,9 @@ impl Step {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.kind.is_feishu_edit() {
+            return crate::feishu::edit::validate(self);
+        }
         if self.kind == Kind::YunxiaoEdit {
             return self.validate_yunxiao();
         }
@@ -734,7 +758,10 @@ impl Step {
             Kind::AppDismiss => "前台关闭这条通知".into(),
             Kind::AppNotificationAction => format!("前台点击通知操作，可能触发外部操作\n{text}"),
             Kind::Draft => format!("生成个人微信草稿，需自行发送\n{text}"),
-            Kind::OpenUrl => format!("用 Chrome 打开 {}", self.url),
+            Kind::OpenUrl => format!(
+                "仅在本次授权后用 Chrome 打开网页，可能切换到前台\n{}",
+                self.url
+            ),
             Kind::Fill => format!(
                 "准备 Chrome 预填内容，需粘贴到扩展\n{} · {}\n{text}",
                 self.url, self.field
@@ -743,6 +770,9 @@ impl Step {
             Kind::Webhook => format!("POST 至已配置的 Webhook\n{text}"),
             Kind::Ai => format!("发送到 AI，可能收费\n{text}"),
             Kind::Session => format!("新建独立会话，可能收费，以下内容将发给模型\n{text}"),
+            Kind::FeishuSetCell => "核对原值后替换指定单元格".into(),
+            Kind::FeishuAppendCell => "核对原值后在单元格末尾追加文字".into(),
+            Kind::FeishuAddRow => "核对后在最后一条记录下方的空行中新增".into(),
             Kind::FeishuTable => "核对后填写飞书表格空行".into(),
             Kind::FeishuDocument => "确认后追加正文，保留已有内容".into(),
             Kind::YunxiaoEdit => {
@@ -842,6 +872,29 @@ fn fixed_feishu_rows_require_a_manual_confirmed_chrome_step() {
     assert!(rule.validate().is_err());
     rule.steps[1].text.clear();
     rule.validate().unwrap();
+}
+
+#[test]
+fn manual_requirement_edits_bind_the_exact_link_and_fields() {
+    let url = "https://devops.aliyun.com/projex/project/p_1/req/item-2";
+    let description = format!(
+        "{url} 状态改为「待开发」，在描述中添加「目标：测试」，添加评论「验收完成」，计划开始日期设为2027-01-02，计划完成日期设为2027-01-02"
+    );
+    let draft = crate::automation_language::parse(&description).unwrap();
+    assert_eq!(draft.trigger, Trigger::Manual);
+    assert_eq!(draft.steps.len(), 5);
+    for (step, field) in draft.steps.iter().zip([
+        "status",
+        "description",
+        "comment",
+        "plannedStart",
+        "plannedFinish",
+    ]) {
+        assert_eq!(step.field, field);
+        assert!(step.confirm && step.url == url && step.kind == Kind::YunxiaoEdit);
+        step.validate_yunxiao().unwrap();
+    }
+    draft.check_request(&description).unwrap();
 }
 
 #[test]

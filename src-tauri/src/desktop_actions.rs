@@ -447,7 +447,6 @@ pub(crate) struct Preview {
     pub plan: Option<flow::Plan>,
     pub background_available: bool,
     continuation: Option<flow::Plan>,
-    background_only: bool,
 }
 
 impl Preview {
@@ -486,7 +485,6 @@ fn prepare_scope(
             plan: None,
             background_available: false,
             continuation: None,
-            background_only: false,
         });
     }
     let view = inspect(driver, &step.app, step.kind)?;
@@ -502,7 +500,6 @@ fn prepare_scope(
         plan: None,
         background_available: false,
         continuation,
-        background_only: false,
     };
     if step.kind == Kind::AppDrag {
         let view = inspect(driver, &step.app, step.kind)?;
@@ -672,7 +669,7 @@ pub(crate) enum Outcome {
 pub(crate) fn perform(
     step: &Step,
     text: &str,
-    mut preview: Preview,
+    preview: Preview,
     foreground: bool,
     background_only: bool,
 ) -> native::Reply<Outcome> {
@@ -681,7 +678,6 @@ pub(crate) fn perform(
             "仅后台输入不可用，本次未执行".into(),
         ));
     }
-    preview.background_only = background_only;
     let session = Session::new().map_err(DispatchError::Blocked)?;
     execute(&session, step, text, &preview, foreground)
 }
@@ -728,13 +724,7 @@ fn execute(
     } else {
         match preview.fill {
             Some(FillMethod::FocusedValue) => {
-                return focused_value::write_mode(
-                    driver,
-                    step,
-                    text,
-                    &preview.detail,
-                    preview.background_only,
-                );
+                return focused_value::write(driver, step, text, &preview.detail);
             }
             Some(FillMethod::Insert) => input::insert(driver, step, text, &preview.detail),
             _ => dispatch_bound(

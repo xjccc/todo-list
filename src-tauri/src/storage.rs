@@ -11,6 +11,8 @@ use std::{
 mod alarms;
 #[path = "storage/automation.rs"]
 pub(crate) mod automation;
+#[path = "storage/automation_activity.rs"]
+pub(crate) mod automation_activity;
 #[path = "storage/bug_links.rs"]
 pub(crate) mod bug_links;
 #[cfg(test)]
@@ -461,6 +463,8 @@ impl Store {
             db(tx.execute_batch(include_str!("storage/v6.sql")))?;
         }
         session_sources::init(&tx)?;
+        automation::init_resume(&tx)?;
+        automation_activity::init(&tx)?;
         db(tx.commit())
     }
 
@@ -540,6 +544,9 @@ impl Store {
                 "reminder_dismissals",
                 "automation_rules",
                 "automation_runs",
+                "automation_failures",
+                "automation_resume",
+                "automation_results",
                 "task_activity",
             ] {
                 let query = format!("SELECT COUNT(*) FROM {table}");

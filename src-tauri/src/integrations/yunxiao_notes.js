@@ -14,6 +14,7 @@ function yunxiaoNote(r, inspect) {
   try {
     function owned(node) {
       const current=JSON.parse(inspect({url:r.url,op:'read'}, node));
+      if (current.error==='LOGIN_REQUIRED' && ['read','open'].includes(r.phase)) throw 'login';
       require(current.title && !current.error && !current.blocked && !current.wait && location.href===r.url);
       require(Object.keys(current).every(k=>current[k]===r.item[k]) && Object.keys(current).length===Object.keys(r.item).length);
       return node;
@@ -26,7 +27,11 @@ function yunxiaoNote(r, inspect) {
     require(scope && root.contains(scope) && !box.closest('aside,nav,[role=log],a[href]'));
     owned(scope); owned(box);
     const button=()=>one(all(scope,'button').filter(e=>text(e)===(comment?'提交':'保存')));
-    const desired=comment || !r.before ? r.text : r.before+'\n'+r.text;
+    // Requirement templates already contain a goal label. Only fill the
+    // exact empty line, preserving the remaining paragraphs and their styling.
+    const goal = !comment && r.url.split('/').at(-2)==='req' && (r.before==='目标：' || r.before.startsWith('目标：\n'))
+      && /^目标：[^\r\n]+$/.test(r.text);
+    const desired=goal ? r.text+r.before.slice(3) : comment || !r.before ? r.text : r.before+'\n'+r.text;
     function editing() {
       if (!comment && box.matches('[class*=workitemDetailEditorSaved]')
         && [...scope.querySelectorAll('button')].some(b=>!b.closest('[hidden],[inert],[aria-hidden=true]') && b.textContent.trim()==='编辑')
@@ -84,7 +89,8 @@ function yunxiaoNote(r, inspect) {
       if(!cangjie)return editable.matches('textarea')?editable.value:text(editable);
       const paras=all(editable,'[data-type=paragraph]');
       require(paras.length && paras.length===editable.querySelectorAll('[data-cangjie-leaf-block]').length && !editable.querySelector('img,iframe,video,table,canvas,a,[data-type]:not([data-type=paragraph])'),'rich');
-      return paras.map(p=>[...p.querySelectorAll('[data-cangjie-leaf]')].map(e=>e.textContent.replaceAll('\uFEFF','')).join('')).join('\n');
+      const contents=paras.map(p=>[...p.querySelectorAll('[data-cangjie-leaf]')].map(e=>e.textContent.replaceAll('\uFEFF','')).join('')).join('\n');
+      return goal ? contents.replace(/\n+$/, '') : contents;
     };
     if(r.phase==='insert'){
       require(value()===(comment?'':r.before),'draft');
@@ -97,12 +103,27 @@ function yunxiaoNote(r, inspect) {
         if(document.activeElement===document.body)input.focus({preventScroll:true});
         require(document.activeElement===input && !input.value && input.isConnected && location.href===r.url,'draft');
         require(input.dataset.cangjieDockey===editable.dataset.cangjieKey && !input.value && [...document.querySelectorAll('[data-cangjie-editable=true]')].filter(e=>e.dataset.cangjieKey===input.dataset.cangjieDockey).length===1,'draft');
-        const last=[...editable.querySelectorAll('[data-cangjie-leaf]')].at(-1);
-        const caret=one([...box.querySelectorAll('[data-cangjie-caret]')]);
-        require(last && caret.dataset.cangjiePoint===last.dataset.cangjieKey.split(':')[0]+'-'+last.textContent.replaceAll('\uFEFF','').length,'caret');
-        const data=new DataTransfer();data.setData('text/plain',(value()?'\n':'')+r.text);
+        const leaves=[...editable.querySelectorAll('[data-cangjie-leaf]')];
+        const leaf=goal ? leaves[0] : leaves.at(-1);
+        require(leaf && leaf.dataset.cangjieKey && (!goal || leaf.textContent==='目标：'),'caret');
+        const point=leaf.dataset.cangjieKey.split(':')[0]+'-'+leaf.textContent.replaceAll('\uFEFF','').length;
+        const caret=()=>one([...box.querySelectorAll('[data-cangjie-caret]')]).dataset.cangjiePoint;
+        if(goal && caret()!==point){
+          const rect=leaf.getBoundingClientRect();
+          const clientX=rect.right-1, clientY=rect.top+rect.height/2;
+          require(leaf.contains(document.elementFromPoint(clientX,clientY)),'caret');
+          for(const type of ['mousedown','mouseup','click']){
+            leaf.dispatchEvent(new MouseEvent(type,{view:window,clientX,clientY,button:0,buttons:type==='mousedown'?1:0,detail:1,bubbles:true,cancelable:true}));
+          }
+          // The editor computes its selection on the next frame. No paste has
+          // been sent yet. Let the native poll verify the live caret again.
+          if (caret()!==point) return JSON.stringify({wait:true});
+        }
+        require(caret()===point && document.activeElement===input && value()===(comment?'':r.before),'caret');
+        const data=new DataTransfer();data.setData('text/plain',goal?r.text.slice(3):(value()?'\n':'')+r.text);
         input.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}));
       }else{
+        require(!goal,'caret');
         require(!editable.matches(':disabled,[readonly],[aria-readonly=true]'));
         editable.focus();
         if(editable.matches('textarea'))editable.setSelectionRange(editable.value.length,editable.value.length);
@@ -115,5 +136,5 @@ function yunxiaoNote(r, inspect) {
     if(comment){const rows=all(owned(one(all(root,'.globalTimeLineWrap'))),':scope > li');require(JSON.stringify(rows.map(text))===r.before);}
     click(button());
     return JSON.stringify({ok:true});
-  }catch(reason){return JSON.stringify({error:['draft','ambiguous','rich','caret'].includes(reason)?reason:'changed'});}
+  }catch(reason){return JSON.stringify({error:['draft','ambiguous','rich','caret','login'].includes(reason)?reason:'changed'});}
 }

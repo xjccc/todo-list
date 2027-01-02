@@ -13,6 +13,7 @@ pub const START: &str = "处理中";
 pub const DONE: &str = "已完成";
 const PAGE: &str = include_str!("yunxiao_page.js");
 const CHANGED: &str = "云效工作项或页面内容已变化，请重新核对";
+pub(crate) const LOGIN_REQUIRED: &str = "YUNXIAO_LOGIN_REQUIRED";
 const INVALID: &str = "无法核对云效页面返回的字段，请检查工作项详情";
 const LOADING: &str = "未找到匹配链接类型的完整云效工作项，请在 Chrome 登录并打开对应详情后重试";
 const BUSY: &str = "云效页面有弹窗或控件不可用，无法操作";
@@ -336,6 +337,13 @@ impl<'a> Page<'a> {
         let response: Value = serde_json::from_str(&data).map_err(|_| INVALID)?;
         if let Some(code) = response.get("error") {
             let reason = match code.as_str() {
+                Some("LOGIN_REQUIRED")
+                    if args["manualEdit"] == true
+                        || (args["singleField"] == true
+                            && matches!(args["op"].as_str(), Some("status" | "date"))) =>
+                {
+                    LOGIN_REQUIRED
+                }
                 Some("LOGIN_REQUIRED") => "请先在 Chrome 登录云效并打开工作项详情",
                 Some("NOT_FOUND") if op == "read" => return Ok(json!({"wait":true})),
                 Some("AMBIGUOUS") if op == "read" => ambiguous_read(&response),
@@ -350,6 +358,10 @@ impl<'a> Page<'a> {
             return Err(reason.into());
         }
         Ok(response)
+    }
+
+    fn read_before_edit(&self, loading: bool) -> Result<Snapshot> {
+        self.read_with(loading, json!({"op":"read","manualEdit":true}))
     }
 
     fn read(&self, loading: bool) -> Result<Snapshot> {

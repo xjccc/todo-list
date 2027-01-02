@@ -3,7 +3,7 @@ import type { AiConfig } from "./assistant";
 import { operationId, validCalendarDate, wallMinutes, type Task } from "./tasks";
 
 import { desktopLabels, desktopStep, isDesktop, type DesktopKind } from "./desktopSteps";
-import { isBugLink, isBugUrl, type BugLink } from "./yunxiao";
+import { isBugLink, isYunxiaoEditUrl, type BugLink } from "./yunxiao";
 export { isDesktop, type DesktopKind };
 
 export const actions = {
@@ -11,9 +11,15 @@ export const actions = {
   draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
   session: "新建 AI 会话", feishuTable: "填写飞书表格", feishuDocument: "追加飞书正文", yunxiaoEdit: "编辑云效工作项",
+  feishuSetCell: "修改飞书单元格", feishuAppendCell: "追加飞书单元格内容", feishuAddRow: "新增飞书表格记录",
   createWorkitem: "云效创建并指派", pipeline: "云效发布流水线", finish: "按云效状态完成待办",
 } as const;
 export type ActionKind = keyof typeof actions;
+export type FeishuEditKind = "feishuSetCell" | "feishuAppendCell" | "feishuAddRow";
+export function isFeishuEdit(kind: ActionKind): kind is FeishuEditKind {
+  return kind === "feishuSetCell" || kind === "feishuAppendCell" || kind === "feishuAddRow";
+}
+
 const textLabels: Partial<Record<ActionKind, string>> = {
   feishuDocument: "追加内容", draft: "微信草稿", wecom: "通知内容", webhook: "消息正文", ai: "AI 提示词", session: "会话指令",
   createWorkitem: "工作项标题", fill: "填写内容",
@@ -70,7 +76,7 @@ export interface DesktopPermission {
 }
 export const statuses = {
   queued: "待处理", approved: "已确认",
-  pending: "待确认", running: "执行中", succeeded: "已执行", failed: "执行失败",
+  pending: "待确认", running: "执行中", succeeded: "执行成功", failed: "执行失败",
   unknown: "结果待核对", skipped: "已跳过", cancelled: "已取消", watching: "跟踪中",
 } as const;
 interface FlowOffer { token: string; steps: string[] }
@@ -86,6 +92,11 @@ export interface Run {
   stepIndex: number;
   detail: string;
   permissionDenied: boolean;
+  reason?: string;
+  canResume?: boolean;
+  loginRequired?: boolean;
+  canReconcile?: boolean;
+  requiresForeground?: boolean;
   foregroundAvailable?: boolean;
   backgroundOnlyAvailable?: boolean;
   flowOffer?: FlowOffer | null;
@@ -133,6 +144,22 @@ export const automation = {
     const rules = new Map(result.rules.map(rule => [rule.id, rule]));
     for (const run of result.runs) {
       const rule = rules.get(run.ruleId);
+      if (typeof run.reason !== "string" || !run.reason.trim()) delete run.reason;
+      const bound = rule?.enabled === true && !!rule.taskId && rule.taskId === run.taskId
+        && Number.isSafeInteger(run.id) && run.id > 0 && Number.isInteger(run.stepIndex) && run.stepIndex >= 0
+        && !!rule.steps[run.stepIndex] && typeof run.detail === "string" && !!run.detail.trim() && !run.waitingForFocus;
+      if (!bound || run.status !== "failed" || run.canResume !== true) delete run.canResume;
+      if (run.loginRequired === true) {
+        const step = rule?.steps[run.stepIndex];
+        if (!run.canResume || rule?.trigger !== "manual" || rule.offsetMinutes !== 0
+          || step?.kind !== "yunxiaoEdit" || yunxiaoEditIssue(step)) {
+          delete run.loginRequired;
+          delete run.canResume;
+        }
+      } else delete run.loginRequired;
+      if (!bound || run.status !== "unknown" || run.canReconcile !== true || rule.trigger !== "manual"
+        || run.stepIndex !== rule.steps.length - 1 || rule.steps[run.stepIndex].kind !== "feishuTable"
+        || rule.steps[run.stepIndex].confirm !== true) delete run.canReconcile;
       if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim()
         || !validOffer(run.flowOffer, run.stepIndex)
         || !rule || rule.taskId !== run.taskId
@@ -148,6 +175,10 @@ export const automation = {
     ruleId: rule.id, expected: rule, executionId: operationId(),
   }),
   remove: (expected: Rule) => invoke<void>("automation_delete", { expected }),
+  login: (run: Run) => invoke<void>("automation_login", { id: run.id, expectedDetail: run.detail }),
+  resume: (run: Run) => invoke<void>("automation_resume", {
+    id: run.id, expectedDetail: run.detail, reconcile: run.canReconcile === true,
+  }),
   async recheck(run: Run) {
     const result = await invoke<unknown>("automation_recheck", { id: run.id, expectedDetail: run.detail });
     if (typeof result !== "boolean") throw "窗口核对结果不完整。";
@@ -205,7 +236,7 @@ export function needsDesktopPermission(step: Step) {
 }
 
 export function acceptsPrevious(kind: ActionKind, previous?: ActionKind) {
-  if (!previous || kind === "feishuTable" || kind === "yunxiaoEdit") return false;
+  if (!previous || isFeishuEdit(kind) || kind === "feishuTable" || kind === "yunxiaoEdit") return false;
   if (previous === "appRead") return kind === "appFill" || kind === "appRequire" || kind === "session";
   return !isDesktop(kind) || !!desktopStep(kind)?.parameter?.variables;
 }
@@ -261,7 +292,7 @@ async function desktopPreflight(plan: readonly (Step | undefined)[]): Promise<(D
 }
 
 export function mustConfirm(kind: ActionKind) {
-  return isDesktop(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill"
+  return kind === "openUrl" || isDesktop(kind) || isFeishuEdit(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill"
     || kind === "ai" || kind === "session" || kind === "feishuTable" || kind === "feishuDocument" || kind === "yunxiaoEdit";
 }
 
@@ -278,6 +309,11 @@ export function yunxiaoEditFieldLabel(field: string) {
   return yunxiaoEditFields.find(item => item.value === field)?.label ?? "云效字段";
 }
 
+export function mayFillGoal(step: Step) {
+  return step.kind === "yunxiaoEdit" && step.field === "description" && step.url.split("/").at(-2) === "req"
+    && /^目标：[^\r\n]+$/.test(step.text);
+}
+
 export function canRunYunxiaoTogether(rule: Rule): boolean {
   return rule.enabled && !!rule.taskId && rule.trigger === "manual" && rule.offsetMinutes === 0
     && !rule.workitemId && !rule.requireStatus && rule.steps.length > 0 && rule.steps.length <= 8
@@ -288,8 +324,8 @@ export function canRunYunxiaoTogether(rule: Rule): boolean {
 export function yunxiaoEditIssue(step: Step, portable = false): string {
   if (step.kind !== "yunxiaoEdit") return "";
   if (step.confirm !== true) return "云效编辑必须逐步确认";
-  if (!portable && (typeof step.url !== "string" || !isBugUrl(step.url)))
-    return "请粘贴完整的云效任务或缺陷链接，不含参数或锚点";
+  if (!portable && (typeof step.url !== "string" || !isYunxiaoEditUrl(step.url)))
+    return "请粘贴完整的云效需求、任务或缺陷链接，不含参数或锚点";
   if (!yunxiaoEditFields.some(item => item.value === step.field)) return "请选择云效字段";
   if ((step.via !== undefined && step.via !== "chrome") || step.source !== undefined || step.sourceIds !== undefined || step.material
     || step.app || step.projectId || step.typeId || step.assignee || step.pipelineId || step.repo || step.tag)
@@ -322,7 +358,7 @@ export function defaultTableChannel(): TableChannel {
 
 export function makeStep(kind: ActionKind, channel?: TableChannel): Step {
   const useTitle = kind !== "session" && kind !== "feishuDocument" && (textLabels[kind] || kind === "appFill");
-  const useChrome = kind === "yunxiaoEdit" || ((kind === "feishuDocument" || kind === "feishuTable")
+  const useChrome = kind === "yunxiaoEdit" || ((isFeishuEdit(kind) || kind === "feishuDocument" || kind === "feishuTable")
     && (channel ?? defaultTableChannel()) === "chrome");
   return {
     kind, confirm: kind !== "draft", text: useTitle ? "{{待办.标题}}" : "",

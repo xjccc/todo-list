@@ -9,9 +9,9 @@ export interface DraftFields {
 
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
-import { actions, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
+import { actions, isFeishuEdit, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
 import AutomationReview from "./AutomationReview.vue";
-import { builtinDraft, defaultTableChannel } from "./sessionSteps";
+import { builtinDraft, defaultTableChannel, feishuEditRuleIssue } from "./sessionSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
 import AutomationComposer from "./AutomationComposer.vue";
 import { type Task } from "./tasks";
@@ -48,10 +48,12 @@ function bindTask(id: string) {
 }
 const fixedTable = computed(() => rule.value.steps.length === 1 && rule.value.steps[0].kind === "feishuTable"
   && rule.value.steps[0].via === "chrome");
-const manualOnly = computed(() => fixedTable.value || rule.value.steps.some(step => step.kind === "yunxiaoEdit"));
+const editingTable = computed(() => rule.value.steps.some(step => isFeishuEdit(step.kind)));
+const singleStep = computed(() => fixedTable.value || editingTable.value);
+const manualOnly = computed(() => singleStep.value || rule.value.steps.some(step => step.kind === "yunxiaoEdit"));
 function updateStep(index: number, step: Step) {
   rule.value.steps[index] = step;
-  if (step.kind === "yunxiaoEdit" || fixedTable.value) {
+  if (step.kind === "yunxiaoEdit" || singleStep.value) {
     rule.value.trigger = "manual";
     rule.value.offsetMinutes = direction.value = 0;
   }
@@ -125,6 +127,9 @@ const reason = computed(() => {
   if (!draft.name.trim()) return "请填写操作名称";
   if (props.canBind && !rule.value.taskId) return taskOptions.value.length > 1
     ? "请选择要绑定的待办。" : "请先用「快速录入」创建本地待办，再选择绑定。";
+  if (templateMode.value && editingTable.value) return "请直接在待办上编辑飞书表格，不能存为模板。";
+  const editIssue = feishuEditRuleIssue(draft);
+  if (editIssue) return editIssue;
   if (draft.steps.some(step => step.kind === "feishuTable" && step.text)
     && (!fixedTable.value || draft.workitemId)) return "固定内容填表仅支持单步 Chrome 操作，不能关联云效工作项。";
   if (manualOnly.value && (draft.trigger !== "manual" || draft.offsetMinutes !== 0))
@@ -178,7 +183,7 @@ function confirm(revision: string | null, runNow = false) {
 <template>
   <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" :replacing="replacing"
     :template-mode="templateMode"
-    @edit="edit" @draft="acceptDraft"
+    @edit="edit" @draft="acceptDraft" @link="startProposal"
     @yunxiao="startProposal({ name: actions.yunxiaoEdit, trigger: 'manual', offsetMinutes: 0, steps: [makeStep('yunxiaoEdit')] })"
     @builtin="startProposal(builtinDraft($event, 'provider', defaultTableChannel()))">
     <template v-if="canBind">
@@ -218,7 +223,7 @@ function confirm(revision: string | null, runNow = false) {
         </template>
         <label class="checklabel" v-if="rule.taskId"><input class="switch" type="checkbox" v-model="rule.enabled">启用操作</label>
       </section>
-      <AutomationLink v-if="!fixedTable || rule.workitemId || rule.requireStatus" v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
+      <AutomationLink v-if="!singleStep || rule.workitemId || rule.requireStatus" v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
         <button v-if="!templateMode && plugins?.feishu && rule.steps.length===1 && rule.steps[0].kind==='openUrl' && !rule.steps[0].url"
           type="button" class="add" @click="startProposal(builtinDraft('fixed', 'provider', 'chrome'))">
@@ -226,15 +231,15 @@ function confirm(revision: string | null, runNow = false) {
         </button>
         <AutomationPermission v-if="needsPermission" @recheck="permissionRevision++"/>
         <AutomationStep v-for="(step, index) in rule.steps" :key="index" :model-value="step" @update:model-value="updateStep(index, $event)" :task-id="rule.taskId"
-          :plugins="plugins" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
+          :plugins="plugins" :template-mode="templateMode" :default-service="defaultService" :permission-revision="permissionRevision" :previous="rule.steps[index - 1]?.kind" :index="index" :count="rule.steps.length"
           :linked="!!rule.workitemId || rule.steps.slice(0, index).some(s => s.kind === 'createWorkitem')" @move="move(index, $event)"
           @remove="rule.steps.splice(index, 1)" />
       </div>
-      <button v-if="!fixedTable && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
+      <button v-if="!singleStep && rule.steps.length<8" type="button" class="add" @click="add"><UiIcon name="plus" :size="15"/> 添加下一步</button>
     </div>
     <p role="alert" v-if="reason || invalidField" class="panel-error">{{ reason || invalidField }}</p>
     <footer>
-      <button type="button" v-if="templateMode" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
+      <button type="button" v-if="templateMode && !editingTable" :disabled="saving" @click="$event.detail <= 1 && emit('share', rule)">复制模板</button>
       <button type="submit" class="primary" :disabled="saving || !!reason">预览操作</button>
     </footer>
   </form>

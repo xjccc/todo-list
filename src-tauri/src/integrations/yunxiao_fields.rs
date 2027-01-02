@@ -40,7 +40,7 @@ fn inspect(driver: Driver, step: &Step, allow_open: bool) -> Result<Plan> {
     let page = Page::from_reply(driver, &step.url, reply);
     // Read the ordinary snapshot. A closed task menu cannot attest to a
     // lifecycle transition, but its exact label can be checked after approval.
-    let before = page.read(true)?;
+    let before = page.read_before_edit(true)?;
     if before.blocked.is_some() || before.task_start.is_some() {
         return Err(before.blocker().unwrap_or(INVALID).into());
     }
@@ -119,15 +119,24 @@ fn commit(driver: Driver, plan: Plan, guard: impl Fn() -> Result<()>) -> Result<
         url: &plan.url,
         tab: plan.tab,
     };
-    if page.read(false)? != plan.before {
+    if page.read_before_edit(false)? != plan.before {
         return Err(CHANGED.into());
     }
     if plan.before == plan.after {
         return Ok("云效当前值已与目标一致，未写入".into());
     }
+    // Login detected by the page before the submit click can be resumed.
+    // Once a write was sent, a missing verification is always uncertain.
+    let uncertain = |reason: String| format!("{reason}。请核对云效页面，勿重复操作");
     page.edit(plan.request, &plan.before, &guard)
-        .and_then(|()| page.verify(&plan.before, &plan.after))
-        .map_err(|reason| format!("{reason}。请核对云效页面，勿重复操作"))?;
+        .map_err(|reason| {
+            if reason == super::LOGIN_REQUIRED {
+                reason
+            } else {
+                uncertain(reason)
+            }
+        })?;
+    page.verify(&plan.before, &plan.after).map_err(uncertain)?;
     Ok(format!("Chrome 页面已核对云效{}", plan.change))
 }
 
@@ -188,6 +197,45 @@ mod tests {
         stamp.set("124");
         assert_ne!(plan.detail, inspect(&driver, &step, false)?.detail);
         assert_eq!(commit(&driver, plan, || Ok(())).unwrap_err(), CHANGED);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_pre_write_login_failure_can_offer_recovery() -> Result<()> {
+        let mut change = step();
+        change.field = "status".into();
+        change.text = "待开发".into();
+        change.target.clear();
+        change.url = change.url.replace("/task/", "/req/");
+        for phase in ["initial", "menu", "verify"] {
+            let attempted = Cell::new(false);
+            let driver = |request: Value| {
+                let expired = json!({"error":"LOGIN_REQUIRED"});
+                let result = if request["op"] == "write" {
+                    attempted.set(true);
+                    if phase == "menu" {
+                        expired
+                    } else {
+                        json!({"sent":true})
+                    }
+                } else if request["op"] == "read" && (phase == "initial" || attempted.get()) {
+                    expired
+                } else {
+                    return Ok(read(&request, "1/2/3", "123"));
+                };
+                Ok(Reply {
+                    tab: "1/2/3".into(),
+                    opened: false,
+                    error: None,
+                    result: Some(result.to_string()),
+                })
+            };
+            let error = inspect(&driver, &change, false)
+                .and_then(|plan| commit(&driver, plan, || Ok(())))
+                .unwrap_err();
+            assert_eq!(error == super::super::LOGIN_REQUIRED, phase != "verify");
+            assert_eq!(attempted.get(), phase != "initial");
+        }
         Ok(())
     }
 

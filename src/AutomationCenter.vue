@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
-import { actions, automation, canRunYunxiaoTogether, isDesktop, makeRule, needsConnection, statuses, triggerLabel,
+import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
+import { desktopStep } from "./desktopSteps";
+import { actions, automation, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, statuses, triggerLabel,
   yunxiaoEditFieldLabel, yunxiaoEditIssue, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { needsProvider, provideAutomationAi } from "./useAutomationAi";
 import { useApprovalChecks } from "./useApprovalChecks";
 import { useActivationGuard } from "./useActivationGuard";
-import { builtinDraft, defaultTableChannel, sectionCopies, type SectionCopy } from "./sessionSteps";
+import { builtinDraft, defaultTableChannel, feishuEditIssue, feishuEditRuleIssue, sectionCopies, type SectionCopy } from "./sessionSteps";
 import { shortcutApi } from "./shortcut";
 import { unlinkBug } from "./yunxiao";
 import AutomationLinks from "./AutomationLinks.vue";
@@ -24,7 +26,8 @@ const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue")
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const AutomationTransfer = defineAsyncComponent(() => import("./AutomationTransfer.vue"));
 const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; resumedLogin: [id: number] }>();
+const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
 const dialog = ref<HTMLDialogElement>();
 const { hint: aiHint, refreshAi, ready: aiReady } = provideAutomationAi();
 const unavailable = ref(false);
@@ -96,7 +99,7 @@ const tableCopies = computed(() => {
   return copies;
 });
 const permissionFailure = computed(() => state.value?.runs.find(run => run.permissionDenied));
-const inputChoice = shallowRef<{ run: Run; mode: InputMode }>();
+const foregroundChoice = shallowRef<Run>();
 const windowFocused = ref(document.hasFocus());
 const loadingApprovals = ref(false);
 // A returning click can precede the list reply or a fresh desktop check.
@@ -104,19 +107,53 @@ const loadingApprovals = ref(false);
 const rechecking = shallowRef(new Set<number>());
 const waiting = shallowRef<{ run: Run; rule?: Rule; action: ApprovalAction; input?: InputMode }>();
 const checks = useApprovalChecks(state, (run, allowForeground) => {
-  const choice = inputChoice.value;
-  const lostInput = choice?.run.id === run.id && choice.mode === "foreground" && !allowForeground;
-  if (lostInput) inputChoice.value = undefined;
+  const lostInput = foregroundChoice.value?.id === run.id && !allowForeground;
+  if (lostInput) foregroundChoice.value = undefined;
   if (!rechecking.value.has(run.id) || lostInput || checks.current(run)?.error) guard();
   if (waiting.value?.run.id === run.id && !loadingApprovals.value) finishApproval();
 });
 function runRule(run: Run) {
   return state.value?.rules.find(r => r.id === run.ruleId && r.taskId === run.taskId);
 }
+function canContinue(run: Run) {
+  if (!(run.status === "failed" && run.canResume === true) && !(run.status === "unknown" && run.canReconcile === true)) return false;
+  const rule = runRule(run);
+  const owner = task(run.taskId);
+  return !!rule?.enabled && !!owner && (!owner.completed || rule.trigger === "complete") && !disabledRule(run);
+}
+function stepProgress(run: Run) {
+  // Old receipts may predate a change to the rule. Only a current run or
+  // a checked checkpoint can safely use today's step count.
+  const current = ["queued", "pending", "approved", "running", "watching"].includes(run.status)
+    || run.canResume || run.canReconcile;
+  const total = current ? runRule(run)?.steps.length : undefined;
+  const position = "第 " + (run.stepIndex + 1) + " 步";
+  return total && total > 1 && total > run.stepIndex ? position + " / 共 " + total + " 步" : position;
+}
+function continueRun(run: Run, event: MouseEvent) {
+  if (event.detail > 1 || blocked.value || waiting.value || loadingApprovals.value || tab.value !== "runs"
+    || !state.value?.runs.includes(run) || !canContinue(run)) return;
+  const message = run.canReconcile
+    ? "已请求核对原表，复用上次数据。请确认差异后再写入。"
+    : `已请求从第 ${run.stepIndex + 1} 步继续。重新预检后需再次确认。`;
+  void write(() => automation.resume(run), message);
+}
+function resumedLogin(id: number) {
+  emit("resumedLogin", id);
+  notice.value = "已请求继续云效操作。重新核对后仍需确认写入。";
+  guard();
+  refresh();
+}
 function disabledRule(run: Run) {
   const rule = runRule(run);
   if (!rule) return "";
   const step = rule.steps[run.stepIndex];
+  if (step && isFeishuEdit(step.kind)) {
+    if (run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim())
+      return "请重新核对飞书表格操作和预览。";
+    const problem = feishuEditRuleIssue(rule) || feishuEditIssue(step);
+    if (problem) return problem;
+  }
   if (step?.kind === "yunxiaoEdit") {
     if (rule.trigger !== "manual" || rule.offsetMinutes !== 0 || run.waitingForFocus
       || typeof run.detail !== "string" || !run.detail.trim()) return "请重新核对云效操作和预览。";
@@ -190,15 +227,16 @@ function cancel() {
 }
 function sameApproval(a: Run, b: Run) {
   return a.id === b.id && a.ruleId === b.ruleId && a.taskId === b.taskId && a.stepIndex === b.stepIndex
-    && a.detail === b.detail && a.waitingForFocus === b.waitingForFocus && a.foregroundAvailable === b.foregroundAvailable
+    && a.detail === b.detail && a.requiresForeground === b.requiresForeground && a.waitingForFocus === b.waitingForFocus && a.foregroundAvailable === b.foregroundAvailable
     && a.backgroundOnlyAvailable === b.backgroundOnlyAvailable && a.flowOffer?.token === b.flowOffer?.token
     && a.flowOffer?.steps.length === b.flowOffer?.steps.length
     && (!a.flowOffer || a.flowOffer.steps.every((line, i) => line === b.flowOffer?.steps[i]));
 }
 function approvalsChanged(previous: Run[], current: Run[]) {
-  const before = previous.filter(run => run.status === "pending");
-  const after = current.filter(run => run.status === "pending");
-  return after.length !== before.length || after.some((run, i) => !sameApproval(run, before[i]));
+  const actionable = (run: Run) => run.status === "pending" || run.canResume || run.canReconcile;
+  const before = previous.filter(actionable);
+  const after = current.filter(actionable);
+  return after.length !== before.length || after.some((run, i) => run.status !== before[i].status || !sameApproval(run, before[i]));
 }
 async function load(review = false) {
   waiting.value = undefined;
@@ -223,10 +261,10 @@ async function load(review = false) {
         // A new approval can appear under the click that brought us back.
         const changed = tab.value === "runs" && (!state.value || approvalsChanged(state.value.runs, result.runs));
         if (changed) guard();
-        const choice = inputChoice.value;
-        if (choice && (!result.runs.some(selectedInput)
-          || (loadingApprovals.value && (choice.run.flowOffer || choice.mode === "backgroundOnly")))) {
-          inputChoice.value = undefined;
+        const choice = foregroundChoice.value;
+        if (choice && (!result.runs.some(run => selectedInput(run) === "foreground")
+          || (loadingApprovals.value && choice.flowOffer))) {
+          foregroundChoice.value = undefined;
           guard();
         }
         state.value = result;
@@ -271,7 +309,7 @@ function onWindowFocus() {
 function select(value: Tab) {
   if (busy.value || dirty.value || deleting.value) return;
   if (tab.value !== value) {
-    inputChoice.value = undefined;
+    foregroundChoice.value = undefined;
     showCredentials.value = !canChooseBrowser;
   }
   tab.value = value;
@@ -313,7 +351,7 @@ function restoreDraft() {
   tab.value = parked.value.tab;
   parked.value = undefined;
   profile.value = undefined;
-  inputChoice.value = undefined;
+  foregroundChoice.value = undefined;
   edit(expected, initial, compose, draft, canBind);
   dirty.value = true;
   guard();
@@ -381,8 +419,9 @@ async function useBuiltin(kind: Builtin, event: MouseEvent) {
   create({ ...makeRule(null), ...draft });
   guard();
 }
-function opensDocument(rule: Rule) {
-  return rule.trigger === "manual" && rule.steps.some(step => step.kind === "feishuDocument" && step.via === "chrome");
+function previewsDocument(rule: Rule) {
+  return rule.trigger === "manual" && rule.steps.some(step =>
+    step.via === "chrome" && (step.kind === "feishuDocument" || isFeishuEdit(step.kind)));
 }
 function create(template?: Rule, prompt?: string) {
   const subject = props.taskId ? task(props.taskId) : null;
@@ -497,24 +536,36 @@ function runYunxiao(rule: Rule, event: MouseEvent) {
 }
 function canUseInput(run: Run, mode: InputMode) {
   if (run.status !== "pending" || run.waitingForFocus || typeof run.detail !== "string") return false;
-  if (runRule(run)?.steps[run.stepIndex]?.kind === "yunxiaoEdit") return false;
+  const kind = runRule(run)?.steps[run.stepIndex]?.kind;
+  if (kind && kind !== "appFill") return false;
   return mode === "backgroundOnly" ? run.backgroundOnlyAvailable === true
     : run.foregroundAvailable === true && checks.current(run)?.foreground !== false;
 }
-function selectedInput(run: Run) {
-  const choice = inputChoice.value;
-  if (choice && sameApproval(choice.run, run) && canUseInput(run, choice.mode)) return choice.mode;
+function selectedInput(run: Run): InputMode | undefined {
+  if (foregroundChoice.value && sameApproval(foregroundChoice.value, run) && canUseInput(run, "foreground"))
+    return "foreground";
+  if (canUseInput(run, "backgroundOnly")) return "backgroundOnly";
 }
-function toggleInput(run: Run, mode: InputMode) {
-  if (approvalBlocked(run) || !state.value?.runs.includes(run) || !canUseInput(run, mode)) return;
-  inputChoice.value = selectedInput(run) === mode ? undefined : { run, mode };
+function toggleForeground(run: Run) {
+  if (approvalBlocked(run) || !state.value?.runs.includes(run) || !canUseInput(run, "foreground")) return;
+  foregroundChoice.value = selectedInput(run) === "foreground" ? undefined : run;
   guard();
+}
+function foregroundAction(run: Run) {
+  const kind = runRule(run)?.steps[run.stepIndex]?.kind;
+  return run.requiresForeground === true || !!(kind && desktopStep(kind)?.foreground);
 }
 function confirmationLabel(run: Run) {
   if (selectedInput(run) === "foreground") return "确认前台输入";
-  switch (runRule(run)?.steps[run.stepIndex]?.kind) {
+  const kind = runRule(run)?.steps[run.stepIndex]?.kind;
+  if (kind === "openUrl") return "确认打开网页";
+  if (foregroundAction(run)) return kind === "feishuTable" ? "授权前台写入" : "确认前台操作";
+  switch (kind) {
     case "yunxiaoEdit": return "确认写入云效";
     case "session": return "确认发送并新建会话";
+    case "feishuSetCell":
+    case "feishuAppendCell":
+    case "feishuAddRow":
     case "feishuDocument":
     case "feishuTable": return "确认写入飞书";
     default: return "确认执行";
@@ -539,7 +590,7 @@ function finishApproval() {
   if (action !== "skip" && checks.current(current)?.pending) return;
   waiting.value = undefined;
   if (action !== "skip" && approvalBlocked(current)) return;
-  inputChoice.value = undefined;
+  foregroundChoice.value = undefined;
   // The refreshed card owns the decision status, including fast completions.
   void write(() => automation.decide(run, action, input));
 }
@@ -577,7 +628,7 @@ function onKeyup(event: KeyboardEvent) {
 function show() {
   const el = dialog.value;
   if (!el || el.open) return;
-  inputChoice.value = undefined;
+  foregroundChoice.value = undefined;
   try { el.showModal(); }
   catch { unavailable.value = true; return; }
   unavailable.value = !el.open;
@@ -683,6 +734,9 @@ onBeforeUnmount(() => {
           <button v-for="(name, id) in tabs" type="button" :key="id" :aria-pressed="tab===id"
             :disabled="busy || dirty || !!deleting" @click="select(id)">{{ name }}</button>
         </nav>
+        <YunxiaoLoginPrompt v-if="tab==='runs' && state && !discarding && !unavailable && !readFailed"
+          ref="loginPrompt" :listing="state" :tasks="tasks" :disabled="blocked || !!waiting || loadingApprovals"
+          @resumed="resumedLogin" @refresh="refresh()" @changed="guard"/>
         <p v-if="readingPlugins && !plugins" role="status">正在读取插件状态…</p>
         <AutomationPlugins v-else-if="tab==='plugins'" :plugins="plugins"
           :disabled="blocked || readingPlugins" @toggle="togglePlugin"/>
@@ -708,9 +762,18 @@ onBeforeUnmount(() => {
             <button class="primary" type="button" :disabled="blocked" @click="create()">添加操作</button>
           </div>
           <article v-for="run in state.runs" :key="run.id" :class="{ pending: run.status==='pending' }">
-            <div class="line"><strong>{{ run.name }}</strong><span>{{ statuses[run.status] }}</span></div>
+            <div class="line"><strong>{{ run.name }}</strong><span role="status" :class="{ failed: run.status==='failed', unknown: run.status==='unknown' }">{{ statuses[run.status] }}</span></div>
             <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
-            <p>{{ run.scheduledAt }} · 第 {{ run.stepIndex+1 }} 步</p>
+            <p>{{ run.scheduledAt }} · {{ stepProgress(run) }}</p>
+            <p v-if="run.reason && (run.status==='failed' || run.status==='unknown')" class="run-reason">
+              <strong>{{ run.status==='failed' ? '失败原因' : '需核对的原因' }}</strong> {{ run.reason }}
+            </p>
+            <p v-if="run.status==='unknown'" class="warning">{{ run.canReconcile && canContinue(run)
+              ? "可能已部分写入。请先核对原表。续填沿用上次行数据，不再调用模型。重新核对差异并确认后才会写入。"
+              : "操作可能已经生效，请先核对目标中的实际结果。不会自动重试。" }}</p>
+            <p v-if="run.status==='succeeded' && !run.output && !run.detail">本步已完成，未返回其他内容。</p>
+            <p v-if="run.status==='pending' && runRule(run)?.steps[run.stepIndex]?.kind==='openUrl'" class="warning">仅本次授权打开网页，Chrome 可能切到前台。</p>
+            <p v-else-if="run.status==='pending' && foregroundAction(run)" class="warning">确认后将操作前台窗口，可能切换应用或移动指针。仅授权本次。</p>
             <p v-if="run.status==='pending' && runRule(run)?.steps[run.stepIndex]?.kind==='yunxiaoEdit'" class="warning">
               请核对 Chrome 中的工作项和字段值。仅授权这一步，后续写入需再次确认。
             </p>
@@ -720,7 +783,13 @@ onBeforeUnmount(() => {
             <div v-else-if="checks.current(run)?.error" class="check-error" role="alert">{{ checks.current(run)?.error }}</div>
             <div v-else-if="waiting?.run.id===run.id" class="notice" role="status">正在核对本次确认…</div>
             <div v-else-if="checks.current(run)?.pending && !rechecking.has(run.id)" class="notice" role="status">正在核对当前窗口和控件…</div>
-            <div v-if="run.detail && !run.waitingForFocus" class="output">{{ checks.display(run, task(run.taskId)?.title) }}</div>
+            <template v-if="run.detail && !run.waitingForFocus">
+              <details v-if="(run.status==='failed' || run.status==='unknown') && run.reason && run.detail!==run.reason">
+                <summary>查看执行详情</summary>
+                <div class="output">{{ run.detail }}</div>
+              </details>
+              <div v-else-if="(run.status!=='failed' && run.status!=='unknown') || !run.reason" class="output">{{ checks.display(run, task(run.taskId)?.title) }}</div>
+            </template>
             <p role="alert" v-if="run.status==='pending' && disabledRule(run)">{{ disabledRule(run) }}</p>
             <AutomationPermission v-if="plugins?.desktop && run === permissionFailure" failed-run />
             <div v-if="run.output && run.detail!==run.output" class="output">{{ run.output }}</div>
@@ -730,24 +799,24 @@ onBeforeUnmount(() => {
               <p v-else class="warning">行格式不匹配或包含公式等不安全内容，已停用复制。</p>
             </template>
             <button type="button" v-else-if="run.output" @click="copy(run.output)">复制结果</button>
+            <footer v-if="canContinue(run) && loginPrompt?.active?.id!==run.id">
+              <button v-if="run.loginRequired" type="button" :disabled="blocked || !!waiting || loadingApprovals"
+                @click="loginPrompt?.open(run)">处理登录</button>
+              <button v-else type="button" :disabled="blocked || !!waiting || loadingApprovals" @click="continueRun(run, $event)">
+                {{ run.canReconcile ? "核对原表再续填" : "从第 " + (run.stepIndex + 1) + " 步继续" }}
+              </button>
+            </footer>
             <template v-if="canUseInput(run, 'backgroundOnly') || canUseInput(run, 'foreground')">
-              <div class="input-options">
-                <label v-if="canUseInput(run, 'backgroundOnly')" class="checklabel">
-                  <input type="checkbox" :disabled="approvalBlocked(run)" :checked="selectedInput(run)==='backgroundOnly'"
-                    :aria-describedby="'input-'+run.id" @change="toggleInput(run, 'backgroundOnly')">
-                  仅后台，不请求聚焦
-                </label>
-                <label v-if="canUseInput(run, 'foreground')" class="checklabel">
+              <div v-if="canUseInput(run, 'foreground')" class="input-options">
+                <label class="checklabel">
                   <input type="checkbox" :disabled="approvalBlocked(run)" :checked="selectedInput(run)==='foreground'"
-                    :aria-describedby="'input-'+run.id" @change="toggleInput(run, 'foreground')">
+                    :aria-describedby="'input-'+run.id" @change="toggleForeground(run)">
                   仅本次前台输入
                 </label>
               </div>
               <p :id="'input-'+run.id">
                 <template v-if="selectedInput(run)==='foreground'">本次改用前台输入，仅执行当前步骤。确认后会切到目标窗口，仅在普通空文本框模拟输入，不会清空或自动补发。输入时请勿切窗或键入。完成后切回待办，保持标签页和接收人不变。</template>
-                <template v-else-if="selectedInput(run)==='backgroundOnly'">本次确认的填写都仅用后台。优先复用已有焦点，必要时在空框定位光标。不主动切窗，检测到切窗或无法核实时停止。</template>
-                <template v-else-if="canUseInput(run, 'foreground')">前台输入会切窗模拟按键，仅执行此步。</template>
-                <template v-else>仅后台模式遇到切窗会停止。</template>
+                <template v-else>默认后台填写，不主动请求聚焦或切窗。无法核对目标时停止。</template>
               </p>
             </template>
             <div v-if="run.flowOffer && selectedInput(run)!=='foreground'" :id="'flow-'+run.id" class="flow-preview">
@@ -799,7 +868,7 @@ onBeforeUnmount(() => {
             </div>
             <p v-if="rule.taskId">{{ task(rule.taskId)?.title || "原待办已移除" }}</p>
             <p>{{ triggerLabel(rule, task(rule.taskId)) }}</p>
-            <p v-if="opensDocument(rule)">执行时可在 Chrome 打开指定文档，追加正文前会单独确认。</p>
+            <p v-if="previewsDocument(rule) && !rule.steps.some(step => isFeishuEdit(step.kind))">请先在 Chrome 打开指定文档。后台核对原标签页，追加正文前会单独确认。</p>
             <template v-if="canRunYunxiaoTogether(rule)">
               <div :id="'yunxiao-'+rule.id" class="flow-preview">
                 <strong>本次将通过 Chrome 按顺序写入以下 {{ rule.steps.length }} 项</strong>
@@ -809,15 +878,18 @@ onBeforeUnmount(() => {
                     {{ index + 1 }}. {{ yunxiaoEditFieldLabel(step.field) }}<template v-if="step.field==='effort'"> · 登记日 {{ step.target }}</template>：<span class="output">{{ step.text }}</span>
                   </li>
                 </ol>
+                <p v-if="rule.steps.some(mayFillGoal)">若原描述首行只有「目标：」，则补全该行。否则追加到末尾。</p>
                 <p v-if="rule.steps.some(step => step.field==='comment')" class="warning">评论将公开发布，可能通知相关人员。</p>
-                <p>本次授权后不再逐步确认。若要逐步确认，请选「手动执行」。</p>
+                <p>请先在 Chrome 中打开指定工作项。本次授权后不再逐步确认。若要逐步确认，请选「手动执行」。</p>
               </div>
               <button v-if="!deleting && task(rule.taskId)?.completed===false" :key="JSON.stringify(rule)" type="button" class="primary"
                 :aria-describedby="'yunxiao-'+rule.id" :disabled="blocked" @click="runYunxiao(rule, $event)">授权并执行本次</button>
             </template>
             <template v-else>
-              <p v-if="rule.steps.some(step => step.kind==='yunxiaoEdit')">执行时可在 Chrome 打开云效工作项，每次写入前单独确认。</p>
+              <p v-if="rule.steps.some(step => step.kind==='yunxiaoEdit')">请先在 Chrome 中打开云效工作项。后台核对原标签页，每次写入前单独确认。</p>
               <p>{{ rule.steps.map(step => actions[step.kind]).join(' → ') }}</p>
+              <p v-if="rule.steps.some(step => step.kind==='feishuTable' && step.via==='chrome')">请提前打开目标表格，后台仅复用原标签页。</p>
+              <p v-if="rule.steps.some(step => isFeishuEdit(step.kind))">{{ previewsDocument(rule) ? "请先在 Chrome 打开指定页面。" : "" }}手动执行时定位表格并预览差异，确认后才写入。</p>
             </template>
             <AutomationFixedCells v-if="rule.taskId && rule.steps.length===1 && rule.steps[0].kind==='feishuTable' && rule.steps[0].text"
               :rule="rule" :disabled="blocked || !!deleting" @copy="copy"/>
@@ -839,9 +911,9 @@ onBeforeUnmount(() => {
               </template>
               <template v-else>
                 <button v-if="rule.enabled && task(rule.taskId)?.completed===false" type="button" :disabled="blocked || !!deleting || !!pluginIssue(plugins, rule.steps)" @click="start(rule, $event)">
-                  {{ checkingRuleId===rule.id ? "预检中…" : opensDocument(rule) ? "打开并预览" : "手动执行" }}
+                  {{ checkingRuleId===rule.id ? "预检中…" : previewsDocument(rule) ? "后台预览" : "手动执行" }}
                 </button>
-                <button type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
+                <button v-if="!rule.steps.some(step => isFeishuEdit(step.kind))" type="button" :disabled="blocked || !!deleting" @click="edit(null, makeRule(null,rule))">存为模板</button>
               </template>
               <button type="button" class="danger" :disabled="blocked || !!deleting" @click="requestDelete(rule, $event)">删除</button>
             </div>
@@ -912,6 +984,9 @@ article p.warning { color: var(--warning); }
 .line span { flex: none; color: var(--muted); font-size: 12px; }
 article.pending { border: 1px solid var(--selection-border); border-radius: var(--radius-group); padding: 9px; }
 .pending .line span { color: var(--brand-ink); font-weight: 600; }
+.line .failed { color: var(--danger); }
+.line .unknown { color: var(--warning); }
+.actions-center article p.run-reason { background: var(--error-surface); color: var(--danger); border-radius: var(--radius-group); padding: 7px; white-space: pre-wrap; user-select: text; }
 .input-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .input-options .checklabel { gap: 3px; font-size: 12px; }
 .input-options input { margin: 0; }

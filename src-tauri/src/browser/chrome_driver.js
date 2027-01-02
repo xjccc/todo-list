@@ -4,7 +4,7 @@ ObjC.import("AppKit");
 
 const pageURL = /^https:\/\/[a-z0-9-]{1,128}\.feishu\.cn\/wiki\/[A-Za-z0-9_-]{1,128}$/;
 const documentURL = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.feishu\.cn\/(?:wiki|docx)\/[A-Za-z0-9_-]{1,128}$/;
-const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(?:bug|task)\/[a-zA-Z0-9_-]{1,128}$/;
+const workItemURL = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(?:bug|task|req)\/[a-zA-Z0-9_-]{1,128}$/;
 // Rust has already canonicalized the public HTTPS URL. Require an authority
 // without credentials or a custom port, and keep the entire path/query/hash.
 const linkURL = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^\s\\\x00-\x1f\x7f]*$/;
@@ -29,6 +29,10 @@ function request() {
   }
   if (r && r.op === "check") return Object.keys(r).every(k => k === "op" || k === "browser") ? r : null;
   if (!r || typeof r.url !== "string") return null;
+  // Only an explicit main-window login request may reveal an existing
+  // Yunxiao tab. No page script, alternate browser or new tab is accepted.
+  if (r.op === "login") return r.site === "yunxiao" && workItemURL.test(r.url)
+    && Object.keys(r).every(key => ["op","site","url"].includes(key)) ? r : null;
   if (r.background !== undefined &&
       (r.background !== true || r.site !== "yunxiao" || r.op !== "open" || r.allowOpen !== true)) return null;
   if (r.pinnedPreview !== undefined &&
@@ -43,6 +47,8 @@ function request() {
   if (r.probe !== undefined && (r.probe !== true || r.op !== "read" || !r.site)) return null;
   if (r.site === "yunxiao") {
     if (!workItemURL.test(r.url) || !["open", "read", "write"].includes(r.op)) return null;
+    if (r.url.split("/").slice(-2)[0] === "req"
+        && (r.browser !== undefined || r.pinnedPreview || r.probe || (r.op === "open" && r.allowOpen !== false))) return null;
   } else if (r.site === "feishuDocument") {
     if (!documentURL.test(r.url) || r.probe !== undefined) return null;
     if (r.op === "open") {
@@ -61,7 +67,8 @@ function request() {
     return typeof r.tab === "string" && binding.test(r.tab) && typeof r.code === "string" && r.code.trim() ? r : null;
   }
   if (r.op === "open") {
-    if (r.allowOpen !== undefined && typeof r.allowOpen !== "boolean") return null;
+    // A missing permission must never mean "create a tab".
+    if (typeof r.allowOpen !== "boolean") return null;
     return r.tab == null && r.code == null ? r : null;
   }
   if ((r.op === "read" || r.op === "write" || r.op === "select" || r.op === "grid") && typeof r.tab === "string" && binding.test(r.tab)
@@ -699,16 +706,18 @@ function dispatch(r) {
   const discovery = chromeProcess();
   if (discovery.error) return discovery;
   const targets = discovery.targets;
-  const front = r.background || r.pinnedPreview ? frontPID() : null;
+  const reuseOnly = r.op === "open" && r.allowOpen === false && r.site !== "link";
+  const front = r.background || r.pinnedPreview || reuseOnly ? frontPID() : null;
   // The wiki/grid adapters also control native selection. Keep their stricter
   // single-process and ordinary-window contract.
   const wiki = r.op !== "check" && (!r.site || r.site === "feishuDocument");
   if (wiki && targets.length !== 1) return { error: "检测到多个 Google Chrome 主进程，请只保留要使用的浏览器实例" };
+  if (r.op === "login" && targets.length !== 1) return {error:"请在原 Chrome 窗口登录云效，再回到待办继续"};
   if (r.tab && !targets.some(target => r.tab.startsWith(target.pid + "/"))) return changed;
   mark("windows");
   const pinned = r.pinnedPreview ? r.tab : r.tabAnchor;
   const allowPartial = r.background && !pinned && !r.windowAnchor;
-  const scan = inventory(targets, pinned, wiki, allowPartial);
+  const scan = inventory(targets, pinned, wiki || r.op === 'login', allowPartial);
   if (scan.error) return scan;
   const { windows, issue } = scan;
   if (r.op === "check") return { result: "ready" };
@@ -730,8 +739,11 @@ function dispatch(r) {
   }
   let opened = false;
   if (!match) {
-    if (r.site === "feishuDocument" && r.op === "open" && !r.allowOpen)
-      return { error: "请在 Chrome 打开相同地址的飞书文档后重新预览" };
+    if (r.op === "login") return {error:"请在 Chrome 登录并打开原工作项，再回到待办继续"};
+    if (reuseOnly) {
+      const page = r.site === "yunxiao" ? "云效工作项" : "飞书页面";
+      return { error: "未找到相同地址的" + page + "。请先在 Chrome 普通窗口打开该链接，再从本步继续" };
+    }
     if (r.site === "link" && r.op === "open") return { error: "请先在 Chrome 普通窗口打开与输入完全一致的链接，再确认读取" };
     if (r.op !== "open" || r.allowOpen === false || boundCompletion) return changed;
     if (!choice && windows.length !== 1) return { error: "Chrome 有多个窗口，请在目标窗口手动打开准确的链接" };
@@ -770,6 +782,19 @@ function dispatch(r) {
     return { error: "多开 Chrome 时需保留原授权的工作项标签页，未更新云效" };
   }
   if (gainedFocus(front, pid)) return focusChanged;
+  if (r.op === "login") {
+    const tabs = match.win.tabs();
+    if (chromeId(tabs[match.tabIndex-1].id()) !== chromeId(match.tab.id()) || match.tab.url() !== r.url) return changed;
+    match.win.activeTabIndex = match.tabIndex;
+    const same = () => !targetError(targets,match.win) && match.win.activeTabIndex() === match.tabIndex
+      && chromeId(match.win.activeTab().id()) === chromeId(match.tab.id()) && match.tab.url() === r.url;
+    if (!same()) return changed;
+    if (windows.length > 1 && windows[0].id !== match.id) match.win.index = 1;
+    const first = () => chromeId(match.chrome.windows()[0].id()) === match.id;
+    if (!same() || !first()) return changed;
+    match.chrome.activate();
+    return same() && first() ? {tab, opened:false} : changed;
+  }
   if (r.op === "open") return { tab, opened };
   if (tab !== r.tab) return changed;
   const sheetCommand = r.op === "sheetFocus" || r.op === "sheetCopy";

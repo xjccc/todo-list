@@ -73,7 +73,7 @@ impl Layout {
 #[derive(Serialize)]
 pub(super) struct Sheet {
     revision: u64,
-    cells: Vec<Vec<Value>>,
+    pub(super) cells: Vec<Vec<Value>>,
     lists: Vec<Dropdown>,
     merged: Vec<bool>,
 }
@@ -95,8 +95,15 @@ pub(super) struct Write {
     pub cells: Vec<String>,
 }
 
-fn column(index: usize) -> char {
-    (b'A' + index as u8) as char
+pub(super) fn column(mut index: usize) -> String {
+    let mut result = String::new();
+    loop {
+        result.insert(0, (b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            return result;
+        }
+        index = index / 26 - 1;
+    }
 }
 
 impl Write {
@@ -121,8 +128,19 @@ impl Write {
 }
 
 pub(super) fn read(api: &impl Api, target: &Target, width: usize) -> Result<Sheet> {
+    read_range(api, target, 1, width)
+}
+
+// In the original section-based layout A is a label, not a writable column.
+// An ordinary table may instead have an editable field in A.
+pub(super) fn read_range(
+    api: &impl Api,
+    target: &Target,
+    first_data_col: usize,
+    last_col: usize,
+) -> Result<Sheet> {
     let base = format!("/open-apis/sheets/v2/spreadsheets/{}", target.book);
-    let range = format!("{}!A1:{}{}", target.id, column(width), target.rows);
+    let range = format!("{}!A1:{}{}", target.id, column(last_col), target.rows);
     let response = api.call(
         "GET",
         &format!("{base}/values/{range}"),
@@ -141,7 +159,7 @@ pub(super) fn read(api: &impl Api, target: &Target, width: usize) -> Result<Shee
     }
     let cells: Vec<Vec<Value>> = serde_json::from_value(payload["values"].clone())
         .map_err(|_| "飞书表格没有可读取的单元格")?;
-    if cells.len() != target.rows || cells.iter().any(|r| r.len() != width + 1) {
+    if cells.len() != target.rows || cells.iter().any(|r| r.len() != last_col + 1) {
         return Err("飞书返回的单元格不完整，无法核实空行".into());
     }
     let read_lists = |area: &str| -> Result<Vec<Dropdown>> {
@@ -168,7 +186,7 @@ pub(super) fn read(api: &impl Api, target: &Target, width: usize) -> Result<Shee
     // there are several possible lists, only allow a value valid for all.
     if lists.iter().any(|l| l.ranges.is_empty()) {
         lists.clear();
-        for pos in 1..=width {
+        for pos in first_data_col..=last_col {
             let col = column(pos);
             let area = format!("{}!{col}1:{col}{}", target.id, target.rows);
             for mut list in read_lists(&area)? {
@@ -185,7 +203,7 @@ pub(super) fn read(api: &impl Api, target: &Target, width: usize) -> Result<Shee
     lists.sort_unstable_by(|a, b| a.ranges.cmp(&b.ranges));
     let mut merged = vec![false; target.rows];
     for m in &target.merges {
-        if m.end_column_index > 1 && m.start_column_index <= width {
+        if m.end_column_index > first_data_col && m.start_column_index <= last_col {
             merged[m.start_row_index..m.end_row_index].fill(true);
         }
     }
@@ -233,7 +251,7 @@ pub(super) fn date(text: &str) -> Option<Date> {
     .ok()
 }
 
-fn matches(cell: &Value, expected: &str) -> bool {
+pub(super) fn matches(cell: &Value, expected: &str) -> bool {
     if expected.is_empty() {
         return blank(cell);
     }
@@ -266,7 +284,7 @@ fn cell_address(s: &str) -> Option<(usize, usize)> {
 }
 
 impl Dropdown {
-    fn validate(&self, tab: &str, index: usize, values: &[String]) -> Result<()> {
+    fn validate(&self, tab: &str, index: usize, offset: usize, values: &[String]) -> Result<()> {
         let err = "无法核实飞书下拉选项的适用范围";
         if self.data_validation_type != "list" || self.ranges.is_empty() {
             return Err(err.into());
@@ -284,12 +302,12 @@ impl Dropdown {
             }
             for (j, value) in values.iter().enumerate() {
                 if !value.is_empty()
-                    && (start..=end).contains(&(j + 2))
+                    && (start..=end).contains(&(offset + j + 1))
                     && !self.condition_values.contains(value)
                 {
                     return Err(format!(
                         "{}{} 的内容不在飞书下拉选项中，未写入",
-                        column(j + 1),
+                        column(offset + j),
                         index + 1
                     ));
                 }
@@ -300,6 +318,19 @@ impl Dropdown {
 }
 
 impl Sheet {
+    pub(super) fn validate_values(
+        &self,
+        tab: &str,
+        row: usize,
+        col: usize,
+        values: &[String],
+    ) -> Result<()> {
+        for list in &self.lists {
+            list.validate(tab, row, col, values)?;
+        }
+        Ok(())
+    }
+
     fn sections(&self, layout: &Layout) -> Result<Vec<(usize, usize)>> {
         let mut header = None;
         let mut sections = Vec::new();
@@ -421,9 +452,7 @@ impl Sheet {
                 let index = free
                     .next()
                     .ok_or_else(|| format!("「{name}」可核实的空行不足，未写入"))?;
-                for list in &self.lists {
-                    list.validate(tab, index, cells)?;
-                }
+                self.validate_values(tab, index, 1, cells)?;
                 lines.push(format!(
                     "{name} · 第 {} 行新增 {}",
                     index + 1,
@@ -448,6 +477,10 @@ impl Sheet {
                 }
             }
         }
+        self.contents_hash()
+    }
+
+    pub(super) fn contents_hash(&self) -> String {
         super::fingerprint(json!([self.cells, self.lists]))
     }
 

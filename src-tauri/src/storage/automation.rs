@@ -3,8 +3,11 @@
 use super::*;
 #[path = "flow_grants.rs"]
 mod flow_grants;
+#[path = "automation_resume.rs"]
+mod resume;
 use crate::automation_plan::{Kind, Rule, Step, Trigger};
 use crate::plugins::{Plugins, SETTING};
+pub(super) use resume::init_resume;
 
 // Keep v6 queued rows cancellable by all existing triggers. Ordinary queued
 // work has no next_poll. This wake condition is never a pipeline timestamp.
@@ -21,6 +24,18 @@ enum Decision {
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     pub id: i64,
+    #[serde(skip)]
+    occurrence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_resume: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub login_required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_reconcile: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub requires_foreground: bool,
     rule_id: String,
     task_id: String,
     name: String,
@@ -72,6 +87,12 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         && crate::desktop_actions::permission_failure(&mut detail);
     Ok(Run {
         id: row.get("id")?,
+        occurrence: row.get("occurrence")?,
+        reason: None,
+        can_resume: false,
+        login_required: false,
+        can_reconcile: false,
+        requires_foreground: false,
         rule_id: row.get("rule_id")?,
         task_id: row.get("task_id")?,
         name: row.get("name")?,
@@ -126,13 +147,6 @@ impl Store {
              WHEN NEW.stopped=1 OR NEW.status IN ('failed','cancelled','skipped','unknown','pending') BEGIN
                  DELETE FROM edit_grants WHERE rule_id=NEW.rule_id AND occurrence=NEW.occurrence;
              END;
-             CREATE TEMP TABLE document_opens(
-                 rule_id TEXT, occurrence TEXT, step_index INTEGER,
-                 PRIMARY KEY(rule_id,occurrence,step_index));
-             CREATE TEMP TRIGGER clear_document_opens AFTER UPDATE ON main.automation_runs
-             WHEN NEW.stopped=1 OR NEW.status IN ('failed','cancelled','skipped','unknown') BEGIN
-                 DELETE FROM document_opens WHERE rule_id=NEW.rule_id AND occurrence=NEW.occurrence;
-             END;
              CREATE TEMP TABLE grid_approvals(id INTEGER PRIMARY KEY);
              CREATE TEMP TRIGGER clear_grid_approval AFTER UPDATE ON main.automation_runs
              WHEN NEW.stopped=1 OR NEW.status NOT IN ('pending','approved','running') BEGIN
@@ -155,17 +169,49 @@ impl Store {
             .map(|r| json(serde_json::from_str(&db(r)?)))
             .collect::<Result<Vec<Rule>>>()?;
         let mut recent = db(self.connection.prepare(
-            "SELECT *, status='pending' AND EXISTS(
+            "SELECT automation_runs.*, f.reason, m.reconcile,
+                status='pending' AND EXISTS(SELECT 1 FROM grid_approvals g WHERE g.id=automation_runs.id) AS needs_front,
+                status='pending' AND EXISTS(
                 SELECT 1 FROM input_approvals i WHERE i.id=automation_runs.id
                 AND i.detail=automation_runs.detail AND i.foreground IS NULL
             ) AS foreground_available FROM automation_runs
+            LEFT JOIN automation_failures f ON f.run_id=automation_runs.id
+            LEFT JOIN automation_resume m ON m.run_id=automation_runs.id
             WHERE status IN ('pending','queued','approved','running','watching')
                OR id IN (SELECT id FROM automation_runs ORDER BY id DESC LIMIT 100)
+               OR id IN (SELECT run_id FROM automation_results)
             ORDER BY (status='pending') DESC, id DESC",
         ))?;
-        let mut runs: Vec<Run> = db(db(recent.query_map([], read_run))?.collect())?;
-        for run in runs.iter_mut().filter(|run| run.status == "pending") {
-            flow_grants::describe(&self.connection, run)?;
+        let mut runs: Vec<Run> = db(db(recent.query_map([], |row| {
+            let mut run = read_run(row)?;
+            run.requires_foreground = row.get("needs_front")?;
+            run.reason = row.get("reason")?;
+            if let Some(reason) = &mut run.reason {
+                crate::desktop_actions::permission_failure(reason);
+            }
+            match row.get::<_, Option<bool>>("reconcile")? {
+                Some(false) => run.can_resume = true,
+                Some(true) => run.can_reconcile = true,
+                None => {}
+            }
+            Ok(run)
+        }))?
+        .collect())?;
+        for run in &mut runs {
+            if run.status == "pending" {
+                flow_grants::describe(&self.connection, run)?;
+            }
+            if run.can_resume || run.can_reconcile {
+                let checked = self
+                    .resumable(run.id, run.can_reconcile)?
+                    .filter(|work| work.run.detail == run.detail);
+                if let Some(work) = checked {
+                    run.login_required = work.run.login_required;
+                } else {
+                    run.can_resume = false;
+                    run.can_reconcile = false;
+                }
+            }
         }
         Ok(Listing {
             rules,
@@ -221,6 +267,7 @@ impl Store {
         // The page determines the delivery mode only during preparation.
         // Revoke just the grids, leaving direct HTML table writes independent.
         if expected.desktop && !plugins.desktop {
+            db(tx.execute("DELETE FROM automation_resume WHERE needs_desktop=1", []))?;
             db(tx.execute(
                 "UPDATE automation_runs SET stopped=1,
                 status=CASE WHEN status='running' THEN 'running' ELSE 'skipped' END,
@@ -233,7 +280,8 @@ impl Store {
             let mut active = db(tx.prepare(
                 "SELECT DISTINCT r.id,r.config FROM automation_rules r
                  JOIN automation_runs a ON r.id=a.rule_id WHERE a.stopped=0
-                 AND a.status IN ('queued','pending','approved','running','watching')",
+                 AND (a.status IN ('queued','pending','approved','running','watching')
+                   OR a.id IN (SELECT run_id FROM automation_resume))",
             ))?;
             let rules = db(active.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -244,6 +292,7 @@ impl Store {
                     continue;
                 };
                 if plugins.check(&rule.steps).is_err() || expected.check(&rule.steps).is_err() {
+                    db(tx.execute("DELETE FROM automation_resume WHERE rule_id=?1", [&id]))?;
                     db(tx.execute("UPDATE automation_runs SET stopped=1,
                         status=CASE status WHEN 'running' THEN 'running' WHEN 'watching' THEN 'unknown' ELSE 'skipped' END,
                         detail=detail||char(10)||'插件已停用，已发出的请求无法撤回，不再继续'
@@ -384,10 +433,6 @@ impl Store {
             "INSERT INTO edit_grants(rule_id,occurrence,digest,expires) VALUES(?1,?2,?3,unixepoch()+300)",
             params![rule.id, occurrence, digest],
         ))?;
-        db(tx.execute(
-            "INSERT INTO document_opens VALUES(?1,?2,0)",
-            params![rule.id, occurrence],
-        ))?;
         Ok(())
     }
 
@@ -399,37 +444,7 @@ impl Store {
         {
             return Err("操作已变化，请刷新并重新核对后执行".into());
         }
-        if expected.trigger != Trigger::Manual
-            || !expected.steps.iter().any(|s| {
-                s.kind == Kind::YunxiaoEdit || (s.kind == Kind::FeishuDocument && s.via.is_some())
-            })
-        {
-            return self.queue_manual(rule_id);
-        }
-        // This permission belongs to this click, never to the persisted rule.
-        let tx = db(self.connection.unchecked_transaction())?;
-        self.queue_manual(rule_id)?;
-        let first = tx.last_insert_rowid();
-        for (index, step) in expected.steps.iter().enumerate() {
-            if step.kind == Kind::YunxiaoEdit
-                || (step.kind == Kind::FeishuDocument && step.via.is_some())
-            {
-                let step_index = i64::try_from(index).map_err(|_| "操作步骤编号无效")?;
-                db(tx.execute(
-                    "INSERT INTO document_opens SELECT rule_id,occurrence,?2 FROM automation_runs WHERE id=?1",
-                    params![first, step_index],
-                ))?;
-            }
-        }
-        db(tx.commit())
-    }
-
-    pub(crate) fn take_document_open(&self, id: i64) -> Result<bool> {
-        db(self.connection.execute(
-            "DELETE FROM document_opens WHERE (rule_id,occurrence,step_index) IN
-             (SELECT rule_id,occurrence,step_index FROM automation_runs WHERE id=?1 AND status='queued' AND stopped=0)",
-            [id],
-        )).map(|count| count == 1)
+        self.queue_manual(rule_id)
     }
 
     pub fn queue_manual(&self, rule_id: &str) -> Result<()> {
@@ -531,7 +546,6 @@ impl Store {
             "DELETE FROM flow_grants;
              DELETE FROM input_approvals;
              DELETE FROM grid_approvals;
-             DELETE FROM document_opens;
              DELETE FROM edit_grants;
              UPDATE automation_runs SET status='unknown',detail=detail||char(10)||'上次执行中断，请核对外部结果，未自动重试'
              WHERE status='running';
@@ -797,7 +811,8 @@ impl Store {
         let run = &work.run;
         let approved = run.status == "approved";
         let late = !approved && run.step_index == 0 && run.scheduled_at.as_str() < now;
-        let confirmation = work.force_confirm || work.step().confirm || late;
+        let confirmation =
+            work.force_confirm || work.step().confirm || late || work.step().kind == Kind::OpenUrl;
         let fill = work.step().kind == Kind::AppFill && work.step().confirm;
         let available = fill && foreground_available;
         let refusal = if approved && detail != run.detail {
@@ -857,6 +872,9 @@ impl Store {
                 work.force_confirm
             ],
         ))?;
+        if count == 1 && dispatch && resume::reconcilable_table(work) {
+            resume::remember(&tx, work, true)?;
+        }
         if count == 1 && batch {
             db(tx.execute(
                 "UPDATE edit_grants SET next_step=next_step+1 WHERE (rule_id,occurrence) IN
@@ -888,13 +906,16 @@ impl Store {
     }
 
     pub fn end_action(&self, id: i64, status: &str, reason: &str, output: &str) -> Result<()> {
+        self.record_end(id, status, reason, output).map(drop)
+    }
+
+    fn record_end(&self, id: i64, status: &str, reason: &str, output: &str) -> Result<usize> {
         db(self.connection.execute(
             "UPDATE automation_runs SET status=?1,output=?2,
             detail=CASE WHEN detail='' THEN ?3 ELSE detail||char(10)||?3 END
             WHERE id=?4 AND status IN ('queued','approved','running','watching')",
             params![status, output, reason, id],
-        ))?;
-        Ok(())
+        ))
     }
 
     pub fn complete_linked(&mut self, work: &Work) -> Result<()> {

@@ -34,10 +34,21 @@ export interface BugStart {
 }
 
 // Reject alternate hosts, ports, credentials, escaped paths and query strings.
-export function yunxiaoType(value: string) {
-  const match = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(bug|task)\/[a-zA-Z0-9_-]{1,128}$/.exec(value);
+function workItemType(value: string) {
+  const match = /^https:\/\/devops\.aliyun\.com\/projex\/project\/[a-zA-Z0-9_-]{1,128}\/(bug|task|req)\/[a-zA-Z0-9_-]{1,128}$/.exec(value);
   if (!match) return;
-  return match[1] === "task" ? "任务" : "缺陷";
+  return match[1] === "task" ? "任务" : match[1] === "req" ? "需求" : "缺陷";
+}
+
+// Requirements have their own status workflow. Only explicit manual edits
+// accept their links. Pasting must never enroll them in task/bug sync.
+export function isYunxiaoEditUrl(value: string) {
+  return workItemType(value) !== undefined;
+}
+
+export function yunxiaoType(value: string) {
+  const kind = workItemType(value);
+  return kind === "需求" ? undefined : kind;
 }
 
 export function isBugUrl(value: string) {

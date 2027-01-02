@@ -87,7 +87,7 @@ fn check_control(driver: &impl Driver, kind: Kind, control: &Control) -> Result<
         Kind::AppFill => {
             let choice = super::input::choice(driver, control, None)?;
             if choice.method == super::FillMethod::FocusedValue {
-                return Ok("可定位空文本框，确认后还需核对应用内焦点");
+                return Ok("后台填写需核对应用内焦点，不主动切换窗口");
             }
             if choice.method == super::FillMethod::Insert {
                 return Ok("当前可后台插入，执行时会再次核对");

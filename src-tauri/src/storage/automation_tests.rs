@@ -531,7 +531,7 @@ fn permission_recovery_preserves_receipts_and_never_requeues_a_run() {
 }
 
 #[test]
-fn document_open_is_single_use_and_cannot_survive_recovery() -> Result<()> {
+fn document_recovery_never_reuses_an_approval_or_foreground_grant() -> Result<()> {
     for status in ["queued", "pending", "approved"] {
         let (mut store, mut rule) = fresh();
         let plugins = Plugins::read(&store)?;
@@ -552,8 +552,6 @@ fn document_open_is_single_use_and_cannot_survive_recovery() -> Result<()> {
         store.queue_checked(&rule.id, &rule)?;
         let initial = work(&store);
         if status != "queued" {
-            assert!(store.take_document_open(initial.run.id)?);
-            assert!(!store.take_document_open(initial.run.id)?);
             assert!(!store.authorize(&initial, "文档预览", START)?);
             if status == "approved" {
                 store.decide(initial.run.id, true)?;
@@ -562,8 +560,17 @@ fn document_open_is_single_use_and_cannot_survive_recovery() -> Result<()> {
         store.recover_actions()?;
         let restored = work(&store);
         assert_eq!(restored.run.status, "queued");
-        assert!(!store.take_document_open(restored.run.id)?);
-        assert!(!store.take_document_open(initial.run.id)?);
+        assert!(!restored.foreground && restored.grant.is_none() && restored.force_confirm);
+        assert!(!store.authorize(&restored, "文档预览", START)?);
+        if status != "queued" {
+            assert_ne!(restored.run.id, initial.run.id);
+            assert!(
+                store
+                    .decide_checked(initial.run.id, true, "文档预览")
+                    .is_err()
+            );
+        }
+        assert!(store.next_work()?.is_none());
     }
     Ok(())
 }
@@ -1280,7 +1287,6 @@ fn one_review_authorizes_only_this_same_item_run_and_never_replays() -> Result<(
     for index in 0..2 {
         let current = work(&store);
         assert_eq!(current.run.step_index, index);
-        assert_eq!(store.take_document_open(current.run.id)?, index == 0);
         store.bind_edit_page(&current, "1/2/3", "123")?;
         assert!(store.bind_edit_page(&current, "1/2/4", "123").is_err());
         assert!(store.bind_edit_page(&current, "1/2/3", "456").is_err());
@@ -1310,5 +1316,534 @@ fn one_review_authorizes_only_this_same_item_run_and_never_replays() -> Result<(
     db(store.connection.execute("DELETE FROM input_approvals", []))?;
     assert!(!store.authorize(&approved, "需重新确认", START)?);
     assert!(store.next_work()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn feishu_cell_edits_require_a_fresh_approval_and_never_run_as_a_template() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    let step: Step = serde_json::from_value(serde_json::json!({
+        "kind":"feishuSetCell","via":"chrome","url":"https://team.feishu.cn/wiki/demo",
+        "target":"张三","field":"状态","text":"已完成","confirm":true
+    }))
+    .unwrap();
+    rule.steps = vec![step.clone()];
+    assert!(rule.validate().is_err());
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    rule.validate()?;
+    let mut edited = rule.clone();
+    edited.steps.push(step);
+    assert!(edited.validate().is_err());
+    let mut template = rule.clone();
+    template.task_id.clear();
+    template.enabled = false;
+    assert!(template.validate().is_err());
+    let off = Plugins::read(&store)?;
+    assert!(off.check(&rule.steps).is_err());
+    let on = Plugins {
+        feishu: true,
+        ..off
+    };
+    store.update_plugins(off, on)?;
+    store.change_rule(None, Some(&rule), "")?;
+    for revoked in [false, true] {
+        store.queue_checked(&rule.id, &rule)?;
+        let queued = work(&store);
+        assert!(!store.authorize(&queued, "旧值 → 新值", DUE)?);
+        assert!(
+            store
+                .decide_checked(queued.run.id, true, "过期内容")
+                .is_err()
+        );
+        store.decide_checked(queued.run.id, true, "旧值 → 新值")?;
+        let approved = work(&store);
+        if revoked {
+            store.update_plugins(on, off)?;
+            store.update_plugins(off, on)?;
+            assert!(!store.authorize(&approved, "旧值 → 新值", DUE)?);
+        } else {
+            assert!(!store.authorize(&approved, "页面已变更 → 新值", DUE)?);
+        }
+        assert!(store.next_work()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_open_url_always_gets_a_fresh_confirmation() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.steps[0] = serde_json::from_value(serde_json::json!({
+        "kind":"openUrl","url":"https://example.org/","confirm":false
+    }))
+    .unwrap();
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_due(START)?;
+    let scheduled = work(&store);
+    assert!(!scheduled.force_confirm);
+    assert!(!store.authorize(&scheduled, "打开窗口", START)?);
+    assert!(store.next_work()?.is_none());
+    store.decide_checked(scheduled.run.id, true, "打开窗口")?;
+    let approved = work(&store);
+    assert!(store.authorize(&approved, "打开窗口", START)?);
+    Ok(())
+}
+
+#[test]
+fn failed_step_resumes_after_restart_without_replaying_completed_steps() -> Result<()> {
+    let path = crate::storage::tests::fresh_path();
+    let failure = {
+        let mut store = Store::open(&path)?;
+        let mut rule = fixture(&mut store);
+        rule.steps.push(
+            serde_json::from_value(serde_json::json!({
+                "kind":"draft","confirm":false,"text":"{{上一步.结果}}"
+            }))
+            .unwrap(),
+        );
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_due(START)?;
+        let first = work(&store);
+        assert!(store.authorize(&first, "之前的步骤", START)?);
+        store.succeed(&first, "先前已确认的结果")?;
+        let second = work(&store);
+        store.fail_before_dispatch(&second, "服务不可用\n请重新登录", "")?;
+        let run = store.automations()?.runs.remove(0);
+        assert_eq!(run.reason.as_deref(), Some("服务不可用\n请重新登录"));
+        let view = serde_json::to_value(&run).unwrap();
+        assert_eq!(view["canResume"], true);
+        assert!(view.get("canReconcile").is_none() && view.get("occurrence").is_none());
+        run
+    };
+    {
+        let mut store = Store::open(&path)?;
+        store.recover_actions()?;
+        assert!(store.next_work()?.is_none());
+        assert!(
+            store
+                .resume_action(failure.id, &failure.detail, true)
+                .is_err()
+        );
+        assert!(store.resume_action(failure.id, "旧错误", false).is_err());
+        store.resume_action(failure.id, &failure.detail, false)?;
+        assert!(
+            store
+                .resume_action(failure.id, &failure.detail, false)
+                .is_err()
+        );
+        let resumed = work(&store);
+        assert_eq!(resumed.run.step_index, 1);
+        assert_eq!(resumed.run.scheduled_at, START);
+        assert_ne!(resumed.run.id, failure.id);
+        assert!(resumed.force_confirm && !resumed.foreground && resumed.grant.is_none());
+        assert_eq!(resumed.previous, "先前已确认的结果");
+        assert!(!store.authorize(&resumed, "新的预览", START)?);
+        assert!(store.decide_checked(failure.id, true, "新的预览").is_err());
+        store.decide_checked(resumed.run.id, true, "新的预览")?;
+        let approved = work(&store);
+        assert!(store.authorize(&approved, "新的预览", START)?);
+        store.succeed(&approved, "已完成第二步")?;
+        let runs = store.automations()?.runs;
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].status, "succeeded");
+        assert_eq!(runs[1].id, failure.id);
+        assert_eq!(runs[1].status, "failed");
+        assert!(!runs[1].can_resume);
+        assert_eq!(runs[2].output, "先前已确认的结果");
+        assert!(store.next_work()?.is_none());
+    }
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+fn explicit_block_is_retryable_but_ordinary_and_uncertain_failures_are_not() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.steps[0] = input_step();
+    store.change_rule(None, Some(&rule), "")?;
+    for status in ["failed", "unknown", "blocked"] {
+        store.queue_manual(&rule.id)?;
+        let queued = work(&store);
+        assert!(!store.authorize(&queued, "原始预览\n不是失败原因", START)?);
+        store.decide(queued.run.id, true)?;
+        let approved = work(&store);
+        assert!(store.authorize(&approved, "原始预览\n不是失败原因", START)?);
+        let reason = "窗口已锁定\n请解锁后核对";
+        if status == "blocked" {
+            store.fail_before_dispatch(&approved, reason, "")?;
+        } else {
+            store.end_action(approved.run.id, status, reason, "")?;
+        }
+        let result = store.automations()?.runs.remove(0);
+        assert_eq!(result.reason.as_deref(), Some(reason));
+        assert_eq!(result.can_resume, status == "blocked");
+        assert!(!result.can_reconcile);
+        assert!(
+            store
+                .resume_action(result.id, &result.detail, true)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .resume_action(result.id, &result.detail, false)
+                .is_ok(),
+            status == "blocked"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_is_revoked_by_task_rule_plugin_and_newer_runs() -> Result<()> {
+    for change in ["owner", "rule", "plugin", "newer", "previous"] {
+        let (mut store, mut rule) = fresh();
+        rule.steps.push(
+            serde_json::from_value(serde_json::json!({
+                "kind":"appCheck","app":"测试","target":"窗口","confirm":true
+            }))
+            .unwrap(),
+        );
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_due(START)?;
+        let first = work(&store);
+        assert!(store.authorize(&first, "第一步", START)?);
+        store.succeed(&first, "原始结果")?;
+        let second = work(&store);
+        store.fail_before_dispatch(&second, "未打开应用", "")?;
+        let failed = store.automations()?.runs.remove(0);
+        assert!(failed.can_resume);
+        match change {
+            "owner" => {
+                db(store
+                    .connection
+                    .execute("UPDATE tasks SET title='其他内容'", []))?;
+                db(store
+                    .connection
+                    .execute("UPDATE tasks SET title=?1", [&second.task.title]))?;
+            }
+            "rule" => {
+                let mut changed = rule.clone();
+                changed.name = "其他名称".into();
+                store.change_rule(Some(&rule), Some(&changed), "")?;
+                store.change_rule(Some(&changed), Some(&rule), "")?;
+            }
+            "plugin" => {
+                let on = Plugins::read(&store)?;
+                let off = Plugins {
+                    desktop: false,
+                    ..on
+                };
+                store.update_plugins(on, off)?;
+                store.update_plugins(off, on)?;
+            }
+            "newer" => {
+                store.queue_manual(&rule.id)?;
+                store.end_action(work(&store).run.id, "failed", "新的尝试", "")?;
+            }
+            _ => {
+                db(store.connection.execute(
+                    "UPDATE automation_runs SET output='其他内容' WHERE id=?1",
+                    [first.run.id],
+                ))?;
+            }
+        }
+        assert!(
+            !store.automations()?.runs.iter().any(|run| run.can_resume),
+            "{change}"
+        );
+        assert!(
+            store
+                .resume_action(failed.id, &failed.detail, false)
+                .is_err(),
+            "{change}"
+        );
+        assert!(store.next_work()?.is_none());
+    }
+    Ok(())
+}
+
+fn queue_report(store: &mut Store, mut rule: Rule, fixed: bool) -> Result<Work> {
+    let plugins = Plugins::read(store)?;
+    store.update_plugins(
+        plugins,
+        Plugins {
+            session: true,
+            feishu: true,
+            ..plugins
+        },
+    )?;
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    rule.steps=crate::automation_language::parse(
+        "新建 AI 会话「整理」补充「回归通过」，用 Chrome 填写飞书表格「https://team.feishu.cn/wiki/test」列「编号|状态」分区「本次」"
+    )?.steps;
+    if fixed {
+        rule.steps.remove(0);
+        rule.steps[0].text = "本次|A-1|已通过".into();
+    }
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_checked(&rule.id, &rule)?;
+    if !fixed {
+        let first = work(store);
+        assert!(!store.authorize(&first, "发送", START)?);
+        store.decide(first.run.id, true)?;
+        let granted = work(store);
+        assert!(store.authorize(&granted, "发送", START)?);
+        store.succeed_session(&granted, r#"[["本次","A-1","已通过"]]"#, "只调用一次")?;
+    }
+    let queued = work(store);
+    assert!(!store.authorize_grid(&queued, "原内容", START)?);
+    assert!(store.automations()?.runs[0].requires_foreground);
+    store.decide(queued.run.id, true)?;
+    let claim = work(store);
+    assert!(store.authorize_grid(&claim, "原内容", START)?);
+    Ok(claim)
+}
+
+#[test]
+fn manual_table_reconciliation_requires_exact_rows_and_a_fresh_offer_after_interruption()
+-> Result<()> {
+    for fixed in [false, true] {
+        let path = crate::storage::tests::fresh_path();
+        let original = {
+            let mut store = Store::open(&path)?;
+            let rule = fixture(&mut store);
+            queue_report(&mut store, rule, fixed)?
+        };
+        {
+            let mut store = Store::open(&path)?;
+            store.recover_actions()?;
+            assert!(store.next_work()?.is_none());
+            let uncertain = store.automations()?.runs.remove(0);
+            assert!(!uncertain.can_resume && uncertain.can_reconcile);
+            assert_eq!(uncertain.status, "unknown");
+            assert!(
+                uncertain
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("上次执行中断")
+            );
+            assert!(
+                store
+                    .resume_action(uncertain.id, &uncertain.detail, false)
+                    .is_err()
+            );
+            store.resume_action(uncertain.id, &uncertain.detail, true)?;
+            assert!(
+                store
+                    .resume_action(uncertain.id, &uncertain.detail, true)
+                    .is_err()
+            );
+            let retry = work(&store);
+            assert_eq!(retry.run.step_index, original.run.step_index);
+            assert_eq!(retry.previous, original.previous);
+            assert_eq!(retry.run.scheduled_at, original.run.scheduled_at);
+            assert_ne!(retry.run.id, original.run.id);
+            assert!(!retry.foreground && retry.grant.is_none() && retry.force_confirm);
+            assert!(store.check_grid(retry.run.id).is_err());
+            assert!(!store.authorize_grid(&retry, "新差异", DUE)?);
+            assert!(store.next_work()?.is_none());
+            assert!(store.decide_checked(uncertain.id, true, "新差异").is_err());
+            store.decide_checked(retry.run.id, true, "新差异")?;
+            let approved = work(&store);
+            assert!(store.authorize_grid(&approved, "新差异", DUE)?);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    Ok(())
+}
+
+#[test]
+fn reconciliation_requires_the_recorded_claim_and_unchanged_source() -> Result<()> {
+    for reason in ["no-record", "revoked", "modified", "lost"] {
+        let (mut store, rule) = fresh();
+        let claim = queue_report(&mut store, rule, false)?;
+        store.end_action(claim.run.id, "unknown", "写入中断", "")?;
+        match reason {
+            "no-record" => {
+                db(store
+                    .connection
+                    .execute("DELETE FROM automation_resume", []))?;
+            }
+            "modified" => {
+                db(store.connection.execute(
+                    "UPDATE automation_runs SET output='[]' WHERE step_index=0",
+                    [],
+                ))?;
+            }
+            "revoked" => {
+                let on = Plugins::read(&store)?;
+                let off = Plugins {
+                    desktop: false,
+                    ..on
+                };
+                store.update_plugins(on, off)?;
+                store.update_plugins(off, on)?;
+            }
+            _ => {}
+        }
+        let row = store.automations()?.runs.remove(0);
+        assert_eq!(row.can_reconcile, reason == "lost");
+        assert_eq!(
+            store.resume_action(row.id, &row.detail, true).is_ok(),
+            reason == "lost"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_preview_after_a_strict_input_failure_carries_no_live_grant() -> Result<()> {
+    let (mut store, rule) = fresh();
+    queue_inputs(&mut store, rule);
+    let id = offer_input(&mut store, true);
+    db(store.connection.execute(
+        "INSERT INTO flow_grants(id,token,detail,fingerprint,first_step,can_strict)
+         VALUES(?1,'token',?2,'unchecked',0,1)",
+        params![id, INPUT_DETAIL],
+    ))?;
+    store.decide_background(id, INPUT_DETAIL, None)?;
+    let job = work(&store);
+    assert!(job.grant.as_ref().is_some_and(|g| g.strict_at(0)));
+    store.fail_before_dispatch(&job, "预览时窗口不可用", "")?;
+    let failed = store.automations()?.runs.remove(0);
+    assert!(failed.can_resume);
+    store.resume_action(id, &failed.detail, false)?;
+    let resumed = work(&store);
+    assert!(resumed.grant.is_none() && !resumed.foreground && resumed.force_confirm);
+    assert!(!store.authorize_with_input(&resumed, INPUT_DETAIL, START, true)?);
+    assert!(store.decide_background(id, INPUT_DETAIL, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn login_recovery_is_a_fresh_step_preview_not_a_batch_or_an_open_url_grant() -> Result<()> {
+    let url = "https://devops.aliyun.com/projex/project/demo/task/one";
+    for claimed in [false, true] {
+        let (mut store, mut rule) = fresh();
+        rule.trigger = Trigger::Manual;
+        rule.offset_minutes = 0;
+        rule.steps = crate::automation_language::parse(&format!(
+            "{url} 状态改为「处理中」，添加评论「已接手」"
+        ))?
+        .steps;
+        store.save_automation(None, Some(&rule), "", Some(&"a".repeat(32)))?;
+        let first = work(&store);
+        store.bind_edit_page(&first, "1/2/3", "page")?;
+        assert!(store.authorize(&first, "修改状态", START)?);
+        store.succeed(&first, "状态已修改")?;
+        let next = work(&store);
+        if claimed {
+            store.bind_edit_page(&next, "1/2/3", "page")?;
+            assert!(store.authorize(&next, "追加评论", START)?);
+        }
+        store.wait_for_yunxiao_login(&next)?;
+        store.recover_actions()?;
+        let paused = store.automations()?.runs.remove(0);
+        assert!(paused.can_resume && paused.login_required && !paused.can_reconcile);
+        assert_eq!(
+            serde_json::to_value(&paused).unwrap()["loginRequired"],
+            true
+        );
+        assert_eq!(paused.step_index, 1);
+        assert!(store.login_required(paused.id)?);
+        let signals = serde_json::to_value(store.action_results(0)?).unwrap();
+        assert_eq!(signals[0]["runId"], paused.id);
+        assert_eq!(signals[0]["loginRequired"], true);
+        assert!(!signals.to_string().contains(url));
+        assert!(store.login_target(paused.id, "过期提示").is_err());
+        assert_eq!(store.login_target(paused.id, &paused.detail)?, url);
+        assert!(store.next_work()?.is_none());
+        store.resume_action(paused.id, &paused.detail, false)?;
+        assert!(!store.login_required(paused.id)?);
+        let retired = serde_json::to_value(store.action_results(0)?).unwrap();
+        assert!(retired[0].get("loginRequired").is_none());
+        assert!(retired[0].get("runId").is_none());
+        assert!(store.login_target(paused.id, &paused.detail).is_err());
+        assert!(
+            store
+                .resume_action(paused.id, &paused.detail, false)
+                .is_err()
+        );
+        let resumed = work(&store);
+        assert_eq!(resumed.run.step_index, 1);
+        assert_eq!(resumed.previous, "状态已修改");
+        assert_eq!(resumed.step().url, url);
+        assert!(!store.authorize(&resumed, "登录后新预览", START)?);
+        assert!(store.next_work()?.is_none());
+        assert!(
+            store
+                .decide_checked(paused.id, true, "登录后新预览")
+                .is_err()
+        );
+        store.decide_checked(resumed.run.id, true, "登录后新预览")?;
+        let approved = work(&store);
+        assert!(store.authorize(&approved, "登录后新预览", START)?);
+        store.end_action(approved.run.id, "unknown", "YUNXIAO_LOGIN_REQUIRED", "")?;
+        let uncertain = store.automations()?.runs.remove(0);
+        assert!(!uncertain.can_resume && !uncertain.login_required);
+        assert!(store.login_target(uncertain.id, &uncertain.detail).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn login_requires_native_evidence_and_current_unmodified_rule() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    rule.steps = crate::automation_language::parse(
+        "https://devops.aliyun.com/projex/project/demo/task/one 添加评论「YUNXIAO_LOGIN_REQUIRED」",
+    )?
+    .steps;
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_manual(&rule.id)?;
+    let job = work(&store);
+    store.fail_before_dispatch(&job, "YUNXIAO_LOGIN_REQUIRED", "")?;
+    let ordinary = store.automations()?.runs.remove(0);
+    assert!(ordinary.can_resume && !ordinary.login_required);
+    assert!(
+        serde_json::to_value(&ordinary)
+            .unwrap()
+            .get("loginRequired")
+            .is_none()
+    );
+    assert!(!store.login_required(ordinary.id)?);
+    assert!(store.login_target(ordinary.id, &ordinary.detail).is_err());
+    store.queue_manual(&rule.id)?;
+    store.wait_for_yunxiao_login(&work(&store))?;
+    let paused = store.automations()?.runs.remove(0);
+    let mut changed = rule.clone();
+    changed.steps[0].url.push('2');
+    store.change_rule(Some(&rule), Some(&changed), "")?;
+    assert!(!store.login_required(paused.id)?);
+    assert!(store.login_target(paused.id, &paused.detail).is_err());
+    assert!(
+        store
+            .resume_action(paused.id, &paused.detail, false)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrade_of_older_checkpoint_never_infers_a_login_from_text() -> Result<()> {
+    let (mut store, rule) = fresh();
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_manual(&rule.id)?;
+    let queued = work(&store);
+    assert!(store.wait_for_yunxiao_login(&queued).is_err());
+    store.fail_before_dispatch(&queued, "YUNXIAO_LOGIN_REQUIRED", "")?;
+    db(store
+        .connection
+        .execute_batch("ALTER TABLE automation_resume DROP COLUMN login_required;"))?;
+    let tx = db(store.connection.transaction())?;
+    init_resume(&tx)?;
+    db(tx.commit())?;
+    assert!(!store.login_required(queued.run.id)?);
+    let old = store.automations()?.runs.remove(0);
+    assert!(old.can_resume && !old.login_required);
+    assert!(store.login_target(old.id, &old.detail).is_err());
     Ok(())
 }

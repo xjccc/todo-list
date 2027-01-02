@@ -1,4 +1,4 @@
-import { actions, makeRule, makeStep, textLabel, triggers, yunxiaoEditFieldLabel, yunxiaoEditIssue,
+import { actions, isFeishuEdit, makeRule, makeStep, textLabel, triggers, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type ActionKind, type Rule, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 
@@ -52,6 +52,8 @@ function portable(step: Step, withText: boolean): PortableStep {
 }
 
 export function prepareTemplate(rule: Rule, withText: boolean) {
+  if (rule.steps.some(step => isFeishuEdit(step.kind)))
+    throw Error("按内容编辑飞书表格仅限本机手动执行，不能复制为共享模板。");
   if (rule.steps.some(step => step.kind === "feishuTable" && step.text))
     throw Error("固定内容填表仅供本机手动使用，不能复制为共享模板。");
   const content = JSON.stringify({
@@ -92,6 +94,7 @@ function isTrigger(value: unknown): value is Rule["trigger"] {
 function readStep(value: unknown): Step {
   if (!record(value) || !isAction(value.kind)) throw Error("无法识别操作类型，请检查模板版本。");
   const kind = value.kind;
+  if (isFeishuEdit(kind)) throw Error("按内容编辑飞书表格的操作不支持导入。");
   checkKeys(value, fields(kind));
   if (value.via !== undefined && value.via !== "chrome") throw Error("无法识别写入方式。");
   // An omitted channel in a shared template always means CLI, even on a Mac.
@@ -183,7 +186,7 @@ export function summarizeStep(step: Step) {
   if (kind === "fill") field("表单字段", step.field);
   if (kind === "yunxiaoEdit") {
     title = "通过 Chrome 编辑云效工作项 · " + yunxiaoEditFieldLabel(step.field);
-    missing.push("云效任务或缺陷链接");
+    missing.push("云效需求、任务或缺陷链接");
     if (step.field === "effort") field("工时登记日", step.target);
     field("字段值", step.text);
   }

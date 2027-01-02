@@ -57,7 +57,7 @@ pub(super) fn input(driver: &impl Driver, step: &Step, text: &str, preview: &str
             "目标窗口未在前台，未发送正文（FRONT_WINDOW_CHANGED）".into(),
         ));
     }
-    let fresh = field.after_focus(driver, step, false).map_err(Blocked)?;
+    let fresh = field.after_focus(driver, step).map_err(Blocked)?;
     if !fresh.field_focused || !fresh.window_focused {
         return Err(Blocked(
             "目标窗口或文本框未获得焦点，未发送正文（FIELD_FOCUS_LOST）".into(),

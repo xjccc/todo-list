@@ -43,7 +43,10 @@ impl Plugins {
             match step.kind {
                 kind if kind.is_desktop() => self.require_desktop()?,
                 Kind::Session if !self.session => return Err("新建会话插件已停用".into()),
-                Kind::FeishuTable | Kind::FeishuDocument if !self.feishu => {
+                kind if !self.feishu
+                    && (kind.is_feishu_edit()
+                        || matches!(kind, Kind::FeishuTable | Kind::FeishuDocument)) =>
+                {
                     return Err("飞书表格插件已停用".into());
                 }
                 _ => {}

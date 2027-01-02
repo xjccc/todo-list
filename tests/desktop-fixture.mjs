@@ -60,6 +60,14 @@ export function installDesktopFixture(data = []) {
       switch (command) {
         case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
         case "automation_pending": return 0;
+        case "automation_results": {
+          const rows = structuredClone(state.actionResults ?? []).filter(item => item.seq > args.after);
+          if (state.holdResults) {
+            state.holdResults = false;
+            await new Promise(resolve => state.releaseResults = resolve);
+          }
+          return rows;
+        }
         case "focus_reminder": state.visits=(state.visits??0)+1;return true;
         case "read_reminders": return state.reminders;
         case "set_reminders": state.reminders=args.enabled; return;

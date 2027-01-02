@@ -30,6 +30,7 @@ const choiceTitle = computed(() => {
 const panel = ref<HTMLElement>();
 const reading = ref(false);
 const error = ref("");
+const browserChanged = "云效浏览器已变更，请重新读取。";
 const needsConnection = computed(() => via.value === "api" && error.value === "YUNXIAO_NOT_CONFIGURED");
 const { locked, guard } = useActivationGuard();
 const { checking, access, denied, checkAccess, openSettings, resetAccess } = useChromeAccess(guard);
@@ -168,11 +169,12 @@ function confirm(event: MouseEvent) {
 }
 watch(selection, () => {
   if (via.value !== "chrome") return;
-  const pending = reading.value || windows.value || preview.value || checking.value;
+  // Switching back to the original browser cannot restore a discarded read.
+  const needsReread = reading.value || windows.value || preview.value || checking.value || error.value === browserChanged;
   discard();
-  if (pending) {
+  if (needsReread) {
     retainLink.value = true;
-    error.value = "云效浏览器已变更，请重新读取。";
+    error.value = browserChanged;
     guard();
   }
 }, { flush: "sync" });

@@ -261,8 +261,14 @@ async function checkMainBugPaste(browser, base) {
   assert.deepEqual(await page.evaluate(() => window.todoFixture.bugPreviews.at(-1)), {url, browser:"edgeDev"});
   await prefs.evaluate(() => {
     localStorage.setItem("todo.yunxiao.browser", "brave:" + crypto.randomUUID().replaceAll("-", ""));
+  });
+  // Require two separate storage notifications, even on a fast renderer.
+  await page.getByRole("button", { name: /云效浏览器.*Brave/ }).waitFor();
+  await page.getByText(/云效浏览器已变更/).waitFor();
+  await prefs.evaluate(() => {
     localStorage.setItem("todo.yunxiao.browser", "edgeDev:" + crypto.randomUUID().replaceAll("-", ""));
   });
+  await page.getByRole("button", { name: /云效浏览器.*Edge Dev/ }).waitFor();
   await page.getByText(/云效浏览器已变更/).waitFor();
   await page.evaluate(() => window.todoFixture.finishPreview());
   await page.clock.fastForward(900);

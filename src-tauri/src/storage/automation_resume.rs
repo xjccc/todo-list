@@ -122,7 +122,7 @@ impl Store {
 
     fn fail_unissued(&self, work: &Work, reason: &str, output: &str, login: bool) -> Result<()> {
         let tx = db(self.connection.unchecked_transaction())?;
-        // Only explicitly blocked desktop actions and the Yunxiao adapter's
+        // Only explicitly blocked desktop/browser actions and the Yunxiao adapter's
         // pre-write login signal may pause after a claim. Never infer a pause
         // from a poll, a missing receipt, or from the displayed error text.
         let safe = matches!(work.run.status.as_str(), "queued" | "approved")
@@ -135,7 +135,7 @@ impl Store {
                 params![
                     work.run.id,
                     work.run.status,
-                    work.step().kind.is_desktop() || login
+                    work.step().kind.is_desktop() || work.step().kind == Kind::Browser || login
                 ],
                 |row| row.get::<_, bool>(0),
             ))?;

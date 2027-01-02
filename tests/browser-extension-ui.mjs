@@ -95,6 +95,8 @@ async function exercise(platform, width, height, colorScheme) {
     await button("去安装").waitFor();
     assert.equal(await button("Chrome").getAttribute("aria-pressed"), "true");
     await modal.getByText(/文件含本机连接信息/).waitFor();
+    await modal.getByText(/输入 \/浏览器/).waitFor();
+    await modal.getByText(/始终读取/).waitFor();
     await fits("start");
     await button("去安装").dblclick();
     await page.evaluate(() => window.getSelection().removeAllRanges());
@@ -120,6 +122,8 @@ async function exercise(platform, width, height, colorScheme) {
        {browser:"chrome",target:"files"}, {browser:"chrome",target:"manager"}]);
     await button("Edge").click();
     await modal.getByText(/未在常用位置找到/).waitFor();
+    await modal.getByText(/当前仅支持手动预填/).waitFor();
+    assert.equal(await modal.getByText(/始终读取/).count(), 0);
     await page.evaluate(() => window.extensionFixture.rejectCopy=true);
     await button("复制管理地址").click();
     await modal.getByText(/请选中上方地址手动复制/).waitFor();
@@ -155,6 +159,11 @@ async function exercise(platform, width, height, colorScheme) {
     await modal.getByText("最近在线 · 1.2.0").scrollIntoViewIfNeeded();
     await modal.getByText(/无法确认网页登录或授权/).waitFor();
     await fits("online");
+    await page.evaluate(() => window.extensionFixture.status.browsers[2].profileMismatch=true);
+    await page.clock.fastForward(5500);
+    await button("Chrome").click();
+    await modal.getByText(/已忽略另一个 Chrome 用户配置/).waitFor();
+    await button("QQ 浏览器").click();
     await page.evaluate(() => window.extensionFixture.status.browsers[0].connectedVersion="1.0.0");
     await page.clock.fastForward(5500);
     await modal.getByText(/内置版本 1.2.0/).waitFor();

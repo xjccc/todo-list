@@ -9,7 +9,7 @@ use crate::{
 const UNRECOGNIZED: &str = "有步骤没看懂。可按示例修改、手动编排，或选择用 AI 起草。";
 const TIME_ERROR: &str = "请用数字注明提前或延后的分钟、小时或天数，最多 7 天";
 
-fn timing(input: &str) -> Result<(Trigger, i32, &str)> {
+pub(crate) fn timing(input: &str) -> Result<(Trigger, i32, &str)> {
     let input = input.strip_prefix("当").unwrap_or(input).trim_start();
     for (prefix, trigger) in [
         ("待办完成", Trigger::Complete),
@@ -91,7 +91,7 @@ pub(crate) fn outside_quotes(input: &str) -> String {
     result
 }
 
-fn clauses(input: &str) -> Vec<&str> {
+pub(crate) fn clauses(input: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0;
     for (i, c) in unquoted(input) {
@@ -107,7 +107,7 @@ fn clauses(input: &str) -> Vec<&str> {
     result
 }
 
-fn value(raw: &str) -> Result<&str> {
+pub(crate) fn value(raw: &str) -> Result<&str> {
     let raw = raw.trim();
     let Some(first) = raw.chars().next() else {
         return Err(UNRECOGNIZED.into());
@@ -125,7 +125,7 @@ fn value(raw: &str) -> Result<&str> {
     Ok(inner)
 }
 
-fn content(raw: &str) -> Result<String> {
+pub(crate) fn content(raw: &str) -> Result<String> {
     Ok(match value(raw)? {
         "待办标题" | "任务标题" => "{{待办.标题}}",
         "截止时间" | "到期时间" => "{{待办.截止时间}}",
@@ -135,7 +135,7 @@ fn content(raw: &str) -> Result<String> {
     .into())
 }
 
-fn new_step(kind: Kind) -> Step {
+pub(crate) fn new_step(kind: Kind) -> Step {
     Step {
         via: None,
         source: None,
@@ -873,6 +873,9 @@ pub fn parse(prompt: &str) -> Result<Draft> {
         return Err("描述需为 1 至 2000 字".into());
     }
     let (trigger, offset_minutes, body) = timing(input)?;
+    if let Some(draft) = crate::browser_tasks::language::parse(body, trigger, offset_minutes)? {
+        return Ok(draft);
+    }
     if let Some(draft) = feishu_draft(body, trigger)? {
         return Ok(draft);
     }

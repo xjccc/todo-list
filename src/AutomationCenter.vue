@@ -20,6 +20,8 @@ import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from
 import { operationId, type Task } from "./tasks";
 import AutomationEditor, { type DraftFields } from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
+import BrowserTaskProgress from "./BrowserTaskProgress.vue";
+import { browserStepIssue } from "./browserTask";
 import BrowserExtension from "./BrowserExtension.vue";
 import YunxiaoConnection from "./YunxiaoConnection.vue";
 import { canChooseBrowser } from "./yunxiaoBrowser";
@@ -158,6 +160,12 @@ function disabledRule(run: Run) {
   if (rule.backgroundOnly) {
     if (run.requiresForeground) return "此步骤需要前台操作，仅后台模式已阻止。";
     const problem = backgroundIssue(rule.steps);
+    if (problem) return problem;
+  }
+  if (step?.kind === "browser") {
+    if (!rule.backgroundOnly || run.waitingForFocus || typeof run.detail !== "string" || !run.detail.trim())
+      return "请重新核对后台网页操作和预览。";
+    const problem = browserStepIssue(step, rule.steps[run.stepIndex - 1]?.kind);
     if (problem) return problem;
   }
   if (step && isFeishuEdit(step.kind)) {
@@ -613,6 +621,7 @@ function confirmationLabel(run: Run) {
   if (kind === "openUrl") return "确认打开网页";
   if (foregroundAction(run)) return kind === "feishuTable" ? "授权前台写入" : "确认前台操作";
   switch (kind) {
+    case "browser": return "确认后台操作";
     case "yunxiaoEdit": return "确认写入云效";
     case "session": return "确认发送并新建会话";
     case "feishuSetCell":
@@ -834,6 +843,11 @@ onBeforeUnmount(() => {
           </template>
           <template #default="{run}">
             <p v-if="run.status==='pending' && runRule(run)?.backgroundOnly">仅后台 · 仅授权当前步骤，不切换窗口。</p>
+            <template v-if="runRule(run)?.steps[run.stepIndex]?.kind==='browser'">
+              <p v-if="run.status==='pending'" class="warning">请核对 Chrome 账号和网站。确认后，如需授权，请及时点击 Chrome 工具栏的「待办清单」扩展。</p>
+              <BrowserTaskProgress v-if="run.status==='running'" :key="run.id" :id="run.id"
+                :disabled="blocked || !!waiting" @refresh="refresh(false)"/>
+            </template>
             <p v-if="run.reason && (run.status==='failed' || run.status==='unknown')" class="run-reason">
               <strong>{{ run.status==='failed' ? '失败原因' : '需核对的原因' }}</strong> {{ run.reason }}
             </p>

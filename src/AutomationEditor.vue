@@ -13,6 +13,7 @@ export interface DraftFields {
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from "vue";
 import { actions, backgroundIssue, isFeishuEdit, needsDesktopPermission, makeStep, triggerLabel, triggers, yunxiaoEditIssue, type Proposal, type Rule, type Step } from "./automation";
+import { browserStepIssue } from "./browserTask";
 import AutomationReview from "./AutomationReview.vue";
 import { builtinDraft, defaultTableChannel, feishuEditRuleIssue } from "./sessionSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
@@ -161,7 +162,8 @@ const reason = computed(() => {
   if (manualOnly.value && (draft.trigger !== "manual" || draft.offsetMinutes !== 0))
     return fixedTable.value ? "固定内容填表仅支持手动执行。" : "云效编辑仅支持手动执行。";
   for (const [index, step] of draft.steps.entries()) {
-    const problem = yunxiaoEditIssue(step);
+    if (step.kind === "browser" && !draft.backgroundOnly) return "Chrome 后台网页需要开启「仅后台操作」。";
+    const problem = browserStepIssue(step, draft.steps[index - 1]?.kind) || yunxiaoEditIssue(step);
     if (problem) return "第 " + (index + 1) + " 步 · " + problem;
   }
   if (draft.enabled && (!task.value || task.value.completed)) return "任务已完成或删除，可停用或返回删除操作。";

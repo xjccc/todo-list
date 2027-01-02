@@ -7,6 +7,7 @@ export interface BrowserStatus {
   installed: boolean;
   prepared: boolean;
   recoveryFailed: boolean;
+  profileMismatch?: boolean;
   installPath: string | null;
   connectedVersion: string | null;
 }
@@ -28,6 +29,7 @@ function isBrowserStatus(value: unknown): value is BrowserStatus {
     && "installed" in value && typeof value.installed === "boolean"
     && "prepared" in value && typeof value.prepared === "boolean"
     && "recoveryFailed" in value && typeof value.recoveryFailed === "boolean" && (!value.recoveryFailed || value.prepared)
+    && (!("profileMismatch" in value) || typeof value.profileMismatch === "boolean")
     && "installPath" in value && (value.installPath === null ? !value.prepared || value.recoveryFailed
       : value.prepared && isInstallPath(value.installPath, value.browser))
     && "connectedVersion" in value && (value.connectedVersion === null

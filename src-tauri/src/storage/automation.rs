@@ -690,14 +690,43 @@ impl Store {
             .optional())
     }
 
-    // Waiting for the user must not hold up another rule or a pipeline poll.
+    pub(crate) fn browser_task_active(&self, work: &Work) -> Result<bool> {
+        let current: bool = db(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE id=?1 AND status='running'
+            AND stopped=0 AND detail=?2 AND rule_id=?3 AND task_id=?4 AND step_index=?5)",
+            params![
+                work.run.id,
+                work.run.detail,
+                work.rule.id,
+                work.task.id,
+                work.run.step_index as i64
+            ],
+            |row| row.get(0),
+        ))?;
+        Ok(current && self.task_for_work(&work.run, &work.rule)?.as_ref() == Some(&work.task))
+    }
+
+    #[cfg(test)]
     pub fn next_work_with_focus(&self, main_focused: bool) -> Result<Option<Work>> {
+        self.next_dispatch(main_focused, false)
+    }
+
+    // A browser awaiting user consent cannot hold up another rule or pipeline.
+    // Keep later approvals in SQLite until the single Chrome channel is free.
+    pub(crate) fn next_dispatch(
+        &self,
+        main_focused: bool,
+        browser_busy: bool,
+    ) -> Result<Option<Work>> {
         let row=db(self.connection.query_row("SELECT a.*,0 AS foreground_available,r.config,r.binding,
             (SELECT output FROM automation_runs WHERE rule_id=a.rule_id AND occurrence=a.occurrence AND step_index=a.step_index-1) AS previous_output
             FROM automation_runs a JOIN automation_rules r ON a.rule_id=r.id
             WHERE (a.status='queued' AND (?1 OR a.next_poll IS NOT ?2))
-               OR a.status='approved' OR (a.status='watching' AND a.next_poll<=unixepoch())
-            ORDER BY EXISTS(SELECT 1 FROM flow_grants WHERE id=a.id AND expires IS NOT NULL) DESC,a.id LIMIT 1",params![main_focused,ON_MAIN_FOCUS],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
+               OR (a.status='approved' AND (NOT ?3 OR CASE WHEN json_valid(r.config)
+                   THEN json_extract(r.config,'$.steps[' || a.step_index || '].kind') IS NOT 'browser'
+                   ELSE 1 END))
+               OR (a.status='watching' AND a.next_poll<=unixepoch())
+            ORDER BY EXISTS(SELECT 1 FROM flow_grants WHERE id=a.id AND expires IS NOT NULL) DESC,a.id LIMIT 1",params![main_focused,ON_MAIN_FOCUS,browser_busy],|r| Ok((read_run(r)?,r.get::<_,String>("config")?,
                 r.get::<_,String>("binding")?,r.get::<_,bool>("force_confirm")?,r.get::<_,Option<String>>("previous_output")?))).optional())?;
         let Some((run, config, binding, force_confirm, previous)) = row else {
             return Ok(None);

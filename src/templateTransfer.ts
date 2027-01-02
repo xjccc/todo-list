@@ -1,5 +1,6 @@
 import { actions, backgroundIssue, isFeishuEdit, makeRule, makeStep, textLabel, triggers, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type ActionKind, type Rule, type Step } from "./automation";
+import { browserActionLabel } from "./browserTask";
 import { desktopStep } from "./desktopSteps";
 
 const format = "todo-list-template";
@@ -22,6 +23,7 @@ export interface Transfer {
 function fields(kind: ActionKind) {
   const spec = desktopStep(kind);
   const keys = ["kind"];
+  if (kind === "browser") return [...keys, "field"];
   if (kind === "yunxiaoEdit") return [...keys, "field", "text", "target", "via"];
   if (textLabel(kind)) keys.push("text");
   if (kind === "session") keys.push("app", "source");
@@ -34,6 +36,8 @@ function fields(kind: ActionKind) {
 }
 
 function portable(step: Step, withText: boolean): PortableStep {
+  // A website or text copied to another computer could target another account.
+  if (step.kind === "browser") return { kind: step.kind, field: step.field };
   const out: PortableStep = { kind: step.kind };
   const keys = fields(step.kind);
   if (step.kind === "yunxiaoEdit") out.field = step.field;
@@ -57,9 +61,11 @@ export function prepareTemplate(rule: Rule, withText: boolean) {
     throw Error("按内容编辑飞书表格仅限本机手动执行，不能复制为共享模板。");
   if (rule.steps.some(step => step.kind === "feishuTable" && step.text))
     throw Error("固定内容填表仅供本机手动使用，不能复制为共享模板。");
+  const browser = rule.steps.some(step => step.kind === "browser");
+  if (browser && !rule.backgroundOnly) throw Error("后台网页模板需要开启「仅后台操作」。");
   const content = JSON.stringify({
     format, version: 1, ...(rule.backgroundOnly && { backgroundOnly: true }),
-    name: withText ? rule.name : rule.steps.map(step => actions[step.kind]).join(" → ").slice(0, 80).trim(),
+    name: withText && !browser ? rule.name : rule.steps.map(step => actions[step.kind]).join(" → ").slice(0, 80).trim(),
     trigger: rule.trigger, offsetMinutes: rule.offsetMinutes,
     link: rule.requireStatus ? "status" : rule.workitemId ? "item" : undefined,
     steps: rule.steps.map(step => portable(step, withText)),
@@ -116,6 +122,8 @@ function readStep(value: unknown): Step {
     step.field = label(value.field, table ? 512 : 128, table);
     if (table && step.field.split("\n").length !== 2) throw Error("请核对表格列和分区。");
   }
+  if (kind === "browser" && (value.field === undefined || !browserActionLabel(step.field)))
+    throw Error("无法识别浏览器操作。");
   if (kind === "yunxiaoEdit") {
     if (value.field === undefined) throw Error("请选择云效字段。");
     const issue = yunxiaoEditIssue(step, true);
@@ -140,6 +148,7 @@ export function parseTemplate(content: string): Transfer {
   if (!Array.isArray(value.steps) || !value.steps.length || value.steps.length > 8) throw Error("模板需有 1 至 8 步。");
   const steps = value.steps.map(readStep);
   for (const [i, step] of steps.entries()) {
+    if (step.kind === "browser" && value.backgroundOnly !== true) throw Error("后台网页模板必须启用「仅后台操作」。");
     if (step.kind === "yunxiaoEdit" && trigger !== "manual") throw Error("云效编辑仅支持手动执行。");
     if (step.kind === "feishuTable" && steps[i-1]?.kind !== "session") throw Error("填写飞书表格前需先新建会话。");
     if (step.kind === "finish" && (link !== "status" || trigger === "complete" || i + 1 !== steps.length))
@@ -187,6 +196,13 @@ export function summarizeStep(step: Step) {
   if (spec?.target === "notification") missing.push("通知标题");
   if (kind === "openUrl" || kind === "fill") missing.push("网页地址");
   if (kind === "fill") field("表单字段", step.field);
+  if (kind === "browser") {
+    title = "Chrome 后台网页 · " + browserActionLabel(step.field);
+    missing.push("网页地址");
+    if (step.field === "click" || step.field === "fill") missing.push("控件名称");
+    if (step.field === "fill") missing.push("预填内容");
+    if (step.field === "search") missing.push("搜索词");
+  }
   if (kind === "yunxiaoEdit") {
     title = "通过 Chrome 编辑云效工作项 · " + yunxiaoEditFieldLabel(step.field);
     missing.push("云效需求、任务或缺陷链接");

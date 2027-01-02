@@ -12,12 +12,16 @@ function fixture(platform) {
   const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
   api.invoke = async (cmd, args) => {
     if (["automation_parse","automation_save","automation_decide","automation_start","automation_propose",
-      "main_yunxiao_start","main_yunxiao_preview","quick_yunxiao_preview","read_ai_settings","recognize_entry"].includes(cmd))
+      "main_yunxiao_start","main_yunxiao_preview","quick_yunxiao_preview","read_ai_settings","recognize_entry",
+      "browser_task_status","browser_task_cancel"].includes(cmd))
       state.calls.push([cmd, structuredClone(args)]);
     switch (cmd) {
       case "read_smart_prefs": return {ready:true, profileRevision:0, autoSend:true};
       case "automation_plugins": return {desktop:true, session:true, feishu:true};
       case "automation_list": return structuredClone({rules:state.rules,runs:state.runs,links:[]});
+      case "automation_decide": state.runs[0].status = "running"; return;
+      case "browser_task_status": return state.browserProgress ?? "等待网站授权";
+      case "browser_task_cancel": return true;
       case "automation_save": {
         if (state.lostReply) {
           state.lostReply = false;
@@ -30,6 +34,10 @@ function fixture(platform) {
       }
       case "automation_parse":
       case "automation_propose":
+        if (args.prompt.includes("读取网页")) return {name:"网页整理",trigger:"manual",offsetMinutes:0,steps:[
+          {kind:"browser", confirm:true, text:"", url:"https://example.org", target:"", field:"read", app:""},
+          {kind:"ai", confirm:true, text:"提取待办 {{上一步.结果}}", url:"", target:"", field:"", app:""},
+        ]};
         return {name:"整理测试",trigger:"manual",offsetMinutes:0,steps:[{
           kind:state.unsafe ? "openUrl" : "ai", confirm:true, text:"总结要点", url:"", target:"", field:"", app:""
         }]};
@@ -81,7 +89,8 @@ async function exercise(platform, width, height) {
       const standard = commandDraft("/自定义 打开网页");
       const summary = commandDraft("/整理").rule;
       return {
-        protected: [weekly, restored, table, watch, summary, standard.rule, commandDraft("/云效").rule, commandDraft("/后台").rule].every(rule =>
+        protected: [weekly, restored, table, watch, summary, standard.rule, commandDraft("/云效").rule,
+          commandDraft("/后台").rule, commandDraft("/浏览器").rule].every(rule =>
           rule.backgroundOnly && !rule.enabled && !rule.taskId && rule.steps.every(step => step.confirm)),
         weekly:[weekly.steps[0].source,weekly.steps[1].url,weekly.steps[1].via ?? "cli"],
         channel:table.steps[1].via ?? "cli", watch:[watch.steps[0].kind,watch.steps[0].app,watch.steps[0].target],
@@ -100,7 +109,7 @@ async function exercise(platform, width, height) {
     }
     await input.fill("/");
     assert.deepEqual(await list.locator("strong").allTextContents(),
-      ["/周报","/云效","/填表","/整理","/监控","/后台","/自定义"]);
+      ["/周报","/云效","/填表","/整理","/监控","/后台","/浏览器","/自定义"]);
     await input.press("ArrowUp");
     assert.equal(await page.locator(".new-task").evaluate(el => el.scrollTop), 0);
     assert.equal(await list.locator("[aria-selected=true] strong").innerText(), "/自定义");
@@ -156,6 +165,72 @@ async function exercise(platform, width, height) {
     assert.ok(await mode.isChecked());
     assert.deepEqual(await calls(), []);
     assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 1);
+    await page.reload();
+    const site = "https://example.org/items";
+    await input.fill("/浏览器 " + site);
+    await input.press("Enter");
+    assert.ok(await mode.isChecked());
+    await bind();
+    const action = modal.getByRole("combobox",{name:"网页操作"});
+    assert.equal(await action.getAttribute("value"),"read");
+    await action.click();
+    await modal.getByRole("option",{name:"预填文本",exact:true}).click();
+    await modal.getByLabel("控件名称",{exact:true}).fill("标题");
+    const content = modal.getByLabel("预填内容",{exact:true});
+    await content.fill("验证码");
+    assert.ok(await btn("预览操作").isDisabled());
+    await content.fill("测试草稿");
+    const address = modal.getByLabel("网页地址",{exact:true});
+    assert.equal(await address.inputValue(), site);
+    await address.fill(site + "?access_token=fake");
+    assert.ok(await btn("预览操作").isDisabled());
+    await address.fill(site);
+    await mode.uncheck();
+    assert.ok(await btn("预览操作").isDisabled());
+    await mode.check();
+    await fits("browser", modal);
+    await btn("预览操作").click();
+    await modal.getByText(/预填文本 · 标题/).waitFor();
+    await fits("browser-review", modal);
+    assert.deepEqual(await calls(),[]);
+    await page.clock.fastForward(800);
+    await btn("保存并排队").click();
+    await btn("确认后台操作").waitFor();
+    const queued = await calls();
+    assert.deepEqual(queued.map(row => row[0]), ["automation_save"]);
+    const { backgroundOnly, steps } = queued[0][1].rule;
+    const { kind, field, target, url:addressValue, text, confirm } = steps[0];
+    assert.deepEqual([backgroundOnly,kind,field,target,addressValue,text,confirm],
+      [true,"browser","fill","标题",site,"测试草稿",true]);
+    await page.clock.fastForward(800);
+    await btn("确认后台操作").click();
+    await modal.getByText("等待网站授权",{exact:true}).waitFor();
+    await page.evaluate(() => window.slashFixture.browserProgress = "已暂停，请离开任务页");
+    await page.clock.fastForward(1600);
+    await modal.getByText("已暂停，请离开任务页",{exact:true}).waitFor();
+    await fits("browser-running", modal);
+    await btn("取消浏览器任务").evaluate(el => {el.click();el.click();});
+    await modal.getByText(/已请求取消/).waitFor();
+    const tasks = (await calls()).filter(([cmd]) => cmd.startsWith("browser_task_"));
+    assert.deepEqual(tasks.filter(([cmd]) => cmd === "browser_task_cancel"), [["browser_task_cancel",{id:1}]]);
+    assert.ok(tasks.every(([,args]) => args.id === 1));
+
+    await page.reload();
+    await input.fill("/浏览器 https://example.org 读取网页，然后用 AI 整理「提取待办」");
+    await input.press("Enter");
+    await bind();
+    await btn("本机解析").click();
+    await modal.getByText(/这一步会向模型发送网页结果/).waitFor();
+    assert.deepEqual((await calls()).map(row => row[0]), ["automation_parse"]);
+    await page.reload();
+    await input.fill("/浏览器 https://example.org?access_token=fake 读取网页");
+    await input.press("Enter");
+    await btn("AI 生成").click();
+    await btn("确认发送并起草").waitFor();
+    await page.clock.fastForward(800);
+    await btn("确认发送并起草").click();
+    await modal.getByText(/未发送至 AI/).waitFor();
+    assert.deepEqual((await calls()).map(row => row[0]), ["read_ai_settings"]);
     await page.reload();
     await input.fill("/整理 从联调记录中提取风险");
     await list.getByRole("option").click();

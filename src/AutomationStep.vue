@@ -5,6 +5,7 @@ import { acceptsPrevious, actions, isDesktopState, isFeishuEdit, makeStep, mustC
   yunxiaoEditFieldLabel, type ActionKind, type Step } from "./automation";
 import { desktopStep } from "./desktopSteps";
 import { pluginFor, type Plugins } from "./automationPlugins";
+import AutomationBrowser from "./AutomationBrowser.vue";
 import UiIcon from "./UiIcon.vue";
 import UiSelect from "./UiSelect.vue";
 
@@ -21,12 +22,12 @@ const inactive = computed(() => {
 const spec = computed(() => desktopStep(step.value.kind));
 const parameter = computed(() => spec.value?.parameter);
 const options = computed(() => (Object.keys(actions) as ActionKind[]).filter(kind =>
-  !props.backgroundOnly || supportsBackground(kind) || step.value.kind === kind).filter(kind =>
+  step.value.kind === kind || (props.backgroundOnly ? supportsBackground(kind) : kind !== "browser")).filter(kind =>
   !isFeishuEdit(kind) || (props.count === 1 && !props.templateMode && !props.linked)).map(value => {
   const plugin = pluginFor(value);
   return {
-    value, label: actions[value], disabled: props.backgroundOnly && !supportsBackground(value),
-    group: desktopStep(value)?.group ?? (["openUrl", "fill", "yunxiaoEdit"].includes(value) ? "网页" : "消息与服务"),
+    value, label: actions[value], disabled: props.backgroundOnly ? !supportsBackground(value) : value === "browser",
+    group: desktopStep(value)?.group ?? (["openUrl", "browser", "fill", "yunxiaoEdit"].includes(value) ? "网页" : "消息与服务"),
     badge: plugin && !props.plugins?.[plugin] ? "未启用" : undefined,
   };
 }));
@@ -82,6 +83,7 @@ function insertVariable(variable: string) {
       </template>
     </div>
     <p v-if="inactive" class="caution">请从「执行中心 → 插件」启用对应插件，再编辑此步骤。</p>
+    <AutomationBrowser v-else-if="step.kind==='browser'" v-model="step" :previous="previous"/>
     <AutomationDesktop v-else-if="spec" v-model="step" :permission-revision="permissionRevision"/>
     <AutomationSession v-else-if="isFeishuEdit(step.kind) || step.kind==='session' || step.kind==='feishuTable' || step.kind==='feishuDocument'"
       v-model="step" :task-id="taskId" :previous="previous" :background-only="backgroundOnly"/>
@@ -129,13 +131,19 @@ function insertVariable(variable: string) {
       <details v-if="!parameter || parameter.variables">
         <summary>插入变量</summary>
         <div class="tokens">
-          <button v-for="variable in ['待办.标题','待办.截止时间', ...(linked ? ['云效.编号','云效.标题','云效.状态'] : []), ...(acceptsPrevious(step.kind, previous) ? ['上一步.结果'] : [])]"
+          <button v-for="variable in ['待办.标题','待办.截止时间', ...(linked ? ['云效.编号','云效.标题','云效.状态'] : []), ...(acceptsPrevious(step.kind, previous, step.app) ? ['上一步.结果'] : [])]"
             :key="variable" type="button" :disabled="step.text.length + variable.length + 4 > 2000"
             @click="insertVariable(variable)">{{ variable }}</button>
         </div>
       </details>
     </template>
     <p v-if="previous==='session' && step.text.includes('{{上一步.结果}}') && !step.confirm" class="caution">使用会话结果时，请打开执行前确认。</p>
+    <p v-if="previous==='browser' && step.kind==='session' && step.app!=='provider'" class="caution">
+      为避免将网页指令交给本机执行，引用网页原文时请选择当前 AI 服务商。
+    </p>
+    <p v-else-if="previous==='browser' && (step.kind==='ai' || step.kind==='session') && step.text.includes('{{上一步.结果}}')" class="caution">
+      将向模型发送上一步的网页结果，执行时请先核对原文。
+    </p>
     <p v-if="isDesktopState(step.kind)">确认后核对控件状态。已符合要求时不重复操作，无法核实时停止。</p>
     <p v-else-if="backgroundOnly && step.kind==='appFill'">仅在后台写入，目标应用在前台或无法核对时停止。应用可能自动保存。</p>
     <p v-else-if="spec?.note || notes[step.kind]">{{ spec?.note || notes[step.kind] }}</p>

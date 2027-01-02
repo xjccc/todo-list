@@ -9,6 +9,7 @@ const commands = [
   { name: "整理", icon: "sparkles", hint: "用 AI 整理待办" },
   { name: "监控", icon: "activity", hint: "检查应用控件" },
   { name: "后台", icon: "layers", hint: "仅在后台执行" },
+  { name: "浏览器", icon: "window", hint: "在 Chrome 后台操作" },
   { name: "自定义", icon: "route", hint: "编排操作步骤" },
 ] as const satisfies readonly { name: string; icon: IconName; hint: string }[];
 

@@ -34,7 +34,7 @@ fn generated_packages_are_local_minimal_and_reusable() {
         } else if browser == Browser::Chrome {
             assert_eq!(path, install.join("TodoList.zip"));
             let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
-            assert_eq!(zip.len(), 6);
+            assert_eq!(zip.len(), 8);
             for entry in fs::read_dir(&folder).unwrap() {
                 let entry = entry.unwrap();
                 let mut content = vec![];
@@ -52,16 +52,34 @@ fn generated_packages_are_local_minimal_and_reusable() {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(folder.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["version"], package::version());
-        assert_eq!(
-            manifest["permissions"],
-            serde_json::json!(["activeTab", "scripting", "alarms"])
-        );
+        if browser == Browser::Chrome {
+            assert_eq!(
+                manifest["permissions"],
+                serde_json::json!(["activeTab", "scripting", "alarms", "storage", "tabGroups"])
+            );
+            assert_eq!(
+                manifest["optional_host_permissions"],
+                serde_json::json!(["https://*/*"])
+            );
+            assert!(folder.join("browser-task.js").is_file());
+            assert!(folder.join("browser-page.js").is_file());
+        } else {
+            assert_eq!(
+                manifest["permissions"],
+                serde_json::json!(["activeTab", "scripting", "alarms"])
+            );
+            assert!(manifest.get("optional_host_permissions").is_none());
+            assert!(!folder.join("browser-task.js").exists());
+        }
         assert_eq!(
             manifest["host_permissions"],
             serde_json::json!(["http://127.0.0.1/*"])
         );
         assert!(manifest.get("content_scripts").is_none());
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 6);
+        assert_eq!(
+            fs::read_dir(&folder).unwrap().count(),
+            if browser == Browser::Chrome { 8 } else { 6 }
+        );
         assert!(folder.join("connection.js").is_file());
         assert!(!folder.join("signing.pk8").exists());
         let old = local.links[&browser].registration.clone();

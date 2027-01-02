@@ -222,9 +222,7 @@ pub fn automation_parse(
     background_only: Option<bool>,
 ) -> Result<crate::automation_ai::Draft> {
     let draft = crate::automation_language::parse(&prompt)?;
-    if background_only.unwrap_or(true) {
-        crate::automation_plan::validate_background_steps(&draft.steps)?;
-    }
+    draft.check_mode(background_only.unwrap_or(true))?;
     automation_plugins(database)?.check(&draft.steps)?;
     Ok(draft)
 }
@@ -312,6 +310,7 @@ pub fn start(app: &AppHandle, tray: TrayIcon) {
     tauri::async_runtime::spawn(async move {
         let database = app.state::<Database>();
         let requests = app.state::<Requests>();
+        let browser_tasks = app.state::<crate::browser_tasks::Tasks>();
         let mut initialized = false;
         let mut recover_bugs = false;
         attention::start(&app, tray, focus.clone());
@@ -320,26 +319,28 @@ pub fn start(app: &AppHandle, tray: TrayIcon) {
             // read. Never hold a watch guard across database or desktop I/O.
             let focused = *focus.borrow_and_update();
             let still_focused = || focused && matches!(focus.has_changed(), Ok(false));
+            let browser_busy = browser_tasks.busy();
             let work = database.with(|s| {
                 if recover_bugs {
                     s.recover_bug_jobs()?;
                     recover_bugs = false;
                 }
-                if !initialized {
+                if !initialized && !browser_busy {
                     s.recover_actions()?;
                     initialized = true;
                 }
                 s.queue_due(&s.local_minute()?)?;
-                s.next_work_with_focus(focused)
+                s.next_dispatch(focused, browser_busy)
             });
             match work {
                 Ok(Some(job)) => {
                     let can_complete = job.step().kind == crate::automation_plan::Kind::Finish;
-                    if automation_worker::process_with_focus(
+                    if automation_worker::process_next(
                         &database,
                         &requests,
                         job,
                         still_focused,
+                        Some(&browser_tasks),
                     )
                     .await
                     .is_ok()

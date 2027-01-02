@@ -64,6 +64,8 @@
     "allow-browser-extension-prepare",
     "allow-browser-extension-open",
     "allow-browser-extension-disconnect",
+    "allow-browser-task-status",
+    "allow-browser-task-cancel",
     "allow-integration-profile",
     "allow-integration-save",
     "allow-integration-search",

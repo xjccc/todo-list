@@ -7,7 +7,7 @@ import { isBugLink, isYunxiaoEditUrl, type BugLink } from "./yunxiao";
 export { isDesktop, type DesktopKind };
 
 export const actions = {
-  openUrl: "打开网页", fill: "Chrome 预填表单", ...desktopLabels,
+  openUrl: "打开网页", browser: "Chrome 后台网页", fill: "Chrome 预填表单", ...desktopLabels,
   draft: "个人微信草稿",
   wecom: "通知企微群", webhook: "调用 Webhook", ai: "AI 生成内容",
   session: "新建 AI 会话", feishuTable: "填写飞书表格", feishuDocument: "追加飞书正文", yunxiaoEdit: "编辑云效工作项",
@@ -239,8 +239,9 @@ export function needsDesktopPermission(step: Step) {
   return !!spec && spec.permission !== false;
 }
 
-export function acceptsPrevious(kind: ActionKind, previous?: ActionKind) {
+export function acceptsPrevious(kind: ActionKind, previous?: ActionKind, app?: string) {
   if (!previous || isFeishuEdit(kind) || kind === "feishuTable" || kind === "yunxiaoEdit") return false;
+  if (previous === "browser") return kind === "session" ? app === "provider" : ["browser", "ai", "draft"].includes(kind);
   if (previous === "appRead") return kind === "appFill" || kind === "appRequire" || kind === "session";
   return !isDesktop(kind) || !!desktopStep(kind)?.parameter?.variables;
 }
@@ -296,7 +297,7 @@ async function desktopPreflight(plan: readonly (Step | undefined)[]): Promise<(D
 }
 
 export function mustConfirm(kind: ActionKind) {
-  return kind === "openUrl" || isDesktop(kind) || isFeishuEdit(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill"
+  return kind === "browser" || kind === "openUrl" || isDesktop(kind) || isFeishuEdit(kind) || kind === "createWorkitem" || kind === "pipeline" || kind === "fill"
     || kind === "ai" || kind === "session" || kind === "feishuTable" || kind === "feishuDocument" || kind === "yunxiaoEdit";
 }
 
@@ -321,7 +322,7 @@ export function mayFillGoal(step: Step) {
 // Keep the picker aligned with automation_plan::validate_background_steps.
 // Rust checks the same constraints for proposals, saves and claimed work.
 const backgroundKinds: ReadonlySet<ActionKind> = new Set<ActionKind>([
-  "ai", "session", "draft", "fill", "appCheck", "appWait", "appRead", "appRequire", "appFill",
+  "ai", "session", "draft", "fill", "browser", "appCheck", "appWait", "appRead", "appRequire", "appFill",
   "feishuTable", "feishuDocument", "feishuSetCell", "feishuAppendCell", "feishuAddRow", "yunxiaoEdit",
 ]);
 
@@ -329,9 +330,32 @@ export function supportsBackground(kind: ActionKind) {
   return backgroundKinds.has(kind);
 }
 
+// A draft or model reply can repeat untrusted page instructions. Only a
+// step that doesn't use the preceding result breaks the chain.
+export function browserResultInputs(steps: readonly Step[]) {
+  let previousFromBrowser = false;
+  return steps.map(step => {
+    const usesPage = previousFromBrowser && (step.text.includes("{{上一步.结果}}")
+      || step.kind === "feishuTable" && !step.text);
+    previousFromBrowser = step.kind === "browser" || usesPage;
+    return usesPage;
+  });
+}
+
+export function browserInputIssue(step: Step, usesPage: boolean) {
+  return usesPage && !acceptsPrevious(step.kind, "browser", step.app)
+    ? "网页结果及其衍生内容仅可用于当前 AI 服务商、草稿或后台网页操作。" : "";
+}
+
 export function backgroundIssue(steps: Step[]) {
   const index = steps.findIndex(step => !supportsBackground(step.kind) || step.confirm !== true);
-  return index < 0 ? "" : "第 " + (index + 1) + " 步不符合仅后台要求，请改为支持后台且逐步确认的操作。";
+  if (index >= 0) return "第 " + (index + 1) + " 步不符合仅后台要求，请改为支持后台且逐步确认的操作。";
+  const inputs = browserResultInputs(steps);
+  for (const [i, step] of steps.entries()) {
+    const problem = browserInputIssue(step, inputs[i]);
+    if (problem) return "第 " + (i + 1) + " 步 · " + problem;
+  }
+  return "";
 }
 
 export function canQueueBackground(rule: Rule) {
@@ -388,7 +412,7 @@ export function makeStep(kind: ActionKind, channel?: TableChannel): Step {
   return {
     kind, confirm: kind !== "draft", text: useTitle ? "{{待办.标题}}" : "",
     ...(useChrome ? { via: "chrome" } : {}),
-    app: kind === "session" ? "codex" : "", target: "", url: "", field: kind === "yunxiaoEdit" ? "status" : "",
+    app: kind === "session" ? "codex" : "", target: "", url: "", field: kind === "yunxiaoEdit" ? "status" : kind === "browser" ? "read" : "",
     projectId: "", typeId: "", assignee: "", pipelineId: "", repo: "", tag: "",
   };
 }

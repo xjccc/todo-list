@@ -54,7 +54,7 @@ test('each secondary window has only its own commands and event subscriptions', 
 })
 
 test('only the main window can show quick entry, use the main Yunxiao commands, configure plugins or preview local session candidates', () => {
-  for (const command of ['show_quick_entry', 'read_paste_worklog', 'set_paste_worklog', 'main_yunxiao_preview', 'main_yunxiao_start', 'automation_plugins', 'automation_set_plugins', 'automation_results', 'automation_history_preview', 'automation_history_delete', 'automation_resume', 'automation_login', 'automation_image_support', 'session_candidates']) {
+  for (const command of ['show_quick_entry', 'read_paste_worklog', 'set_paste_worklog', 'main_yunxiao_preview', 'main_yunxiao_start', 'automation_plugins', 'automation_set_plugins', 'automation_results', 'automation_history_preview', 'automation_history_delete', 'automation_resume', 'automation_login', 'automation_image_support', 'session_candidates', 'browser_task_status', 'browser_task_cancel']) {
     assert.ok(registered.includes(command))
     assert.ok(mainCapability.permissions.includes(allow(command)))
     for (const secondary of [quickCapability, reminderCapability, effectCapability])

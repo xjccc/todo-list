@@ -95,6 +95,16 @@ fn build(
         .as_array_mut()
         .ok_or("扩展权限无效")?
         .push(json!("alarms"));
+    if browser == Browser::Chrome {
+        manifest["name"] = json!("待办清单 · 后台网页操作");
+        manifest["description"] =
+            json!("仅在授权站点执行已确认的后台步骤。点击扩展管理网站权限、暂停或继续任务。");
+        manifest["action"]["default_title"] = json!("待办清单 · 任务与网站权限");
+        manifest["permissions"] =
+            json!(["activeTab", "scripting", "alarms", "storage", "tabGroups"]);
+        // The extension must ask from its popup for each individual origin.
+        manifest["optional_host_permissions"] = json!(["https://*/*"]);
+    }
     manifest["background"] = json!({"service_worker":"connection.js"});
     manifest["host_permissions"] = json!(["http://127.0.0.1/*"]);
     manifest["content_security_policy"] = json!({
@@ -102,7 +112,7 @@ fn build(
     });
     let manifest = manifest.to_string();
     let config = serde_json::to_vec(config).map_err(|_| "无法配置本机连接")?;
-    let files: &[(&str, &[u8])] = &[
+    let mut files: Vec<(&str, &[u8])> = vec![
         ("manifest.json", manifest.as_bytes()),
         ("connection.json", &config),
         (
@@ -122,14 +132,24 @@ fn build(
             include_bytes!("../../../chrome-extension/prefill.js"),
         ),
     ];
+    if browser == Browser::Chrome {
+        files.push((
+            "browser-page.js",
+            include_bytes!("../../../chrome-extension/browser-page.js"),
+        ));
+        files.push((
+            "browser-task.js",
+            include_bytes!("../../../chrome-extension/browser-task.js"),
+        ));
+    }
     let unpacked = dir.join("TodoList");
     ensure_dir(&unpacked)?;
-    for (name, content) in files {
+    for (name, content) in &files {
         save(&unpacked.join(name), content)?;
     }
     match browser {
-        Browser::Chrome => save(&dir.join("TodoList.zip"), &crx::archive(files)?)?,
-        Browser::Qq => save(&dir.join("TodoList.crx"), &crx::pack(key, files)?)?,
+        Browser::Chrome => save(&dir.join("TodoList.zip"), &crx::archive(&files)?)?,
+        Browser::Qq => save(&dir.join("TodoList.crx"), &crx::pack(key, &files)?)?,
         Browser::Edge => {}
     }
     Ok(())
@@ -190,6 +210,8 @@ pub(super) fn prepare(
                     "manifest.json",
                     "connection.json",
                     "connection.js",
+                    "browser-page.js",
+                    "browser-task.js",
                     "popup.html",
                     "popup.js",
                     "prefill.js",

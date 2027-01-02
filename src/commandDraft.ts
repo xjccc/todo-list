@@ -15,6 +15,11 @@ export function commandDraft(raw: string): { rule: Rule; prompt?: string } | und
     case "自定义":
     case "后台":
       return { rule, prompt: argument };
+    case "浏览器":
+      if (argument && !/^https?:\/\/\S+$/i.test(argument)) return { rule, prompt: argument };
+      rule.name = "Chrome 后台网页";
+      rule.steps = [{ ...makeStep("browser"), url: argument }];
+      break;
     case "整理":
       rule.name = "AI 整理待办";
       rule.steps[0].text = argument || "整理这项待办，列出下一步和待确认的问题。\n{{待办.标题}}";

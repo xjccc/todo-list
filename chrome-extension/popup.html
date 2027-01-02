@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <title>待办清单 · 表单预填</title>
+  <title>待办清单 · 浏览器助手</title>
   <style>
     :root { color-scheme: light dark; font: 14px/1.55 system-ui, sans-serif; }
     body { margin: 0; padding: 18px; width: 316px; }
@@ -11,15 +11,53 @@
     textarea, button { box-sizing: border-box; font: inherit; border-radius: 9px; padding: 9px 12px; }
     textarea { width: 100%; border: 1px solid GrayText; resize: vertical; }
     button { border: 0; color: ButtonText; background: ButtonFace; cursor: pointer; }
-    #fill { background: #0966c2; color: white; }
+    #fill, .primary { background: #0966c2; color: white; }
     button:disabled { opacity: .55; cursor: default; }
     dt { color: light-dark(#506076, #bacadd); font-size: 12px; }
     dd { margin: 3px 0 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
     #value { background: light-dark(#eff3f8,#242b34); padding: 10px; max-height: 120px; overflow: auto; border-radius: 9px; }
-    #status:empty { display: none; }
+    #status:empty, #warning:empty { display: none; }
+    #worker { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid light-dark(#dfe3eb,#363d48); }
+    #worker + h1 { font-size: 15px; }
+    #worker[hidden] + h1 { font-size: 18px; }
+    #heading, .site { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+    #heading strong { color: light-dark(#005eb9,#80bfff); font-size: 12px; }
+    #origin { display: block; margin-top: 8px; font-size: 15px; overflow-wrap: anywhere; }
+    #buttons, .options { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+    #buttons:has(button:not([hidden])), details { margin-top: 10px; }
+    #worker button { padding: 7px 9px; font-size: 13px; }
+    .muted, #message { color: light-dark(#4d5e76,#bdccde); font-size: 13px; }
+    summary { color: light-dark(#005eb9,#80bfff); font-size: 13px; cursor: pointer; }
+    .site { font-size: 12px; margin-top: 8px; }
+    .site span { min-width: 0; overflow-wrap: anywhere; }
+    .site button { flex: none; }
+    #sites { max-height: 155px; overflow: auto; }
+    #warning, #deny, #cancel { color: light-dark(#a31824,#ff999f); }
+    #warning { margin-bottom: 0; font-size: 13px; }
   </style>
 </head>
 <body>
+  <section id="worker" hidden>
+    <div id="heading"><h1>后台任务</h1><strong id="activity"></strong></div>
+    <b id="origin"></b>
+    <p id="message" role="status"></p>
+    <div id="permission" hidden>
+      <div class="options">
+        <button type="button" data-grant="once" class="primary">仅本次</button>
+        <button type="button" data-grant="read">始终读取</button>
+        <button type="button" data-grant="operate">读取及操作</button>
+        <button type="button" data-grant="deny" id="deny">禁止</button>
+      </div>
+      <p class="muted">仅本次限当前步骤。Chrome 将请求本站权限。仅允许读取时，搜索、预填和点击仍需另外授权。</p>
+    </div>
+    <div id="buttons">
+      <button type="button" id="pause" hidden>暂停</button>
+      <button type="button" id="resume" class="primary" hidden>继续</button>
+      <button type="button" id="cancel" hidden>取消任务</button>
+    </div>
+    <p id="warning" role="alert"></p>
+    <details><summary>管理站点权限</summary><div id="sites"></div></details>
+  </section>
   <h1>预填当前网页</h1>
   <p>只填写一个空白文本框。网页可能自动保存，请先核对账号和内容。</p>
   <label id="paste">粘贴待办清单中复制的预填数据

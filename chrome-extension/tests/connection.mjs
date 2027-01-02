@@ -64,3 +64,147 @@ test("invalid local configuration cannot redirect the worker", async () => {
     assert.equal(requests.length,0);
   }
 });
+
+// Synthetic desktop speaking the authenticated binary protocol, with no real
+// profile, network, tabs or page content. Exercise actual service-worker code.
+async function managed(options = {}) {
+  const id = "a".repeat(32);
+  const profile = {};
+  const messages = [], visits = [], timers = new Map(), listeners = {};
+  const key = async label => crypto.subtle.importKey("raw",
+    createHmac("sha256", Buffer.from(secret, "base64")).update(label).digest(),
+    "AES-GCM", false, ["encrypt", "decrypt"]);
+  const request = await key("todo-browser-request-v1");
+  const response = await key("todo-browser-response-v1");
+  const plans = [];
+  const job = {
+    id: "d".repeat(32), run: "c".repeat(32), action: "fill",
+    url: "https://example.org/", target: "草稿", text: "私有内容", last: true,
+  };
+  const on = event => ({addListener: fn => {listeners[event] = fn;}});
+  const chrome = {
+    storage: {local:{
+      async setAccessLevel(level) { assert.equal(level.accessLevel, "TRUSTED_CONTEXTS"); },
+      async get() {return {...profile};}, async set(fields) {Object.assign(profile, fields);},
+    }},
+    runtime: {
+      id, getURL: file => "chrome-extension://" + id + "/" + file,
+      getManifest: () => ({version:"1.1.0",optional_host_permissions:["https://*/*"]}),
+      onInstalled:on("install"), onStartup:on("startup"),
+    },
+    alarms: {
+      create(name, config) {plans.push([name,config.periodInMinutes]);},
+      onAlarm:on("alarm"),
+    },
+  };
+  let previous;
+  const fetch = async (url, args) => {
+    if (url === "chrome-extension://" + id + "/connection.json")
+      return { json: async () => ({ port: 44333, secret, id: options.id ?? id }) };
+    assert.equal(url,"http://127.0.0.1:44333/browser/v1");
+    assert.equal(args.credentials, "omit");
+    assert.equal(args.redirect, "error");
+    assert.equal(args.method, "POST");
+    const bytes = args.body;
+    const nonce = bytes.subarray(0,12);
+    const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:nonce},request,bytes.subarray(12));
+    const packet = JSON.parse(new TextDecoder().decode(plain));
+    assert.equal(packet.version,"1.1.0");
+    assert.equal(packet.profile, profile.desktopProfileId);
+    assert.match(packet.profile, /^[\da-f]{32}$/);
+    assert.ok(Math.abs(packet.timestamp - Date.now()) < 2000);
+    messages.push(packet.message);
+    const {kind} = packet.message;
+    const answer = options.answer?.(packet.message, messages) ?? (kind === "poll"
+      ? {state:"start", id: job.id, job} : {state:kind === "progress" ? "continue" : "received"});
+    const iv = randomBytes(12);
+    const ciphertext = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:nonce},
+      response, new TextEncoder().encode(JSON.stringify(answer)));
+    let frame = Buffer.concat([iv, Buffer.from(ciphertext)]);
+    if (options.corrupt === kind) frame[13] ^= 1;
+    if (options.replay && previous) frame = previous;
+    previous = frame;
+    return { status:200, headers:{get:()=>String(frame.length)}, arrayBuffer:async()=>frame };
+  };
+  const context = {
+    chrome, crypto, TextDecoder, TextEncoder, atob, AbortSignal, AbortController, fetch,
+    setTimeout(fn,ms) {timers.set(ms,fn); return ms;}, clearTimeout(ms) {timers.delete(ms);},
+    importScripts(file) {assert.equal(file,"browser-task.js");},
+    async runBrowserTask(received, signal, report, verify) {
+      visits.push(received);
+      report("等待授权");
+      if (options.run) return options.run(signal, verify);
+      return {status:"ok",output:"测试结果"};
+    },
+  };
+  runInNewContext(source, context);
+  return {messages, visits, timers, listeners, plans, profile, poll:context.poll};
+}
+
+test("Chrome authenticates every request and receipt, pins a profile and honors an offline idle state", async () => {
+  const m = await managed();
+  await Promise.all([m.poll(),m.poll()]);
+  assert.deepEqual(m.messages.map(x=>x.kind),["poll","progress","finish"]);
+  assert.equal(m.visits.length,1);
+  assert.equal(m.visits[0].id,m.messages[1].id);
+  assert.equal(m.visits[0].text,"私有内容");
+  assert.deepEqual(m.messages[2],{kind:"finish",id:m.visits[0].id,status:"ok",output:"测试结果"});
+  const profile = m.profile.desktopProfileId;
+  m.listeners.install();
+  assert.deepEqual(m.plans,[["desktop-presence",0.5]]);
+  for (let i=0; i<60 && !m.timers.has(2000); i++) await delay(10);
+  assert.equal(m.profile.desktopProfileId,profile);
+  assert.ok(m.timers.has(2000));
+});
+
+test("a wrong package, damaged frame, replayed reply or revoked permission never starts a job", async () => {
+  for (const options of [
+    {id:"b".repeat(32)}, {corrupt:"poll"}, {corrupt:"progress"}, {replay:true},
+    {answer: msg => msg.kind === "progress" ? {state:"stop"} : undefined},
+  ]) {
+    const m = await managed(options);
+    await m.poll();
+    assert.equal(m.visits.length,0);
+    assert.equal(m.messages.some(x=>x.kind==="finish"),false);
+    if (options.id) assert.equal(m.messages.length,0);
+  }
+});
+
+test("a desktop cancellation during a site prompt revokes the signal and never retries a write", async () => {
+  const m = await managed({
+    answer:(msg,all) => all.length >= 3 ? {state:"stop"} : undefined,
+    run:signal=>new Promise(resolve => signal.addEventListener("abort", () => resolve({status:"blocked", output:"已停止"}))),
+  });
+  const running = m.poll();
+  for (let i=0;i<60 && !m.visits.length;i++) await delay(10);
+  assert.equal(m.visits.length,1);
+  await m.timers.get(1000)();
+  await running;
+  assert.equal(m.messages.at(-1).message,"等待授权");
+  assert.deepEqual(m.messages.map(x=>x.kind),["poll","progress","progress"]);
+  assert.equal(m.visits.length,1);
+});
+
+test("a malformed or oversized browser result is explicitly uncertain", async () => {
+  for (const answer of [null, {status:"ok",output:"字".repeat(4001)}, {status:"anything",output:"x"}]) {
+    const m=await managed({run:async()=>answer});
+    await m.poll();
+    assert.equal(m.messages.at(-1).status,"unknown");
+  }
+});
+
+test("after authorization a final verification catches cancellation before a write", async () => {
+  let writes = 0;
+  const m = await managed({
+    answer: (_,all) => all.length >= 3 ? {state:"stop"} : undefined,
+    run: async (signal, verify) => {
+      await verify();
+      if (!signal.aborted) writes++;
+      return {status:"blocked",output:"已停止"};
+    }
+  });
+  await m.poll();
+  assert.equal(writes,0);
+  assert.equal(m.visits.length,1);
+  assert.deepEqual(m.messages.map(x=>x.kind), ["poll","progress","progress"]);
+});

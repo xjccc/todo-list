@@ -58,6 +58,8 @@ fn main() {
             "browser_extension_prepare",
             "browser_extension_open",
             "browser_extension_disconnect",
+            "browser_task_status",
+            "browser_task_cancel",
             "integration_profile",
             "integration_save",
             "integration_search",

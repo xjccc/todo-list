@@ -106,7 +106,7 @@ async function perform(action: "prepare" | "manager" | "files" | "disconnect", e
       if (request === generation) await openTarget(browser, "files");
     } else if (action === "disconnect") {
       await invoke("browser_extension_disconnect", { browser });
-      notice.value = "本机连接已断开。请在浏览器中停用或移除扩展以停止每分钟上报。重连请重新准备文件并重新加载或安装。";
+      notice.value = "本机连接已断开。请在浏览器中停用或移除扩展以停止连接检测。重连请重新准备文件并重新加载或安装。";
     } else {
       await openTarget(browser, action);
     }
@@ -161,13 +161,19 @@ async function perform(action: "prepare" | "manager" | "files" | "disconnect", e
               <button type="button" :disabled="disabled || busy" @click="perform('files', $event)">{{ selected==='edge' ? '打开目录' : '定位安装包' }}</button>
               <button v-if="current.installed" type="button" :disabled="disabled || busy" @click="perform('manager', $event)">打开浏览器</button>
             </div>
-            <p>请保留扩展目录。安装后约每分钟检测一次连接。</p>
+            <p>请保留扩展目录。安装后自动检测连接。</p>
           </template>
         </template>
         <p v-if="current.connectedVersion">最近在线只表示该安装包有响应，无法确认网页登录或授权。</p>
-        <p>仅供手动预填。文件含本机连接信息，请勿分享。</p>
+        <p v-if="current.profileMismatch" class="warning" role="alert">已忽略另一个 Chrome 用户配置的连接。需要更换或重装时，请先断开，再重新准备并加载扩展。</p>
+        <template v-if="selected==='chrome'">
+          <p>在已登录的 Chrome 用户配置中安装扩展。输入 /浏览器 即可编排后台网页操作。</p>
+          <p>首次访问时，在扩展中选择「仅本次」「始终读取」「读取及操作」或「禁止」，按提示授权。可随时在扩展中管理权限。</p>
+        </template>
+        <p v-else>当前仅支持手动预填。后台网页操作请使用 Chrome。</p>
+        <p>文件含本机连接信息，请勿分享。</p>
         <template v-if="confirmDisconnect">
-          <p>断开 {{ browserLabels[selected] }} 的本机连接？要停止每分钟上报，还需在浏览器中停用或移除扩展。</p>
+          <p>断开 {{ browserLabels[selected] }} 的本机连接？要停止连接检测，还需在浏览器中停用或移除扩展。</p>
           <div class="actions">
             <button type="button" :disabled="disabled || busy" @click="confirmDisconnect=false">取消</button>
             <button type="button" class="danger" :disabled="disabled || busy || locked || !current.prepared" @click="perform('disconnect', $event)">确认断开</button>

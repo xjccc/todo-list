@@ -4,8 +4,12 @@ mod crx;
 mod package;
 mod platform;
 mod presence;
+mod transport;
+pub(crate) use transport::{BrowserError, BrowserJob};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transport_tests;
 
 use crate::storage::Result;
 use presence::Link;
@@ -14,7 +18,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use tauri::{State, WebviewWindow};
 
@@ -54,6 +58,7 @@ struct BrowserStatus {
     recovery_failed: bool,
     install_path: Option<PathBuf>,
     connected_version: Option<String>,
+    profile_mismatch: bool,
 }
 
 #[derive(Serialize)]
@@ -111,7 +116,7 @@ impl Local {
             }
             // Do not block normal app startup on an unavailable port. Only an
             // explicit re-prepare may replace the existing pairing information.
-            if let Ok(link) = resume(&home) {
+            if let Ok(link) = resume(&home, browser) {
                 local.links.insert(browser, link);
             }
         }
@@ -131,7 +136,7 @@ impl Local {
                 .map_err(|_| "无法读取本机端口")?
                 .port();
             let registration = package::prepare(&home, browser, port, None)?;
-            let link = Link::start(listener, registration)?;
+            let link = Link::start(listener, registration, browser, &home, true)?;
             if !self.active(browser) {
                 fs::File::create_new(home.join("enabled")).map_err(|_| "无法启用本机扩展")?;
             }
@@ -164,6 +169,9 @@ impl Local {
                     recovery_failed,
                     install_path: link.map(|_| self.install_path(browser)),
                     connected_version: link.and_then(Link::version),
+                    profile_mismatch: link
+                        .and_then(|link| link.mailbox.as_ref())
+                        .is_some_and(|mail| mail.mismatch()),
                 }
             })
             .collect();
@@ -174,7 +182,7 @@ impl Local {
     }
 }
 
-fn resume(home: &Path) -> Result<Link> {
+fn resume(home: &Path, browser: Browser) -> Result<Link> {
     let path = package::install_dir(home).join("TodoList/connection.json");
     if !package::install_dir(home)
         .symlink_metadata()
@@ -194,18 +202,61 @@ fn resume(home: &Path) -> Result<Link> {
     if config.port < 1024 {
         return Err("本机端口无效".into());
     }
-    Link::start(presence::bind(config.port)?, config)
+    Link::start(presence::bind(config.port)?, config, browser, home, false)
 }
 
 // Serialize file replacement, pairing and revocation. Network tasks never
 // acquire this lock or touch task data.
-pub struct Connections(Mutex<Local>);
+#[derive(Clone)]
+pub struct Connections(Arc<Mutex<Local>>);
 
 impl Connections {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self(Mutex::new(Local::restore(
+        Self(Arc::new(Mutex::new(Local::restore(
             data_dir.join("browser-extensions"),
-        )))
+        ))))
+    }
+
+    fn chrome_mailbox(&self) -> Option<Arc<transport::Mailbox>> {
+        self.0
+            .lock()
+            .ok()?
+            .links
+            .get(&Browser::Chrome)?
+            .mailbox
+            .clone()
+    }
+
+    pub(crate) fn binding(&self) -> Option<String> {
+        self.chrome_mailbox()?.binding()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn dispatch(
+        &self,
+        job: BrowserJob,
+    ) -> std::result::Result<String, BrowserError> {
+        let binding = self.binding();
+        self.dispatch_bound(job, binding.as_deref()).await
+    }
+
+    pub(crate) async fn dispatch_bound(
+        &self,
+        job: BrowserJob,
+        binding: Option<&str>,
+    ) -> std::result::Result<String, BrowserError> {
+        let mailbox = self
+            .chrome_mailbox()
+            .ok_or_else(|| BrowserError::Blocked(transport::RECONFIRM.into()))?;
+        mailbox.dispatch(job, binding).await
+    }
+
+    pub(crate) fn cancel(&self, run: &str) -> bool {
+        self.chrome_mailbox().is_some_and(|mail| mail.cancel(run))
+    }
+
+    pub(crate) fn progress(&self, run: &str) -> Option<String> {
+        self.chrome_mailbox()?.progress(run)
     }
 
     fn main(&self, window: &WebviewWindow) -> Result<MutexGuard<'_, Local>> {

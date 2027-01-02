@@ -10,6 +10,7 @@ mod automation_plan;
 mod automation_worker;
 mod browser;
 mod browser_extension;
+mod browser_tasks;
 mod database;
 mod desktop_actions;
 mod effect;
@@ -403,6 +404,8 @@ fn main() {
             browser_extension::browser_extension_prepare,
             browser_extension::browser_extension_open,
             browser_extension::browser_extension_disconnect,
+            browser_tasks::browser_task_status,
+            browser_tasks::browser_task_cancel,
             integrations::integration_profile,
             integrations::integration_save,
             integrations::integration_search,
@@ -460,6 +463,11 @@ fn main() {
         app.path()
             .app_local_data_dir()
             .unwrap_or_else(|_| data_directory.clone()),
+    ));
+    app.manage(browser_tasks::Tasks::new(
+        app.state::<browser_extension::Connections>()
+            .inner()
+            .clone(),
     ));
     app.manage(Database::new(data_directory.join("tasks.sqlite3")));
     app.manage(updater::Updates::new(app.handle()));

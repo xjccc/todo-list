@@ -2,8 +2,9 @@
 import { needsProvider, useAutomationAiHint } from "./useAutomationAi";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { acceptsPrevious, actions, automation, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isDesktopState, isFeishuEdit, missingConnections, mustConfirm, needsConnection,
-  needsDesktopPermission, textLabel, triggerLabel, yunxiaoEditFieldLabel, yunxiaoEditIssue,
+  browserInputIssue, browserResultInputs, needsDesktopPermission, textLabel, triggerLabel, yunxiaoEditFieldLabel, yunxiaoEditIssue,
   type DesktopCheck, type Profile, type Rule, type Step } from "./automation";
+import { browserActionLabel, browserStepIssue } from "./browserTask";
 import { desktopStep } from "./desktopSteps";
 import { pluginIssue, type Plugins } from "./automationPlugins";
 import { feishuEditIssue, pagePreview, sessionIssue, sessionOptions } from "./sessionSteps";
@@ -20,6 +21,7 @@ const props = defineProps<{ plugins?: Plugins; task?: Task; reason: string; savi
 const rule = defineModel<Rule>({ required: true });
 const emit = defineEmits<{ share: [rule: Rule]; modify: []; save: [revision: string | null, runNow?: boolean] }>();
 const queueBackground = computed(() => canQueueBackground(rule.value));
+const browserInputs = computed(() => browserResultInputs(rule.value.steps));
 const runTogether = computed(() => canRunYunxiaoTogether(rule.value));
 const { locked, guard } = useActivationGuard();
 const scroller = ref<HTMLElement>();
@@ -31,7 +33,7 @@ const failure = ref("");
 const checks = shallowRef<(DesktopCheck | undefined)[]>([]);
 const hasDesktop = computed(() => props.plugins?.desktop && rule.value.steps.some(step => isDesktop(step.kind)));
 const outgoing = computed(() => rule.value.steps.filter(step =>
-  isFeishuEdit(step.kind) || ["wecom", "webhook", "ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit", "createWorkitem", "pipeline"].includes(step.kind)));
+  isFeishuEdit(step.kind) || ["browser", "wecom", "webhook", "ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit", "createWorkitem", "pipeline"].includes(step.kind)));
 // Keep the fields mounted after the first keystroke. A change here only
 // edits the draft and goes through the same validation as the full editor.
 const directEdit = rule.value.steps.length === 1 && isFeishuEdit(rule.value.steps[0].kind);
@@ -51,8 +53,11 @@ let closed = false;
 // AI suggestions may omit fields that the manual form normally requires.
 function missingField(step: Step, index: number) {
   const kind = step.kind;
+  const blocked = browserInputIssue(step, browserInputs.value[index]);
+  if (blocked) return blocked;
   if (kind === "yunxiaoEdit") return yunxiaoEditIssue(step);
   const previous = rule.value.steps[index - 1]?.kind;
+  if (kind === "browser") return browserStepIssue(step, previous);
   const handoff = sessionIssue(step, previous);
   if (handoff) return handoff;
   const spec = desktopStep(kind);
@@ -63,8 +68,9 @@ function missingField(step: Step, index: number) {
     if (spec.target === "notification" && !step.target.trim()) return "请填写通知标题";
     if (!spec.parameter?.variables && step.text.includes("{{")) return "该参数不能使用变量";
   }
-  if (step.text.includes("{{上一步.结果}}") && !acceptsPrevious(kind, previous))
+  if (step.text.includes("{{上一步.结果}}") && !acceptsPrevious(kind, previous, step.app)) {
     return index === 0 ? "第一步没有上一步结果" : "读取的控件内容仅可用于填写或条件判断，或单独确认后发送给新会话";
+  }
   if ((kind === "openUrl" || kind === "fill") && !step.url.trim()) return "请填写网址";
   if (kind === "fill" && !step.field.trim()) return "请填写表单字段";
   if (kind === "createWorkitem" && !(step.projectId && step.typeId && step.assignee)) return "请填写项目、类型和负责人";
@@ -133,7 +139,7 @@ function stepResult(step: Step, index: number) {
   const inactive = pluginIssue(props.plugins, [step]);
   if (inactive) return { label: "未启用", detail: inactive, warning: true };
   if (!isDesktop(step.kind)) {
-    if (!rule.value.enabled || isFeishuEdit(step.kind) || ["ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit"].includes(step.kind))
+    if (!rule.value.enabled || isFeishuEdit(step.kind) || ["browser", "ai", "session", "feishuTable", "feishuDocument", "yunxiaoEdit"].includes(step.kind))
       return { label: "执行时检查" };
     const plan = { steps: [step], workitemId: step.kind === "finish" ? rule.value.workitemId : "" };
     if (needsConnection(plan)) {
@@ -214,6 +220,16 @@ function sample(value: string) {
           <strong>{{ index + 1 }}. {{ actions[step.kind] }}</strong>
           <span>{{ runTogether ? '可合并授权' : (step.confirm || mustConfirm(step.kind)) ? '需确认' : '自动执行' }}</span>
         </div>
+        <template v-if="step.kind==='browser'">
+          <p class="target">{{ browserActionLabel(step.field) }} · {{ step.target || (step.field==="read" ? "标题和正文" : "唯一搜索框") }}</p>
+          <p>使用已配对 Chrome 的登录态，请核对账号。首次访问请在超时前点扩展授权，离线时不会切到前台。</p>
+          <p v-if="step.field==='fill' || step.field==='click'" class="warning">目标网站可能立即保存改动。请核对网址、控件和内容。</p>
+          <p v-if="step.text.includes('{{上一步.结果}}')" class="warning">这一步会将{{ browserInputs[index] ? "来自网页的内容" : "上一步结果" }}提供给目标网站。请在执行时核对原文。</p>
+        </template>
+        <p v-if="browserInputs[index] && (step.kind==='ai' || (step.kind==='session' && step.app==='provider'))" class="warning">
+          这一步会向模型发送{{ rule.steps[index-1]?.kind==='browser' ? "网页结果" : "由网页内容生成的结果" }}。执行时请先核对原文。
+        </p>
+        <p v-if="browserInputs[index] && step.kind==='draft'" class="warning">草稿包含来自网页的内容。请在复制或发送前核对。</p>
         <template v-if="isDesktop(step.kind)">
           <p v-if="step.app" class="target">{{ step.app }}{{ step.target ? " · " + step.target : "" }}</p>
           <p v-if="desktopStep(step.kind)?.foreground" class="warning">前台操作，可能切换窗口或移动指针。</p>
@@ -277,7 +293,7 @@ function sample(value: string) {
           <div class="sample">{{ step.text }}{{ step.field==='effort' ? ' 分钟' : '' }}</div>
           <p v-if="!runTogether">手动执行后，请在执行记录中单独确认本次写入。</p>
         </template>
-        <p v-else-if="step.url">{{ step.url }} {{ step.field }}</p>
+        <p v-else-if="step.url">{{ step.url }} {{ step.kind==='browser' ? '' : step.field }}</p>
         <div class="sample" v-if="!isFeishuEdit(step.kind) && step.kind!=='yunxiaoEdit' && step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ step.kind==='feishuTable' ? step.text : sample(step.text) }}</div>
         <div role="status">
           <p class="result" :class="{ warning: results[index].warning }">

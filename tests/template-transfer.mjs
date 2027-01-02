@@ -1,10 +1,72 @@
 import assert from "node:assert/strict";
 
+async function checkBrowserRules(server) {
+  const { exportTemplate, parseTemplate, summarizeStep } = await server.ssrLoadModule("/src/templateTransfer.ts");
+  const { makeRule, makeStep, mustConfirm, backgroundIssue, browserResultInputs } = await server.ssrLoadModule("/src/automation.ts");
+  const { browserStepIssue } = await server.ssrLoadModule("/src/browserTask.ts");
+  const read = { ...makeStep("browser"), url:"https://example.org/list?page=1#recent" };
+  assert.equal(read.field, "read");
+  assert.equal(browserStepIssue(read), "");
+  assert.equal(browserStepIssue({...read, url:"https://example.org/search?q=delete"}), "");
+  assert.ok(mustConfirm(read.kind));
+  for (const url of ["file:///home", "http://example.org", "https://admin:pwd@example.org/",
+    "https://@example.org/", "https://example.org:8443", "https://127.0.0.1", "https://[::1]/",
+    "https://localhost", "https://device.local", "https://app.internal", "https://app.invalid",
+    "https://example.org?q=secret", "https://example.org?access_token=x", "https://example.org#foo?code=x",
+    "https://example.org/logout", "https://example.org/admin/%64elete/42", "https://example.org/退出",
+    "https://example.org/#/sign-out?next=home", "https://example.org/#/account?op=注销",
+    "https://example.org?send=1", "https://example.org?operation=%73ubmit", "https://example.org#action=Checkout",
+    "https://example.org?%61uth=x", "https://example.org/" + "a".repeat(2048)])
+    assert.ok(browserStepIssue({...read, url}));
+  for (const patch of [{ field:"script" }, { text:"ignored" }, { app:"Chrome" }, { confirm:false },
+    { sourceIds:[] }, { field:"fill" }, { field:"click" }, { field:"click", target:"确认购买" },
+    { target:"密码" }, { target:"x".repeat(101) }, { field:"search", text:"\n搜索" },
+    { field:"search", text:"x".repeat(1001) }, { field:"search", text:"{{云效.标题}}" }])
+    assert.ok(browserStepIssue({ ...read, ...patch }));
+  const search = { ...read, field:"search", text:"{{上一步.结果}}" };
+  const fill = { ...read, field:"fill", target:"会议纪要", text:"仅限本机 {{待办.标题}}" };
+  assert.ok(browserStepIssue(search));
+  assert.ok(browserStepIssue(search, "appRead"));
+  assert.equal(browserStepIssue(search, "browser"), "");
+  assert.equal(browserStepIssue(fill), "");
+  assert.equal(browserStepIssue({ ...read, field:"click", target:"下一页" }), "");
+  const codex = { ...makeStep("session"), text:search.text, app:"codex" };
+  assert.ok(backgroundIssue([read, codex]));
+  const provider = { ...codex, app:"provider" };
+  const relay = kind => ({ ...makeStep(kind), confirm:true, text:"整理 " + search.text });
+  const chain = [read, relay("draft"), relay("ai"), provider];
+  assert.equal(backgroundIssue([read, provider]), "");
+  assert.equal(backgroundIssue([...chain, search]), "");
+  assert.match(backgroundIssue([...chain, { ...makeStep("feishuTable"), text:"" }]), /第 5 步.*网页结果/);
+  assert.deepEqual(browserResultInputs(chain), [false, true, true, true]);
+  for (const destination of [codex, relay("appFill"), relay("fill")]) {
+    assert.match(backgroundIssue([read, relay("draft"), destination]), /第 3 步.*网页结果/);
+    assert.match(backgroundIssue([...chain, destination]), /第 5 步.*网页结果/);
+  }
+  const independent = { ...relay("draft"), text:"仅使用待办标题 {{待办.标题}}" };
+  assert.equal(backgroundIssue([...chain, independent, codex]), "");
+  assert.deepEqual(browserResultInputs([read, independent, codex, read, provider]), [false, false, false, false, true]);
+  for (const includeText of [false, true]) {
+    const exported = exportTemplate({ ...makeRule(null), name:"个人记录", steps:[fill] }, includeText);
+    assert.doesNotMatch(exported, /个人记录|example\.org|会议纪要|仅限本机|待办\.标题/);
+    const imported = parseTemplate(exported).steps[0];
+    assert.deepEqual(imported, {...makeStep("browser"),field:"fill"});
+    assert.deepEqual(summarizeStep(imported).missing, ["网页地址","控件名称","预填内容"]);
+    const value = JSON.parse(exported);
+    const unsafe = [value.steps[0], {kind:"draft", text:search.text}, {kind:"session", app:"codex", text:search.text}];
+    assert.throws(() => parseTemplate(JSON.stringify({ ...value, steps:unsafe })), /无法仅在后台/);
+    assert.throws(() => parseTemplate(JSON.stringify({ ...value, backgroundOnly:undefined })));
+    for (const patch of [{field:"script"}, {field:undefined}, {text:"内容"}, {url:read.url}, {target:fill.target}])
+      assert.throws(() => parseTemplate(JSON.stringify({ ...value, steps:[{ ...value.steps[0], ...patch }] })));
+  }
+}
+
 export async function checkPortableTemplates(server) {
   const { exportTemplate, parseTemplate, newTemplate, isTemplateDescription, summarizeStep } =
     await server.ssrLoadModule("/src/templateTransfer.ts");
   const { makeRule, makeStep, actions, mayFillGoal, yunxiaoEditIssue, mustConfirm, needsConnection, acceptsPrevious } =
     await server.ssrLoadModule("/src/automation.ts");
+  await checkBrowserRules(server);
   const legacy = { ...makeRule(null), backgroundOnly: false, steps: [makeStep("openUrl"), makeStep("draft")] };
   const copy = makeRule({id:"local"}, legacy);
   assert.equal(copy.backgroundOnly, true);
@@ -192,6 +254,10 @@ export async function checkPortableTemplates(server) {
         assert.throws(() => exportTemplate(rule, withText), /不能复制/);
         assert.throws(() => parseTemplate(JSON.stringify({ ...shared, steps:[{kind}] })), /不支持导入/);
         continue;
+      }
+      if (kind === "browser") {
+        assert.throws(() => exportTemplate(rule, withText), /仅后台/);
+        rule.backgroundOnly = true;
       }
       if (kind === "yunxiaoEdit") rule.trigger = "manual";
       if (kind === "feishuTable") rule.steps.unshift(makeStep("session"));

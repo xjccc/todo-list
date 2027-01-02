@@ -4,6 +4,7 @@ import type { AiConfig } from "./assistant";
 import { actions, automation, backgroundIssue, defaultTableChannel, makeStep, type FeishuEditKind, type Proposal } from "./automation";
 import { missingKeyHint, noteAiCredential, setupHint, useAutomationAiHint } from "./useAutomationAi";
 import { feishuLinkKind } from "./sessionSteps";
+import { hasPrivateWebPrompt } from "./browserTask";
 import { isBugUrl, isYunxiaoEditUrl } from "./yunxiao";
 import { desktop } from "./desktop";
 import { readAutomationImage, type ImageRejection } from "./automationImage";
@@ -19,11 +20,15 @@ const image = defineModel<string>("image", { required: true });
 const rejection = defineModel<ImageRejection>("imageRejection");
 const emit = defineEmits<{ edit: []; yunxiao: []; link: [proposal: Proposal]; builtin: [kind: "document" | "table" | "weekly" | "fixed"]; draft: [proposal: Proposal, local: boolean] }>();
 const examples = [
-  { name: "打开网址", icon: "link", text: "截止时打开 https://example.org" },
-  { name: "操作应用", icon: "monitor", text: "截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」" },
-  { name: "跨应用", icon: "layers", text: "在「笔记」中等待「正文」，读取「正文」，在「表单」的「姓名」填入上一步结果", background: true },
-  { name: "勾选", icon: "check-square", text: "在「项目管理」中展开「筛选」，勾选「仅显示我的任务」，收起「筛选」" },
+  { name: "读取网页", icon: "window", text: "https://example.org 读取网页", mode: "background" },
+  { name: "网页摘要", icon: "sparkles", text: "https://example.org 读取网页，然后用 AI 整理「提取待办」", mode: "background" },
+  { name: "打开网址", mode: "regular", icon: "link", text: "截止时打开 https://example.org" },
+  { name: "操作应用", mode: "regular", icon: "monitor", text: "截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」" },
+  { name: "跨应用", icon: "layers", text: "在「笔记」中等待「正文」，读取「正文」，在「表单」的「姓名」填入上一步结果", mode: "both" },
+  { name: "勾选", mode: "regular", icon: "check-square", text: "在「项目管理」中展开「筛选」，勾选「仅显示我的任务」，收起「筛选」" },
 ] as const;
+const visibleExamples = computed(() => examples.filter(item =>
+  item.mode === "both" || item.mode === (props.backgroundOnly ? "background" : "regular")));
 const inputId = useId();
 const input = ref<HTMLTextAreaElement>();
 const fileInput = ref<HTMLInputElement>();
@@ -192,6 +197,10 @@ async function toggleAi() {
 async function generate(source: "local" | "ai") {
   const text = prompt.value.trim();
   if (!text || (source === "ai" ? aiBlocked.value : !textOnly.value)) return;
+  if (source === "ai" && hasPrivateWebPrompt(text)) {
+    error.value = "链接或描述可能包含凭证。请移除敏感内容并核对网址，未发送至 AI。";
+    return;
+  }
   const revision = aiRead;
   const attachment = image.value;
   generating.value = source;
@@ -204,6 +213,10 @@ async function generate(source: "local" | "ai") {
     if (disposed) return;
     if ((source === "ai" && revision !== aiRead) || attachment !== image.value || prompt.value.trim() !== text) {
       error.value = source === "ai" ? "AI 设置已变化，请核对服务商后重新生成。" : "内容已变化，请重新核对。";
+      return;
+    }
+    if (!props.backgroundOnly && draft.steps.some(step => step.kind === "browser")) {
+      error.value = "Chrome 后台网页需要开启「仅后台操作」。";
       return;
     }
     if (props.backgroundOnly) {
@@ -289,7 +302,7 @@ async function generate(source: "local" | "ai") {
             <UiIcon name="plus" :size="14"/> 追加到单元格
           </button>
           <button v-if="backgroundOnly" type="button" @click="illustrate('在「笔记」中读取「正文」，然后新建 AI 会话「整理以下资料：{{上一步.结果}}」')">读取后整理</button>
-          <button v-for="item in examples.filter(item => !backgroundOnly || 'background' in item)" type="button" :key="item.name" @click="illustrate(item.text)">
+          <button v-for="item in visibleExamples" type="button" :key="item.name" @click="illustrate(item.text)">
             <UiIcon :name="item.icon" :size="14"/> {{ item.name }}
           </button>
           <button v-if="!replacing" type="button" @click="emit('yunxiao')">

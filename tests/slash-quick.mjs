@@ -3,7 +3,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 import { isSlashInput, parseSlashCommand } from "../src/slashCommands.ts";
 
-const names = ["周报", "云效", "填表", "整理", "监控", "后台", "自定义"];
+const names = ["周报", "云效", "填表", "整理", "监控", "后台", "浏览器", "自定义"];
 const workItem = "https://devops.aliyun.com/projex/project/demo/bug/BMS-123";
 for (const name of names) {
   assert.deepEqual(parseSlashCommand("/" + name), { name, argument: "" });
@@ -110,6 +110,11 @@ async function exercise(platform, width, colorScheme) {
     await choices.waitFor({state:"detached"});
     await page.waitForFunction(() => window.quick.calls.some(([command]) => command === "quick_entry_search"));
     assert.deepEqual((await calls()).slice(2), [["quick_entry_search", {query:"/周报"}]]);
+    await page.evaluate(() => window.quick.hold = false);
+    await field.fill("/浏览器 https://example.org/");
+    await field.press("Enter");
+    await page.waitForFunction(() => window.quick.calls.length >= 4);
+    assert.deepEqual((await calls()).slice(3), [handoff("/浏览器 https://example.org/")]);
     assert.deepEqual(errors, []);
     console.log("PASS: quick slash commands, focus, draft handoff, no auto-submit", platform, width);
   } finally { await page.close(); }

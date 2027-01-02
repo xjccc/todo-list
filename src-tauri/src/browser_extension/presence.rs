@@ -1,11 +1,12 @@
-//! One opt-in, loopback-only endpoint per prepared package. It records a recent
-//! version, never accepts commands or returns a task, URL, account or credential.
-use super::Registration;
+//! Per-package loopback listener. Legacy presence never carries browser work.
+//! Only the Chrome package has a separate authenticated task exchange.
+use super::{Browser, Registration, transport::Mailbox};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::hmac;
 use std::{
     io,
     net::{Ipv4Addr, TcpListener},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,12 +24,16 @@ struct Seen {
 pub(super) struct Link {
     pub(super) registration: Registration,
     seen: Arc<Mutex<Seen>>,
+    pub(super) mailbox: Option<Arc<Mailbox>>,
     task: tauri::async_runtime::JoinHandle<()>,
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(mail) = &self.mailbox {
+            mail.close();
+        }
     }
 }
 
@@ -42,8 +47,20 @@ pub(super) fn bind(port: u16) -> Result<TcpListener, String> {
 }
 
 impl Link {
-    pub(super) fn start(listener: TcpListener, registration: Registration) -> Result<Self, String> {
+    pub(super) fn start(
+        listener: TcpListener,
+        registration: Registration,
+        browser: Browser,
+        home: &Path,
+        fresh: bool,
+    ) -> Result<Self, String> {
         let verifier = Verifier::new(&registration)?;
+        let mailbox = if browser == Browser::Chrome {
+            Some(Arc::new(Mailbox::new(home, &verifier.key, fresh)?))
+        } else {
+            None
+        };
+        let channel = mailbox.clone();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let state = Arc::clone(&seen);
         let task = tauri::async_runtime::spawn(async move {
@@ -56,14 +73,17 @@ impl Link {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 };
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(2), verifier.receive(stream, &state))
-                        .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    verifier.receive(stream, &state, channel.as_deref()),
+                )
+                .await;
             }
         });
         Ok(Self {
             registration,
             seen,
+            mailbox,
             task,
         })
     }
@@ -100,58 +120,92 @@ impl Verifier {
         })
     }
 
-    async fn receive(&self, mut stream: TcpStream, seen: &Mutex<Seen>) -> io::Result<()> {
+    async fn receive(
+        &self,
+        mut stream: TcpStream,
+        seen: &Mutex<Seen>,
+        transport: Option<&Mailbox>,
+    ) -> io::Result<()> {
         let mut buf = [0; 4096];
         let mut used = 0;
-        while used < buf.len() {
+        let end = loop {
             let n = stream.read(&mut buf[used..]).await?;
             if n == 0 {
-                break;
+                return Ok(());
             }
             used += n;
-            if buf[..used].windows(4).any(|s| s == b"\r\n\r\n") {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                if self.record(&buf[..used], now, seen) {
-                    stream
-                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                        .await?;
-                }
-                break;
+            if let Some(pos) = buf[..used].windows(4).position(|s| s == b"\r\n\r\n") {
+                break pos + 4;
             }
+        };
+        let Some((path, size)) = self.request(&buf[..end]) else {
+            return Ok(());
+        };
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        };
+        if path == "/browser/v1" {
+            let Some(mail) = transport else {
+                return Ok(());
+            };
+            if !(28..=32768).contains(&size) || used - end > size {
+                return Ok(());
+            }
+            let mut data = vec![0; size];
+            data[..used - end].copy_from_slice(&buf[end..used]);
+            stream.read_exact(&mut data[used - end..]).await?;
+            if let Some(body) = mail.exchange(&mut data, now()) {
+                if let Ok(mut state) = seen.lock() {
+                    state.latest = Some((Instant::now(), super::package::version()));
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await?;
+                stream.write_all(&body).await?;
+            }
+        } else if size == 0 && used == end && self.record(path, now(), seen) {
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await?;
         }
         Ok(())
     }
 
-    fn record(&self, data: &[u8], now: u64, seen: &Mutex<Seen>) -> bool {
+    fn request<'a>(&self, data: &'a [u8]) -> Option<(&'a str, usize)> {
         let mut headers = [httparse::EMPTY_HEADER; 48];
         let mut request = httparse::Request::new(&mut headers);
         if request.parse(data).ok() != Some(httparse::Status::Complete(data.len()))
             || request.method != Some("POST")
-        {
-            return false;
-        }
-        let header = |name: &str, value: &str| {
-            let mut matching = request
-                .headers
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(name));
-            matching.next().is_some_and(|h| h.value == value.as_bytes())
-                && matching.next().is_none()
-        };
-        if !header("Host", &self.host)
-            || !header("Origin", &self.origin)
-            || !header("Content-Length", "0")
             || request
                 .headers
                 .iter()
                 .any(|h| h.name.eq_ignore_ascii_case("Transfer-Encoding"))
         {
-            return false;
+            return None;
         }
-        let Some((signed, proof)) = request.path.and_then(|p| p.rsplit_once('/')) else {
+        let header = |name: &str| {
+            let mut matches = request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case(name));
+            let value = matches.next()?.value;
+            matches.next().is_none().then_some(value)
+        };
+        if header("Host")? != self.host.as_bytes() || header("Origin")? != self.origin.as_bytes() {
+            return None;
+        }
+        let length = std::str::from_utf8(header("Content-Length")?).ok()?;
+        let size = length.parse::<usize>().ok()?;
+        (size.to_string() == length).then_some((request.path?, size))
+    }
+
+    fn record(&self, path: &str, now: u64, seen: &Mutex<Seen>) -> bool {
+        let Some((signed, proof)) = path.rsplit_once('/') else {
             return false;
         };
         let Some((version, millis)) = signed

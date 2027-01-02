@@ -148,7 +148,7 @@ impl MenuIntent {
         let name = command.split_once(' ').map_or(command, |(name, _)| name);
         if !matches!(
             name,
-            "/周报" | "/云效" | "/填表" | "/整理" | "/监控" | "/后台" | "/自定义"
+            "/周报" | "/云效" | "/填表" | "/整理" | "/监控" | "/后台" | "/浏览器" | "/自定义"
         ) || command.chars().count() > 2000
             || command.chars().any(char::is_control)
         {
@@ -453,6 +453,11 @@ mod tests {
             intent
                 .check_command(&format!("/整理 {}", "中".repeat(1997)))
                 .is_err()
+        );
+        assert!(
+            intent
+                .check_command("/浏览器 https://example.org 读取网页")
+                .is_ok()
         );
         let text = "/后台 在「日历」检查「日程」";
         assert!(intent.check_command(text).is_ok());

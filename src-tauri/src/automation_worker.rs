@@ -160,7 +160,21 @@ async fn prepare(db: &Database, work: &Work) -> Result<Preparation> {
         }
     }
     let step = work.step();
-    let text = step.render(&work.task, item.as_ref(), &work.previous)?;
+    let from_web = work.rule.uses_web_data(work.run.step_index);
+    if from_web {
+        detail.push_str(match step.kind {
+            Kind::Ai | Kind::Session => {
+                "注意：将向 AI 服务商发送上一步网页资料，请确认无敏感信息。\n"
+            }
+            Kind::Browser => "注意：将把上一步网页资料交给目标网站。\n",
+            _ => "以下内容包含上一步网页资料。\n",
+        });
+    }
+    let text = if from_web && matches!(step.kind, Kind::Ai | Kind::Session) {
+        step.render_web_prompt(&work.task, item.as_ref(), &work.previous)?
+    } else {
+        step.render(&work.task, item.as_ref(), &work.previous)?
+    };
     let session = if step.kind == Kind::Session {
         detail.push_str(&session::locate_destination(work).await?);
         let request = session::request(db, work, &text)?;
@@ -551,13 +565,27 @@ pub async fn process(db: &Database, requests: &Requests, work: Work) -> Result<(
     process_with_focus(db, requests, work, || true).await
 }
 
+#[cfg(test)]
 pub async fn process_with_focus(
     db: &Database,
     requests: &Requests,
     work: Work,
     still_focused: impl Fn() -> bool,
 ) -> Result<()> {
+    process_next(db, requests, work, still_focused, None).await
+}
+
+pub(crate) async fn process_next(
+    db: &Database,
+    requests: &Requests,
+    work: Work,
+    still_focused: impl Fn() -> bool,
+    browser_tasks: Option<&crate::browser_tasks::Tasks>,
+) -> Result<()> {
     let id = work.run.id;
+    if work.step().kind == Kind::Browser && !work.rule.background_only {
+        return db.with(|s| s.fail_before_dispatch(&work, "浏览器步骤必须仅后台运行", ""));
+    }
     if work.rule.background_only {
         if let Err(reason) = crate::automation_plan::validate_background_steps(&work.rule.steps) {
             return db.with(|s| s.fail_before_dispatch(&work, &reason, ""));
@@ -580,7 +608,7 @@ pub async fn process_with_focus(
     if needs_return && !still_focused() {
         return Ok(());
     }
-    let prepared = match result {
+    let mut prepared = match result {
         Ok(Preparation::Ready(value)) => value,
         Ok(Preparation::LoginRequired) => return db.with(|s| s.wait_for_yunxiao_login(&work)),
         Ok(Preparation::ManualCopy { reason, text }) => {
@@ -591,6 +619,23 @@ pub async fn process_with_focus(
             return db.with(|s| s.end_action(id, "skipped", &reason, ""));
         }
         Err(reason) => return db.with(|s| s.fail_before_dispatch(&work, &reason, "")),
+    };
+    // The approval belongs to the exact installation and Chrome profile.
+    // A different pairing changes the preview, even at the same website.
+    let pairing = if work.step().kind == Kind::Browser {
+        let value = browser_tasks.and_then(|tasks| tasks.binding());
+        if let Some(key) = &value {
+            prepared
+                .detail
+                .push_str(&format!("\nChrome 配对标识 · {key}"));
+        } else {
+            prepared
+                .detail
+                .push_str("\n尚未配对。请先连接 Chrome 扩展，再重新预览。");
+        }
+        value
+    } else {
+        None
     };
     // The task or rule may have been changed while reading the external status.
     let can_type = prepared
@@ -614,6 +659,12 @@ pub async fn process_with_focus(
         )
     })? {
         return Ok(());
+    }
+    if work.step().kind == Kind::Browser {
+        let Some(tasks) = browser_tasks else {
+            return db.with(|s| s.fail_before_dispatch(&work, "Chrome 扩展连接不可用", ""));
+        };
+        return tasks.start(db, work, prepared.text, pairing);
     }
     let outcome = perform(db, requests, &work, *prepared).await;
     db.with(|store| match outcome {

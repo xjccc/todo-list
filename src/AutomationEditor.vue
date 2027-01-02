@@ -35,6 +35,19 @@ const rule = ref<Rule>(structuredClone(props.initial));
 const composer = ref<InstanceType<typeof AutomationComposer>>();
 const composing = ref(props.compose);
 const replacing = ref(props.draft?.replacing ?? !props.compose);
+const backgroundOnly = computed({
+  get: () => rule.value.backgroundOnly === true,
+  set(enabled: boolean) {
+    rule.value.backgroundOnly = enabled;
+    // Only a fresh description has a replaceable placeholder. Preserve a
+    // user's steps, even if a foreground action now blocks the preview.
+    if (composing.value && !replacing.value) {
+      rule.value.steps = [makeStep(enabled ? "ai" : "openUrl")];
+    } else if (enabled) {
+      for (const step of rule.value.steps) step.confirm = true;
+    }
+  },
+});
 const review = ref(false);
 const previewTask = shallowRef<Task>();
 const task = computed(() => review.value ? previewTask.value : props.tasks.find(item => item.id === rule.value.taskId));
@@ -194,16 +207,19 @@ function confirm(revision: string | null, runNow = false) {
 </script>
 
 <template>
-  <AutomationComposer v-if="composing" ref="composer" :background-only="rule.backgroundOnly" :plugins="plugins" v-model="prompt" v-model:image="image"
+  <AutomationComposer v-if="composing" ref="composer" :background-only="backgroundOnly" :plugins="plugins" v-model="prompt" v-model:image="image"
     v-model:image-rejection="imageRejection" :replacing="replacing" :template-mode="templateMode"
     @edit="edit" @draft="acceptDraft" @link="startProposal"
     @yunxiao="startProposal({ name: actions.yunxiaoEdit, trigger: 'manual', offsetMinutes: 0, steps: [makeStep('yunxiaoEdit')] })"
     @builtin="startProposal(builtinDraft($event, 'provider', defaultTableChannel()))">
-    <template v-if="canBind">
-      <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
-      <p v-if="taskOptions.length===1">请先用「快速录入」创建本地待办，再选择绑定。</p>
-    </template>
-    <div v-else class="subject"><UiIcon name="check-square" :size="15"/> {{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</div>
+    <div class="row">
+      <UiSelect v-if="canBind" :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
+      <span v-else class="subject">{{ rule.taskId ? task?.title || "原待办已移除" : "操作模板" }}</span>
+      <label class="checklabel mode" title="开启后不切换窗口，不模拟鼠键，不读写剪贴板">
+        <input class="switch" type="checkbox" v-model="backgroundOnly">仅后台操作
+      </label>
+    </div>
+    <p v-if="canBind && taskOptions.length===1">请先用「快速录入」创建本地待办，再选择绑定。</p>
   </AutomationComposer>
   <AutomationReview v-else-if="review" :plugins="plugins" v-model="rule" :template-mode="templateMode" :task="previewTask" :reason="reason" :saving="saving"
     @modify="modify" @save="confirm" @share="emit('share', $event)"/>
@@ -214,7 +230,10 @@ function confirm(revision: string | null, runNow = false) {
         <button class="jump" type="button" @click="jumpToSteps">跳至步骤（{{ rule.steps.length }}）<UiIcon name="arrow-down" :size="14"/></button>
       </div>
       <section>
-        <p v-if="rule.backgroundOnly" class="background-note">仅后台 · 逐步确认，不切窗，不占用剪贴板。若无法核对目标，将停止并提醒。</p>
+        <div class="row">
+          <label class="checklabel mode"><input class="switch" type="checkbox" v-model="backgroundOnly">仅后台操作</label>
+          <small :class="backgroundOnly ? 'subject' : 'warning'">{{ backgroundOnly ? "不切窗，逐步确认" : "可授权前台操作" }}</small>
+        </div>
         <label v-if="canBind">绑定待办
           <UiSelect :model-value="rule.taskId" @update:model-value="bindTask" label="绑定待办" :options="taskOptions"/>
         </label>
@@ -239,7 +258,8 @@ function confirm(revision: string | null, runNow = false) {
       </section>
       <AutomationLink v-if="!singleStep || rule.workitemId || rule.requireStatus" v-model:workitem-id="rule.workitemId" v-model:require-status="rule.requireStatus"/>
       <div ref="stepsPanel" class="steps" tabindex="-1" role="group" aria-label="操作步骤">
-        <button v-if="!templateMode && plugins?.feishu && rule.steps.length===1 && rule.steps[0].kind==='openUrl' && !rule.steps[0].url"
+        <button v-if="!templateMode && plugins?.feishu && rule.steps.length===1 && (rule.steps[0].kind==='openUrl' && !rule.steps[0].url
+          || rule.steps[0].kind==='ai' && rule.steps[0].text===makeStep('ai').text)"
           type="button" class="add" @click="startProposal(builtinDraft('fixed', 'provider', 'chrome'))">
           <UiIcon name="rows" :size="14"/> 固定内容填表
         </button>
@@ -260,7 +280,7 @@ function confirm(revision: string | null, runNow = false) {
 </template>
 
 <style scoped>
-.background-note { color: var(--brand-ink); background: var(--brand-soft); border-radius: var(--radius-group); padding: 7px; }
+.mode { flex: none; font-size: 12px; gap: 5px; }
 .editor { display: flex; flex-direction: column; min-height: 0; gap: 7px; }
 .panel-error { flex: none; padding-block: 5px; }
 .trigger, .offset, .row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }
@@ -268,7 +288,7 @@ function confirm(revision: string | null, runNow = false) {
 .offset { justify-content: flex-end; }
 .offset input { width: 93px; }
 .jump { padding: 4px; color: var(--brand-ink); font-size: 12px; }
-.subject { color: var(--muted); }
+.subject { color: var(--muted); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .steps { display: grid; gap: 9px; grid-template-columns: minmax(0, 1fr); }
 .add { flex: none; color: var(--brand-ink); }
 </style>

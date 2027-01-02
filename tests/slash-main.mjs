@@ -81,7 +81,7 @@ async function exercise(platform, width, height) {
       const standard = commandDraft("/自定义 打开网页");
       const summary = commandDraft("/整理").rule;
       return {
-        protected: [weekly, restored, table, watch, summary].every(rule =>
+        protected: [weekly, restored, table, watch, summary, standard.rule, commandDraft("/云效").rule, commandDraft("/后台").rule].every(rule =>
           rule.backgroundOnly && !rule.enabled && !rule.taskId && rule.steps.every(step => step.confirm)),
         weekly:[weekly.steps[0].source,weekly.steps[1].url,weekly.steps[1].via ?? "cli"],
         channel:table.steps[1].via ?? "cli", watch:[watch.steps[0].kind,watch.steps[0].app,watch.steps[0].target],
@@ -91,7 +91,7 @@ async function exercise(platform, width, height) {
     });
     assert.deepEqual(plans,{
       protected:true,weekly:["week","https://example.feishu.cn/wiki/demo",platform === "MacIntel" ? "chrome" : "cli"],
-      channel:"cli",watch:["appCheck","日历","日程"],custom:[false,"打开网页"],refused:true,variable:true,
+      channel:"cli",watch:["appCheck","日历","日程"],custom:[true,"打开网页"],refused:true,variable:true,
     });
     const list = page.getByRole("listbox",{name:"指令推荐"});
     for (const text of ["1/2 会议", "/usr/local/bin", "https://example.org", "/周报/历史"]) {
@@ -111,6 +111,33 @@ async function exercise(platform, width, height) {
     await input.dispatchEvent("keydown",{key:"Enter",isComposing:true});
     assert.equal(await modal.count(), 0);
     await fits("menu",page.locator(".new-task"));
+    const mode = modal.getByRole("checkbox",{name:"仅后台操作",exact:true});
+    await input.fill("/自定义 打开网页");
+    await input.press("Enter");
+    assert.ok(await mode.isChecked());
+    await fits("custom",modal);
+    await page.evaluate(() => window.slashFixture.unsafe = true);
+    await btn("本机解析").click();
+    await modal.getByText(/不符合仅后台要求/).waitFor();
+    assert.deepEqual(await calls(), [["automation_parse",{prompt:"打开网页",backgroundOnly:true}]]);
+    await mode.uncheck();
+    await btn("手动编排").click();
+    const firstStep = modal.getByRole("combobox",{name:"第 1 步操作"});
+    assert.equal(await firstStep.getAttribute("value"),"openUrl");
+    await bind();
+    await modal.locator("input[type=url]").fill("https://example.org/");
+    await mode.check();
+    await modal.getByText(/不符合仅后台要求/).waitFor();
+    assert.ok(await btn("预览操作").isDisabled());
+    assert.equal(await modal.locator("input[type=url]").inputValue(), "https://example.org/");
+    assert.match(await firstStep.innerText(), /打开网页/);
+    await mode.uncheck();
+    assert.ok(await btn("预览操作").isEnabled());
+    await btn("预览操作").click();
+    await modal.getByText(/已关闭仅后台操作/).waitFor();
+    assert.equal(await btn("保存并排队").count(),0);
+    assert.equal((await calls()).length,1);
+    await page.reload();
     await input.fill("/云效");
     const url = "https://devops.aliyun.com/projex/project/example/task/T-9";
     await input.evaluate((el, url) => {
@@ -126,6 +153,7 @@ async function exercise(platform, width, height) {
     await input.press("Enter");
     await modal.locator("input[type=url]").waitFor();
     assert.equal(await modal.locator("input[type=url]").inputValue(), url);
+    assert.ok(await mode.isChecked());
     assert.deepEqual(await calls(), []);
     assert.equal(await page.evaluate(() => window.todoFixture.tasks.length), 1);
     await page.reload();

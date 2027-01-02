@@ -21,7 +21,7 @@ const emit = defineEmits<{ edit: []; yunxiao: []; link: [proposal: Proposal]; bu
 const examples = [
   { name: "打开网址", icon: "link", text: "截止时打开 https://example.org" },
   { name: "操作应用", icon: "monitor", text: "截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」" },
-  { name: "跨应用", icon: "layers", text: "在「笔记」中等待「正文」，读取「正文」，在「表单」的「姓名」填入上一步结果" },
+  { name: "跨应用", icon: "layers", text: "在「笔记」中等待「正文」，读取「正文」，在「表单」的「姓名」填入上一步结果", background: true },
   { name: "勾选", icon: "check-square", text: "在「项目管理」中展开「筛选」，勾选「仅显示我的任务」，收起「筛选」" },
 ] as const;
 const inputId = useId();
@@ -33,6 +33,7 @@ const busy = computed(() => reading.value || !!generating.value);
 defineExpose({ busy });
 const { locked, guard } = useActivationGuard();
 const error = ref("");
+watch(() => props.backgroundOnly, () => { error.value = ""; });
 const ai = shallowRef<AiConfig>();
 const aiMessage = ref("");
 const aiHint = useAutomationAiHint();
@@ -223,8 +224,7 @@ async function generate(source: "local" | "ai") {
 <template>
   <form class="composer" @submit.prevent="generate('local')">
     <div class="panel-scroll" :inert="busy">
-      <slot v-if="!templateMode"/>
-      <p v-if="backgroundOnly">仅后台 · 可读取控件、用 AI 整理或填写。需要切窗、点击或使用剪贴板的指令会被拦截。</p>
+      <slot/>
       <section @paste="pasteImage" @dragover.prevent @drop.prevent="attach($event.dataTransfer?.files ?? null)">
         <div class="caption">
           <label :for="inputId"><strong>{{ templateMode ? "用一句话描述模板" : "想让电脑做什么？" }}</strong></label>
@@ -289,7 +289,7 @@ async function generate(source: "local" | "ai") {
             <UiIcon name="plus" :size="14"/> 追加到单元格
           </button>
           <button v-if="backgroundOnly" type="button" @click="illustrate('在「笔记」中读取「正文」，然后新建 AI 会话「整理以下资料：{{上一步.结果}}」')">读取后整理</button>
-          <button v-for="item in backgroundOnly ? [] : examples" type="button" :key="item.name" @click="illustrate(item.text)">
+          <button v-for="item in examples.filter(item => !backgroundOnly || 'background' in item)" type="button" :key="item.name" @click="illustrate(item.text)">
             <UiIcon :name="item.icon" :size="14"/> {{ item.name }}
           </button>
           <button v-if="!replacing" type="button" @click="emit('yunxiao')">

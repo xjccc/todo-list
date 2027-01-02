@@ -5,6 +5,15 @@ export async function checkPortableTemplates(server) {
     await server.ssrLoadModule("/src/templateTransfer.ts");
   const { makeRule, makeStep, actions, mayFillGoal, yunxiaoEditIssue, mustConfirm, needsConnection, acceptsPrevious } =
     await server.ssrLoadModule("/src/automation.ts");
+  const legacy = { ...makeRule(null), backgroundOnly: false, steps: [makeStep("openUrl"), makeStep("draft")] };
+  const copy = makeRule({id:"local"}, legacy);
+  assert.equal(copy.backgroundOnly, true);
+  assert.equal(copy.taskId, "local");
+  assert.notEqual(copy.id, legacy.id);
+  assert.deepEqual(copy.steps.map(step => step.kind), ["openUrl", "draft"]);
+  assert.ok(copy.steps.every(step => step.confirm));
+  assert.equal(legacy.steps[1].confirm, false);
+  assert.equal(legacy.backgroundOnly, false);
   const { pluginIssue } = await server.ssrLoadModule("/src/automationPlugins.ts");
   const url = "https://devops.aliyun.com/projex/project/proj_1/task/T-9";
   const edit = { ...makeStep("yunxiaoEdit"), url, text: "进行中" };
@@ -178,7 +187,7 @@ export async function checkPortableTemplates(server) {
       assert.equal(source(), undefined, "removing a date or filter must not select the recipient's entire week");
     }
     for (const kind of Object.keys(actions)) {
-      const rule = { ...makeRule(null), workitemId: "original-item", requireStatus: "原状态", steps: [makeStep(kind)] };
+      const rule = { ...makeRule(null), backgroundOnly: false, workitemId: "original-item", requireStatus: "原状态", steps: [makeStep(kind)] };
       if (["feishuSetCell", "feishuAppendCell", "feishuAddRow"].includes(kind)) {
         assert.throws(() => exportTemplate(rule, withText), /不能复制/);
         assert.throws(() => parseTemplate(JSON.stringify({ ...shared, steps:[{kind}] })), /不支持导入/);
@@ -191,6 +200,7 @@ export async function checkPortableTemplates(server) {
       const copy = newTemplate(parseTemplate(content), "new-item", "新状态");
       assert.deepEqual([copy.workitemId, copy.requireStatus, copy.enabled, copy.taskId], ["new-item", "新状态", false, ""]);
       assert.equal(copy.steps.at(-1).kind, kind);
+      assert.equal(copy.backgroundOnly, true, "old templates do not grant foreground access");
       assert.ok(summarizeStep(copy.steps.at(-1)).title);
       assert.ok(copy.steps.every(step => step.confirm));
     }
@@ -311,6 +321,7 @@ export async function exerciseTemplateTransfer(page, modal, button, fits) {
   assert.equal(f.writes.length, 1);
   const { rule, expected, expectedTask } = f.writes[0];
   assert.notEqual(rule.id, original.id);
+  assert.equal(rule.backgroundOnly, true);
   assert.deepEqual([expected, expectedTask, rule.taskId, rule.enabled], [null, null, "", false]);
   assert.deepEqual([rule.trigger, rule.offsetMinutes], ["due", -15]);
   assert.deepEqual(rule.steps.map(step => step.confirm), [true, true]);
@@ -324,6 +335,7 @@ export async function exerciseTemplateTransfer(page, modal, button, fits) {
   await fits("import-description");
   await describe.click();
   assert.equal(await modal.getByLabel("描述自动化需求").inputValue(), description);
+  assert.equal(await modal.getByLabel("仅后台操作").isChecked(), true);
   const after = await data();
   assert.deepEqual(after.writes, f.writes);
   assert.deepEqual([after.starts, after.proposals, after.requests], [[], [], []]);

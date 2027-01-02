@@ -205,11 +205,11 @@ export const automation = {
   desktopInfo: () => invoke<DesktopInfo>("desktop_info"),
   desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
   desktopPreflight,
-  parse: (prompt: string, backgroundOnly = false) => invoke<Proposal>("automation_parse", { prompt, ...(backgroundOnly && { backgroundOnly }) }),
+  parse: (prompt: string, backgroundOnly = true) => invoke<Proposal>("automation_parse", { prompt, backgroundOnly }),
   imageSupport: (config: AiConfig) => invoke<unknown>("automation_image_support", { config }),
-  propose: (prompt: string, config: AiConfig, template = false, image?: string, backgroundOnly = false) =>
+  propose: (prompt: string, config: AiConfig, template = false, image?: string, backgroundOnly = true) =>
     invoke<Proposal>("automation_propose", {
-      prompt, config, requestId: operationId(), approved: true, ...(backgroundOnly && { backgroundOnly }), ...(template ? { template } : {}), ...(image ? { image } : {}),
+      prompt, config, requestId: operationId(), approved: true, backgroundOnly, ...(template ? { template } : {}), ...(image ? { image } : {}),
     }),
 };
 
@@ -396,11 +396,16 @@ export function makeStep(kind: ActionKind, channel?: TableChannel): Step {
 export function makeRule(task: Task | null, template?: Rule): Rule {
   const id = operationId();
   const taskId = task?.id ?? "";
-  if (template) return { ...structuredClone(template), id, taskId, enabled: !!taskId };
+  // A copy is a new rule. It cannot inherit permission to use the foreground.
+  if (template) {
+    const copy = structuredClone(template);
+    for (const step of copy.steps) step.confirm = true;
+    return { ...copy, id, taskId, enabled: !!taskId, backgroundOnly: true };
+  }
   const trigger = task && !task.dueTime ? task.schedule?.waitingUntil ? "followUp" : "manual" : "due";
   return {
     id, taskId, name: "自定义操作", enabled: !!taskId, trigger, offsetMinutes: 0,
-    workitemId: "", requireStatus: "", steps: [makeStep("openUrl")],
+    workitemId: "", requireStatus: "", backgroundOnly: true, steps: [makeStep("ai")],
   };
 }
 

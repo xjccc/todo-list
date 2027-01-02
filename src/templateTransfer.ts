@@ -152,7 +152,7 @@ export function parseTemplate(content: string): Transfer {
 export function newTemplate(data: Transfer, item: string, status: string): Rule {
   const { name, trigger, offsetMinutes, steps, link } = data;
   return {
-    ...makeRule(null), name, trigger, offsetMinutes, steps, ...(data.backgroundOnly && { backgroundOnly: true }),
+    ...makeRule(null), name, trigger, offsetMinutes, steps,
     workitemId: link ? item : "", requireStatus: link === "status" ? status : "",
   };
 }

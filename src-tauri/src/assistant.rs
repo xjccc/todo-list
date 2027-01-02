@@ -542,7 +542,7 @@ pub async fn automation_propose(
     let _guard = requests.begin(&request_id, approved)?;
     let plugins = database.with(|s| crate::plugins::Plugins::read(s))?;
     let template = template.unwrap_or(false);
-    let background_only = background_only.unwrap_or_default();
+    let background_only = background_only.unwrap_or(true);
     let instructions = if background_only {
         crate::automation_ai::background_prompt(plugins, template)
     } else if template {

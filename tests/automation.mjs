@@ -275,6 +275,14 @@ async function assertBlockedAfterGuard(page, save) {
   assert.equal(await save.isDisabled(),true);
 }
 
+// These scenarios intentionally exercise actions or batch approvals
+// outside the background-only allowlist. Every new draft must opt out.
+async function allowForeground(modal) {
+  const background = modal.getByRole("checkbox", { name: "仅后台操作", exact: true });
+  assert.ok(await background.isChecked());
+  await background.uncheck();
+}
+
 async function exerciseDirectDraft(page, modal, button, fits) {
   const wiki = "https://team.feishu.cn/wiki/demo";
   const item = "https://devops.aliyun.com/projex/project/p/task/t1";
@@ -364,10 +372,12 @@ async function exerciseDirectDraft(page, modal, button, fits) {
   await fits("draft-report");
   const data = await page.evaluate(() => window.automationFixture);
   assert.deepEqual(data.proposals.map(p => p.prompt), [prompt, prompt]);
+  assert.deepEqual(data.proposals.map(p => p.backgroundOnly), [true, true]);
   assert.deepEqual([data.writes,data.starts,data.decisions,data.parses], [[],[],[],[]]);
   await save.click();
   await modal.getByText("操作已保存").waitFor();
   const saved = await page.evaluate(() => window.automationFixture.writes[0].rule);
+  assert.equal(saved.backgroundOnly, true);
   assert.deepEqual([saved.steps[1].url,saved.steps[1].app], [wiki,"测试成员"]);
   assert.deepEqual(await page.evaluate(() => window.automationFixture.starts), []);
 }
@@ -518,6 +528,7 @@ async function exerciseYunxiaoEdit(page, modal, button, addStep, fits) {
   assert.equal(await page.evaluate(() => window.todoFixture.aiCalls.length), 0);
   const initial = await data();
   assert.deepEqual([initial.parses, initial.proposals, initial.writes, initial.starts], [[], [], [], []]);
+  await allowForeground(modal);
   await description.fill("");
   await modal.getByText("更多示例与模板").click();
   await button("编辑云效工作项").click();
@@ -724,6 +735,7 @@ async function exerciseBuiltins(page, modal, button, fits) {
   await button("保存并启用").click();
   await modal.getByText("操作已保存").waitFor();
   assert.equal((await state()).writes[0].rule.steps[0].via,"chrome");
+  assert.equal((await state()).writes[0].rule.backgroundOnly, true);
   await button("后台预览").waitFor();
   await button("模板").click();
   const table = cards.getByRole("button",{name:/自定义填表/});
@@ -867,6 +879,7 @@ async function exerciseChromeWeekly(page, modal, button, pick, fits) {
   });
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
+  await allowForeground(modal);
   await modal.getByText("更多示例与模板").click();
   await button("飞书周报").click();
   const channel=modal.getByRole("combobox",{name:"写入方式"});
@@ -1189,6 +1202,7 @@ async function exercisePlugins(page, modal, button, fits) {
   assert.equal(await plugin("飞书表格").isChecked(),false);
   await button("操作").click();
   await button("添加操作").click();
+  await allowForeground(modal);
   await bindTask(modal);
   await modal.getByText("更多示例与模板").click();
   await modal.getByText(/使用周报前/).waitFor();
@@ -1228,6 +1242,7 @@ async function exerciseWorkflow(page, modal, button, pick, fits) {
   await rows.nth(1).getByText(/将保存在本机执行记录/).waitFor();
   assert.equal(await rows.last().locator(".sample").textContent(),"{{上一步.结果}}");
   assert.deepEqual(await page.evaluate(()=>window.automationFixture.preflights),[{steps:plan}]);
+  await button("保存并排队").waitFor();
   await modal.locator("footer button.primary:enabled").waitFor();
   await fits("workflow-wait");
   await save.click();
@@ -1239,6 +1254,7 @@ async function exerciseWorkflow(page, modal, button, pick, fits) {
   await modal.getByText("已请求手动执行，请核对步骤").waitFor();
   const {starts,writes,decisions}=await page.evaluate(()=>window.automationFixture);
   assert.deepEqual([starts.length,writes.length,decisions],[1,1,[]]);
+  assert.equal(writes[0].rule.backgroundOnly, true);
 
   // The older AI text action cannot forward a desktop read without the new session approval.
   await button("操作").click();
@@ -1258,6 +1274,7 @@ async function exerciseWorkflow(page, modal, button, pick, fits) {
 async function exerciseActionPicker(page, modal, button, pick, addStep, fits) {
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
+  await allowForeground(modal);
   await button("手动编排").click();
   const trigger=modal.getByRole("combobox",{name:"第 1 步操作"});
   const search=modal.getByLabel("筛选操作");
@@ -1336,6 +1353,7 @@ async function exerciseControlStates(page, modal, button, addStep, fits) {
   await page.evaluate(()=>window.automationFixture.permission={state:"granted",detail:""});
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
+  await allowForeground(modal);
   await modal.getByText("更多示例与模板").click();
   await button("勾选").click();
   await button("本机解析").click();
@@ -1369,6 +1387,7 @@ async function exerciseControlStates(page, modal, button, addStep, fits) {
   assert.deepEqual(writes[0].rule.steps.map(({kind,app,target,text,confirm})=>({kind,app,target,text,confirm})),
     steps.map(step=>({...step,text:"",confirm:true})));
   await button("存为模板").click();
+  await allowForeground(modal);
   await button("预览操作").click();
   await button("保存模板").click();
   await button("套用").waitFor();
@@ -1383,6 +1402,7 @@ async function exerciseControlStates(page, modal, button, addStep, fits) {
   });
   await button("操作").click();
   await button("添加操作").click();
+  await allowForeground(modal);
   await modal.getByLabel("描述自动化需求").fill("展开筛选，勾选仅显示我的任务，收起筛选，取消勾选 #archived");
   await button("AI 生成").click();
   await button("确认发送并起草").click();
@@ -1413,6 +1433,7 @@ async function proposeDesktopPlan(page, modal, button, mixed=false) {
   },{steps,mixed});
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
+  await allowForeground(modal);
   const prompt=mixed ? "先填入 TL-080，打开网页，再点一下" : "手动执行，在 Safari 的 #entry 填入 TL-080，再点击 #check";
   await modal.getByLabel("描述自动化需求").fill(prompt);
   await button("AI 生成").click();
@@ -1640,6 +1661,7 @@ async function exercisePreviewPreflight(page, modal, button, fits) {
 async function exerciseCandidateSelection(page, modal, button, fits) {
   const row=modal.getByRole("article").filter({hasText:"操作 备忘录"});
   await row.getByRole("button",{name:"存为模板"}).click();
+  await allowForeground(modal);
   await page.evaluate(()=>window.automationFixture.problem={
     target:"正文",detail:"多个应用匹配，请选择目标应用。",choices:[
       {name:"笔记",identifier:"org.test.notes"},{name:"笔记",identifier:"org.test.notes.beta"}
@@ -1931,6 +1953,7 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
   await button("确认执行").first().waitFor();
   await button("操作").click();
   await button("添加操作").click();
+  await allowForeground(modal);
   await bindTask(modal);
   const description=modal.getByLabel("描述自动化需求");
   const prompt="截止前 10 分钟，在「备忘录」的「正文」填入待办标题，点击「保存」";
@@ -1940,6 +1963,7 @@ async function exerciseCenterRecovery(page, modal, button, fits) {
   await button("任务操作：BMS 联调").click();
   await button("自定义操作…").click();
   assert.equal(await description.inputValue(),prompt);
+  assert.equal(await modal.getByRole("checkbox", {name:"仅后台操作",exact:true}).isChecked(), false);
   await button("本机解析").click();
   await modal.locator(".preview-step").last().getByText(/已就绪/).waitFor();
   await page.evaluate(()=>window.automationFixture.holdSave=true);
@@ -2910,6 +2934,7 @@ async function exercise(width, height, material, colorScheme) {
     assert.ok(await modal.getByLabel("描述自动化需求").evaluate(el=>document.activeElement===el));
     await fits("composer");
     assert.equal(await button("本机解析").isDisabled(),true);
+    await allowForeground(modal);
     await button("手动编排").click();
     await modal.getByLabel("操作名称").waitFor();
     await fits("editor");
@@ -2962,9 +2987,11 @@ async function exercise(width, height, material, colorScheme) {
     assert.equal(rule.steps[1].confirm,true);
     assert.equal(rule.steps[1].text,"");
     await button("存为模板").click();
+    await allowForeground(modal);
     await button("预览操作").click();
     await button("保存模板").click();
     await button("套用").click();
+    await allowForeground(modal);
     await button("预览操作").click();
     await button("保存并启用").click();
     await modal.getByRole("button",{name:"手动执行"}).nth(1).waitFor();
@@ -3022,6 +3049,7 @@ async function exercise(width, height, material, colorScheme) {
     assert.equal(finished.rule.steps[2].text,"");
     assert.equal(finished.rule.offsetMinutes,0);
     await button("添加操作").click();
+    await allowForeground(modal);
     await bindTask(modal);
     const intent=modal.getByLabel("描述自动化需求");
     await intent.fill("提前45分钟准备催办消息");
@@ -3043,7 +3071,9 @@ async function exercise(width, height, material, colorScheme) {
     assert.equal(await modal.getByLabel("操作名称").inputValue(),"提醒测试");
     assert.equal(await modal.getByLabel("相差分钟").inputValue(),"45");
     assert.equal(await page.evaluate(()=>window.automationFixture.writes.length),4);
-    assert.deepEqual(await page.evaluate(()=>Object.keys(window.automationFixture.proposals[0]).sort()),["approved","config","prompt","requestId"]);
+    const proposed = await page.evaluate(() => window.automationFixture.proposals[0]);
+    assert.deepEqual(Object.keys(proposed).sort(), ["approved","backgroundOnly","config","prompt","requestId"]);
+    assert.equal(proposed.backgroundOnly, false);
     await pick("第 1 步操作","打开网页");
     await modal.getByLabel("网页地址").fill("https://example.org");
     await addStep(2,"Chrome 预填表单");
@@ -3087,6 +3117,7 @@ async function exercise(width, height, material, colorScheme) {
 
     await page.evaluate(()=>window.todoFixture.credential=false);
     await button("添加操作").click();
+    await allowForeground(modal);
     await bindTask(modal);
     // A valid local command can still lack the required task schedule.
     const followUp="跟进时打开 https://example.org/later";
@@ -3171,7 +3202,7 @@ async function exercise(width, height, material, colorScheme) {
     const result=await page.evaluate(()=>{ const {proposals,parses,targetReads,writes}=window.automationFixture; return {proposals,parses,targetReads,writes}; });
     assert.equal(result.proposals.length,1);
     assert.equal(result.parses.length,4);
-    assert.deepEqual(result.parses.slice(1,3),[{prompt:followUp},{prompt:links}]);
+    assert.deepEqual(result.parses.slice(1,3),[followUp,links].map(prompt => ({prompt,backgroundOnly:false})));
     assert.deepEqual(result.targetReads.at(-1),{app:"日历",kind:"appCheck"});
     assert.equal(result.writes.length,5);
     assert.equal(result.writes.at(-1).expectedRevision,null);

@@ -189,9 +189,10 @@ function sample(value: string) {
           <span v-else>{{ rule.steps.length }} 步</span>
         </div>
         <p>{{ templateMode ? "仅存为模板" : rule.taskId ? task?.title || "原待办已移除" : "待选择绑定待办" }} · {{ triggerLabel(rule, task) }}{{ rule.taskId && !rule.enabled ? " · 已停用" : "" }}</p>
-        <p v-if="rule.backgroundOnly">仅后台 · 入队后仍需逐步确认，可关闭执行中心继续工作。失败或结果不明时请查看执行记录。</p>
-        <p v-if="rule.backgroundOnly && rule.steps.some(step => step.via==='chrome')" class="warning">请先打开目标页面，再切到其他标签。目标标签可见时会停止，请勿在执行中切回。</p>
         <p v-for="(target, index) in tableTargets.filter(Boolean)" :key="index" class="target">飞书 · {{ target }}</p>
+        <p v-if="rule.backgroundOnly">仅后台 · 逐步确认，不切窗。失败或结果不明时请查看执行记录。</p>
+        <p v-else class="warning">已关闭仅后台操作。前台步骤经授权后可能切换窗口或占用输入。</p>
+        <p v-if="rule.backgroundOnly && rule.steps.some(step => step.via==='chrome')" class="warning">请先打开目标页面，再切到其他标签。目标标签可见时会停止，请勿在执行中切回。</p>
         <template v-if="report && !templateMode">
           <label v-if="needsLink">飞书链接
             <input type="url" v-model.trim="report.url" maxlength="4096" placeholder="粘贴飞书页面的纯链接">

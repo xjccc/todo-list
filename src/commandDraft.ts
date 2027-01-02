@@ -11,11 +11,8 @@ export function commandDraft(raw: string): { rule: Rule; prompt?: string } | und
   const { name, argument } = command;
   const rule = makeRule(null);
   rule.trigger = "manual";
-  if (name === "自定义") return { rule, prompt: argument };
-
-  rule.backgroundOnly = true;
-  rule.steps = [makeStep("ai")];
   switch (name) {
+    case "自定义":
     case "后台":
       return { rule, prompt: argument };
     case "整理":

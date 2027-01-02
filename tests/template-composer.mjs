@@ -10,6 +10,9 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   await button("执行中心").click();
   await button("模板").click();
   await button("添加模板").click();
+  const background = modal.getByRole("checkbox", { name: "仅后台操作", exact: true });
+  assert.ok(await background.isChecked());
+  await background.uncheck();
   const input = modal.getByLabel("描述自动化需求");
   await input.fill("https://example.org/team");
   const chooseAi = modal.getByText("用 AI 起草模板");
@@ -41,6 +44,7 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   await modal.getByLabel("模板内容").fill(description);
   await advance("用描述创建");
   assert.equal(await input.inputValue(), description);
+  assert.ok(await background.isChecked());
   assert.equal((await state()).aiSettingsReads, 0);
   await page.evaluate(() => { window.todoFixture.credentialUnknown = true; });
   await chooseAi.click();
@@ -63,7 +67,8 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   assert.ok(await button("保存模板").isDisabled(), "missing Feishu destination must prevent saving");
   const { proposals } = await state();
   assert.equal(proposals.length, 1);
-  assert.deepEqual(Object.keys(proposals[0]).sort(), ["approved", "config", "prompt", "requestId", "template"]);
+  assert.deepEqual(Object.keys(proposals[0]).sort(), ["approved", "backgroundOnly", "config", "prompt", "requestId", "template"]);
+  assert.equal(proposals[0].backgroundOnly, true);
   assert.deepEqual([proposals[0].prompt, proposals[0].approved, proposals[0].template], [description, true, true]);
   await fits("template-preview");
   await advance("复制模板");
@@ -78,6 +83,7 @@ export async function exerciseNaturalTemplate(page, modal, button, fits) {
   assert.deepEqual([f.writes, f.proposals, f.starts, f.decisions, f.requests], [local.writes, proposals, [], [], []]);
   const copy = JSON.parse(f.copied);
   assert.deepEqual([copy.format, copy.version, copy.name], ["todo-list-template", 1, "周报整理"]);
+  assert.equal(copy.backgroundOnly, true);
   assert.deepEqual(copy.steps.map(s => s.kind), ["session", "feishuTable"]);
   assert.deepEqual([copy.steps[0].text, copy.steps[1].target], ["按业务成果整理本周工作", "{{周日}}-周报"]);
   assert.ok(!f.copied.includes(description) && !f.copied.includes("test-local"));

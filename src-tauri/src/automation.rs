@@ -88,15 +88,46 @@ pub fn automation_set_plugins(
     database.with(|s| s.update_plugins(expected, plugins))
 }
 
+// Stored rules predate this setting. Default only a *new* submission to
+// background operation, never reinterpret an existing rule or a queued job.
+fn submitted_rule(mut input: serde_json::Value, expected: Option<&Rule>) -> Result<Rule> {
+    let invalid = || "请重新核对操作配置和执行方式".to_owned();
+    let fields = input.as_object_mut().ok_or_else(invalid)?;
+    fields
+        .entry("backgroundOnly")
+        .or_insert_with(|| expected.is_none_or(|old| old.background_only).into());
+    serde_json::from_value(input).map_err(|_| invalid())
+}
+
+#[test]
+fn default_background_is_applied_at_creation_not_when_reading_old_rules() {
+    let legacy = serde_json::json!({
+        "id":"rule", "taskId":"task", "name":"旧操作", "enabled":true, "trigger":"manual",
+        "offsetMinutes":0,"workitemId":"","requireStatus":"",
+        "steps":[{"kind":"openUrl","url":"https://example.org","confirm":true}]
+    });
+    let old: Rule = serde_json::from_value(legacy.clone()).unwrap();
+    let new = submitted_rule(legacy.clone(), None).unwrap();
+    assert!(new.background_only && new.validate().is_err());
+    assert_eq!(submitted_rule(legacy.clone(), Some(&old)).unwrap(), old);
+    assert_eq!(submitted_rule(legacy.clone(), Some(&new)).unwrap(), new);
+    let mut explicit = legacy;
+    explicit["backgroundOnly"] = false.into();
+    assert_eq!(submitted_rule(explicit.clone(), None).unwrap(), old);
+    explicit["backgroundOnly"] = "false".into();
+    assert!(submitted_rule(explicit, None).is_err());
+}
+
 #[tauri::command]
 pub async fn automation_save(
     database: State<'_, Database>,
-    rule: Rule,
+    rule: serde_json::Value,
     expected: Option<Rule>,
     expected_revision: Option<String>,
     expected_task: Option<Task>,
     execution_id: Option<String>,
 ) -> Result<()> {
+    let rule = submitted_rule(rule, expected.as_ref())?;
     let binding = automation_worker::validate_binding(&rule, expected_revision.as_deref())?;
     database.with(|s| {
         if rule.enabled {
@@ -191,7 +222,7 @@ pub fn automation_parse(
     background_only: Option<bool>,
 ) -> Result<crate::automation_ai::Draft> {
     let draft = crate::automation_language::parse(&prompt)?;
-    if background_only.unwrap_or_default() {
+    if background_only.unwrap_or(true) {
         crate::automation_plan::validate_background_steps(&draft.steps)?;
     }
     automation_plugins(database)?.check(&draft.steps)?;

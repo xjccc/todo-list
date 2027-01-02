@@ -20,11 +20,12 @@ const inactive = computed(() => {
 });
 const spec = computed(() => desktopStep(step.value.kind));
 const parameter = computed(() => spec.value?.parameter);
-const options = computed(() => (Object.keys(actions) as ActionKind[]).filter(kind => !props.backgroundOnly || supportsBackground(kind)).filter(kind =>
+const options = computed(() => (Object.keys(actions) as ActionKind[]).filter(kind =>
+  !props.backgroundOnly || supportsBackground(kind) || step.value.kind === kind).filter(kind =>
   !isFeishuEdit(kind) || (props.count === 1 && !props.templateMode && !props.linked)).map(value => {
   const plugin = pluginFor(value);
   return {
-    value, label: actions[value],
+    value, label: actions[value], disabled: props.backgroundOnly && !supportsBackground(value),
     group: desktopStep(value)?.group ?? (["openUrl", "fill", "yunxiaoEdit"].includes(value) ? "网页" : "消息与服务"),
     badge: plugin && !props.plugins?.[plugin] ? "未启用" : undefined,
   };

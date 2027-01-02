@@ -204,10 +204,15 @@ export async function exerciseAutomationImages(page, modal, button, fits) {
   await remove.click();
   await alert.waitFor({ state:"hidden" });
   await input.fill(wiki);
+  // A plain URL produces an openUrl action. It must be refused before opting in.
+  await local.click();
+  await alert.filter({ hasText:/仅后台/ }).waitFor();
+  assert.equal(await modal.locator(".preview-step").count(), 0);
+  await modal.getByRole("checkbox", { name:"仅后台操作", exact:true }).uncheck();
   await local.click();
   await modal.locator(".preview-step").getByText(wiki).waitFor();
   const localAfterError = await data();
-  assert.deepEqual(localAfterError.parses, [{ prompt:wiki }]);
+  assert.deepEqual(localAfterError.parses, [{ prompt:wiki, backgroundOnly:true }, { prompt:wiki, backgroundOnly:false }]);
   assert.equal(localAfterError.proposals.length, 1);
 
   // Removing the screenshot during the capability check must not let a
@@ -248,6 +253,7 @@ export async function exerciseAutomationImages(page, modal, button, fits) {
   const f = await data();
   assert.equal(f.proposals.length, 1);
   assert.ok(f.proposals[0].approved);
+  assert.equal(f.proposals[0].backgroundOnly, true);
   assert.equal(f.proposals[0].image, preview);
   assert.deepEqual([f.parses, f.starts, f.writes, f.decisions], [[], [], [], []]);
   await button("保存并启用").click();

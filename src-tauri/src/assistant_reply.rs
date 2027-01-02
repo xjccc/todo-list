@@ -3,7 +3,7 @@
 use crate::storage::Result;
 use serde_json::Value;
 
-pub(super) async fn read(mut response: reqwest::Response) -> Result<Value> {
+pub(super) async fn read(mut response: reqwest::Response, has_image: bool) -> Result<Value> {
     let status = response.status().as_u16();
     let success = response.status().is_success();
     let limit = if success { 256 * 1024 } else { 16 * 1024 };
@@ -21,9 +21,99 @@ pub(super) async fn read(mut response: reqwest::Response) -> Result<Value> {
         }
     }
     if !success {
-        return Err(http_error(status, &bytes));
+        return Err(if has_image && rejects_images(status, &bytes) {
+            super::image::UNSUPPORTED.into()
+        } else {
+            http_error(status, &bytes)
+        });
     }
-    serde_json::from_slice(&bytes).map_err(|_| "AI 服务回复格式错误，请检查接口地址".into())
+    let result: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "AI 服务回复格式错误，请检查接口地址")?;
+    if has_image && result.get("error").is_some() && rejects_images(400, &bytes) {
+        return Err(super::image::UNSUPPORTED.into());
+    }
+    Ok(result)
+}
+
+fn rejects_images(status: u16, bytes: &[u8]) -> bool {
+    if !matches!(status, 400 | 415 | 422) {
+        return false;
+    }
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    let error = body.get("error").unwrap_or(&body);
+    let code = error["code"].as_str().unwrap_or_default();
+    let param = error["param"].as_str().unwrap_or_default();
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    if matches!(
+        code,
+        "unsupported_image"
+            | "vision_not_supported"
+            | "image_not_supported"
+            | "unsupported_modality"
+    ) {
+        return true;
+    }
+    // Only an unsupported input type blocks this model. A malformed or
+    // oversized attachment, quota failure or invalid model is a different error.
+    if code.starts_with("invalid_image")
+        || matches!(
+            code,
+            "context_length_exceeded" | "model_not_found" | "insufficient_quota"
+        )
+        || mentions(&[
+            "format",
+            "too large",
+            "too small",
+            "size",
+            "dimensions",
+            "corrupt",
+            "invalid image",
+            "decode",
+            "base64",
+            "mime",
+            "格式",
+            "大小",
+            "损坏",
+            "分辨率",
+            "过大",
+        ])
+    {
+        return false;
+    }
+    mentions(&[
+        "only supports text",
+        "only support text",
+        "only accepts text",
+        "text-only",
+        "text only",
+        "仅支持文本",
+        "只支持文本",
+        "只支持纯文本",
+    ]) || (param.contains("content") || message.contains("content"))
+        && mentions(&[
+            "must be a string",
+            "must be string",
+            "expected a string",
+            "should be a string",
+            "必须是字符串",
+        ])
+        || (param.contains("image_url")
+            || mentions(&["image", "vision", "multimodal", "图片", "图像", "多模态"]))
+            && (matches!(code, "unsupported_parameter" | "unsupported_value")
+                || mentions(&[
+                    "not support",
+                    "unsupported",
+                    "not allowed",
+                    "not accept",
+                    "only supported by",
+                    "不支持",
+                    "不接受",
+                ]))
 }
 
 fn http_error(status: u16, bytes: &[u8]) -> String {
@@ -84,6 +174,74 @@ pub(super) fn content(json: &Value) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn image_rejection_does_not_expose_remote_text_or_affect_text_errors() {
+        for (status, error) in [
+            (
+                400,
+                json!({"param":"messages[1].content[1].image_url","code":"unsupported_parameter","message":"private"}),
+            ),
+            (
+                422,
+                json!({"message":"Model does not support images. private"}),
+            ),
+            (400, json!({"message":"当前模型不支持多模态输入 private"})),
+            (
+                400,
+                json!({"message":"This model only supports text input"}),
+            ),
+            (
+                422,
+                json!({"message":"messages[1].content must be a string"}),
+            ),
+            (
+                400,
+                json!({"param":"messages[1].content","message":"Expected a string, but got an array"}),
+            ),
+            (
+                200,
+                json!({"code":"unsupported_modality","message":"private"}),
+            ),
+        ] {
+            let response = || {
+                tauri::http::Response::builder()
+                    .status(status)
+                    .body(json!({"error":error}).to_string())
+                    .unwrap()
+                    .into()
+            };
+            assert_eq!(
+                read(response(), true).await.unwrap_err(),
+                super::super::image::UNSUPPORTED
+            );
+            if status != 200 {
+                let text = read(response(), false).await.unwrap_err();
+                assert!(text.contains("HTTP") && !text.contains("private"));
+            }
+        }
+        for message in [
+            "Unsupported image format",
+            "image_url too large",
+            "invalid image",
+            "image_url is corrupt",
+            "图片格式不支持",
+        ] {
+            let body =
+                json!({"error":{"param":"messages[1].content[1].image_url","message":message}});
+            assert!(!rejects_images(400, body.to_string().as_bytes()));
+        }
+        let response = tauri::http::Response::builder()
+            .status(401)
+            .body(json!({"error":{"param":"image_url"}}).to_string())
+            .unwrap();
+        assert!(
+            read(response.into(), true)
+                .await
+                .unwrap_err()
+                .contains("认证失败")
+        );
+    }
 
     #[test]
     fn http_failures_keep_status_without_reflecting_remote_text() {

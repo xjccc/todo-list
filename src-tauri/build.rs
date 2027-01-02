@@ -42,6 +42,7 @@ fn main() {
             "automation_decide",
             "automation_unlink_bug",
             "automation_propose",
+            "automation_image_support",
             "automation_plugins",
             "automation_set_plugins",
             "automation_parse",

@@ -203,9 +203,10 @@ export const automation = {
   desktopTargets: (app: string, kind: DesktopKind) => invoke<string[]>("desktop_targets", { app, kind }),
   desktopPreflight,
   parse: (prompt: string) => invoke<Proposal>("automation_parse", { prompt }),
-  propose: (prompt: string, config: AiConfig, template = false) =>
+  imageSupport: (config: AiConfig) => invoke<unknown>("automation_image_support", { config }),
+  propose: (prompt: string, config: AiConfig, template = false, image?: string) =>
     invoke<Proposal>("automation_propose", {
-      prompt, config, requestId: operationId(), approved: true, ...(template ? { template } : {}),
+      prompt, config, requestId: operationId(), approved: true, ...(template ? { template } : {}), ...(image ? { image } : {}),
     }),
 };
 

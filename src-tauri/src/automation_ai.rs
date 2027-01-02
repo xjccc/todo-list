@@ -283,6 +283,65 @@ fn check_direct_edit(step: &Step, description: &str) -> Result<()> {
 }
 
 impl Draft {
+    // The user can explicitly ask to transcribe a new row. Only the row
+    // data may come from the screenshot, never the address or the action.
+    pub(crate) fn check_picture_request(&self, description: &str) -> Result<()> {
+        if let [step] = self.steps.as_slice()
+            && step.kind == Kind::FeishuAddRow
+            && !step.url.is_empty()
+            && mentions_link(description, &step.url)
+        {
+            let words = description.replacen(&step.url, "", 1);
+            let words = words.trim_matches(|c: char| c.is_whitespace() || "，。,！!".contains(c));
+            let words = words
+                .trim_start_matches("请")
+                .trim_start_matches("帮我")
+                .trim();
+            let words = words
+                .strip_prefix("按照")
+                .or_else(|| words.strip_prefix("根据"))
+                .or_else(|| words.strip_prefix("按"))
+                .unwrap_or(words);
+            if let Some(action) = words
+                .strip_prefix("截图")
+                .or_else(|| words.strip_prefix("图片"))
+                && matches!(
+                    action.trim(),
+                    "新增记录" | "新增一行" | "新增一条记录" | "添加一行" | "添加一条记录"
+                )
+            {
+                if !step.app.is_empty() || !step.target.is_empty() {
+                    return Err("图片只能提供新增记录的列名和值，请在描述中指定飞书表格位置".into());
+                }
+                return Ok(());
+            }
+        }
+
+        // For actions without a business-specific intent check, require the
+        // user's text alone to establish the exact steps and their timing.
+        if self.steps.iter().any(|s| {
+            !s.kind.is_feishu_edit()
+                && !matches!(
+                    s.kind,
+                    Kind::YunxiaoEdit | Kind::FeishuDocument | Kind::FeishuTable | Kind::Session
+                )
+        }) || self.steps.iter().any(|s| s.kind == Kind::Session)
+            && !self.steps.iter().any(|s| s.kind == Kind::FeishuTable)
+        {
+            let matches = crate::automation_language::parse(description).is_ok_and(|local| {
+                self.steps == local.steps
+                    && self.trigger == local.trigger
+                    && self.offset_minutes == local.offset_minutes
+            });
+            if !matches {
+                return Err(
+                    "无法从文字中核对图片草案的操作和目标，请补充描述或删除图片后继续。".into(),
+                );
+            }
+        }
+        self.check_request(description)
+    }
+
     pub(crate) fn check_request(&self, description: &str) -> Result<()> {
         let intent = crate::automation_language::outside_quotes(description);
         for step in self.steps.iter().filter(|step| {
@@ -619,8 +678,11 @@ fn markdown_labels(description: &str) -> Vec<std::ops::Range<usize>> {
 
 pub fn parse(raw: &str) -> Result<Draft> {
     let raw = crate::assistant_contract::generated_json_body(raw)?;
-    let mut draft: Draft =
-        serde_json::from_str(raw).map_err(|_| "AI 草案格式不正确，未修改操作")?;
+    let draft: Draft = serde_json::from_str(raw).map_err(|_| "AI 草案格式不正确，未修改操作")?;
+    validate_draft(draft)
+}
+
+pub(crate) fn validate_draft(mut draft: Draft) -> Result<Draft> {
     if draft.name.trim().is_empty()
         || draft.name.chars().count() > 80
         || draft.name.contains(char::is_control)
@@ -924,6 +986,55 @@ fn yunxiao_ai_rejects_retargeting_and_added_operations() {
             .check_request(&format!("请在 {url} 评论测试"))
             .is_err()
     );
+}
+
+#[test]
+fn screenshot_may_supply_a_row_but_cannot_change_the_explicit_action_or_url() {
+    let url = "https://team.feishu.cn/wiki/orders";
+    let request = format!("{url} 按截图新增记录");
+    let raw = serde_json::json!({"name":"添加一行","trigger":"manual","steps":[
+        {"kind":"feishuAddRow","url":url,"field":"工单|状态","text":"A-102|待处理","via":"chrome","confirm":true}
+    ]});
+    let draft = parse(&raw.to_string()).unwrap();
+    draft.check_picture_request(&request).unwrap();
+    assert!(draft.check_request(&request).is_err());
+    for bad in [
+        "按截图新增记录".to_owned(),
+        format!("{url} 不要按截图新增记录"),
+        request.replace("orders", "other"),
+        format!("{url} 按截图新增记录，工单应为 A-103"),
+    ] {
+        assert!(draft.check_picture_request(&bad).is_err());
+    }
+    let other =
+        parse(r#"{"name":"发送","trigger":"manual","steps":[{"kind":"webhook","text":"A-102"}]}"#)
+            .unwrap();
+    assert!(other.check_picture_request(&request).is_err());
+    draft
+        .check_picture_request(&format!("请帮我根据截图新增一条记录，{url}"))
+        .unwrap();
+    let screenshot = parse(
+        r#"{"name":"截图","trigger":"manual","steps":[{"kind":"appScreenshot","app":"笔记"}]}"#,
+    )
+    .unwrap();
+    for text in ["帮我按截图新增记录", "识别图片", "请按截图添加一行"] {
+        assert!(screenshot.check_picture_request(text).is_err());
+        assert!(other.check_picture_request(text).is_err());
+        assert!(draft.check_picture_request(text).is_err());
+    }
+    let mut changed = raw.clone();
+    changed["steps"][0]["app"] = serde_json::json!("其他工作表");
+    assert!(
+        parse(&changed.to_string())
+            .unwrap()
+            .check_picture_request(&request)
+            .is_err()
+    );
+    let open = "打开 https://example.org";
+    crate::automation_language::parse(open)
+        .unwrap()
+        .check_picture_request(open)
+        .unwrap();
 }
 
 #[test]

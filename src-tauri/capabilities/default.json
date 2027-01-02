@@ -48,6 +48,7 @@
     "allow-automation-decide",
     "allow-automation-unlink-bug",
     "allow-automation-propose",
+    "allow-automation-image-support",
     "allow-automation-plugins",
     "allow-automation-set-plugins",
     "allow-automation-parse",

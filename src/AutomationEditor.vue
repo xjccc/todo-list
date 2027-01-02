@@ -1,6 +1,9 @@
 <script lang="ts">
+import type { ImageRejection } from "./automationImage";
 export interface DraftFields {
   prompt: string;
+  image?: string;
+  imageRejection?: ImageRejection;
   replacing: boolean;
   direction: number;
   minutes: number | "";
@@ -62,6 +65,9 @@ const timed = computed(() => rule.value.trigger === "due" || rule.value.trigger 
 const scroller = ref<HTMLElement>();
 const stepsPanel = ref<HTMLElement>();
 const prompt = ref(props.draft?.prompt ?? "");
+// The attachment belongs to this in-memory draft only, never the saved rule.
+const image = ref(props.draft?.image ?? "");
+const imageRejection = shallowRef(props.draft?.imageRejection);
 const permissionRevision = ref(0);
 const needsPermission = computed(() => props.plugins?.desktop && rule.value.steps.some(needsDesktopPermission));
 const defaultService = computed(() => props.aiReady ? "provider" : "codex");
@@ -90,7 +96,10 @@ const minutes = ref<number | "">(props.draft?.minutes ?? (Math.abs(rule.value.of
 function snapshot() {
   return {
     initial: structuredClone(toRaw(rule.value)), compose: composing.value,
-    draft: { prompt: prompt.value, replacing: replacing.value, direction: direction.value, minutes: minutes.value },
+    draft: {
+      prompt: prompt.value, image: image.value, imageRejection: imageRejection.value,
+      replacing: replacing.value, direction: direction.value, minutes: minutes.value,
+    },
   };
 }
 defineExpose({ snapshot, generating: computed(() => composer.value?.busy) });
@@ -99,7 +108,7 @@ watch([direction, minutes, timed], () => {
   rule.value.offsetMinutes = timed.value ? direction.value * Number(minutes.value) : 0;
 });
 const invalidField = ref("");
-watch([rule, prompt], () => {
+watch([rule, prompt, image], () => {
   invalidField.value = "";
   emit("dirty");
 }, { deep: true });
@@ -181,8 +190,8 @@ function confirm(revision: string | null, runNow = false) {
 </script>
 
 <template>
-  <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" :replacing="replacing"
-    :template-mode="templateMode"
+  <AutomationComposer v-if="composing" ref="composer" :plugins="plugins" v-model="prompt" v-model:image="image"
+    v-model:image-rejection="imageRejection" :replacing="replacing" :template-mode="templateMode"
     @edit="edit" @draft="acceptDraft" @link="startProposal"
     @yunxiao="startProposal({ name: actions.yunxiaoEdit, trigger: 'manual', offsetMinutes: 0, steps: [makeStep('yunxiaoEdit')] })"
     @builtin="startProposal(builtinDraft($event, 'provider', defaultTableChannel()))">

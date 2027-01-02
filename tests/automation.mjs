@@ -4,6 +4,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
 import { exerciseActionResults } from "./action-results.mjs";
+import { exerciseAutomationImages } from "./automation-images.mjs";
 import { exercisePastedGrid } from "./pasted-grid.mjs";
 import { checkPortableTemplates, exerciseTemplateTransfer } from "./template-transfer.mjs";
 import { exerciseWeeklyPreview } from "./weekly-preview.mjs";
@@ -21,7 +22,7 @@ let browser;
 
 function installAutomation() {
   const state = window.automationFixture = {
-    logins:[], resumptions:[],
+    logins:[], resumptions:[], imageChecks:[],
     plugins:{desktop:true,session:false,feishu:false}, pluginWrites:[],
     worklog:{enabled:false,revision:0}, worklogWrites:[],
     rules:[], runs:[], writes:[], decisions:[], rechecks:[], proposals:[], searches:[], saves:[],
@@ -233,8 +234,15 @@ function installAutomation() {
           ]};
         throw "有步骤没看懂。可按示例修改、手动编排，或选择用 AI 起草。";
       }
+      case "automation_image_support": {
+        state.imageChecks.push(structuredClone(args));
+        const supported = state.imageSupported === true;
+        if (state.holdImageCheck) await new Promise(resolve => state.releaseImageCheck = resolve);
+        return supported;
+      }
       case "automation_propose":
         state.proposals.push(structuredClone(args));
+        if (state.imageError && args.image) throw state.imageError;
         if (state.holdProposal) await new Promise(resolve => state.releaseProposal = resolve);
         if (state.proposal) return structuredClone(state.proposal);
         return {name:"提醒测试",trigger:"due",offsetMinutes:-45,steps:[{...state.rules[0].steps[0],confirm:true}]};
@@ -2829,6 +2837,8 @@ async function exercise(width, height, material, colorScheme) {
     await exerciseLoginPrompt(page,modal,button,fits);
     await page.reload();
     await exerciseFeishuEdit(page,modal,button,pick,fits);
+    await page.reload();
+    await exerciseAutomationImages(page,modal,button,fits);
     await page.reload();
     await exerciseDirectDraft(page,modal,button,fits);
     await page.reload();

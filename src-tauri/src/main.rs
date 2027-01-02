@@ -386,6 +386,7 @@ fn main() {
             automation::automation_decide,
             automation::automation_unlink_bug,
             assistant::automation_propose,
+            assistant::automation_image_support,
             automation::automation_plugins,
             automation::automation_set_plugins,
             automation::automation_parse,

@@ -4,6 +4,8 @@ use crate::{
     assistant_contract::*,
     storage::{Result, Task},
 };
+#[path = "automation_image.rs"]
+mod image;
 #[path = "assistant_reply.rs"]
 mod reply;
 #[path = "smart.rs"]
@@ -366,7 +368,8 @@ async fn send_request(
         .send()
         .await
         .map_err(|_| "连接 AI 服务失败或超时；可能已产生用量，不会自动重试")?;
-    let json = reply::read(response).await?;
+    let has_image = payload["messages"][1]["content"].is_array();
+    let json = reply::read(response, has_image).await?;
     // Charge a reported total even for malformed model content or stale replies.
     // If transport failed, the reservation remains marked as an estimate.
     database.with(|store| {
@@ -426,7 +429,7 @@ mod tests {
                     .status(status)
                     .body(body.clone())
                     .unwrap();
-                async move { reply::content(&reply::read(response.into()).await?) }
+                async move { reply::content(&reply::read(response.into(), false).await?) }
             })
             .await;
             assert_eq!(calls, 1);
@@ -512,6 +515,16 @@ mod tests {
 }
 
 #[tauri::command]
+pub fn automation_image_support(database: tauri::State<Database>, config: Config) -> Result<bool> {
+    database.with(|store| {
+        if read_profiles(store)?.active()? != config {
+            return Err("AI 设置发生变化，请重新确认发送内容".into());
+        }
+        Ok(image::can_attempt(&config))
+    })
+}
+
+#[tauri::command]
 pub async fn automation_propose(
     database: tauri::State<'_, Database>,
     requests: tauri::State<'_, Requests>,
@@ -520,6 +533,7 @@ pub async fn automation_propose(
     prompt: String,
     approved: bool,
     template: Option<bool>,
+    image: Option<String>,
 ) -> Result<crate::automation_ai::Draft> {
     if !config.enabled || prompt.trim().is_empty() || prompt.chars().count() > 2000 {
         return Err("请先启用 AI，描述需为 1 至 2000 字".into());
@@ -532,12 +546,29 @@ pub async fn automation_propose(
     } else {
         crate::automation_ai::prompt(plugins)
     };
-    let payload = chat_payload(&config, &instructions, &prompt);
-    let raw = send_request(&database, &config, &[], payload, None).await?;
-    let draft = crate::automation_ai::parse(&raw)?;
+    let (payload, code) = if let Some(data) = image {
+        let profile = config.clone();
+        let text = prompt.clone();
+        let picture = tokio::task::spawn_blocking(move || {
+            image::prepare(&profile, &instructions, &text, &data)
+        })
+        .await
+        .map_err(|_| "无法处理参考图片，未发送请求")??;
+        (picture.payload, Some(picture.code))
+    } else {
+        (chat_payload(&config, &instructions, &prompt), None)
+    };
+    let response = send_request(&database, &config, &[], payload, None).await?;
+    let draft = if let Some(code) = &code {
+        let draft = image::verified_draft(&response, code)?;
+        draft.check_picture_request(&prompt)?;
+        draft
+    } else {
+        crate::automation_ai::parse(&response)?
+    };
     if template {
         draft.check_template(&prompt)?;
-    } else {
+    } else if code.is_none() {
         draft.check_request(&prompt)?;
     }
     plugins.check(&draft.steps)?;

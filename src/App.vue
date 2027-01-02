@@ -10,6 +10,7 @@ import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
+import { taskAfterRename, type EditCheckboxActivation, type PrepareTitleEdit } from "./taskTitleEdit";
 import ScheduleDialog from "./ScheduleDialog.vue";
 import BatchPreview from "./BatchPreview.vue";
 import DailyPicks from "./DailyPicks.vue";
@@ -33,12 +34,19 @@ import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
 import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
 
+interface CompletionIntent {
+  expected: Task;
+  completed: boolean;
+  activation?: EditCheckboxActivation;
+}
+
 interface Pending {
   id: string;
   day: string;
   operation: Mutation;
   done: () => void;
   onConflict?: () => void;
+  completeAfterRename?: CompletionIntent;
 }
 
 const available = desktop.available();
@@ -140,8 +148,11 @@ function previewAppearance(theme: Theme, surface: Surface) {
 type SettingsTab = "display" | "ai" | "about" | "backup";
 const settingsTab = ref<SettingsTab>("display");
 const updateStatus=ref<UpdateStatus|null>(null);
-const rowEdits=ref(new Set<string>());
-function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
+const rowEdits = ref(new Map<string, PrepareTitleEdit>());
+function setRowEditing(id: string, prepare: PrepareTitleEdit | null) {
+  if (prepare) rowEdits.value.set(id, prepare);
+  else rowEdits.value.delete(id);
+}
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
 const hasDraft = computed(() => center.value || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
@@ -503,6 +514,19 @@ function visitReminder(event: KeyboardEvent) {
   }).catch(error => { if (!issue.value) issue.value = String(error); });
 }
 
+let lastEditedCheckbox: EditCheckboxActivation | undefined;
+function cancelCompletion() {
+  lastEditedCheckbox = undefined;
+  if (pending.value) pending.value.completeAfterRename = undefined;
+}
+function cancelCompletionOnEscape(event: KeyboardEvent) {
+  if (event.key === "Escape" && !isCompositionKey(event, false)) cancelCompletion();
+}
+function onVisibilityChange() {
+  refreshDay();
+  if (document.hidden) cancelCompletion();
+}
+
 function onFocus() {
   idle.cancel();
   refreshDay();
@@ -518,22 +542,30 @@ onMounted(() => {
   document.addEventListener("keydown", idle.cancel, true);
   document.addEventListener("pointerdown", idle.cancel, true);
   document.addEventListener("keydown",previewEscape,true);
+  document.addEventListener("keydown", cancelCompletionOnEscape, true);
+  // A native capture listener does not stamp Vue events before their own handlers.
+  document.addEventListener("click", protectEditedCheckbox, true);
+  window.addEventListener("blur", cancelCompletion);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
   window.addEventListener("keydown", visitReminder);
   window.addEventListener("focus", onFocus);
-  document.addEventListener("visibilitychange", refreshDay);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   void load();
 });
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", idle.cancel, true);
   document.removeEventListener("pointerdown", idle.cancel, true);
   document.removeEventListener("keydown",previewEscape,true);
+  document.removeEventListener("keydown", cancelCompletionOnEscape, true);
+  document.removeEventListener("click", protectEditedCheckbox, true);
+  window.removeEventListener("blur", cancelCompletion);
+  cancelCompletion();
   window.clearInterval(clock);
   window.removeEventListener("keydown", toggleWindow);
   window.removeEventListener("keydown", visitReminder);
   window.removeEventListener("focus", onFocus);
-  document.removeEventListener("visibilitychange", refreshDay);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
 async function retry() {
@@ -541,13 +573,18 @@ async function retry() {
   if (!request || busy.value) return;
   busy.value = true;
   issue.value = "";
+  let followUp: Mutation | undefined;
   try {
     tasks.value = await desktop.mutate(request.id, request.day, request.operation);
     void refreshReminders();
     pending.value = null;
     refreshDay();
     request.done();
+    followUp = completionAfterRename(request);
   } catch(error) {
+    // A failed or uncertain rename can be retried with its original receipt,
+    // but it must never carry over the previous confirmation to complete a task.
+    cancelCompletion();
     const message = String(error);
     const stalePlan = request.operation.type === "applyAi" && message.startsWith("AI_PLAN_REJECTED:");
     const staleTask = message.startsWith("TASK_CONFLICT:");
@@ -565,16 +602,36 @@ async function retry() {
   } finally {
     busy.value = false;
   }
+  if (followUp) mutate(followUp);
 }
 
-function mutate(operation: Mutation, done: (id: string) => void = () => {}, onConflict?: () => void) {
+function completionAfterRename(request: Pending): Mutation | undefined {
+  const intent = request.completeAfterRename;
+  if (!intent || request.operation.type !== "rename") return;
+  const { expected, completed } = intent;
+  const rename = request.operation;
+  const current = tasks.value.find(task => task.id === expected.id);
+  const sameRow = rename.id === expected.id;
+  const expectedNow = sameRow ? taskAfterRename(rename.expected, rename.title) : expected;
+  if (!current || request.day !== today.value ||
+      (sameRow && JSON.stringify(rename.expected) !== JSON.stringify(expected)) ||
+      JSON.stringify(current) !== JSON.stringify(expectedNow)) {
+    issue.value = "标题已保存；目标待办已变化，请核对后重新勾选。";
+    return;
+  }
+  lastEditedCheckbox = intent.activation;
+  return { type: "complete", id: current.id, expected: current, completed };
+}
+
+function mutate(operation: Mutation, done: (id: string) => void = () => {}, onConflict?: () => void,
+    completeAfterRename?: CompletionIntent) {
   if (locked.value) return;
   editWarning.value = "";
   mutationGeneration++;
   refreshDay();
   const id = operationId();
   pending.value = {
-    id, day: today.value, operation, onConflict, done: () => {
+    id, day: today.value, operation, onConflict, completeAfterRename, done: () => {
       dismissNotice();
       done(id);
     },
@@ -582,7 +639,7 @@ function mutate(operation: Mutation, done: (id: string) => void = () => {}, onCo
   void retry();
 }
 
-function renameTask(expected: Task, title: string, finish?: () => void) {
+function renameTask(expected: Task, title: string, finish?: () => void, completeAfterRename?: CompletionIntent) {
   mutate({type: "rename", id: expected.id, expected, title}, finish, () => {
     // A row can disappear or move between lists during the reload. Keep the
     // draft above the row and require a fresh decision before another write.
@@ -592,7 +649,7 @@ function renameTask(expected: Task, title: string, finish?: () => void) {
     if (current?.title === title) return;
     renameConflict.value = { draft: title, current };
     nextTick(() => renameDialog.value?.showModal());
-  });
+  }, completeAfterRename);
 }
 
 function resolveRename(useDraft: boolean) {
@@ -606,6 +663,44 @@ function resolveRename(useDraft: boolean) {
 
 function setCompleted(expected: Task, completed: boolean) {
   mutate({ type: "complete", id: expected.id, expected, completed });
+}
+
+function protectEditedCheckbox(event: MouseEvent) {
+  const previous = lastEditedCheckbox;
+  if (!previous) return;
+  const target = event.target;
+  const { left, right, top, bottom } = previous.bounds;
+  // A rapid second press in the old checkbox's hit area can land on
+  // a different row after the just-completed row disappears. Do not
+  // interpret this repeated gesture as confirmation of the new row.
+  if (event.detail && target instanceof HTMLInputElement && target.classList.contains("task-check") &&
+      target !== previous.checkbox && (event.detail > 1 || performance.now() - previous.at <= 500) &&
+      event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom) {
+    event.preventDefault();
+    return;
+  }
+  lastEditedCheckbox = undefined;
+}
+
+function completeWithTitleEdit(expected: Task, completed: boolean, activation?: EditCheckboxActivation) {
+  if (locked.value) return;
+  if (!hasRowEdits.value) {
+    setCompleted(expected, completed);
+    return;
+  }
+  // Only a single, ready editor can participate in this explicit activation.
+  const edit = rowEdits.value.size === 1 ? rowEdits.value.values().next().value?.() : null;
+  if (!edit) {
+    editWarning.value = "请先完成或取消正在编辑的事项";
+    return;
+  }
+  if (!edit.title || edit.title === edit.expected.title) {
+    edit.finish();
+    lastEditedCheckbox = activation;
+    setCompleted(expected, completed);
+  } else {
+    renameTask(edit.expected, edit.title, edit.finish, { expected, completed, activation });
+  }
 }
 
 function create(event?: KeyboardEvent, merge?: Task) {
@@ -1040,7 +1135,7 @@ function confirmRestore() {
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="renameTask"
-              @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
+              @reschedule="postpone(task, $event)" @complete="(completed, activation) => completeWithTitleEdit(task, completed, activation)"
               @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
           <div v-if="!visible.length && !draft.trim()" class="empty">
@@ -1051,7 +1146,7 @@ function confirmRestore() {
             <ul class="task-list" aria-label="已完成任务">
               <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
                 @editing="setRowEditing(task.id,$event)" @rename="renameTask"
-                @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
+                @reschedule="postpone(task, $event)" @complete="(completed, activation) => completeWithTitleEdit(task, completed, activation)"
                 @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
             </ul>
           </CompletedSection>

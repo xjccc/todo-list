@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { Deadline, Priority, Task } from "./tasks";
+import type { EditCheckboxActivation, PrepareTitleEdit, TitleEdit } from "./taskTitleEdit";
 import { advanceTime, countdown, isCompositionKey, priorityLabels, repeatLabel, shortDateLabel, waiting } from "./tasks";
 import { taskIcon } from "./intent";
 import DateControl from "./DateControl.vue";
@@ -21,10 +22,10 @@ const props = defineProps<{
   remindersOn?: boolean | null;
 }>();
 const emit = defineEmits<{
-  editing: [active: boolean];
+  editing: [prepare: PrepareTitleEdit | null];
   rename: [expected: Task, title: string, finish: () => void];
   reschedule: [deadline: Deadline];
-  complete: [completed: boolean];
+  complete: [completed: boolean, activation?: EditCheckboxActivation];
   remove: [expected: Task];
   priority: [priority: Priority];
   highlight: [];
@@ -142,7 +143,7 @@ watch(() => props.locked, locked => {
 async function startEditing() {
   draft.value = props.task.title;
   editing.value = props.task;
-  emit("editing", true);
+  emit("editing", prepareTitleEdit);
   closeMenu();
   await nextTick();
   editor.value?.focus();
@@ -151,32 +152,121 @@ async function startEditing() {
 
 function finishEditing(focusTitle = false) {
   editing.value = null;
-  emit("editing", false);
+  emit("editing", null);
   saving.value = false;
   if (focusTitle) nextTick(() => titleButton.value?.focus());
 }
 
 onBeforeUnmount(() => {
   if (pendingFocus) clearPendingFocus();
-  if (editing.value) emit("editing", false);
+  clearEditPress();
+  if (editing.value) emit("editing", null);
 });
 
-function save(focusTitle = false) {
-  if (!editing.value || saving.value || composing.value || props.locked) return;
+function prepareTitleEdit(): TitleEdit | null {
+  if (!editing.value || saving.value || composing.value || props.locked) return null;
   const title = draft.value.trim();
-  if (!title || title === editing.value.title) {
-    finishEditing(focusTitle);
+  const expected = editing.value;
+  if (title && title !== expected.title) saving.value = true;
+  return { expected, title, finish: () => finishEditing() };
+}
+
+function save(focusTitle = false) {
+  const edit = prepareTitleEdit();
+  if (!edit) return;
+  if (!edit.title || edit.title === edit.expected.title) finishEditing(focusTitle);
+  else emit("rename", edit.expected, edit.title, () => finishEditing(focusTitle));
+}
+
+// Let a real checkbox activation happen before the title editor loses focus.
+// The press itself does not save anything, and a cancelled gesture keeps the draft.
+interface EditPress {
+  pointerId: number;
+  editor: HTMLTextAreaElement;
+  checkbox: HTMLInputElement;
+  listeners: AbortController;
+  released: boolean;
+  cancelled: boolean;
+}
+let editPress: EditPress | null = null;
+
+function clearEditPress() {
+  editPress?.listeners.abort();
+  editPress = null;
+}
+function cancelEditPress(press: EditPress) {
+  press.cancelled = true;
+  press.listeners.abort();
+}
+function keepEditorFocus(event: PointerEvent) {
+  if (!event.isPrimary) {
+    if (editPress) cancelEditPress(editPress);
     return;
   }
-  saving.value = true;
-  emit("rename", editing.value, title, () => finishEditing(focusTitle));
+  clearEditPress();
+  const active = document.activeElement;
+  const checkbox = event.currentTarget;
+  if (props.locked || props.compact || event.button !== 0 || !(checkbox instanceof HTMLInputElement) ||
+      !(active instanceof HTMLTextAreaElement) || !active.classList.contains("task-title-editor")) return;
+  event.preventDefault();
+
+  const press: EditPress = {
+    pointerId: event.pointerId, editor: active, checkbox,
+    listeners: new AbortController(), released: false, cancelled: false,
+  };
+  editPress = press;
+  const options = { signal: press.listeners.signal, capture: true };
+  const cancel = () => cancelEditPress(press);
+  // A touch can retain implicit capture after moving away. Check the physical
+  // hit rather than trusting its event target, including the release.
+  const stillOnCheckbox = (pointer: PointerEvent) =>
+    document.elementFromPoint(pointer.clientX, pointer.clientY) === press.checkbox;
+  document.addEventListener("pointermove", pointer => {
+    if (pointer.pointerId === press.pointerId && !stillOnCheckbox(pointer)) cancel();
+  }, options);
+  document.addEventListener("pointerup", pointer => {
+    if (pointer.pointerId !== press.pointerId) return;
+    press.released = stillOnCheckbox(pointer);
+    press.listeners.abort();
+  }, options);
+  document.addEventListener("pointercancel", pointer => {
+    if (pointer.pointerId === press.pointerId) cancel();
+  }, options);
+  document.addEventListener("pointerdown", pointer => {
+    if (pointer.pointerId !== press.pointerId) cancel();
+  }, options);
+  document.addEventListener("scroll", cancel, options);
+  document.addEventListener("keydown", key => { if (key.key === "Escape") cancel(); }, options);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) cancel(); }, options);
+  window.addEventListener("blur", cancel, { signal: press.listeners.signal });
+}
+function keepEditorMouseFocus(event: MouseEvent) {
+  if (event.button === 0 && editPress?.checkbox === event.currentTarget) event.preventDefault();
+}
+function leaveEditPress(event: PointerEvent) {
+  if (editPress?.pointerId === event.pointerId && !editPress.released) cancelEditPress(editPress);
+}
+let checkboxActivation: EditCheckboxActivation | undefined;
+function checkActivation(event: MouseEvent) {
+  checkboxActivation = undefined;
+  const press = editPress;
+  clearEditPress();
+  // Keyboard and assistive-technology activation do not require a pointer press.
+  if (event.detail && press && (!press.released || press.cancelled ||
+      press.checkbox !== event.currentTarget || !press.editor.isConnected)) {
+    event.preventDefault();
+  } else if (event.detail && press && !event.defaultPrevented) {
+    checkboxActivation = { checkbox: press.checkbox, bounds: press.checkbox.getBoundingClientRect(), at: performance.now() };
+  }
 }
 
 function complete(event: Event) {
   const target = event.target as HTMLInputElement;
   // Keep the native checkbox in its last committed state until SQLite confirms.
   target.checked = props.task.completed;
-  emit("complete", !props.task.completed);
+  const activation = checkboxActivation;
+  checkboxActivation = undefined;
+  emit("complete", !props.task.completed, activation);
 }
 
 function keydown(event: KeyboardEvent) {
@@ -196,11 +286,12 @@ function keydown(event: KeyboardEvent) {
     <div class="task-main" :class="{ starable: canHighlight && !compact }">
       <input :key="checkKey" type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
         :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
-        @change="complete" />
+        @pointerdown="keepEditorFocus" @mousedown="keepEditorMouseFocus" @pointerleave="leaveEditPress"
+        @click="checkActivation" @change="complete" />
       <div class="title-cell" :class="{ 'compact-title': compact }">
         <FocusTitle v-if="compact" :title="task.title" :enabled="!!marqueeTitles" :locked="locked"
           :preview-open="!!previewOpen" @preview="emit('preview', $event)" />
-        <textarea v-else-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
+        <textarea v-else-if="editing" ref="editor" class="task-title-editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
           @compositionend="composing = false" @blur="save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"

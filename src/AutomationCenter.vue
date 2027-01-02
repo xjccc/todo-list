@@ -19,6 +19,7 @@ import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from
 import type { Task } from "./tasks";
 import AutomationEditor, { type DraftFields } from "./AutomationEditor.vue";
 import AutomationConnections from "./AutomationConnections.vue";
+import BrowserExtension from "./BrowserExtension.vue";
 import YunxiaoConnection from "./YunxiaoConnection.vue";
 import { canChooseBrowser } from "./yunxiaoBrowser";
 import AutomationPermission from "./AutomationPermission.vue";
@@ -776,9 +777,11 @@ onBeforeUnmount(() => {
           :disabled="blocked || readingPlugins" @toggle="togglePlugin"/>
         <template v-else-if="tab==='connections'">
           <AutomationConnections v-if="profile" :profile="profile" :key="profile.revision" :saving="blocked" @dirty="dirty=$event" @save="saveProfile">
+            <BrowserExtension :disabled="blocked"/>
             <YunxiaoConnection v-if="canChooseBrowser" :disabled="blocked"/>
           </AutomationConnections>
           <div v-else class="panel-scroll">
+            <BrowserExtension :disabled="busy || locked"/>
             <YunxiaoConnection v-if="canChooseBrowser" :disabled="busy || locked"/>
             <button v-if="!showCredentials" type="button" :disabled="busy || locked" @click="openCredentials">配置 API 和 Webhook</button>
             <p v-else-if="!readFailed">正在读取连接…</p>

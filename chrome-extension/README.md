@@ -4,14 +4,28 @@
 
 「Chrome 预填表单」生成一份可复制的预填数据。扩展只在你打开它并确认时填写一个空白文本框，不点击提交按钮。网站自身可能在收到输入后自动保存。
 
-## 安装
+## 从桌面应用安装
 
-1. 将本目录完整保存在电脑上，打开需要使用的 Chrome 用户配置。
-2. 在地址栏进入 `chrome://extensions/`，启用「开发者模式」。
-3. 点击「加载已解压的扩展程序」，选择本目录，即包含 `manifest.json` 的文件夹。
-4. 在 Chrome 扩展菜单中固定「待办清单 · 表单预填」。本地更新文件后，在扩展管理页点「重新加载」即可。
+在 Mac 或 Windows 主窗口打开「执行中心 → 连接 → 浏览器扩展」。桌面端检查常用安装目录，默认优先显示检测到的 Chrome。可以改选 Edge 或 QQ 浏览器，不会修改系统默认浏览器或云效连接。只在点击「去安装」时准备本机文件、请求打开所选浏览器并显示文件夹。浏览器装在其他位置时，可自行打开对应浏览器。无需下载其他浏览器，也无需从商店搜索插件。
 
-扩展只使用 [activeTab](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab) 和 [scripting](https://developer.chrome.com/docs/extensions/reference/api/scripting)，无后台服务、常驻网站访问权限或剪贴板读取权限。扩展不会保存或上传粘贴的数据。复制内容会进入电脑的系统剪贴板，请注意剪贴板历史和同步设置。
+| 浏览器 | 首次安装 |
+| --- | --- |
+| Chrome | 复制管理地址，在地址栏粘贴 `chrome://extensions/`，开启「开发者模式」，将 **TodoList.zip** 拖入页面。如果没有导入，请点「加载已解压的扩展程序」，选择旁边的 **TodoList** 文件夹。 |
+| Edge | 若未自动进入管理页，在地址栏粘贴 `edge://extensions/`，开启「开发人员模式」，点「加载解压缩的扩展」，选择 **TodoList** 文件夹。 |
+| QQ 浏览器 | Mac 进入「菜单 → 扩展程序」，Windows 进入「菜单 → 插件中心 → 管理扩展程序」。将 **TodoList.crx** 拖入应用中心并按提示确认。若该版本提供开发者模式，也可以加载旁边的 **TodoList** 文件夹。 |
+
+先确认当前浏览器配置和扩展权限，再完成安装。每个配置只选一种安装方式。启用扩展后可将「待办清单 · 表单预填」固定到工具栏。请保留安装目录，尤其是通过文件夹加载时。受管理设备如果限制开发者模式或本地扩展，请遵守组织策略。
+
+Chrome 的[外部安装限制](https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions)不允许在普通 Mac、Windows 上用本地 CRX 完成一键外部安装。Chromium 的[拖放处理](https://github.com/chromium/chromium/blob/main/chrome/browser/resources/extensions/drag_and_drop_handler.ts)和[ZIP 安装逻辑](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/api/developer_private/developer_private_functions.cc)提供了手动导入路径。Chrome 过滤来自外部的内部地址，所以「打开浏览器」不保证进入管理页。另见 [Chrome 开发者模式](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world)、[Edge 本地加载](https://learn.microsoft.com/microsoft-edge/extensions/getting-started/extension-sideloading)、[QQ 浏览器 Mac 说明](https://browser.qq.com/mac/article_detail/5/6/1213)和 [Windows 说明](https://browser.qq.com/mobile/article_detail/3/2/360)。
+
+## 连接、升级和移除
+
+- 「等待连接」表示已准备文件。安装、浏览器启动和之后约每分钟，扩展尝试向本机报告版本。收到有效回执后显示「最近在线」。超过 95 秒未收到新回执会恢复等待。休眠会影响报告时间。
+- 每个安装包只供这台设备使用，请勿分享。桌面端在本机应用数据目录的 `browser-extensions` 下保存配置。QQ 安装包在本机签名，签名私钥保存在安装文件夹之外。只在准备后启用本机回环端口，重启时恢复。定时回执包含版本、时间和认证信息，不读取网页、Cookie、剪贴板或待办内容，不能执行外部命令。
+- 在线只说明对应安装包最近有响应。它不证明网页账号、站点授权或具体浏览器配置。请勿把同一个安装包导入其他浏览器。网页预填仍由你在当前标签页手动确认，不能通过连接状态自动提交表单。云效、飞书原有浏览器和 API 设置保持独立。
+- 版本不符或恢复失败时点「重新准备」。文件夹方式在管理页重新加载。ZIP 或 CRX 方式请按浏览器提示重新导入新包。若当前版本禁止覆盖，请先移除旧扩展。重新准备不会自动更新浏览器中已安装的副本。
+- 「断开连接」会关闭桌面端监听并取消开机恢复。要停止扩展定时尝试连接，还需在浏览器中停用或移除扩展。再次配对请重新准备并重新导入或加载。
+- 只需离线手动预填时，开发人员也可直接加载仓库的 `chrome-extension` 目录。源码版只用 `activeTab` 和 `scripting`，不会显示最近在线。由桌面端准备的连接版额外使用 `alarms` 和 `127.0.0.1` 权限，连接目标限制在生成时指定的本机端口。
 
 ## 以预填周报为例
 
@@ -23,4 +37,10 @@
 
 ## 本地验证
 
-在仓库根目录完成前端依赖安装后，执行 `node chrome-extension/tests/prefill.mjs`。可用 `BROWSER_EXECUTABLE` 指定 Chromium 路径。测试使用本地模拟页面和模拟 Chrome 权限接口，覆盖用户确认、网址变化、同名字段、已有内容、禁用字段和输入事件。发布前还需在两端真实 Chrome 中加载扩展并核对页面行为。
+在仓库根目录安装锁定的开发依赖。测试使用隔离目录、合成网页与模拟浏览器接口，不操作个人配置。Playwright 只用于测试。
+
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked browser_extension` 核对包内容、签名、异常配置、本机回执、重启和断开。
+- `node --test chrome-extension/tests/connection.mjs` 核对版本报告和错误的端口配置。
+- `node tests/browser-extension-ui.mjs` 和 `node chrome-extension/tests/prefill.mjs` 核对安装引导和网页预填。可用 `BROWSER_EXECUTABLE` 指定测试浏览器。
+
+发布前在 Mac 和 Windows 各使用空白普通浏览器配置，分别验证 Chrome 拖入 ZIP、加载目录、Edge 加载目录、QQ 拖入 CRX。检查首次等待、安装后在线、重启恢复、停用后超时、断开后不再恢复，以及更新后可重新导入。使用模拟表单验证网址不符、非空或敏感字段不会被写入。最后移除测试扩展并断开连接。

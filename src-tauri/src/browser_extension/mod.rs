@@ -1,0 +1,263 @@
+//! Local installation assistance, separate from the existing Chrome/Apple Events
+//! and cloud integrations. An extension receipt never authorizes a webpage write.
+mod crx;
+mod package;
+mod platform;
+mod presence;
+#[cfg(test)]
+mod tests;
+
+use crate::storage::Result;
+use presence::Link;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
+use tauri::{State, WebviewWindow};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Browser {
+    Chrome,
+    Edge,
+    Qq,
+}
+
+const BROWSERS: [Browser; 3] = [Browser::Chrome, Browser::Edge, Browser::Qq];
+
+impl Browser {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Edge => "edge",
+            Self::Qq => "qq",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    Manager,
+    Files,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserStatus {
+    browser: Browser,
+    installed: bool,
+    prepared: bool,
+    recovery_failed: bool,
+    install_path: Option<PathBuf>,
+    connected_version: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    version: String,
+    browsers: Vec<BrowserStatus>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    port: u16,
+    id: String,
+    secret: String,
+}
+
+struct Local {
+    root: PathBuf,
+    links: HashMap<Browser, Link>,
+}
+
+impl Local {
+    fn home(&self, browser: Browser) -> PathBuf {
+        self.root.join(browser.directory())
+    }
+
+    fn install_path(&self, browser: Browser) -> PathBuf {
+        let file = match browser {
+            Browser::Chrome => "TodoList.zip",
+            Browser::Qq => "TodoList.crx",
+            Browser::Edge => "TodoList",
+        };
+        package::install_dir(&self.home(browser)).join(file)
+    }
+
+    fn active(&self, browser: Browser) -> bool {
+        let home = self.home(browser);
+        self.root.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && home.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && home
+                .join("enabled")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    }
+
+    fn restore(root: PathBuf) -> Self {
+        let mut local = Self {
+            root,
+            links: HashMap::new(),
+        };
+        for browser in BROWSERS {
+            let home = local.home(browser);
+            if !local.active(browser) {
+                continue;
+            }
+            // Do not block normal app startup on an unavailable port. Only an
+            // explicit re-prepare may replace the existing pairing information.
+            if let Ok(link) = resume(&home) {
+                local.links.insert(browser, link);
+            }
+        }
+        local
+    }
+
+    fn prepare(&mut self, browser: Browser) -> Result<PathBuf> {
+        package::ensure_dir(&self.root)?;
+        let home = self.home(browser);
+        if let Some(link) = self.links.get(&browser) {
+            let config = &link.registration;
+            package::prepare(&home, browser, config.port, Some(config))?;
+        } else {
+            let listener = presence::bind(0)?;
+            let port = listener
+                .local_addr()
+                .map_err(|_| "无法读取本机端口")?
+                .port();
+            let registration = package::prepare(&home, browser, port, None)?;
+            let link = Link::start(listener, registration)?;
+            if !self.active(browser) {
+                fs::File::create_new(home.join("enabled")).map_err(|_| "无法启用本机扩展")?;
+            }
+            self.links.insert(browser, link);
+        }
+        Ok(self.install_path(browser))
+    }
+
+    fn disconnect(&mut self, browser: Browser) -> Result<()> {
+        if self.active(browser)
+            && let Err(e) = fs::remove_file(self.home(browser).join("enabled"))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err("无法停用连接，请检查本机目录权限".into());
+        }
+        self.links.remove(&browser);
+        Ok(())
+    }
+
+    fn status(&self) -> Status {
+        let browsers = BROWSERS
+            .into_iter()
+            .map(|browser| {
+                let link = self.links.get(&browser);
+                let recovery_failed = link.is_none() && self.active(browser);
+                BrowserStatus {
+                    browser,
+                    installed: platform::installed(browser),
+                    prepared: link.is_some() || recovery_failed,
+                    recovery_failed,
+                    install_path: link.map(|_| self.install_path(browser)),
+                    connected_version: link.and_then(Link::version),
+                }
+            })
+            .collect();
+        Status {
+            version: package::version(),
+            browsers,
+        }
+    }
+}
+
+fn resume(home: &Path) -> Result<Link> {
+    let path = package::install_dir(home).join("TodoList/connection.json");
+    if !package::install_dir(home)
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+        || !package::install_dir(home)
+            .join("TodoList")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 512)
+    {
+        return Err("请重新准备扩展".into());
+    }
+    let config: Registration = serde_json::from_slice(&fs::read(path).map_err(|_| "未找到扩展")?)
+        .map_err(|_| "请重新准备扩展")?;
+    if config.port < 1024 {
+        return Err("本机端口无效".into());
+    }
+    Link::start(presence::bind(config.port)?, config)
+}
+
+// Serialize file replacement, pairing and revocation. Network tasks never
+// acquire this lock or touch task data.
+pub struct Connections(Mutex<Local>);
+
+impl Connections {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self(Mutex::new(Local::restore(
+            data_dir.join("browser-extensions"),
+        )))
+    }
+
+    fn main(&self, window: &WebviewWindow) -> Result<MutexGuard<'_, Local>> {
+        if window.label() != "main" {
+            return Err("仅主窗口可以管理浏览器扩展".into());
+        }
+        self.0.lock().map_err(|_| "扩展连接暂不可用".into())
+    }
+}
+
+#[tauri::command]
+pub async fn browser_extension_status(
+    window: WebviewWindow,
+    state: State<'_, Connections>,
+) -> Result<Status> {
+    Ok(state.main(&window)?.status())
+}
+
+#[tauri::command]
+pub async fn browser_extension_prepare(
+    window: WebviewWindow,
+    state: State<'_, Connections>,
+    browser: Browser,
+) -> Result<PathBuf> {
+    state.main(&window)?.prepare(browser)
+}
+
+#[tauri::command]
+pub async fn browser_extension_disconnect(
+    window: WebviewWindow,
+    state: State<'_, Connections>,
+    browser: Browser,
+) -> Result<()> {
+    state.main(&window)?.disconnect(browser)
+}
+
+#[tauri::command]
+pub async fn browser_extension_open(
+    window: WebviewWindow,
+    state: State<'_, Connections>,
+    browser: Browser,
+    target: Target,
+) -> Result<()> {
+    let directory = {
+        let local = state.main(&window)?;
+        if !local.links.contains_key(&browser) {
+            return Err("请先准备本机扩展".into());
+        }
+        package::install_dir(&local.home(browser))
+    };
+    match target {
+        Target::Manager => platform::open_manager(browser),
+        Target::Files => platform::reveal(&directory),
+    }
+}

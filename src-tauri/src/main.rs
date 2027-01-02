@@ -9,6 +9,7 @@ mod automation_language;
 mod automation_plan;
 mod automation_worker;
 mod browser;
+mod browser_extension;
 mod database;
 mod desktop_actions;
 mod effect;
@@ -398,6 +399,10 @@ fn main() {
             automation::desktop_info,
             automation::desktop_targets,
             automation::desktop_preflight,
+            browser_extension::browser_extension_status,
+            browser_extension::browser_extension_prepare,
+            browser_extension::browser_extension_open,
+            browser_extension::browser_extension_disconnect,
             integrations::integration_profile,
             integrations::integration_save,
             integrations::integration_search,
@@ -451,6 +456,11 @@ fn main() {
     // Tauri creates configured windows before setup. WebView2 can dispatch IPC
     // from the first window while the remaining windows are still being built.
     let data_directory = app.path().app_data_dir().expect("无法定位待办清单数据目录");
+    app.manage(browser_extension::Connections::new(
+        app.path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| data_directory.clone()),
+    ));
     app.manage(Database::new(data_directory.join("tasks.sqlite3")));
     app.manage(updater::Updates::new(app.handle()));
     app.run(|app, event| {

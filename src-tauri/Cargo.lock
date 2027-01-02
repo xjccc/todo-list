@@ -4198,6 +4198,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "dom_query",
  "getrandom 0.4.4",
+ "httparse",
  "hyper-util",
  "keyring",
  "minisign-verify",
@@ -4206,6 +4207,7 @@ dependencies = [
  "objc2-foundation",
  "png",
  "reqwest",
+ "ring",
  "rusqlite",
  "semver",
  "serde",
@@ -4222,6 +4224,7 @@ dependencies = [
  "tokio",
  "url",
  "window-vibrancy",
+ "zip",
 ]
 
 [[package]]

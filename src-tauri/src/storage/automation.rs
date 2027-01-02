@@ -12,6 +12,8 @@ pub(super) use resume::init_resume;
 // Keep v6 queued rows cancellable by all existing triggers. Ordinary queued
 // work has no next_poll. This wake condition is never a pipeline timestamp.
 const ON_MAIN_FOCUS: i64 = -1;
+// While approved, browser steps use next_poll as their dispatch deadline.
+const BROWSER_APPROVAL_SECONDS: i64 = 120;
 
 #[derive(PartialEq)]
 enum Decision {
@@ -551,6 +553,12 @@ impl Store {
             return Err("该操作已处理或已失效".into());
         }
         if approve {
+            db(tx.execute(
+                "UPDATE automation_runs AS a SET next_poll=unixepoch()+?2
+                 WHERE id=?1 AND EXISTS(SELECT 1 FROM automation_rules r WHERE r.id=a.rule_id
+                    AND json_extract(r.config,'$.steps['||a.step_index||'].kind')='browser')",
+                params![id, BROWSER_APPROVAL_SECONDS],
+            ))?;
             let saved = db(tx.execute(
                 "INSERT OR REPLACE INTO input_approvals(id,detail,foreground)
                  SELECT a.id,a.detail,?2 FROM automation_runs a JOIN automation_rules r ON r.id=a.rule_id
@@ -690,6 +698,34 @@ impl Store {
             .optional())
     }
 
+    pub(crate) fn withdraw_browser_approval(&self, id: i64) -> Result<bool> {
+        Ok(db(self.connection.execute(
+            "UPDATE automation_runs AS a SET status='cancelled',next_poll=NULL,
+                detail=detail||char(10)||'已撤回排队授权，未发送到 Chrome'
+             WHERE id=?1 AND status='approved' AND stopped=0
+             AND EXISTS(SELECT 1 FROM automation_rules r WHERE r.id=a.rule_id
+                 AND json_extract(r.config,'$.steps['||a.step_index||'].kind')='browser')",
+            [id],
+        ))? == 1)
+    }
+
+    fn expire_browser_approvals(&self) -> Result<()> {
+        // Replace the row just as on startup: old UI confirmations, cancellation
+        // requests and worker snapshots must not match an identical new preview.
+        db(self.connection.execute(
+            "INSERT OR REPLACE INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,
+                 step_index,status,force_confirm,group_id)
+             SELECT a.rule_id,a.task_id,a.name,a.scheduled_at,a.occurrence,a.step_index,'queued',1,a.group_id
+             FROM automation_runs a JOIN automation_rules r ON r.id=a.rule_id
+             WHERE a.status='approved' AND a.stopped=0
+                 AND (a.next_poll IS NULL OR a.next_poll<=unixepoch() OR a.next_poll>unixepoch()+?1)
+                 AND json_extract(r.config,'$.steps['||a.step_index||'].kind')='browser'
+             ORDER BY a.id",
+            [BROWSER_APPROVAL_SECONDS],
+        ))?;
+        Ok(())
+    }
+
     pub(crate) fn browser_task_active(&self, work: &Work) -> Result<bool> {
         let current: bool = db(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE id=?1 AND status='running'
@@ -718,6 +754,7 @@ impl Store {
         main_focused: bool,
         browser_busy: bool,
     ) -> Result<Option<Work>> {
+        self.expire_browser_approvals()?;
         let row=db(self.connection.query_row("SELECT a.*,0 AS foreground_available,r.config,r.binding,
             (SELECT output FROM automation_runs WHERE rule_id=a.rule_id AND occurrence=a.occurrence AND step_index=a.step_index-1) AS previous_output
             FROM automation_runs a JOIN automation_rules r ON a.rule_id=r.id
@@ -923,7 +960,8 @@ impl Store {
         let count = db(tx.execute(
             "UPDATE automation_runs SET status=?1,next_poll=NULL,force_confirm=force_confirm OR ?7,
                 detail=CASE WHEN ?5 THEN ?2||char(10)||'本次已确认前台输入' ELSE ?2 END
-             WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6 AND force_confirm=?8",
+             WHERE id=?3 AND status=?4 AND stopped=0 AND detail=?6 AND force_confirm=?8
+             AND (NOT ?9 OR (next_poll>unixepoch() AND next_poll<=unixepoch()+?10))",
             params![
                 new_status,
                 summary.as_deref().unwrap_or(detail),
@@ -932,7 +970,9 @@ impl Store {
                 work.foreground,
                 run.detail,
                 late,
-                work.force_confirm
+                work.force_confirm,
+                approved && work.step().kind == Kind::Browser,
+                BROWSER_APPROVAL_SECONDS
             ],
         ))?;
         if count == 1 && dispatch && resume::reconcilable_table(work) {

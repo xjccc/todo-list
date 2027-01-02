@@ -221,9 +221,10 @@ function sample(value: string) {
           <span>{{ runTogether ? '可合并授权' : (step.confirm || mustConfirm(step.kind)) ? '需确认' : '自动执行' }}</span>
         </div>
         <template v-if="step.kind==='browser'">
-          <p class="target">{{ browserActionLabel(step.field) }} · {{ step.target || (step.field==="read" ? "标题和正文" : "唯一搜索框") }}</p>
+          <p v-if="step.field==='readBatch'" class="target">同站连续读取 · {{ step.text.split("\n").length + 1 }} 页，仅限以下地址</p>
+          <p v-else class="target">{{ browserActionLabel(step.field) }} · {{ step.target || (step.field==="read" ? "标题和正文" : "唯一搜索框") }}</p>
           <p>使用已配对 Chrome 的登录态，请核对账号。首次访问请在超时前点扩展授权，离线时不会切到前台。</p>
-          <p v-if="step.field==='fill' || step.field==='click'" class="warning">目标网站可能立即保存改动。请核对网址、控件和内容。</p>
+          <p v-if="step.field==='fill' || step.field==='click'" class="warning">目标网站可能立即保存改动。为保护已有草稿，同站其他页面打开时会停止写入。请核对账号、网址和内容。</p>
           <p v-if="step.text.includes('{{上一步.结果}}')" class="warning">这一步会将{{ browserInputs[index] ? "来自网页的内容" : "上一步结果" }}提供给目标网站。请在执行时核对原文。</p>
         </template>
         <p v-if="browserInputs[index] && (step.kind==='ai' || (step.kind==='session' && step.app==='provider'))" class="warning">
@@ -233,7 +234,7 @@ function sample(value: string) {
         <template v-if="isDesktop(step.kind)">
           <p v-if="step.app" class="target">{{ step.app }}{{ step.target ? " · " + step.target : "" }}</p>
           <p v-if="desktopStep(step.kind)?.foreground" class="warning">前台操作，可能切换窗口或移动指针。</p>
-          <p v-if="rule.backgroundOnly && step.kind==='appFill'">后台写入前核对目标窗口和控件。应用可能自动保存。</p>
+          <p v-if="rule.backgroundOnly && step.kind==='appFill'">后台写入前核对目标窗口和控件。只填写已核实的空框，应用可能自动保存。</p>
           <p v-else-if="desktopStep(step.kind)?.note">{{ desktopStep(step.kind)?.note }}</p>
         </template>
         <p v-if="step.kind==='openUrl'" class="warning">确认后会在 Chrome 中打开网页，可能切到前台。</p>
@@ -294,7 +295,7 @@ function sample(value: string) {
           <p v-if="!runTogether">手动执行后，请在执行记录中单独确认本次写入。</p>
         </template>
         <p v-else-if="step.url">{{ step.url }} {{ step.kind==='browser' ? '' : step.field }}</p>
-        <div class="sample" v-if="!isFeishuEdit(step.kind) && step.kind!=='yunxiaoEdit' && step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ step.kind==='feishuTable' ? step.text : sample(step.text) }}</div>
+        <div class="sample" v-if="!isFeishuEdit(step.kind) && step.kind!=='yunxiaoEdit' && step.text"><span v-if="desktopStep(step.kind)?.parameter && step.kind!=='appFill'">{{ textLabel(step.kind) }} · </span>{{ step.kind==='feishuTable' || step.field==='readBatch' ? step.text : sample(step.text) }}</div>
         <div role="status">
           <p class="result" :class="{ warning: results[index].warning }">
             <UiIcon :name="results[index].warning ? 'circle-alert' : results[index].ready ? 'check' : 'clock'" :size="14"/>

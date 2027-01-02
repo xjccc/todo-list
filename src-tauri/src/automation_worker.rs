@@ -650,6 +650,19 @@ pub(crate) async fn process_next(
         None
     };
     // The task or rule may have been changed while reading the external status.
+    if work.step().kind == Kind::Browser {
+        // Hand off the queued approval and register the live cancellation
+        // handle under one lock. No network I/O occurs during registration.
+        return db.with(|s| {
+            if !s.authorize_preview(&work, &prepared.detail, &s.local_minute()?, false, None)? {
+                return Ok(());
+            }
+            let Some(tasks) = browser_tasks else {
+                return s.fail_before_dispatch(&work, "Chrome 扩展连接不可用", "");
+            };
+            tasks.start(s, db, work, prepared.text, pairing)
+        });
+    }
     let can_type = prepared
         .desktop_preview
         .as_ref()
@@ -671,12 +684,6 @@ pub(crate) async fn process_next(
         )
     })? {
         return Ok(());
-    }
-    if work.step().kind == Kind::Browser {
-        let Some(tasks) = browser_tasks else {
-            return db.with(|s| s.fail_before_dispatch(&work, "Chrome 扩展连接不可用", ""));
-        };
-        return tasks.start(db, work, prepared.text, pairing);
     }
     let outcome = perform(db, requests, &work, *prepared).await;
     db.with(|store| match outcome {

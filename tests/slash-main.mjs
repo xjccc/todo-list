@@ -19,9 +19,15 @@ function fixture(platform) {
       case "read_smart_prefs": return {ready:true, profileRevision:0, autoSend:true};
       case "automation_plugins": return {desktop:true, session:true, feishu:true};
       case "automation_list": return structuredClone({rules:state.rules,runs:state.runs,links:[]});
-      case "automation_decide": state.runs[0].status = "running"; return;
-      case "browser_task_status": return state.browserProgress ?? "等待网站授权";
-      case "browser_task_cancel": return true;
+      case "automation_decide": state.runs[0].status = "approved"; return;
+      case "browser_task_status": return state.runs[0].status === "approved" ? null : state.browserProgress ?? "等待网站授权";
+      case "browser_task_cancel":
+        if (state.runs[0].status === "approved") {
+          state.runs[0].status = "running";
+          throw Error("模拟取消回执丢失");
+        }
+        if (state.cancelRejected) return false;
+        return true;
       case "automation_save": {
         if (state.lostReply) {
           state.lostReply = false;
@@ -174,6 +180,24 @@ async function exercise(platform, width, height) {
     const action = modal.getByRole("combobox",{name:"网页操作"});
     assert.equal(await action.getAttribute("value"),"read");
     await action.click();
+    await modal.getByRole("option",{name:"同站连续读取",exact:true}).click();
+    const others = modal.getByLabel("其余网页地址",{exact:true});
+    for (const bad of [site, "https://other.org", site+"/a?ticket=demo", site+"/{{待办.标题}}",
+        [1,2,3,4].map(i=>site+i).join("\n")]) {
+      await others.fill(bad);
+      assert.ok(await btn("预览操作").isDisabled(), bad);
+    }
+    await others.fill(site+"/a\n"+site+"/b");
+    assert.ok(await btn("预览操作").isEnabled());
+    await btn("预览操作").click();
+    await modal.getByText(/同站连续读取 · 3 页/).waitFor();
+    await modal.getByText(/items\/a\s+https:\/\/example\.org\/items\/b/).waitFor();
+    assert.deepEqual(await calls(),[]);
+    await page.reload();
+    await input.fill("/浏览器 " + site);
+    await input.press("Enter");
+    await bind();
+    await action.click();
     await modal.getByRole("option",{name:"预填文本",exact:true}).click();
     await modal.getByLabel("控件名称",{exact:true}).fill("标题");
     const content = modal.getByLabel("预填内容",{exact:true});
@@ -204,7 +228,16 @@ async function exercise(platform, width, height) {
       [true,"browser","fill","标题",site,"测试草稿",true]);
     await page.clock.fastForward(800);
     await btn("确认后台操作").click();
+    await modal.getByText(/排队超过 2 分钟需重新确认/).waitFor();
+    await page.clock.fastForward(800);
+    await btn("取消浏览器任务").click();
+    await modal.getByText(/无法确认是否取消/).waitFor();
     await modal.getByText("等待网站授权",{exact:true}).waitFor();
+    await page.clock.fastForward(800);
+    await page.evaluate(() => window.slashFixture.cancelRejected = true);
+    await btn("取消浏览器任务").click();
+    await modal.getByText(/任务状态已变化/).waitFor();
+    await page.evaluate(() => window.slashFixture.cancelRejected = false);
     await page.evaluate(() => window.slashFixture.browserProgress = "已暂停，请离开任务页");
     await page.clock.fastForward(1600);
     await modal.getByText("已暂停，请离开任务页",{exact:true}).waitFor();
@@ -212,7 +245,7 @@ async function exercise(platform, width, height) {
     await btn("取消浏览器任务").evaluate(el => {el.click();el.click();});
     await modal.getByText(/已请求取消/).waitFor();
     const tasks = (await calls()).filter(([cmd]) => cmd.startsWith("browser_task_"));
-    assert.deepEqual(tasks.filter(([cmd]) => cmd === "browser_task_cancel"), [["browser_task_cancel",{id:1}]]);
+    assert.deepEqual(tasks.filter(([cmd]) => cmd === "browser_task_cancel"), Array(3).fill(["browser_task_cancel",{id:1}]));
     assert.ok(tasks.every(([,args]) => args.id === 1));
 
     await page.reload();
@@ -222,15 +255,18 @@ async function exercise(platform, width, height) {
     await btn("本机解析").click();
     await modal.getByText(/这一步会向模型发送网页结果/).waitFor();
     assert.deepEqual((await calls()).map(row => row[0]), ["automation_parse"]);
-    await page.reload();
-    await input.fill("/浏览器 https://example.org?access_token=fake 读取网页");
-    await input.press("Enter");
-    await btn("AI 生成").click();
-    await btn("确认发送并起草").waitFor();
-    await page.clock.fastForward(800);
-    await btn("确认发送并起草").click();
-    await modal.getByText(/未发送至 AI/).waitFor();
-    assert.deepEqual((await calls()).map(row => row[0]), ["read_ai_settings"]);
+    for (const privateText of ["https://example.org?access_token=fake 读取网页",
+      "在 example.org 填入验证码「示例」", "读取 https://example.org/简报，草稿?ticket=example-only"]) {
+      await page.reload();
+      await input.fill("/浏览器 " + privateText);
+      await input.press("Enter");
+      await btn("AI 生成").click();
+      await btn("确认发送并起草").waitFor();
+      await page.clock.fastForward(800);
+      await btn("确认发送并起草").click();
+      await modal.getByText(/未发送至 AI/).waitFor();
+      assert.deepEqual((await calls()).map(row => row[0]), ["read_ai_settings"]);
+    }
     await page.reload();
     await input.fill("/整理 从联调记录中提取风险");
     await list.getByRole("option").click();

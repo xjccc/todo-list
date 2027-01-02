@@ -833,6 +833,16 @@ function mutate(operation: Mutation, done: (id: string) => void = () => {}, onCo
   void retry();
 }
 
+// A web excerpt is literal task data. Do not run it through slash commands,
+// date recognition, or the current input field.
+function createWebTodo(title: string) {
+  if (automationTask.value === null || locked.value || !title.trim() || Array.from(title).length > 120) return;
+  automationTask.value = null;
+  mutate({type:"create", id:operationId(), title, dueDate:null, dueTime:null}, () => {
+    notice.value = "已从网页资料创建待办";
+  });
+}
+
 function renameTask(expected: Task, title: string, finish?: () => void, completeAfterRename?: CompletionIntent) {
   mutate({type: "rename", id: expected.id, expected, title}, finish, () => {
     // A row can disappear or move between lists during the reload. Keep the
@@ -1477,7 +1487,7 @@ async function confirmRestore() {
     </template>
 
     <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
-      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-command="automationCommand" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed" @history-deleted="clearHistoryResults"/>
+      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-command="automationCommand" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed" @history-deleted="clearHistoryResults" @create-todo="createWebTodo"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"

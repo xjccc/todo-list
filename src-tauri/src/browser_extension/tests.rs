@@ -34,7 +34,7 @@ fn generated_packages_are_local_minimal_and_reusable() {
         } else if browser == Browser::Chrome {
             assert_eq!(path, install.join("TodoList.zip"));
             let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
-            assert_eq!(zip.len(), 8);
+            assert_eq!(zip.len(), 14);
             for entry in fs::read_dir(&folder).unwrap() {
                 let entry = entry.unwrap();
                 let mut content = vec![];
@@ -52,6 +52,14 @@ fn generated_packages_are_local_minimal_and_reusable() {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(folder.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["version"], package::version());
+        assert_eq!(manifest["icons"], manifest["action"]["default_icon"]);
+        for size in [16u32, 32, 48, 128] {
+            let file = manifest["icons"][size.to_string()].as_str().unwrap();
+            let png = fs::read(folder.join(file)).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(&png[16..20], &size.to_be_bytes());
+            assert_eq!(&png[20..24], &size.to_be_bytes());
+        }
         if browser == Browser::Chrome {
             assert_eq!(
                 manifest["permissions"],
@@ -78,7 +86,7 @@ fn generated_packages_are_local_minimal_and_reusable() {
         assert!(manifest.get("content_scripts").is_none());
         assert_eq!(
             fs::read_dir(&folder).unwrap().count(),
-            if browser == Browser::Chrome { 8 } else { 6 }
+            if browser == Browser::Chrome { 14 } else { 11 }
         );
         assert!(folder.join("connection.js").is_file());
         assert!(!folder.join("signing.pk8").exists());
@@ -200,4 +208,38 @@ fn missing_signing_identity_cannot_silently_break_a_live_pairing() {
     fs::remove_file(local.home(browser).join("signing.pk8")).unwrap();
     assert!(local.prepare(browser).is_err());
     assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn upgrade_stages_files_without_changing_pairing_or_claiming_a_live_update() {
+    let dir = Sandbox::create();
+    let mut local = Local::restore(dir.0.clone());
+    let browser = Browser::Chrome;
+    let path = local.prepare(browser).unwrap();
+    let folder = path.parent().unwrap().join("TodoList");
+    let config = fs::read(folder.join("connection.json")).unwrap();
+    let manifest = folder.join("manifest.json");
+    let newer = br#"{"version":"1.10.0"}"#;
+    fs::write(&manifest, newer).unwrap();
+    assert!(local.prepare(browser).unwrap_err().contains("较新"));
+    assert_eq!(fs::read(&manifest).unwrap(), newer);
+    fs::write(&manifest, br#"{"version":"1.1.0"}"#).unwrap();
+    assert_eq!(
+        local.status().browsers[0].prepared_version.as_deref(),
+        Some("1.1.0")
+    );
+    assert_eq!(local.prepare(browser).unwrap(), path);
+    let status = local.status();
+    assert_eq!(
+        status.browsers[0].prepared_version.as_ref(),
+        Some(&status.version)
+    );
+    assert!(status.browsers[0].connected_version.is_none());
+    assert_eq!(fs::read(folder.join("connection.json")).unwrap(), config);
+    let before = fs::read(&manifest).unwrap();
+    let key = local.home(browser).join("signing.pk8");
+    fs::write(&key, b"invalid").unwrap();
+    assert!(local.prepare(browser).is_err());
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+    assert_eq!(fs::read(folder.join("connection.json")).unwrap(), config);
 }

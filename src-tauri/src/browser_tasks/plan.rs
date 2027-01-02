@@ -47,7 +47,7 @@ fn risky_route(route: &str) -> bool {
     })
 }
 
-pub(super) fn destination(raw: &str) -> Result<String> {
+pub(crate) fn destination(raw: &str) -> Result<String> {
     crate::browser::validate_url(raw)?;
     let parsed = url::Url::parse(raw).map_err(|_| INVALID_SITE)?;
     let domain = parsed.domain().ok_or(INVALID_SITE)?;
@@ -78,7 +78,7 @@ pub(super) fn destination(raw: &str) -> Result<String> {
         })
         || reserved.contains(&domain.rsplit('.').next().unwrap_or_default())
         || raw.contains(['{', '}'])
-        || raw.chars().any(bidi)
+        || private_prompt(raw)
     {
         return Err(INVALID_SITE.into());
     }
@@ -135,6 +135,15 @@ fn sensitive(value: &str) -> bool {
     [
         "密码",
         "验证码",
+        "校验码",
+        "verification code",
+        "verification-code",
+        "verification_code",
+        "verificationcode",
+        "one time code",
+        "one-time-code",
+        "one_time_code",
+        "onetimecode",
         "私钥",
         "口令",
         "助记词",
@@ -155,9 +164,82 @@ fn sensitive(value: &str) -> bool {
     .iter()
     .any(|word| lower.contains(word))
         || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|part| part == "otp")
+        || lower
             .split("sk-")
             .skip(1)
             .any(|suffix| suffix.bytes().take_while(u8::is_ascii_alphanumeric).count() >= 12)
+}
+
+// Check the complete description, including scheme-less URLs and Chinese
+// punctuation. Decoding only the apparent link would miss trailing parameters.
+pub(crate) fn private_prompt(text: &str) -> bool {
+    fn suspect(text: &str) -> bool {
+        if sensitive(text) || text.chars().any(bidi) {
+            return true;
+        }
+        for part in text.split(['?', '#', '&', ';', '？', '＆']) {
+            let Some((key, _)) = part.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            if ["auth", "credential", "session", "signature", "ticket"]
+                .iter()
+                .any(|s| key.contains(s))
+                || key
+                    .split(['-', '_', '.'])
+                    .any(|s| matches!(s, "key" | "code" | "cookie" | "sig" | "jwt" | "otp" | "pin"))
+            {
+                return true;
+            }
+        }
+        text.split("://").skip(1).any(|s| {
+            s.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        })
+    }
+    if suspect(text) {
+        return true;
+    }
+    let mut raw = text.to_owned();
+    for _ in 0..2 {
+        if !raw.contains('%') {
+            return false;
+        }
+        let Ok(decoded) = percent_encoding::percent_decode_str(&raw).decode_utf8() else {
+            return true;
+        };
+        if suspect(&decoded) {
+            return true;
+        }
+        if decoded == raw {
+            return false;
+        }
+        raw = decoded.into_owned();
+    }
+    raw.as_bytes()
+        .windows(3)
+        .any(|s| s[0] == b'%' && s[1..].iter().all(u8::is_ascii_hexdigit))
+}
+
+#[test]
+fn prompt_check_precedes_ai_even_without_a_well_formed_link() {
+    for sample in [
+        "在 example.org 填入验证码「示例」",
+        "读取 https://example.org/简报，草稿?ticket=example-only",
+        "example.org/?a=1&code=abc",
+        "https://example.org/?%2574icket=demo",
+        "https://example.org/#session=demo",
+        "https://test:fixture@example.org/",
+    ] {
+        assert!(private_prompt(sample), "{sample}");
+    }
+    assert!(!private_prompt(
+        "https://example.org/简报，草稿?date=2027 读取网页"
+    ));
+    assert!(!private_prompt("完成 50% 的任务"));
 }
 
 fn validate_content(action: &str, text: &str) -> Result<()> {
@@ -175,6 +257,39 @@ fn validate_content(action: &str, text: &str) -> Result<()> {
         }
         _ => Err("读取或点击无需正文。搜索和填写需提供 1 至 1000 字的非敏感内容".into()),
     }
+}
+
+// All pages must be named up front. No templates, page-supplied links or
+// redirects can extend the scope of one approval.
+pub(super) fn batch(step: &Step, text: &str) -> Result<String> {
+    const INVALID: &str = "连续读取仅限 2 至 4 个不同的同站 HTTPS 地址，每行一个，不可使用变量";
+    if !step.target.is_empty()
+        || text != step.text
+        || text.len() > 1000
+        || text.contains('\r')
+        || sensitive(text)
+    {
+        return Err(INVALID.into());
+    }
+    let first = destination(&step.url)?;
+    let origin = url::Url::parse(&first).map_err(|_| INVALID)?.origin();
+    let mut urls = Vec::new();
+    for value in text.split('\n') {
+        let url = destination(value)?;
+        if urls.len() == 3
+            || url == first
+            || urls.contains(&url)
+            || url::Url::parse(&url).map_err(|_| INVALID)?.origin() != origin
+        {
+            return Err(INVALID.into());
+        }
+        urls.push(url);
+    }
+    let normalized = urls.join("\n");
+    if normalized.len() > 1000 {
+        return Err(INVALID.into());
+    }
+    Ok(normalized)
 }
 
 pub(crate) fn validate(step: &Step) -> Result<()> {
@@ -196,6 +311,9 @@ pub(crate) fn validate(step: &Step) -> Result<()> {
         .any(|s| !s.is_empty())
     {
         return Err("浏览器步骤必须逐步确认，不能附带其他操作参数".into());
+    }
+    if step.field == "readBatch" {
+        return batch(step, &step.text).map(drop);
     }
     destination(&step.url)?;
     if (!step.target.is_empty() || matches!(step.field.as_str(), "fill" | "click"))
@@ -244,12 +362,16 @@ pub(crate) fn validate(step: &Step) -> Result<()> {
 }
 
 pub(crate) fn rendered(step: &Step, text: &str) -> Result<()> {
+    if step.field == "readBatch" {
+        return batch(step, text).map(drop);
+    }
     validate_content(&step.field, text)
 }
 
 pub(crate) fn describe(step: &Step, text: &str) -> String {
     let action = match step.field.as_str() {
         "read" => "读取网页，正文最多 4000 字，将保存在本机执行记录",
+        "readBatch" => "同站连续读取，本次仅访问列出的页面，合计最多 4000 字",
         "search" => "站内搜索，搜索词将发送至此网站",
         "fill" => "填写空白文本框，网站可能自动保存，不自动提交",
         "click" => "点击页面控件，网站可能立即执行操作",
@@ -262,8 +384,38 @@ pub(crate) fn describe(step: &Step, text: &str) -> String {
     if !step.target.is_empty() {
         detail.push_str(&format!("\n控件 · {}", step.target));
     }
-    if !text.is_empty() {
+    if step.field == "readBatch" {
+        detail.push_str(&format!(
+            "\n其余页面（共 {} 页）\n{text}",
+            text.lines().count() + 1
+        ));
+    } else if !text.is_empty() {
         detail.push_str(&format!("\n内容 · {text}"));
     }
     detail
+}
+
+#[test]
+fn batch_reads_only_exact_explicit_same_site_pages() {
+    let description = "https://example.org/a 连续读取 https://example.org https://example.org/c";
+    let draft = crate::automation_language::parse(description).unwrap();
+    let mut step = draft.steps[0].clone();
+    assert_eq!(step.field, "readBatch");
+    let expected = "https://example.org/\nhttps://example.org/c";
+    assert_eq!(batch(&step, &step.text).unwrap(), expected);
+    assert!(describe(&step, &step.text).contains("共 3 页"));
+    assert!(rendered(&step, "https://example.org/b").is_err());
+    for bad in [
+        "",
+        "https://example.org/a",
+        "https://example.org\nhttps://example.org/",
+        "https://example.org/b\n",
+        "https://example.org/b\nhttps://other.org/b",
+        "https://example.org/{{待办.标题}}",
+        "https://example.org/?ticket=demo",
+        "https://example.org/b\nhttps://example.org/c\nhttps://example.org/d\nhttps://example.org/e",
+    ] {
+        step.text = bad.to_string();
+        assert!(step.validate().is_err(), "{bad}");
+    }
 }

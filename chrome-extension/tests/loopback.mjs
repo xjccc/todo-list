@@ -29,7 +29,10 @@ const context = {
     assert.equal(url,"http://127.0.0.1:" + config.port + "/browser/v1");
     return fetch(url,{...options,headers:{Origin:origin}});
   },
-  async runBrowserTask(job) {
+  async runBrowserTask(job, signal, report, verify) {
+    report("正在核对写入", "dispatching");
+    await verify();
+    assert(!signal.aborted);
     visits.push(job);
     return {status:"ok",output:"模拟回读 · " + job.text};
   },

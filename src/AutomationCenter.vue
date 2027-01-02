@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
 import { desktopStep } from "./desktopSteps";
 import { commandDraft } from "./commandDraft";
-import { actions, automation, backgroundIssue, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
+import { makeStep, actions, automation, backgroundIssue, canQueueBackground, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
   yunxiaoEditFieldLabel, yunxiaoEditIssue, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { needsProvider, provideAutomationAi } from "./useAutomationAi";
@@ -28,11 +28,12 @@ import { canChooseBrowser } from "./yunxiaoBrowser";
 import AutomationPermission from "./AutomationPermission.vue";
 import UiIcon from "./UiIcon.vue";
 
+const BrowserFollowup = defineAsyncComponent(() => import("./BrowserFollowup.vue"));
 const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue"));
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const AutomationTransfer = defineAsyncComponent(() => import("./AutomationTransfer.vue"));
 const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string; initialCommand?: string }>();
-const emit = defineEmits<{ close: []; resumedLogin: [id: number]; historyDeleted: [] }>();
+const emit = defineEmits<{ createTodo: [title: string]; close: []; resumedLogin: [id: number]; historyDeleted: [] }>();
 const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
 const historyPanel = ref<InstanceType<typeof AutomationHistory>>();
 const managingHistory = computed(() => !!historyPanel.value?.active);
@@ -447,6 +448,16 @@ function previewsDocument(rule: Rule) {
   return rule.trigger === "manual" && rule.steps.some(step =>
     step.via === "chrome" && (step.kind === "feishuDocument" || isFeishuEdit(step.kind)));
 }
+function webDraft(action: "search" | "fill" | "read", content: string) {
+  if (blocked.value || unsaved.value || waiting.value) return;
+  const initial = makeRule(null);
+  initial.trigger = "manual";
+  initial.name = "Chrome 后台网页";
+  initial.steps = [{ ...makeStep("browser"), field: action, text: content }];
+  edit(null, initial, false, undefined, true);
+  dirty.value = true;
+  guard();
+}
 function create(template?: Rule, prompt?: string) {
   const subject = props.taskId ? task(props.taskId) : null;
   if (props.taskId && (!subject || subject.completed)) {
@@ -831,6 +842,7 @@ onBeforeUnmount(() => {
           :task-title="id => task(id)?.title || '原待办已移除'" :step-progress="stepProgress"
           :disabled="blocked || !!waiting || loadingApprovals" @remove="removeHistory" @guard="guard">
           <template #before>
+            <BrowserFollowup :disabled="blocked || unsaved || !!waiting" @draft="webDraft" @todo="emit('createTodo', $event)"/>
             <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
             <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
               :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
@@ -845,7 +857,8 @@ onBeforeUnmount(() => {
             <p v-if="run.status==='pending' && runRule(run)?.backgroundOnly">仅后台 · 仅授权当前步骤，不切换窗口。</p>
             <template v-if="runRule(run)?.steps[run.stepIndex]?.kind==='browser'">
               <p v-if="run.status==='pending'" class="warning">请核对 Chrome 账号和网站。确认后，如需授权，请及时点击 Chrome 工具栏的「待办清单」扩展。</p>
-              <BrowserTaskProgress v-if="run.status==='running'" :key="run.id" :id="run.id"
+              <BrowserTaskProgress v-if="run.status==='running' || run.status==='approved'" :key="run.id" :id="run.id"
+                :queued="run.status==='approved'"
                 :disabled="blocked || !!waiting" @refresh="refresh(false)"/>
             </template>
             <p v-if="run.reason && (run.status==='failed' || run.status==='unknown')" class="run-reason">
@@ -882,6 +895,8 @@ onBeforeUnmount(() => {
               <p v-else class="warning">行格式不匹配或包含公式等不安全内容，已停用复制。</p>
             </template>
             <button type="button" v-else-if="run.output" @click="copy(run.output)">复制结果</button>
+            <BrowserFollowup v-if="run.status==='succeeded' && run.output && runRule(run)?.steps[run.stepIndex]?.kind==='browser'"
+              :key="run.id" :receipt="run.output" :disabled="blocked || unsaved || !!waiting" @draft="webDraft" @todo="emit('createTodo', $event)"/>
             <footer v-if="canContinue(run) && loginPrompt?.active?.id!==run.id">
               <button v-if="run.loginRequired" type="button" :disabled="blocked || !!waiting || loadingApprovals"
                 @click="loginPrompt?.open(run)">处理登录</button>

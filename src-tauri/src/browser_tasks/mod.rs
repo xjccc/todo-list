@@ -9,7 +9,7 @@ use crate::{
     Database,
     automation_plan::Kind,
     browser_extension::{BrowserError, BrowserJob, Connections},
-    storage::{Result, automation::Work},
+    storage::{Result, Store, automation::Work},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -41,6 +41,10 @@ impl Tasks {
 
     pub(crate) fn binding(&self) -> Option<String> {
         self.links.binding()
+    }
+
+    pub(crate) fn waiting_job(&self) -> Option<String> {
+        self.links.waiting_job()
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -89,7 +93,14 @@ impl Tasks {
             action: step.field.clone(),
             url: plan::destination(&step.url)?,
             target: step.target.clone(),
-            text,
+            text: if step.field == "readBatch" {
+                plan::batch(step, &text)?
+            } else {
+                text
+            },
+            continued: work.rule.steps[..work.run.step_index]
+                .iter()
+                .any(|s| s.kind == Kind::Browser),
             last: !work.rule.steps[work.run.step_index + 1..]
                 .iter()
                 .any(|s| s.kind == Kind::Browser),
@@ -100,6 +111,7 @@ impl Tasks {
     // grant. At most one extension dispatch is in flight for this app.
     pub(crate) fn start(
         &self,
+        store: &mut Store,
         db: &Database,
         work: Work,
         text: String,
@@ -107,16 +119,18 @@ impl Tasks {
     ) -> Result<()> {
         let job = match self.job(&work, text) {
             Ok(job) => job,
-            Err(reason) => return db.with(|s| s.fail_before_dispatch(&work, &reason, "")),
+            Err(reason) => return store.fail_before_dispatch(&work, &reason, ""),
         };
         let id = work.run.id;
         {
             let mut active = self.running.lock().map_err(|_| "浏览器任务状态不可用")?;
             if active.is_some() {
                 drop(active);
-                return db.with(|s| {
-                    s.fail_before_dispatch(&work, "Chrome 正在处理其他任务，请稍后确认", "")
-                });
+                return store.fail_before_dispatch(
+                    &work,
+                    "Chrome 正在处理其他任务，请稍后确认",
+                    "",
+                );
             }
             *active = Some(Active {
                 id,
@@ -220,9 +234,19 @@ pub fn browser_task_status(
 }
 
 #[tauri::command]
-pub fn browser_task_cancel(window: WebviewWindow, state: State<Tasks>, id: i64) -> Result<bool> {
+pub fn browser_task_cancel(
+    window: WebviewWindow,
+    state: State<Tasks>,
+    database: State<Database>,
+    id: i64,
+) -> Result<bool> {
     if window.label() != "main" {
         return Err("请从主窗口管理浏览器任务".into());
     }
-    Ok(state.cancel(id))
+    // Stop live work even if the database is unavailable. If the approval
+    // transitioned while waiting for SQLite, check the live handle again.
+    if state.cancel(id) {
+        return Ok(true);
+    }
+    Ok(database.with(|s| s.withdraw_browser_approval(id))? || state.cancel(id))
 }

@@ -123,6 +123,7 @@ fn job() -> BrowserJob {
         target: "备注".into(),
         text: "草稿".into(),
         last: true,
+        continued: false,
     }
 }
 
@@ -157,6 +158,34 @@ async fn only_current_chrome_package_and_one_local_profile_can_poll() {
     let (_edge, other) = dir.pair(Browser::Edge);
     let frame = other.frame(other.packet(json!({"kind":"poll"})));
     assert!(other.post(&frame).await.is_none());
+}
+
+#[tokio::test]
+async fn an_old_worker_can_signal_a_needed_update_but_never_pair_or_receive_work() {
+    let dir = Sandbox::create();
+    let (desktop, client) = dir.pair(Browser::Chrome);
+    let mailbox = desktop.chrome_mailbox().unwrap();
+    let mut old = client.packet(json!({"kind":"poll"}));
+    old["version"] = json!("1.1.0");
+    assert!(client.post(&client.frame(old.clone())).await.is_none());
+    assert!(mailbox.binding().is_none() && mailbox.outdated_version().is_none());
+    client.poll().await;
+    let (result, ()) = tokio::join!(biased; desktop.dispatch(job()), async {
+        assert!(mailbox.busy());
+        assert!(desktop.0.lock().unwrap().prepare(Browser::Chrome).unwrap_err().contains("任务尚未结束"));
+        let mut other = old.clone();
+        other["profile"] = json!("b".repeat(32));
+        assert!(client.post(&client.frame(other)).await.is_none());
+        assert!(mailbox.outdated_version().is_none());
+        assert!(client.post(&client.frame(old)).await.is_none());
+        assert_eq!(mailbox.outdated_version().as_deref(), Some("1.1.0"));
+        assert_eq!(desktop.0.lock().unwrap().status().browsers[0].connected_version.as_deref(),Some("1.1.0"));
+        assert_eq!(client.poll().await["state"], "start");
+        assert!(mailbox.outdated_version().is_none());
+        assert!(desktop.cancel(RUN));
+    });
+    assert!(matches!(result, Err(BrowserError::Blocked(_))));
+    assert!(!mailbox.busy());
 }
 
 #[tokio::test]
@@ -225,9 +254,13 @@ async fn deliver_once_with_progress_and_an_exact_receipt() {
         assert_eq!(client.poll().await["state"],"idle");
         let wrong=json!({"kind":"finish","id":"stale","status":"ok","output":"旧回执"});
         assert_eq!(client.exchange(wrong).await["state"],"stop");
-        let step=json!({"kind":"progress","id":id,"message":"等待授权"});
+        let step=json!({"kind":"progress","id":id,"message":"等待授权","phase":"permission"});
         assert_eq!(client.exchange(step).await["state"],"continue");
         assert_eq!(desktop.progress(RUN).as_deref(),Some("等待授权"));
+        assert_eq!(desktop.waiting_job().as_deref(),id.as_str());
+        let dispatch = json!({"kind":"progress","id":id,"phase":"dispatching","message":"准备投递"});
+        assert_eq!(client.exchange(dispatch).await["state"], "continue");
+        assert!(desktop.waiting_job().is_none());
         let receipt=json!({"kind":"finish","id":id,"status":"ok","output":"已核对"});
         assert_eq!(client.exchange(receipt.clone()).await["state"],"received");
         assert_eq!(client.exchange(receipt).await["state"],"stop");
@@ -249,13 +282,28 @@ async fn cancellation_and_disconnect_revoke_work_without_resending_uncertain_wri
     let (claimed, ()) = tokio::join!(biased; desktop.dispatch(job()), async{
         let id = client.poll().await["id"].clone();
         assert!(desktop.cancel(RUN));
-        let progress=json!({"kind":"progress","id":id,"message":"继续"});
+        let progress=json!({"kind":"progress","id":id,"message":"继续","phase":"dispatching"});
         assert_eq!(client.exchange(progress).await["state"],"stop");
         assert_eq!(client.poll().await["state"],"idle");
     });
-    assert!(matches!(claimed, Err(BrowserError::Unknown(_))));
+    assert!(matches!(claimed, Err(BrowserError::Blocked(_))));
+    for phase in ["permission", "paused", "dispatching"] {
+        let (outcome, ()) = tokio::join!(biased; desktop.dispatch(job()), async{
+            let id = client.poll().await["id"].clone();
+            let progress = json!({"kind":"progress","id":id,"phase":phase,"message":"核对"});
+            assert_eq!(client.exchange(progress).await["state"], "continue");
+            assert!(desktop.cancel(RUN));
+        });
+        if phase == "dispatching" {
+            assert!(matches!(outcome, Err(BrowserError::Unknown(_))));
+        } else {
+            assert!(matches!(outcome, Err(BrowserError::Blocked(_))));
+        }
+    }
     let (disconnected, ()) = tokio::join!(biased; desktop.dispatch(job()), async{
-        assert_eq!(client.poll().await["state"],"start");
+        let id = client.poll().await["id"].clone();
+        let dispatch = json!({"kind":"progress","id":id,"phase":"dispatching","message":"正在投递"});
+        assert_eq!(client.exchange(dispatch).await["state"],"continue");
         desktop.0.lock().unwrap().disconnect(Browser::Chrome).unwrap();
     });
     assert!(matches!(disconnected, Err(BrowserError::Unknown(_))));
@@ -353,6 +401,9 @@ async fn sqlite_worker_binds_approval_and_records_each_chrome_write_once() -> Re
         assert_eq!(start["job"]["action"], "fill");
         assert_eq!(start["job"]["text"], "草稿");
         assert_eq!(client.poll().await["state"], "idle");
+        let dispatch =
+            json!({"kind":"progress","id":start["id"],"phase":"dispatching","message":"正在投递"});
+        assert_eq!(client.exchange(dispatch).await["state"], "continue");
         if send_receipt {
             let finish =
                 json!({"kind":"finish","id":start["id"],"status":"ok","output":"已填入草稿"});
@@ -415,4 +466,99 @@ async fn webcrypto_worker_and_native_app_exchange_verified_data_over_loopback() 
         run_worker
     );
     assert_eq!(result.unwrap().unwrap(), "模拟回读 · 草稿");
+}
+
+#[tokio::test]
+async fn a_reference_is_consumed_once_only_after_profile_pairing_and_cannot_claim_work() {
+    let dir = Sandbox::create();
+    let (desktop, client) = dir.pair(Browser::Chrome);
+    let mailbox = desktop.chrome_mailbox().unwrap();
+    let data = json!({"kind":"reference","origin":"https://example.org","text":"仅供引用的资料"});
+    assert!(
+        client
+            .post(&client.frame(client.packet(data.clone())))
+            .await
+            .is_none()
+    );
+    assert!(mailbox.take_reference().is_none());
+    client.poll().await;
+    let mut other = client.clone();
+    other.profile = "b".repeat(32);
+    assert!(
+        other
+            .post(&other.frame(other.packet(data.clone())))
+            .await
+            .is_none()
+    );
+    let (outcome, ()) = tokio::join!(biased; desktop.dispatch(job()), async {
+        let mut bad = data.clone();
+        bad["text"] = json!("验证码");
+        assert_eq!(client.exchange(bad).await["state"], "stop");
+        assert!(mailbox.take_reference().is_none());
+        assert_eq!(client.exchange(data.clone()).await["state"], "received");
+        let excerpt=serde_json::to_value(mailbox.take_reference().unwrap()).unwrap();
+        assert_eq!(excerpt["text"], data["text"]);
+        assert_eq!(excerpt["origin"], data["origin"]);
+        assert!(mailbox.take_reference().is_none());
+        assert_eq!(client.poll().await["state"], "start");
+        assert!(desktop.cancel(RUN));
+    });
+    assert!(matches!(outcome, Err(BrowserError::Blocked(_))));
+}
+
+#[tokio::test]
+async fn only_verified_dispatch_can_complete_a_write_and_a_later_pause_cannot_undo_it() {
+    let dir = Sandbox::create();
+    let (desktop, client) = dir.pair(Browser::Chrome);
+    client.poll().await;
+    let (response, ()) = tokio::join!(biased; desktop.dispatch(job()), async {
+        let id = client.poll().await["id"].clone();
+        let finish=json!({"kind":"finish","id":id,"status":"ok","output":"声称完成"});
+        assert_eq!(client.exchange(finish).await["state"],"received");
+    });
+    assert!(matches!(response, Err(BrowserError::Unknown(_))));
+    for action in ["search", "click", "fill"] {
+        for dispatched in [true, false] {
+            let mut command = job();
+            command.action = action.into();
+            let (result, ()) = tokio::join!(biased; desktop.dispatch(command), async {
+                let id = client.poll().await["id"].clone();
+                if dispatched {
+                    let verify=json!({"kind":"progress","phase":"dispatching","id":id,"message":"核对投递"});
+                    assert_eq!(client.exchange(verify).await["state"],"continue");
+                }
+                let wait=json!({"kind":"progress","phase":"paused","id":id,"message":"等待人工处理"});
+                assert_eq!(client.exchange(wait).await["state"],"continue");
+                assert!(desktop.cancel(RUN));
+            });
+            if dispatched {
+                assert!(matches!(result, Err(BrowserError::Unknown(_))));
+            } else {
+                assert!(matches!(result, Err(BrowserError::Blocked(_))));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reads_and_fixed_page_batches_can_finish_without_write_authorization() {
+    let dir = Sandbox::create();
+    let (desktop, client) = dir.pair(Browser::Chrome);
+    client.poll().await;
+    for action in ["read", "readBatch"] {
+        let mut command = job();
+        command.action = action.into();
+        command.target.clear();
+        command.text = match action {
+            "readBatch" => "https://example.org/page-2".into(),
+            _ => String::new(),
+        };
+        let (result, ()) = tokio::join!(biased; desktop.dispatch(command), async {
+            let start = client.poll().await;
+            assert_eq!(start["job"]["action"], action);
+            let receipt=json!({"kind":"finish","id":start["id"],"status":"ok","output":"只读资料"});
+            assert_eq!(client.exchange(receipt).await["state"],"received");
+        });
+        assert_eq!(result.unwrap(), "只读资料");
+    }
 }

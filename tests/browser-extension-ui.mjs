@@ -46,6 +46,7 @@ function installFixture(platform) {
         const browser = state.status.browsers.find(row => row.browser === args.browser);
         browser.prepared = true;
         browser.recoveryFailed = false;
+        browser.preparedVersion = state.status.version;
         const path = "/synthetic/" + "a".repeat(70) + "/" + browser.browser + "/TodoList" + (browser.browser === "qq" ? ".crx" : browser.browser === "chrome" ? ".zip" : "");
         browser.installPath = platform === "MacIntel" ? path : "C:" + path.replaceAll("/", "\\");
         return browser.installPath;
@@ -163,6 +164,27 @@ async function exercise(platform, width, height, colorScheme) {
     await page.clock.fastForward(5500);
     await button("Chrome").click();
     await modal.getByText(/已忽略另一个 Chrome 用户配置/).waitFor();
+    const updateChrome = async change => {
+      await page.evaluate(change => Object.assign(window.extensionFixture.status.browsers[2], change), change);
+      await page.clock.fastForward(5500);
+    };
+    await updateChrome({preparedVersion:"1.10.0",profileMismatch:false});
+    await modal.getByText(/请先更新待办清单/).waitFor();
+    assert.ok(await button("准备更新").isDisabled());
+    await updateChrome({preparedVersion:"1.1.0",updatingBlocked:true});
+    await modal.getByText(/任务尚未结束/).waitFor();
+    assert.ok(await button("准备更新").isDisabled());
+    await updateChrome({updatingBlocked:false});
+    const start = (await calls()).length;
+    await button("准备更新").click();
+    await modal.getByText(/等待浏览器回报新版本/).waitFor();
+    assert.deepEqual((await calls()).slice(start).filter(([cmd])=>cmd!=="browser_extension_status"),
+      [["browser_extension_prepare", {browser:"chrome"}]]);
+    await updateChrome({connectedVersion:"1.1.0"});
+    await modal.getByText(/等待浏览器回报新版本/).waitFor();
+    await fits("update");
+    await updateChrome({connectedVersion:"1.2.0"});
+    await modal.getByText(/已确认 Chrome 扩展更新至 1.2.0/).waitFor();
     await button("QQ 浏览器").click();
     await page.evaluate(() => window.extensionFixture.status.browsers[0].connectedVersion="1.0.0");
     await page.clock.fastForward(5500);

@@ -13,7 +13,8 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-const DEADLINE: Duration = Duration::from_secs(150);
+const ACTIVE_LIMIT: Duration = Duration::from_secs(150);
+const HUMAN_LIMIT: Duration = Duration::from_secs(600);
 const FRESH: Duration = Duration::from_secs(95);
 const TIME_WINDOW_MS: u64 = 15_000;
 const OFFLINE: &str = "未连接可执行后台任务的 Chrome 扩展，请检查版本、用户配置和连接状态";
@@ -36,6 +37,7 @@ pub(crate) struct BrowserJob {
     pub target: String,
     pub text: String,
     pub last: bool,
+    pub continued: bool,
 }
 
 #[derive(Deserialize)]
@@ -51,9 +53,14 @@ struct Packet {
 #[serde(rename_all = "lowercase", tag = "kind", deny_unknown_fields)]
 enum Message {
     Poll,
+    Reference {
+        origin: String,
+        text: String,
+    },
     Progress {
         id: String,
         message: String,
+        phase: Phase,
     },
     Finish {
         id: String,
@@ -80,22 +87,78 @@ enum Reply {
     Received,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Running,
+    Permission,
+    Paused,
+    Dispatching,
+}
+
+// Both limits are cumulative per step. Repeated heartbeats, pauses and
+// resumes cannot refresh either allowance.
+struct Budget {
+    active: Duration,
+    human: Duration,
+    since: Instant,
+    waiting: bool,
+}
+
+impl Budget {
+    fn new(now: Instant) -> Self {
+        Self {
+            active: ACTIVE_LIMIT,
+            human: HUMAN_LIMIT,
+            since: now,
+            waiting: false,
+        }
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        let allowance = if self.waiting {
+            self.human
+        } else {
+            self.active
+        };
+        allowance.saturating_sub(now.duration_since(self.since))
+    }
+
+    fn change(&mut self, phase: Phase, now: Instant) {
+        let waiting = matches!(phase, Phase::Permission | Phase::Paused);
+        if self.waiting == waiting {
+            return;
+        }
+        if self.waiting {
+            self.human = self.remaining(now);
+        } else {
+            self.active = self.remaining(now);
+        }
+        self.since = now;
+        self.waiting = waiting;
+    }
+}
+
 struct Pending {
     run: String,
     id: String,
-    read: bool,
+    needs_dispatch: bool,
+    dispatched: bool,
     unsent: Option<BrowserJob>,
     detail: String,
-    expires: Instant,
+    budget: Budget,
     tx: oneshot::Sender<Result>,
 }
 
 impl Pending {
     fn interrupt(self, reason: &str) {
-        let failure = if self.unsent.is_some() || self.read {
-            BrowserError::Blocked(reason.to_owned())
-        } else {
+        // The worker must obtain a dispatch ACK before filling, clicking or
+        // issuing a navigation with the user's query. A later pause cannot
+        // revoke an ACK that already permitted a side effect.
+        let failure = if self.dispatched {
             BrowserError::Unknown(UNCERTAIN.into())
+        } else {
+            BrowserError::Blocked(reason.to_owned())
         };
         let _ = self.tx.send(Err(failure));
     }
@@ -105,6 +168,8 @@ impl Pending {
 struct State {
     profile: Option<String>,
     other_profile: Option<Instant>,
+    outdated: Option<(String, Instant)>,
+    reference: super::references::Inbox,
     ready: Option<Instant>,
     recent: VecDeque<([u8; 12], Instant)>,
     pending: Option<Pending>,
@@ -215,6 +280,28 @@ impl Mailbox {
         }
     }
 
+    pub(super) fn take_reference(&self) -> Option<super::references::Excerpt> {
+        self.state.lock().ok()?.reference.take()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |state| state.pending.is_some())
+    }
+
+    pub(super) fn outdated_version(&self) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        let (version, at) = state.outdated.as_ref()?;
+        (at.elapsed() <= FRESH && !state.closed).then(|| version.clone())
+    }
+
+    pub(super) fn waiting_job(&self) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        let task = state.pending.as_ref()?;
+        task.budget.waiting.then(|| task.id.clone())
+    }
+
     pub(super) fn progress(&self, run: &str) -> Option<String> {
         let state = self.state.lock().ok()?;
         let pending = state.pending.as_ref().filter(|p| p.run == run)?;
@@ -253,21 +340,27 @@ impl Mailbox {
             s.pending = Some(Pending {
                 run: job.run.clone(),
                 id: id.clone(),
-                read: job.action == "read",
+                needs_dispatch: !matches!(job.action.as_str(), "read" | "readBatch"),
+                dispatched: false,
                 unsent: Some(job),
                 detail: "等待 Chrome 领取任务".into(),
-                expires: Instant::now() + DEADLINE,
+                budget: Budget::new(Instant::now()),
                 tx,
             });
         }
         // Cancelling the Rust future must revoke an unclaimed task too.
-        let ticket = Ticket { mailbox: self, id };
-        if let Ok(result) = tokio::time::timeout(DEADLINE, &mut rx).await {
-            return result.unwrap_or_else(|_| Err(BrowserError::Unknown(UNCERTAIN.into())));
+        let _ticket = Ticket { mailbox: self, id };
+        loop {
+            // The extension may disappear while waiting for a user. Enforce
+            // the same budget even when there are no further packets.
+            tokio::select! {
+                result = &mut rx => return result.unwrap_or_else(|_| Err(BrowserError::Unknown(UNCERTAIN.into()))),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    let mut state = self.state.lock().map_err(|_| BrowserError::Unknown(UNCERTAIN.into()))?;
+                    state.expire(Instant::now());
+                }
+            }
         }
-        drop(ticket);
-        rx.try_recv()
-            .unwrap_or_else(|_| Err(BrowserError::Unknown(UNCERTAIN.into())))
     }
 
     pub(super) fn exchange(&self, data: &mut [u8], now: u64) -> Option<Vec<u8>> {
@@ -282,17 +375,31 @@ impl Mailbox {
             )
             .ok()?;
         let packet: Packet = serde_json::from_slice(plain).ok()?;
-        if packet.version != self.version
-            || !valid_id(&packet.profile)
-            || packet.timestamp.abs_diff(now) > TIME_WINDOW_MS
-        {
+        if !valid_id(&packet.profile) || packet.timestamp.abs_diff(now) > TIME_WINDOW_MS {
             return None;
         }
         let reply = {
             let mut state = self.state.lock().ok()?;
-            if state.closed || !self.authenticate(&mut state, &packet, iv) {
+            if state.closed {
                 return None;
             }
+            if packet.version != self.version {
+                // Never pin a profile or reveal work to an old worker. A signed
+                // poll from the pinned installation can only signal an update.
+                if package::valid_version(&packet.version)
+                    && matches!(packet.message, Message::Poll)
+                    && state.profile.as_ref() == Some(&packet.profile)
+                    && self.authenticate(&mut state, &packet, iv)
+                {
+                    state.ready = None;
+                    state.outdated = Some((packet.version, Instant::now()));
+                }
+                return None;
+            }
+            if !self.authenticate(&mut state, &packet, iv) {
+                return None;
+            }
+            state.outdated = None;
             state.ready = Some(Instant::now());
             state.apply(packet.message)
         };
@@ -365,14 +472,31 @@ impl Drop for Ticket<'_> {
 }
 
 impl State {
-    fn apply(&mut self, message: Message) -> Reply {
+    fn expire(&mut self, now: Instant) {
         if self
             .pending
             .as_ref()
-            .is_some_and(|p| Instant::now() >= p.expires || p.tx.is_closed())
+            .is_some_and(|p| p.budget.remaining(now).is_zero() || p.tx.is_closed())
             && let Some(pending) = self.pending.take()
         {
-            pending.interrupt("浏览器任务已过期");
+            let reason = if pending.budget.waiting {
+                "等待 Chrome 授权或继续已满 10 分钟，任务已停止，请重新核对"
+            } else {
+                "Chrome 运行超时，请核对授权和连接"
+            };
+            pending.interrupt(reason);
+        }
+    }
+
+    fn apply(&mut self, message: Message) -> Reply {
+        let now = Instant::now();
+        self.expire(now);
+        if let Message::Reference { origin, text } = message {
+            return if self.reference.receive(origin, text) {
+                Reply::Received
+            } else {
+                Reply::Stop
+            };
         }
         let Some(task) = self.pending.as_mut() else {
             return if matches!(message, Message::Poll) {
@@ -392,7 +516,9 @@ impl State {
                     job,
                 }
             }
-            Message::Progress { id, message } if id == task.id && task.unsent.is_none() => {
+            Message::Progress { id, message, phase } if id == task.id && task.unsent.is_none() => {
+                task.budget.change(phase, now);
+                task.dispatched |= phase == Phase::Dispatching;
                 if message.chars().count() <= 128
                     && !message.is_empty()
                     && !message.chars().any(char::is_control)
@@ -414,6 +540,9 @@ impl State {
                     ))
                 } else {
                     match status {
+                        Status::Ok if task.needs_dispatch && !task.dispatched => Err(
+                            BrowserError::Unknown("未收到操作投递确认，请核对网页结果".into()),
+                        ),
                         Status::Ok => Ok(output),
                         Status::Blocked => Err(BrowserError::Blocked(output)),
                         Status::Unknown => Err(BrowserError::Unknown(output)),
@@ -425,4 +554,23 @@ impl State {
             _ => Reply::Stop,
         }
     }
+}
+
+#[test]
+fn pause_and_resume_never_refresh_either_budget() {
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let mut budget = Budget::new(start);
+    budget.change(Phase::Permission, at(50));
+    budget.change(Phase::Permission, at(300));
+    budget.change(Phase::Running, at(550));
+    assert_eq!(budget.remaining(at(550)), Duration::from_secs(100));
+    budget.change(Phase::Paused, at(649));
+    assert_eq!(budget.remaining(at(649)), Duration::from_secs(100));
+    budget.change(Phase::Running, at(748));
+    assert_eq!(budget.remaining(at(748)), Duration::from_secs(1));
+    assert!(budget.remaining(at(749)).is_zero());
+    let mut budget = Budget::new(start);
+    budget.change(Phase::Paused, start);
+    assert!(budget.remaining(at(600)).is_zero());
 }

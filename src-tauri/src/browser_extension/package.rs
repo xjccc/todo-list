@@ -25,6 +25,32 @@ pub(super) fn version() -> String {
         .to_owned()
 }
 
+// The installed extension may be offline. Track the prepared files separately
+// from the version observed on the signed connection.
+pub(super) fn prepared_version(home: &Path) -> Option<String> {
+    let install = install_dir(home);
+    let folder = install.join("TodoList");
+    for dir in [home, &install, &folder] {
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    let path = folder.join("manifest.json");
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 16384 {
+        return None;
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let version = manifest.get("version")?.as_str()?;
+    valid_version(version).then(|| version.to_owned())
+}
+
+pub(super) fn valid_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    (1..=4).contains(&parts.clone().count())
+        && parts.all(|v| !v.is_empty() && v.len() <= 5 && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(super) fn ensure_dir(path: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -116,6 +142,26 @@ fn build(
         ("manifest.json", manifest.as_bytes()),
         ("connection.json", &config),
         (
+            "icon-16.png",
+            include_bytes!("../../../chrome-extension/icon-16.png"),
+        ),
+        (
+            "icon-32.png",
+            include_bytes!("../../../chrome-extension/icon-32.png"),
+        ),
+        (
+            "icon-48.png",
+            include_bytes!("../../../chrome-extension/icon-48.png"),
+        ),
+        (
+            "icon-128.png",
+            include_bytes!("../../../chrome-extension/icon-128.png"),
+        ),
+        (
+            "popup-tools.js",
+            include_bytes!("../../../chrome-extension/popup-tools.js"),
+        ),
+        (
             "connection.js",
             include_bytes!("../../../chrome-extension/connection.js"),
         ),
@@ -133,6 +179,10 @@ fn build(
         ),
     ];
     if browser == Browser::Chrome {
+        files.push((
+            "browser-grants.js",
+            include_bytes!("../../../chrome-extension/browser-grants.js"),
+        ));
         files.push((
             "browser-page.js",
             include_bytes!("../../../chrome-extension/browser-page.js"),
@@ -213,6 +263,12 @@ pub(super) fn prepare(
                     "browser-page.js",
                     "browser-task.js",
                     "popup.html",
+                    "icon-16.png",
+                    "icon-32.png",
+                    "icon-48.png",
+                    "icon-128.png",
+                    "popup-tools.js",
+                    "browser-grants.js",
                     "popup.js",
                     "prefill.js",
                 ] {

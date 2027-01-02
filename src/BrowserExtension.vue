@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef } from "vue";
-import { browserLabels, prepareExtension, readExtensionStatus, type Browser, type ExtensionStatus } from "./browserExtension";
+import { browserLabels, newerThan, prepareExtension, readExtensionStatus, type Browser, type ExtensionStatus } from "./browserExtension";
 import UiIcon from "./UiIcon.vue";
 import { useActivationGuard } from "./useActivationGuard";
 
@@ -11,6 +11,16 @@ const status = shallowRef<ExtensionStatus>();
 const selected = ref<Browser>("chrome");
 const current = computed(() => status.value?.browsers.find(item => item.browser === selected.value));
 const mismatch = computed(() => !!current.value?.connectedVersion && current.value.connectedVersion !== status.value?.version);
+const fileMismatch = computed(() => current.value?.prepared && !current.value.recoveryFailed
+  && current.value.preparedVersion !== undefined && current.value.preparedVersion !== status.value?.version);
+const newer = computed(() => {
+  const bundled = status.value?.version;
+  return !!bundled && [current.value?.connectedVersion, current.value?.preparedVersion]
+    .some(value => newerThan(value, bundled));
+});
+const updating = computed(() => !!(fileMismatch.value || mismatch.value));
+const awaiting = ref<Browser>();
+const prepareLabel = computed(() => updating.value || awaiting.value === selected.value ? "准备更新" : current.value?.prepared ? "重新准备" : "去安装");
 const managerAddress = computed(() => selected.value === "qq" ? "" : selected.value + "://extensions/");
 const copying = ref(false);
 const copyMessage = ref("");
@@ -42,6 +52,11 @@ async function refresh(initial = false) {
     const next = await readExtensionStatus();
     if (request !== generation) return;
     status.value = next;
+    if (awaiting.value === selected.value && current.value?.connectedVersion === next.version
+      && !current.value.profileMismatch && current.value.preparedVersion === next.version) {
+      awaiting.value = undefined;
+      notice.value = "已确认 " + browserLabels[selected.value] + " 扩展更新至 " + next.version + "。";
+    }
     if (initial) {
       const installed = (Object.keys(browserLabels) as Browser[]).find(key =>
         next.browsers.some(item => item.browser === key && item.installed));
@@ -91,6 +106,8 @@ async function openTarget(browser: Browser, target: "manager" | "files") {
 async function perform(action: "prepare" | "manager" | "files" | "disconnect", event: MouseEvent) {
   if (props.disabled || busy.value || !current.value || event.detail > 1) return;
   if (action === "disconnect" && (!confirmDisconnect.value || locked.value || !current.value.prepared)) return;
+  const update = action === "prepare" && (updating.value || awaiting.value === selected.value);
+  if (action === "prepare" && (newer.value || current.value.updatingBlocked)) return;
   stop(); // A pending poll must not overwrite a newer preparation or disconnect.
   const request = generation;
   const browser = selected.value;
@@ -102,10 +119,15 @@ async function perform(action: "prepare" | "manager" | "files" | "disconnect", e
       const detected = current.value.installed;
       await prepareExtension(browser);
       copyMessage.value = "";
-      if (request === generation && detected) await openTarget(browser, "manager");
-      if (request === generation) await openTarget(browser, "files");
+      if (request === generation && update) {
+        awaiting.value = browser;
+      } else if (request === generation) {
+        if (detected) await openTarget(browser, "manager");
+        if (request === generation) await openTarget(browser, "files");
+      }
     } else if (action === "disconnect") {
       await invoke("browser_extension_disconnect", { browser });
+      if (awaiting.value === browser) awaiting.value = undefined;
       notice.value = "本机连接已断开。请在浏览器中停用或移除扩展以停止连接检测。重连请重新准备文件并重新加载或安装。";
     } else {
       await openTarget(browser, action);
@@ -145,8 +167,11 @@ async function perform(action: "prepare" | "manager" | "files" | "disconnect", e
           <strong v-else>{{ current.prepared ? "等待连接" : "本机未配对" }}</strong>
         </div>
         <p v-if="current.recoveryFailed" class="warning" role="alert">未能恢复本机连接。请重新准备并加载扩展，或断开连接。</p>
-        <p v-else-if="mismatch" class="warning">内置版本 {{ status.version }}。请重新准备，再到浏览器中重新加载或导入扩展。</p>
-        <template v-if="!current.recoveryFailed && (!current.connectedVersion || mismatch)">
+        <p v-else-if="newer" class="warning">现有扩展比内置版本 {{ status.version }} 新，请先更新待办清单。</p>
+        <p v-else-if="fileMismatch" class="warning">内置版本 {{ status.version }} · 本机文件 {{ current.preparedVersion || '版本未知' }}。请先准备更新。</p>
+        <p v-else-if="mismatch || awaiting===selected" role="status" class="warning">内置版本 {{ status.version }}。{{ current.preparedVersion===status.version ? '更新文件已准备，等待浏览器回报新版本。' : '请先准备更新。' }}已解压的扩展请在管理页点「重新加载」，导入安装的请重新导入新版文件。</p>
+        <p v-if="current.updatingBlocked">Chrome 任务尚未结束，完成或取消后可更新。</p>
+        <template v-if="!current.recoveryFailed && (!current.connectedVersion || updating || awaiting===selected)">
           <p v-if="selected==='qq'" ref="step">从菜单进入「扩展程序」或「插件中心 → 管理扩展程序」，将 TodoList.crx 拖入应用中心并确认。也可开启开发者模式，加载已解压的扩展。</p>
           <div v-else ref="step" class="actions">
             <code>{{ managerAddress }}</code>
@@ -168,7 +193,7 @@ async function perform(action: "prepare" | "manager" | "files" | "disconnect", e
         <p v-if="current.profileMismatch" class="warning" role="alert">已忽略另一个 Chrome 用户配置的连接。需要更换或重装时，请先断开，再重新准备并加载扩展。</p>
         <template v-if="selected==='chrome'">
           <p>在已登录的 Chrome 用户配置中安装扩展。输入 /浏览器 即可编排后台网页操作。</p>
-          <p>首次访问时，在扩展中选择「仅本次」「始终读取」「读取及操作」或「禁止」，按提示授权。可随时在扩展中管理权限。</p>
+          <p>首次访问时，在扩展中选择「仅本次」「始终读取」「读取及操作」或「禁止」，按提示授权。也可在扩展的「管理站点权限」中直接输入网站地址，核对后新增、调整或撤销。</p>
         </template>
         <p v-else>当前仅支持手动预填。后台网页操作请使用 Chrome。</p>
         <p>文件含本机连接信息，请勿分享。</p>
@@ -180,9 +205,10 @@ async function perform(action: "prepare" | "manager" | "files" | "disconnect", e
           </div>
         </template>
         <div v-else class="actions">
-          <p id="install-note">点击「{{ current.prepared ? "重新准备" : "去安装" }}」将打开{{ current.installed ? "浏览器和" : "" }}本地文件夹。</p>
-          <button type="button" :class="{primary: !current.prepared || mismatch || current.recoveryFailed}" :disabled="disabled || busy"
-            aria-describedby="install-note" @click="perform('prepare', $event)">{{ current.prepared ? "重新准备" : "去安装" }}</button>
+          <p v-if="updating || awaiting===selected" id="install-note">更新仅替换本机文件，保留配对，不会自动打开浏览器。请在浏览器中重新加载或导入。</p>
+          <p v-else id="install-note">点击「{{ prepareLabel }}」将打开{{ current.installed ? "浏览器和" : "" }}本地文件夹。</p>
+          <button type="button" :class="{primary: !current.prepared || updating || current.recoveryFailed}" :disabled="disabled || busy || newer || current.updatingBlocked"
+            aria-describedby="install-note" @click="perform('prepare', $event)">{{ prepareLabel }}</button>
           <button v-if="current.prepared" type="button" :disabled="disabled || busy" @click="confirmDisconnect=true; guard()">断开连接</button>
         </div>
       </template>

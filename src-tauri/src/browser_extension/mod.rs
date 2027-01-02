@@ -4,6 +4,7 @@ mod crx;
 mod package;
 mod platform;
 mod presence;
+pub(crate) mod references;
 mod transport;
 pub(crate) use transport::{BrowserError, BrowserJob};
 #[cfg(test)]
@@ -58,6 +59,8 @@ struct BrowserStatus {
     recovery_failed: bool,
     install_path: Option<PathBuf>,
     connected_version: Option<String>,
+    prepared_version: Option<String>,
+    updating_blocked: bool,
     profile_mismatch: bool,
 }
 
@@ -126,7 +129,24 @@ impl Local {
     fn prepare(&mut self, browser: Browser) -> Result<PathBuf> {
         package::ensure_dir(&self.root)?;
         let home = self.home(browser);
+        let current = package::version();
+        let connected = self.links.get(&browser).and_then(|link| {
+            link.mailbox
+                .as_ref()
+                .and_then(|m| m.outdated_version())
+                .or_else(|| link.version())
+        });
+        if [package::prepared_version(&home), connected]
+            .iter()
+            .flatten()
+            .any(|v| version_parts(v) > version_parts(&current))
+        {
+            return Err("现有扩展较新，请先更新待办清单，未覆盖扩展文件".into());
+        }
         if let Some(link) = self.links.get(&browser) {
+            if link.mailbox.as_ref().is_some_and(|mail| mail.busy()) {
+                return Err("Chrome 任务尚未结束，请稍后再更新扩展".into());
+            }
             let config = &link.registration;
             package::prepare(&home, browser, config.port, Some(config))?;
         } else {
@@ -162,13 +182,19 @@ impl Local {
             .map(|browser| {
                 let link = self.links.get(&browser);
                 let recovery_failed = link.is_none() && self.active(browser);
+                let mail = link.and_then(|l| l.mailbox.as_ref());
                 BrowserStatus {
                     browser,
                     installed: platform::installed(browser),
                     prepared: link.is_some() || recovery_failed,
                     recovery_failed,
                     install_path: link.map(|_| self.install_path(browser)),
-                    connected_version: link.and_then(Link::version),
+                    prepared_version: link
+                        .and_then(|_| package::prepared_version(&self.home(browser))),
+                    connected_version: mail
+                        .and_then(|m| m.outdated_version())
+                        .or_else(|| link.and_then(Link::version)),
+                    updating_blocked: mail.is_some_and(|m| m.busy()),
                     profile_mismatch: link
                         .and_then(|link| link.mailbox.as_ref())
                         .is_some_and(|mail| mail.mismatch()),
@@ -180,6 +206,14 @@ impl Local {
             browsers,
         }
     }
+}
+
+fn version_parts(value: &str) -> [u32; 4] {
+    let mut result = [0; 4];
+    for (slot, part) in result.iter_mut().zip(value.split('.')) {
+        *slot = part.parse().unwrap_or_default();
+    }
+    result
 }
 
 fn resume(home: &Path, browser: Browser) -> Result<Link> {
@@ -253,6 +287,10 @@ impl Connections {
 
     pub(crate) fn cancel(&self, run: &str) -> bool {
         self.chrome_mailbox().is_some_and(|mail| mail.cancel(run))
+    }
+
+    pub(crate) fn waiting_job(&self) -> Option<String> {
+        self.chrome_mailbox()?.waiting_job()
     }
 
     pub(crate) fn progress(&self, run: &str) -> Option<String> {

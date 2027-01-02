@@ -60,6 +60,8 @@
     "allow-desktop-info",
     "allow-desktop-targets",
     "allow-desktop-preflight",
+    "allow-browser-reference-take",
+    "allow-browser-suggest",
     "allow-browser-extension-status",
     "allow-browser-extension-prepare",
     "allow-browser-extension-open",

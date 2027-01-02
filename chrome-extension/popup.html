@@ -34,9 +34,20 @@
     #sites { max-height: 155px; overflow: auto; }
     #warning, #deny, #cancel { color: light-dark(#a31824,#ff999f); }
     #warning { margin-bottom: 0; font-size: 13px; }
+    body { max-height: 570px; overflow-y: auto; overflow-wrap: anywhere; }
+    .brand { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+    #build { margin-left: auto; font-size: 12px; }
+    #tools { padding-top: 4px; }
+    #site-form, #excerpt-preview { margin-top: 8px; }
+    input, select { width: 100%; padding: 8px; margin: 4px 0 8px; font: inherit; font-size: 13px; box-sizing: border-box; border: 1px solid GrayText; border-radius: 8px; }
+    #site-form { margin-bottom: 6px; }
+    button:hover:not(:disabled) { filter: brightness(.92); }
+    #site-note, #excerpt-note { font-size: 13px; margin: 6px 0; }
+    #site-note:empty, #excerpt-note:empty, [hidden] { display: none !important; }
   </style>
 </head>
 <body>
+  <div class="brand"><img width="28" height="28" src="icon-32.png" alt=""><b>待办清单</b><span id="build" class="muted"></span></div>
   <section id="worker" hidden>
     <div id="heading"><h1>后台任务</h1><strong id="activity"></strong></div>
     <b id="origin"></b>
@@ -56,7 +67,29 @@
       <button type="button" id="cancel" hidden>取消任务</button>
     </div>
     <p id="warning" role="alert"></p>
-    <details><summary>管理站点权限</summary><div id="sites"></div></details>
+    <div id="tools" hidden>
+      <details id="site-panel"><summary>管理站点权限</summary>
+        <form id="site-form" autocomplete="off">
+          <label>新增网站<input id="site-address" placeholder="example.org 或 https://example.org" required maxlength="2048" spellcheck="false"></label>
+          <label>网站权限<select id="site-mode">
+            <option value="read">始终读取</option><option value="operate">读取及操作</option><option value="deny">禁止</option>
+          </select></label>
+          <button id="site-next" type="submit" class="primary">核对网站</button>
+          <button id="site-back" type="button" hidden>返回修改</button>
+          <p id="site-note" role="status"></p>
+        </form>
+        <div id="sites"></div>
+      </details>
+      <details id="excerpt"><summary>引用当前页或选中文字</summary>
+        <p class="muted">只读当前标签的普通文字。先核对再发送，不会自动交给 AI。新引用会替换未取用的内容。</p>
+        <div class="options" id="excerpt-choices"><button id="excerpt-selection">引用选区</button><button id="excerpt-page">引用本页</button></div>
+        <p id="excerpt-note" role="status"></p>
+        <div id="excerpt-preview" hidden>
+          <textarea rows="5" id="excerpt-text" aria-label="引用预览" maxlength="4000" spellcheck="false"></textarea>
+          <div class="options"><button class="primary" id="excerpt-send">确认发送到本机</button><button id="excerpt-clear">放弃引用</button></div>
+        </div>
+      </details>
+    </div>
   </section>
   <h1>预填当前网页</h1>
   <p>只填写一个空白文本框。网页可能自动保存，请先核对账号和内容。</p>
@@ -74,5 +107,6 @@
   </section>
   <p id="status" role="status"></p>
   <script type="module" src="popup.js"></script>
+  <script type="module" src="popup-tools.js"></script>
 </body>
 </html>

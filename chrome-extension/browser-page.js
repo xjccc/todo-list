@@ -1,6 +1,6 @@
 // Chrome serializes this one function into the top document's isolated world.
 // Never evaluate a selector or a program supplied by a page, a user or a model.
-globalThis.browserTaskPage = function browserTaskPage({ url, action, target, text }, execute) {
+globalThis.browserTaskPage = async function browserTaskPage({ url, action, target, text }, ticket) {
   const stop = reason => ({ state: "blocked", reason });
   const safe = () => window === window.top && location.href === url
     && document.visibilityState === "hidden" && !document.hasFocus() && !document.prerendering;
@@ -9,7 +9,7 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
   const visible = el => !el.closest("[hidden],[inert],[aria-hidden=true]")
     && el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
     && !!el.getClientRects().length;
-  const restricted = /密码|口令|验证码|校验码|密钥|银行卡|信用卡|身份证|支付|安全码|助记词|私钥|令牌|pass(?:word|code|wd)?\b|secret|otp|pin\b|one.?time|credit.?card|cc-|security.?code|cvv|token|api.?key|authenticator|username|captcha|收款/i;
+  const restricted = /密码|口令|验证码|校验码|密钥|银行卡|信用卡|身份证|支付|安全码|助记词|私钥|令牌|pass(?:word|code|wd)?\b|secret|otp|pin\b|one.?time|verification[ _-]?code|credit.?card|cc-|security.?code|cvv|token|api.?key|authenticator|username|captcha|收款/i;
   const names = el => [el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.innerText,
     ...Array.from(el.labels || [], label => label.innerText)].filter(Boolean).map(normal).filter(Boolean);
   const uniqueName = el => names(el).includes(target);
@@ -19,6 +19,7 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
   if ([...needsUser].some(visible)) return { state: "login" };
 
   if (action === "read") {
+    if ([...document.querySelectorAll('[aria-busy="true"],[role=progressbar]')].some(visible)) return { state: "wait" };
     let root = document.body;
     if (target) {
       const candidates = [...document.querySelectorAll("h1,h2,h3,h4,h5,h6,th,dt,label,[role=heading],[aria-label],summary,caption")];
@@ -33,6 +34,7 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
     }
     if (!root || !visible(root)) return stop("未找到可读取的页面正文。");
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const sensitiveBlocks = new WeakMap();
     const lines = [];
     let length = 0;
     for (let count = 0; count < 12000 && length < 4000; count++) {
@@ -42,10 +44,18 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
       if (!el || el.closest("script,style,noscript,template,input,textarea,select,option,[contenteditable],[role=textbox]")) continue;
       const line = normal(node.data.slice(0, 8000));
       if (!line || !visible(el) || restricted.test(line)) continue;
+      const block = el.closest("p,li,dl,tr,section,div,pre,blockquote,label,article,main,h1,h2,h3,h4,h5,h6") || document.body;
+      if (!sensitiveBlocks.has(block)) {
+        const label = block.previousElementSibling?.textContent || "";
+        const content = (label.length <= 160 ? label + "\n" : "") + block.textContent;
+        sensitiveBlocks.set(block, content.length > 64000 || restricted.test(content));
+      }
+      if (sensitiveBlocks.get(block)) continue;
       lines.push(line);
       length += line.length + 1;
     }
-    if (!lines.length) return stop("未找到可读取的普通文字，请核对页面。");
+    const pending = /^(?:(?:正在)?(?:加载|载入|读取)(?:数据|内容|页面)?(?:中)?|请稍候|请稍等|loading|please wait)[\s.…!！]*$/i;
+    if (!lines.length || lines.some(line => pending.test(line))) return { state: "wait" };
     if (!target && document.title && !restricted.test(document.title)) lines.unshift(normal(document.title));
     const output = Array.from(lines.join("\n")).slice(0, 4000).join("");
     return safe() ? { state: "ok", output } : { state: "pause" };
@@ -64,6 +74,45 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
     // click(), requestSubmit() or navigate an existing page for a GET request.
     return { state: "navigate", url: to.href };
   }
+  // Isolated-world references never leave this exact document. A selector
+  // matching another identical-looking control cannot inherit a preflight.
+  const slot = "__todoBrowserPreflight";
+  const identity = el => {
+    const fields = [document.title, el.form?.action, el.form?.id, el.name, el.id, ...names(el)];
+    for (const node of document.querySelectorAll(
+      "h1,h2,[role=heading],[data-record-id],[data-account-id],[data-user-id],[aria-current=page],input[type=hidden][name=id]")) {
+      if (fields.length > 100) break;
+      fields.push(node.id, node.dataset.recordId, node.dataset.accountId, node.dataset.userId,
+        node.matches("input") ? node.value : node.innerText?.slice(0, 160));
+    }
+    return JSON.stringify(fields);
+  };
+  function bind(el) {
+    const previous = globalThis[slot];
+    previous?.observer.disconnect();
+    delete globalThis[slot];
+    if (ticket) {
+      if (!previous || previous.ticket !== ticket || previous.changed || previous.el !== el
+          || previous.form !== el.form || previous.parent !== el.parentElement
+          || previous.action !== action || previous.target !== target || previous.text !== text
+          || previous.context !== identity(el))
+        return stop("记录、表单或控件已变化。请重新核对后再发起。");
+      return;
+    }
+    const proof = { ticket:crypto.randomUUID(), el, form:el.form, parent:el.parentElement,
+      action, target, text, context:identity(el) };
+    proof.observer = new MutationObserver(() => { proof.changed = true; });
+    proof.observer.observe(document.documentElement, {
+      subtree:true, childList:true, characterData:true, attributes:true,
+      attributeFilter:["id","name","value","form","action","type","aria-label","data-id","data-record-id","data-account-id","data-user-id"],
+    });
+    globalThis[slot] = proof;
+    setTimeout(() => {
+      if (globalThis[slot] === proof) { proof.observer.disconnect(); delete globalThis[slot]; }
+    }, 10000);
+    return { state:"ready", ticket:proof.ticket };
+  }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 420));
   if (action === "click") {
     const hits = [...document.querySelectorAll("a[href],button")]
       .filter(el => visible(el) && uniqueName(el));
@@ -84,11 +133,22 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
         || !/^(?:下一页|上一页|展开|收起|显示更多|查看更多|查看详情|更多详情|筛选|排序|刷新|next|previous|show more|expand|collapse|view details|filter|sort|refresh)$/i.test(target)) {
       return stop("仅支持翻页、展开、筛选等普通浏览按钮，请手动核对其他操作。");
     }
-    if (!execute) return { state: "ready" };
+    const check = bind(el);
+    if (check) return check;
+    const expanded = el.getAttribute("aria-expanded");
+    const pressed = el.getAttribute("aria-pressed");
+    const pager = () => document.querySelector('[aria-current="page"]')?.innerText;
+    const before = pager();
     if (!safe()) return { state: "pause" };
     el.click();
+    await settle();
     if (!safe() || !el.isConnected) return { state: "uncertain" };
-    return { state: "ok", output: "已投递浏览按钮点击，请核对页面结果。" };
+    const toggled = (attribute, old) => ["true", "false"].includes(old)
+      && el.getAttribute(attribute) === (old === "true" ? "false" : "true");
+    if (toggled("aria-expanded", expanded) || toggled("aria-pressed", pressed)
+        || /^(下一页|上一页|next|previous)$/i.test(target) && before && pager() && before !== pager())
+      return { state: "ok", output: "已核实浏览控件或页码发生变化，请核对网页。" };
+    return { state: "uncertain" };
   }
   if (action !== "search" && action !== "fill") return stop("不支持此网页操作。");
   const fields = [...document.querySelectorAll("textarea,input")].filter(el =>
@@ -117,10 +177,14 @@ globalThis.browserTaskPage = function browserTaskPage({ url, action, target, tex
   if (el.type !== "text" && !(el instanceof HTMLTextAreaElement)) return stop("只支持普通文本框或多行文本框。");
   if (el.value !== "") return stop("文本框已有内容，未覆盖。");
   if (el.type === "text" && /[\r\n]/.test(text)) return stop("单行文本框不能填写多行内容。");
-  if (!execute) return { state: "ready" };
+  const check = bind(el);
+  if (check) return check;
+  const context = identity(el), form = el.form;
   if (!safe()) return { state: "pause" };
   el.value = text;
   el.dispatchEvent(new Event("input", { bubbles: true }));
-  if (!safe() || !el.isConnected || el.value !== text) return { state: "uncertain" };
+  await settle();
+  if (!safe() || !el.isConnected || !visible(el) || el.value !== text || el.form !== form
+      || identity(el) !== context) return { state: "uncertain" };
   return { state: "ok", output: "已在后台预填并回读，未点击提交。页面已保留，请核对。" };
 };

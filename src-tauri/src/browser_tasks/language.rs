@@ -21,7 +21,10 @@ fn action(url: &str, body: &str) -> Result<Step> {
     let mut step = new_step(Kind::Browser);
     step.url = url.into();
     let body = body.trim();
-    if let Some(rest) = body
+    if let Some(rest) = body.strip_prefix("连续读取") {
+        step.field = "readBatch".into();
+        step.text = rest.split_whitespace().collect::<Vec<_>>().join("\n");
+    } else if let Some(rest) = body
         .strip_prefix("读取")
         .or_else(|| body.strip_prefix("查看"))
     {
@@ -69,7 +72,7 @@ pub(crate) fn parse(body: &str, trigger: Trigger, offset_minutes: i32) -> Result
     };
     // Do not claim a list of links or a site-specific Feishu/Yunxiao edit.
     if !url.starts_with("https://")
-        || !(["读取", "查看", "点击", "搜索"]
+        || !(["读取", "连续读取", "查看", "点击", "搜索"]
             .iter()
             .any(|v| first.trim_start().starts_with(v))
             || first.trim_start().starts_with('在')

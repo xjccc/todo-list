@@ -2160,3 +2160,38 @@ async fn browser_receipt_is_quoted_data_and_ai_requires_fresh_consent() -> Resul
         Ok(())
     })
 }
+
+#[test]
+fn browser_queue_approval_expires_and_can_be_withdrawn_without_dispatch() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"))?;
+    let queued = queue_web_steps(&mut store, "https://example.org 在「标题」填入「草稿」")?;
+    assert!(!store.authorize(&queued, "核对", START)?);
+    let id = queued.run.id;
+    assert!(!store.withdraw_browser_approval(id)?);
+    store.decide_checked(id, true, "核对")?;
+    assert!(store.next_dispatch(false, true)?.is_none());
+    let old = work(&store);
+    // An approval may expire after selection but before the dispatch transition.
+    store
+        .connection
+        .execute(
+            "UPDATE automation_runs SET next_poll=unixepoch() WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    assert!(!store.authorize(&old, "核对", START)?);
+    let renewed = store.next_dispatch(false, true)?.unwrap();
+    assert!(renewed.force_confirm);
+    assert_ne!(renewed.run.id, id);
+    assert_eq!(renewed.run.group_id, old.run.group_id);
+    assert!(!store.authorize(&renewed, "核对", START)?);
+    assert!(store.decide_checked(id, true, "核对").is_err());
+    store.decide_checked(renewed.run.id, true, "核对")?;
+    let ready = work(&store);
+    assert!(!store.withdraw_browser_approval(id)?);
+    assert!(store.withdraw_browser_approval(ready.run.id)?);
+    assert!(!store.authorize(&ready, "核对", START)?);
+    assert_eq!(store.automations()?.runs[0].status, "cancelled");
+    assert!(store.next_work()?.is_none());
+    Ok(())
+}

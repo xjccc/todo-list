@@ -400,6 +400,8 @@ fn main() {
             automation::desktop_info,
             automation::desktop_targets,
             automation::desktop_preflight,
+            browser_extension::references::browser_reference_take,
+            assistant::browser_suggest,
             browser_extension::browser_extension_status,
             browser_extension::browser_extension_prepare,
             browser_extension::browser_extension_open,

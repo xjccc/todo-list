@@ -54,6 +54,8 @@ fn main() {
             "desktop_info",
             "desktop_targets",
             "desktop_preflight",
+            "browser_reference_take",
+            "browser_suggest",
             "browser_extension_status",
             "browser_extension_prepare",
             "browser_extension_open",

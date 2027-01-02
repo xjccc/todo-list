@@ -10,11 +10,23 @@ export interface BrowserStatus {
   profileMismatch?: boolean;
   installPath: string | null;
   connectedVersion: string | null;
+  preparedVersion?: string | null;
+  updatingBlocked?: boolean;
 }
 export interface ExtensionStatus { version: string; browsers: BrowserStatus[] }
 
 function isVersion(value: unknown): value is string {
   return typeof value === "string" && /^\d{1,5}(\.\d{1,5}){0,3}$/.test(value);
+}
+
+export function newerThan(value: string | null | undefined, bundled: string) {
+  if (!value) return false;
+  const a = value.split(".").map(Number), b = bundled.split(".").map(Number);
+  for (let i = 0; i < 4; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff) return diff > 0;
+  }
+  return false;
 }
 
 function isInstallPath(value: unknown, browser: string): value is string {

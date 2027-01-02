@@ -70,20 +70,28 @@ async function openChannel() {
 
 async function perform(exchange, id, job) {
   const controller = new AbortController();
-  let detail = "核对 Chrome 任务", timer, ended = false;
-  function reportProgress(message) {
+  let detail = "核对 Chrome 任务", phase = "running", timer, ended = false;
+  function reportProgress(message, nextPhase) {
+    phase = nextPhase;
     if (typeof message === "string" && message.length <= 128) detail = message;
   }
   // Check again on demand immediately before navigation and DOM writes.
   // The runner rechecks its local tab guards after each network round trip.
-  async function verify() {
-    if (controller.signal.aborted || ended) return;
-    try {
-      const reply = await exchange({kind: "progress", id, message: detail});
-      if (!ended && reply.state !== "continue") controller.abort();
-    } catch {
-      if (!ended) controller.abort();
-    }
+  // Serialize heartbeats with dispatch checks. A slow earlier heartbeat must
+  // never overwrite a later pause or acknowledge a different phase.
+  let checking = Promise.resolve();
+  function verify() {
+    const progress = {kind: "progress", id, message: detail, phase};
+    checking = checking.then(async () => {
+      if (controller.signal.aborted || ended) return;
+      try {
+        const reply = await exchange(progress);
+        if (!ended && reply.state !== "continue") controller.abort();
+      } catch {
+        if (!ended) controller.abort();
+      }
+    });
+    return checking;
   }
   async function check() {
     await verify();
@@ -152,4 +160,22 @@ if (managedChrome) chrome.runtime.onMessage?.addListener((msg, sender) => {
     burstUntil = Date.now() + 15000;
     pulse();
   }
+});
+
+// A reference is a separate, user-initiated transfer. Do not use poll() as
+// a connectivity probe here: polling can consume another approved task.
+if (managedChrome) chrome.runtime.onMessage?.addListener((msg, sender, respond) => {
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")
+      || sender.tab?.incognito || msg?.channel !== "reference") return;
+  async function deliver() {
+    const {origin,text} = msg;
+    if (typeof origin !== "string" || !origin.startsWith("https://") || new URL(origin).origin !== origin
+        || typeof text !== "string" || !text.trim() || Array.from(text).length > 4000) return false;
+    const { websiteModes } = await chrome.storage.local.get("websiteModes");
+    if (websiteModes?.[origin] === "deny") return false;
+    const exchange = await openChannel();
+    return (await exchange({kind:"reference",origin,text})).state === "received";
+  }
+  void deliver().then(respond, () => respond(false));
+  return true;
 });

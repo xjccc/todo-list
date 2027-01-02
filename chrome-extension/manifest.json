@@ -1,10 +1,12 @@
 {
   "manifest_version": 3,
   "name": "待办清单 · 表单预填",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "核对从桌面待办复制的草稿，在当前页面预填一个空白文本框，保留人工提交。",
+  "icons": {"16":"icon-16.png","32":"icon-32.png","48":"icon-48.png","128":"icon-128.png"},
   "permissions": ["activeTab", "scripting"],
   "action": {
+    "default_icon": {"16":"icon-16.png","32":"icon-32.png","48":"icon-48.png","128":"icon-128.png"},
     "default_title": "从待办清单预填",
     "default_popup": "popup.html"
   }

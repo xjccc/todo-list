@@ -89,7 +89,7 @@ async function managed(options = {}) {
     }},
     runtime: {
       id, getURL: file => "chrome-extension://" + id + "/" + file,
-      getManifest: () => ({version:"1.1.0",optional_host_permissions:["https://*/*"]}),
+      getManifest: () => ({version:"1.2.0",optional_host_permissions:["https://*/*"]}),
       onInstalled:on("install"), onStartup:on("startup"),
     },
     alarms: {
@@ -109,7 +109,7 @@ async function managed(options = {}) {
     const nonce = bytes.subarray(0,12);
     const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:nonce},request,bytes.subarray(12));
     const packet = JSON.parse(new TextDecoder().decode(plain));
-    assert.equal(packet.version,"1.1.0");
+    assert.equal(packet.version,"1.2.0");
     assert.equal(packet.profile, profile.desktopProfileId);
     assert.match(packet.profile, /^[\da-f]{32}$/);
     assert.ok(Math.abs(packet.timestamp - Date.now()) < 2000);
@@ -132,8 +132,8 @@ async function managed(options = {}) {
     importScripts(file) {assert.equal(file,"browser-task.js");},
     async runBrowserTask(received, signal, report, verify) {
       visits.push(received);
-      report("等待授权");
-      if (options.run) return options.run(signal, verify);
+      report("等待授权", "permission");
+      if (options.run) return options.run(signal, verify, report);
       return {status:"ok",output:"测试结果"};
     },
   };
@@ -181,6 +181,7 @@ test("a desktop cancellation during a site prompt revokes the signal and never r
   await m.timers.get(1000)();
   await running;
   assert.equal(m.messages.at(-1).message,"等待授权");
+  assert.equal(m.messages.at(-1).phase,"permission");
   assert.deepEqual(m.messages.map(x=>x.kind),["poll","progress","progress"]);
   assert.equal(m.visits.length,1);
 });
@@ -197,7 +198,8 @@ test("after authorization a final verification catches cancellation before a wri
   let writes = 0;
   const m = await managed({
     answer: (_,all) => all.length >= 3 ? {state:"stop"} : undefined,
-    run: async (signal, verify) => {
+    run: async (signal, verify, report) => {
+      report("正在核对写入", "dispatching");
       await verify();
       if (!signal.aborted) writes++;
       return {status:"blocked",output:"已停止"};
@@ -205,6 +207,7 @@ test("after authorization a final verification catches cancellation before a wri
   });
   await m.poll();
   assert.equal(writes,0);
+  assert.equal(m.messages.at(-1).phase,"dispatching");
   assert.equal(m.visits.length,1);
   assert.deepEqual(m.messages.map(x=>x.kind), ["poll","progress","progress"]);
 });

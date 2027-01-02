@@ -84,6 +84,8 @@ export type ApprovalAction = "skip" | "step" | "flow";
 export type InputMode = "foreground" | "backgroundOnly";
 export interface Run {
   id: number;
+  groupId?: number;
+  stopped?: boolean;
   ruleId: string;
   taskId: string;
   name: string;

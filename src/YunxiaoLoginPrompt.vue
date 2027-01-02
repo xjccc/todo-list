@@ -33,6 +33,8 @@ function eligible(run: Run) {
     && props.tasks.some(t => t.id === run.taskId && !t.completed);
 }
 function key(run: Run) {
+  if (run.groupId && Number.isSafeInteger(run.groupId) && run.groupId > 0)
+    return JSON.stringify([run.ruleId, run.groupId, run.stepIndex]);
   return JSON.stringify([run.ruleId, run.taskId, run.scheduledAt, run.stepIndex]);
 }
 function show(run: Run) {

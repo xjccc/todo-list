@@ -83,7 +83,7 @@ function openAutomation(taskId = "") {
   if (automationCenter.value?.resume(taskId)) return;
   automationTask.value = taskId;
 }
-const { summary: actionResult, refresh: refreshResults, dismiss: dismissResults, loginSignals, markResumed } = useActionResults();
+const { summary: actionResult, refresh: refreshResults, invalidate: invalidateResults, dismiss: dismissResults, loginSignals, markResumed } = useActionResults();
 const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
 const pendingActions = ref(0);
 let pendingCheck = 0;
@@ -575,6 +575,11 @@ const idleBlocked = computed(() => locked.value || settingsPanel.value || aiPane
   !!previewId.value || showSnapshots.value || menu.value || !!issue.value);
 const idle = useWindowIdle(() => prefs.value.display, idleBlocked, message => { issue.value = message; });
 const { collapsed, opacity, restoreFailed } = idle;
+function clearHistoryResults() {
+  // Do not dismiss later, unrelated results or reuse a response from before deletion.
+  invalidateResults();
+  void refreshResults();
+}
 function resumedLogin(id: number) {
   markResumed(id);
   if (!notice.value && !undo.value) notice.value = "已请求继续云效操作，请在执行中心核对下一步。";
@@ -1428,7 +1433,7 @@ async function confirmRestore() {
     </template>
 
     <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
-      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed"/>
+      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null" @resumed-login="markResumed" @history-deleted="clearHistoryResults"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"

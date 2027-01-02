@@ -4,7 +4,12 @@ use crate::{
     automation_plan::{Kind, Rule, Step},
     automation_worker, desktop_actions,
     plugins::Plugins,
-    storage::{Result, Store, Task, automation::Listing, automation_activity::ActionResult},
+    storage::{
+        Result, Store, Task,
+        automation::Listing,
+        automation_activity::ActionResult,
+        automation_history::{Preview, Scope},
+    },
 };
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State, UserAttentionType};
@@ -22,6 +27,20 @@ pub fn automation_pending(database: State<Database>) -> Result<i64> {
 #[tauri::command]
 pub fn automation_results(database: State<Database>, after: i64) -> Result<Vec<ActionResult>> {
     database.with(|s| s.action_results(after))
+}
+
+#[tauri::command]
+pub fn automation_history_preview(database: State<Database>, scope: Scope) -> Result<Preview> {
+    database.with(|s| s.history_preview(&scope))
+}
+
+#[tauri::command]
+pub fn automation_history_delete(
+    database: State<Database>,
+    scope: Scope,
+    token: String,
+) -> Result<usize> {
+    database.with(|s| s.delete_history(&scope, &token))
 }
 
 #[tauri::command]

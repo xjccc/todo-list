@@ -39,6 +39,8 @@
     "allow-automation-list",
     "allow-automation-pending",
     "allow-automation-results",
+    "allow-automation-history-preview",
+    "allow-automation-history-delete",
     "allow-automation-resume",
     "allow-automation-login",
     "allow-automation-save",

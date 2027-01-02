@@ -1757,9 +1757,7 @@ fn login_recovery_is_a_fresh_step_preview_not_a_batch_or_an_open_url_grant() -> 
         assert!(store.next_work()?.is_none());
         store.resume_action(paused.id, &paused.detail, false)?;
         assert!(!store.login_required(paused.id)?);
-        let retired = serde_json::to_value(store.action_results(0)?).unwrap();
-        assert!(retired[0].get("loginRequired").is_none());
-        assert!(retired[0].get("runId").is_none());
+        assert!(store.action_results(0)?.is_empty());
         assert!(store.login_target(paused.id, &paused.detail).is_err());
         assert!(
             store
@@ -1847,3 +1845,6 @@ fn upgrade_of_older_checkpoint_never_infers_a_login_from_text() -> Result<()> {
     assert!(store.login_target(old.id, &old.detail).is_err());
     Ok(())
 }
+
+#[path = "automation_history_tests.rs"]
+mod history;

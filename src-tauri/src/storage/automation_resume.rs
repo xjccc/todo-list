@@ -238,6 +238,9 @@ impl Store {
             .filter(|work| work.run.detail == expected_detail)
             .ok_or("操作、待办或授权已变化，无法继续，请刷新执行记录")?
             .run;
+        // Keep the failed attempt in the expanded history, but the execution
+        // is no longer finished. Its next result must replace the old alert.
+        db(tx.execute("DELETE FROM automation_results WHERE run_id=?1", [id]))?;
         // Free just this step's UNIQUE slot. Preserve the old ID, reason and
         // outcome. A fresh ID rejects stale decisions even on identical detail.
         db(tx.execute(
@@ -245,8 +248,8 @@ impl Store {
             [id],
         ))?;
         db(tx.execute(
-            "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm)
-             SELECT rule_id,task_id,name,scheduled_at,?2,step_index,1 FROM automation_runs WHERE id=?1",
+            "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,group_id)
+             SELECT rule_id,task_id,name,scheduled_at,?2,step_index,1,group_id FROM automation_runs WHERE id=?1",
             params![id, run.occurrence],
         ))?;
         db(tx.commit())

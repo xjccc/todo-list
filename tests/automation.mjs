@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { exerciseAutomationHistory } from "./automation-history.mjs";
 import { exerciseActionResults } from "./action-results.mjs";
 import { exerciseAutomationImages } from "./automation-images.mjs";
 import { exercisePastedGrid } from "./pasted-grid.mjs";
@@ -2009,7 +2010,7 @@ async function exerciseLoginPrompt(page, modal, button, fits) {
     f.rules = [{ id:"work",taskId:"local",enabled:true,trigger:"manual",offsetMinutes:0,
       name:"更新工单",steps:[{kind:"yunxiaoEdit", url:"https://devops.aliyun.com/projex/project/p/req/one",
         via:"chrome",field:"status",text:"处理中",target:"",app:"",confirm:true}] }];
-    f.runs = [{id:19, taskId:"local",ruleId:"work",name:"更新工单",status:"failed",stepIndex:0,output:"",
+    f.runs = [{id:19, groupId:19, taskId:"local",ruleId:"work",name:"更新工单",status:"failed",stepIndex:0,output:"",
       detail:reason,reason,loginRequired:true,canResume:true,scheduledAt:"2027-01-02 11:21"}];
     window.todoFixture.actionResults=[{seq:10,name:"更新工单",status:"failed",stepIndex:0,loginRequired:true,runId:19}];
     window.dispatchEvent(new Event("focus"));
@@ -2058,7 +2059,8 @@ async function exerciseLoginPrompt(page, modal, button, fits) {
   await button("刷新执行中心").click();
   await show.waitFor();
   assert.equal(await notice.count(),0);
-  await page.evaluate(()=>Object.assign(window.automationFixture.runs.at(-1), {id:21,scheduledAt:"2027-01-02 11:22"}));
+  // A separate execution in the same minute must still offer a login.
+  await page.evaluate(()=>Object.assign(window.automationFixture.runs.at(-1), {id:21,groupId:21,scheduledAt:"2027-01-02 11:21"}));
   await button("刷新执行中心").click();
   await notice.waitFor();
   await page.evaluate(()=>window.automationFixture.runs.at(-1).status="unknown");
@@ -2068,7 +2070,7 @@ async function exerciseLoginPrompt(page, modal, button, fits) {
   await button("关闭执行中心").click();
   await page.evaluate(()=>{
     const f=window.automationFixture;
-    Object.assign(f.runs.at(-1), {id:22,status:"failed",scheduledAt:"2027-01-02 11:23"});
+    Object.assign(f.runs.at(-1), {id:22,groupId:22,status:"failed",scheduledAt:"2027-01-02 11:23"});
     window.todoFixture.actionResults=[{seq:11,runId:22,name:"更新工单",status:"failed",stepIndex:0,loginRequired:true}];
     window.dispatchEvent(new Event("focus"));
   });
@@ -2832,6 +2834,8 @@ async function exercise(width, height, material, colorScheme) {
   };
   try {
     await page.goto(server.resolvedUrls.local[0]);
+    await exerciseAutomationHistory(page,modal,button,fits);
+    await page.reload();
     await exerciseActionResults(page,modal,button,fits);
     await page.reload();
     await exerciseLoginPrompt(page,modal,button,fits);

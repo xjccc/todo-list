@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import YunxiaoLoginPrompt from "./YunxiaoLoginPrompt.vue";
 import { desktopStep } from "./desktopSteps";
-import { actions, automation, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, statuses, triggerLabel,
+import { actions, automation, canRunYunxiaoTogether, mayFillGoal, isDesktop, isFeishuEdit, makeRule, needsConnection, triggerLabel,
   yunxiaoEditFieldLabel, yunxiaoEditIssue, type ApprovalAction, type InputMode,
   type AutomationState, type Rule, type Run, type Profile, type Credentials } from "./automation";
 import { needsProvider, provideAutomationAi } from "./useAutomationAi";
@@ -12,6 +12,8 @@ import { builtinDraft, defaultTableChannel, feishuEditIssue, feishuEditRuleIssue
 import { shortcutApi } from "./shortcut";
 import { unlinkBug } from "./yunxiao";
 import AutomationLinks from "./AutomationLinks.vue";
+import AutomationHistory from "./AutomationHistory.vue";
+import { deleteHistory, type HistoryPreview, type HistoryScope } from "./automationHistory";
 import AutomationFixedCells from "./AutomationFixedCells.vue";
 import { pluginIssue, pluginLabels, readPlugins, setPlugins, type Plugins } from "./automationPlugins";
 import type { Task } from "./tasks";
@@ -26,8 +28,10 @@ const AutomationGrid = defineAsyncComponent(() => import("./AutomationGrid.vue")
 const AutomationPlugins = defineAsyncComponent(() => import("./AutomationPlugins.vue"));
 const AutomationTransfer = defineAsyncComponent(() => import("./AutomationTransfer.vue"));
 const props = defineProps<{ taskId: string; tasks: Task[]; initialConnections?: boolean; initialPrompt?: string }>();
-const emit = defineEmits<{ close: []; resumedLogin: [id: number] }>();
+const emit = defineEmits<{ close: []; resumedLogin: [id: number]; historyDeleted: [] }>();
 const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
+const historyPanel = ref<InstanceType<typeof AutomationHistory>>();
+const managingHistory = computed(() => !!historyPanel.value?.active);
 const dialog = ref<HTMLDialogElement>();
 const { hint: aiHint, refreshAi, ready: aiReady } = provideAutomationAi();
 const unavailable = ref(false);
@@ -55,6 +59,7 @@ const discardNote = computed(() => {
   return "离开会丢弃未保存的修改。";
 });
 const title = computed(() => {
+  if (managingHistory.value) return "管理执行记录";
   if (discarding.value) return leavingDraft.value ? "放弃暂存草稿？" : "放弃修改？";
   if (transfer.value) return transfer.value.source ? "复制模板" : "导入模板";
   if (editor.value && !editor.value.initial.taskId && !editor.value.canBind) return "操作模板";
@@ -80,8 +85,8 @@ const blocked = computed(() => busy.value || readFailed.value || locked.value);
 const openingQuick = ref(false);
 const quickError = ref("");
 const parkBlocked = computed(() => busy.value || locked.value || form.value?.generating);
-const quickBlocked = computed(() => parkBlocked.value || openingQuick.value || !!deleting.value || discarding.value);
-const restoreBlocked = computed(() => blocked.value || dirty.value || !!deleting.value || discarding.value);
+const quickBlocked = computed(() => managingHistory.value || parkBlocked.value || openingQuick.value || !!deleting.value || discarding.value);
+const restoreBlocked = computed(() => managingHistory.value || blocked.value || dirty.value || !!deleting.value || discarding.value);
 const tableCopies = computed(() => {
   const copies = new Map<number, { groups: SectionCopy[]; layout: string }>();
   if (!state.value || tab.value !== "runs") return copies;
@@ -207,7 +212,7 @@ function discard() {
   void refresh();
 }
 function cancel() {
-  if (busy.value) return;
+  if (busy.value || historyPanel.value?.cancel()) return;
   if (editor.value && transfer.value?.source) {
     transfer.value = undefined;
     issue.value = notice.value = "";
@@ -292,6 +297,7 @@ async function load(review = false) {
   }
 }
 function refresh(review = true) {
+  if (managingHistory.value) return;
   if (!review && (loadingApprovals.value || waiting.value)) return;
   if (!busy.value && !editor.value && !transfer.value && !deleting.value && !dirty.value) void load(review);
 }
@@ -307,7 +313,7 @@ function onWindowFocus() {
   refresh(returning);
 }
 function select(value: Tab) {
-  if (busy.value || dirty.value || deleting.value) return;
+  if (busy.value || dirty.value || deleting.value || managingHistory.value) return;
   if (tab.value !== value) {
     foregroundChoice.value = undefined;
     showCredentials.value = !canChooseBrowser;
@@ -455,6 +461,31 @@ async function write(operation: () => Promise<void>, message = "", target = tab.
     guard();
     busy.value = false;
   }
+}
+watch(managingHistory, active => {
+  if (active) {
+    // Freeze the displayed list, including any in-flight timer read. The
+    // native preview and deletion both recheck eligibility independently.
+    generation++;
+    notice.value = issue.value = quickError.value = "";
+    foregroundChoice.value = undefined;
+  } else if (!busy.value && dialog.value?.open) {
+    // Returning from management is an explicit return to the approvals view.
+    refresh();
+  }
+});
+function removeHistory(scope: HistoryScope, preview: HistoryPreview) {
+  if (!managingHistory.value || waiting.value || loadingApprovals.value) return;
+  void write(async () => {
+    try {
+      await deleteHistory(scope, preview);
+    } finally {
+      // A missing receipt may still mean the transaction committed. Do not
+      // redisplay old outputs or login signals if reloading also fails.
+      state.value = undefined;
+      emit("historyDeleted");
+    }
+  }, `已删除 ${preview.count} 条执行记录`);
 }
 function togglePlugin(key: keyof Plugins) {
   const expected = plugins.value;
@@ -652,7 +683,7 @@ function resume(taskId: string) {
 function showConnections() {
   if (!dialog.value?.open) return false;
   if (tab.value === "connections" && showCredentials.value) return true;
-  if (editor.value || transfer.value || dirty.value || discarding.value || deleting.value || busy.value) {
+  if (editor.value || transfer.value || dirty.value || discarding.value || deleting.value || busy.value || managingHistory.value) {
     if (!issue.value) issue.value = editor.value && !parked.value
       ? "当前操作已保留，可先暂存草稿，再打开「连接」。" : "当前操作已保留，请完成后打开「连接」。";
     return false;
@@ -694,7 +725,10 @@ onBeforeUnmount(() => {
     <header>
       <UiIcon :name="discarding ? 'alert' : 'route'" :size="19"/>
       <h2 id="automation-title">{{ title }}</h2>
-      <template v-if="!discarding">
+      <button v-if="managingHistory" type="button" :disabled="busy" aria-label="返回执行记录" @click="cancel">
+        <UiIcon name="chevron-left"/>
+      </button>
+      <template v-else-if="!discarding">
         <button type="button" class="draft" :disabled="quickBlocked"
           title="打开独立的快速录入窗口，保留当前编辑" @click="openQuickEntry">快速录入</button>
         <button v-if="editor && !parked && !transfer" type="button" class="draft" :disabled="parkBlocked"
@@ -730,12 +764,12 @@ onBeforeUnmount(() => {
           :saving="busy" @dirty="dirty=true" @modify="issue=''" @share="openTransfer" @save="save" />
       </div>
       <template v-else-if="!transfer">
-        <nav class="segments" aria-label="执行中心分类">
+        <nav v-show="!managingHistory" class="segments" aria-label="执行中心分类">
           <button v-for="(name, id) in tabs" type="button" :key="id" :aria-pressed="tab===id"
             :disabled="busy || dirty || !!deleting" @click="select(id)">{{ name }}</button>
         </nav>
         <YunxiaoLoginPrompt v-if="tab==='runs' && state && !discarding && !unavailable && !readFailed"
-          ref="loginPrompt" :listing="state" :tasks="tasks" :disabled="blocked || !!waiting || loadingApprovals"
+          v-show="!managingHistory" ref="loginPrompt" :listing="state" :tasks="tasks" :disabled="blocked || !!waiting || loadingApprovals || managingHistory"
           @resumed="resumedLogin" @refresh="refresh()" @changed="guard"/>
         <p v-if="readingPlugins && !plugins" role="status">正在读取插件状态…</p>
         <AutomationPlugins v-else-if="tab==='plugins'" :plugins="plugins"
@@ -751,20 +785,21 @@ onBeforeUnmount(() => {
           </div>
         </template>
         <p v-else-if="!state && !readFailed" role="status">正在读取操作和执行记录…</p>
-        <div v-else-if="state && tab==='runs'" class="panel-scroll">
-          <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
-          <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
-            :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
-          <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty-runs">
-            <UiIcon name="clock" :size="26"/>
-            <strong>还没有执行记录</strong>
-            <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>
-            <button class="primary" type="button" :disabled="blocked" @click="create()">添加操作</button>
-          </div>
-          <article v-for="run in state.runs" :key="run.id" :class="{ pending: run.status==='pending' }">
-            <div class="line"><strong>{{ run.name }}</strong><span role="status" :class="{ failed: run.status==='failed', unknown: run.status==='unknown' }">{{ statuses[run.status] }}</span></div>
-            <p>{{ task(run.taskId)?.title || "原待办已移除" }}</p>
-            <p>{{ run.scheduledAt }} · {{ stepProgress(run) }}</p>
+        <AutomationHistory v-else-if="state && tab==='runs'" ref="historyPanel" :runs="state.runs" :busy="busy"
+          :task-title="id => task(id)?.title || '原待办已移除'" :step-progress="stepProgress"
+          :disabled="blocked || !!waiting || loadingApprovals" @remove="removeHistory" @guard="guard">
+          <template #before>
+            <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
+            <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
+              :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
+            <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty-runs">
+              <UiIcon name="clock" :size="26"/>
+              <strong>还没有执行记录</strong>
+              <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>
+              <button class="primary" type="button" :disabled="blocked" @click="create()">添加操作</button>
+            </div>
+          </template>
+          <template #default="{run}">
             <p v-if="run.reason && (run.status==='failed' || run.status==='unknown')" class="run-reason">
               <strong>{{ run.status==='failed' ? '失败原因' : '需核对的原因' }}</strong> {{ run.reason }}
             </p>
@@ -838,8 +873,8 @@ onBeforeUnmount(() => {
                 {{ confirmationLabel(run) }}
               </button>
             </footer>
-          </article>
-        </div>
+          </template>
+        </AutomationHistory>
         <div v-else-if="state" class="panel-scroll">
           <p v-if="taskId && tab==='rules'">当前待办 · {{ task(taskId)?.title }}</p>
           <footer>
@@ -978,15 +1013,11 @@ nav button:first-child { flex: 1.55; }
 .actions-center :deep(.panel-error) { color: var(--danger); max-height: 16vh; overflow: auto; }
 .actions-center > .panel-error { flex-shrink: 0; max-height: 22vh; }
 .notice { color: var(--brand-ink); }
-article p.warning { color: var(--warning); }
+p.warning { color: var(--warning); }
 .line { justify-content: space-between; align-items: start; }
 .line strong, .empty-runs strong { font-size: 14px; }
 .line span { flex: none; color: var(--muted); font-size: 12px; }
-article.pending { border: 1px solid var(--selection-border); border-radius: var(--radius-group); padding: 9px; }
-.pending .line span { color: var(--brand-ink); font-weight: 600; }
-.line .failed { color: var(--danger); }
-.line .unknown { color: var(--warning); }
-.actions-center article p.run-reason { background: var(--error-surface); color: var(--danger); border-radius: var(--radius-group); padding: 7px; white-space: pre-wrap; user-select: text; }
+.actions-center p.run-reason { background: var(--error-surface); color: var(--danger); border-radius: var(--radius-group); padding: 7px; white-space: pre-wrap; user-select: text; }
 .input-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .input-options .checklabel { gap: 3px; font-size: 12px; }
 .input-options input { margin: 0; }

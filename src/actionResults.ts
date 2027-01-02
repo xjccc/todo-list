@@ -88,6 +88,11 @@ export function useActionResults() {
     } catch { /* Keep the last verified result; the center reports read failures. */ }
   }
 
+  function invalidate() {
+    generation++;
+    results.value = [];
+  }
+
   function dismiss() {
     if (!results.value.length) return;
     generation++;
@@ -97,5 +102,5 @@ export function useActionResults() {
     try { localStorage.setItem(key, String(after)); } catch { /* Keep the local cursor. */ }
   }
 
-  return { summary, refresh, dismiss, loginSignals, markResumed };
+  return { summary, refresh, invalidate, dismiss, loginSignals, markResumed };
 }

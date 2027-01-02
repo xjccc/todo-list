@@ -13,6 +13,8 @@ mod alarms;
 pub(crate) mod automation;
 #[path = "storage/automation_activity.rs"]
 pub(crate) mod automation_activity;
+#[path = "storage/automation_history.rs"]
+pub(crate) mod automation_history;
 #[path = "storage/bug_links.rs"]
 pub(crate) mod bug_links;
 #[cfg(test)]
@@ -402,6 +404,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = db(Connection::open(path))?;
         db(connection.busy_timeout(Duration::from_secs(3)))?;
+        // Avoid leaving deleted execution text in free SQLite cells, including
+        // when a schema upgrade moves rows before the first history cleanup.
+        db(connection.pragma_update(None, "secure_delete", true))?;
         let mut store = Self {
             connection,
             last_action_scan: None,
@@ -465,6 +470,7 @@ impl Store {
         session_sources::init(&tx)?;
         automation::init_resume(&tx)?;
         automation_activity::init(&tx)?;
+        automation_history::init(&tx)?;
         db(tx.commit())
     }
 
@@ -547,6 +553,7 @@ impl Store {
                 "automation_failures",
                 "automation_resume",
                 "automation_results",
+                "automation_fired",
                 "task_activity",
             ] {
                 let query = format!("SELECT COUNT(*) FROM {table}");

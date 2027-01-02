@@ -33,6 +33,8 @@ fn main() {
             "automation_list",
             "automation_pending",
             "automation_results",
+            "automation_history_preview",
+            "automation_history_delete",
             "automation_resume",
             "automation_login",
             "automation_save",

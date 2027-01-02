@@ -377,6 +377,8 @@ fn main() {
             automation::automation_list,
             automation::automation_pending,
             automation::automation_results,
+            automation::automation_history_preview,
+            automation::automation_history_delete,
             automation::automation_resume,
             automation::automation_login,
             automation::automation_save,

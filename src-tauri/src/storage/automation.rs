@@ -24,6 +24,9 @@ enum Decision {
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     pub id: i64,
+    pub group_id: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     #[serde(skip)]
     occurrence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +90,8 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         && crate::desktop_actions::permission_failure(&mut detail);
     Ok(Run {
         id: row.get("id")?,
+        group_id: row.get("group_id")?,
+        stopped: row.get("stopped")?,
         occurrence: row.get("occurrence")?,
         reason: None,
         can_resume: false,
@@ -177,9 +182,11 @@ impl Store {
             ) AS foreground_available FROM automation_runs
             LEFT JOIN automation_failures f ON f.run_id=automation_runs.id
             LEFT JOIN automation_resume m ON m.run_id=automation_runs.id
-            WHERE status IN ('pending','queued','approved','running','watching')
-               OR id IN (SELECT id FROM automation_runs ORDER BY id DESC LIMIT 100)
-               OR id IN (SELECT run_id FROM automation_results)
+            WHERE group_id IN (
+                SELECT group_id FROM automation_runs WHERE status IN ('pending','queued','approved','running','watching')
+                UNION SELECT group_id FROM (SELECT DISTINCT group_id FROM automation_runs ORDER BY id DESC LIMIT 100)
+                UNION SELECT group_id FROM automation_runs JOIN automation_results ON run_id=id
+            )
             ORDER BY (status='pending') DESC, id DESC",
         ))?;
         let mut runs: Vec<Run> = db(db(recent.query_map([], |row| {
@@ -455,7 +462,8 @@ impl Store {
         let count=db(self.connection.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,force_confirm)
             SELECT r.id,r.task_id,r.config->>'name',?2,
                 COALESCE((SELECT occurrence FROM automation_schedule a WHERE a.id=r.id
-                  AND NOT EXISTS(SELECT 1 FROM automation_runs WHERE rule_id=r.id AND occurrence=a.occurrence)),
+                  AND NOT EXISTS(SELECT 1 FROM automation_runs WHERE rule_id=r.id AND occurrence=a.occurrence)
+                  AND NOT EXISTS(SELECT 1 FROM automation_fired WHERE rule_id=r.id AND occurrence=a.occurrence)),
                   'manual/'||lower(hex(randomblob(16)))),1
             FROM automation_rules r JOIN tasks t ON t.id=r.task_id
             WHERE r.id=?1 AND r.config->>'enabled'=1 AND t.completed=0
@@ -551,14 +559,14 @@ impl Store {
              WHERE status='running';
              UPDATE automation_runs SET force_confirm=1 WHERE status IN ('queued','watching');
              INSERT OR REPLACE INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,
-                 step_index,status,detail,output,force_confirm,stopped,next_poll)
+                 step_index,status,detail,output,force_confirm,stopped,next_poll,group_id)
              SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index,
                  CASE WHEN status='approved' OR EXISTS(
                      SELECT 1 FROM automation_rules r WHERE r.id=a.rule_id
                      AND (json_extract(r.config,'$.steps['||a.step_index||'].kind') IN ('appFill','yunxiaoEdit')
                        OR json_extract(r.config,'$.steps['||a.step_index||'].via')='chrome')
                  ) THEN 'queued' ELSE 'pending' END,
-                 detail,output,1,stopped,next_poll
+                 detail,output,1,stopped,next_poll,group_id
              FROM automation_runs a WHERE status IN ('approved','pending') AND stopped=0 ORDER BY id;",
         ))?;
         db(tx.commit())
@@ -582,9 +590,11 @@ impl Store {
         db(self.connection.execute("INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,force_confirm)
             SELECT id,task_id,name,fire_at,occurrence,fire_at<?1 OR EXISTS(
                 SELECT 1 FROM automation_runs WHERE rule_id=a.id AND occurrence LIKE 'manual/%' AND scheduled_at>=a.fire_at)
+                OR EXISTS(SELECT 1 FROM automation_fired WHERE rule_id=a.id AND occurrence='manual' AND last_manual>=a.fire_at)
             FROM automation_schedule a
             WHERE fire_at<=?1 AND NOT EXISTS(SELECT 1 FROM automation_runs
               WHERE rule_id=a.id AND occurrence=a.occurrence AND step_index=0)
+              AND NOT EXISTS (SELECT 1 FROM automation_fired WHERE rule_id=a.id AND occurrence=a.occurrence)
               AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE rule_id=a.id
                 AND occurrence LIKE 'manual/%' AND status IN ('queued','pending','approved','running','watching'))
             ON CONFLICT(rule_id,occurrence,step_index) DO NOTHING",[now]))?;
@@ -1013,8 +1023,8 @@ impl Store {
             let wake = (await_return && next.kind.is_desktop() && !flow_grants::covers_next(work))
                 .then_some(ON_MAIN_FOCUS);
             let inserted=db(tx.execute(
-                "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,next_poll)
-                 SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm OR ?3,?2
+                "INSERT INTO automation_runs(rule_id,task_id,name,scheduled_at,occurrence,step_index,force_confirm,next_poll,group_id)
+                 SELECT rule_id,task_id,name,scheduled_at,occurrence,step_index+1,force_confirm OR ?3,?2,group_id
                  FROM automation_runs WHERE id=?1 AND stopped=0",
                 params![id, wake,work.grant.is_some()],
             ))?;

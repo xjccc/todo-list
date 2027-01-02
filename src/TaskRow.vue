@@ -390,40 +390,46 @@ function keydown(event: KeyboardEvent) {
 
 <style scoped>
 .task-scene { margin-right: 5px; color:var(--brand-ink); vertical-align:-2px; }
-.task-row { position: relative; padding: 8px 0; }
+.task-row { position: relative; padding: 2px 0; }
 .task-row::after {
-  content: ""; position: absolute; inset: auto 0 0 37px; height: 1px; background: var(--line);
+  content: ""; position: absolute; inset: auto 0 0 31px; height: 1px; background: var(--line);
 }
-.task-row:last-child::after { left: 0; }
 .task-main {
-  display: grid; grid-template-columns: 27px minmax(0, 1fr) auto 26px;
-  gap: 5px; align-items: start;
+  display: grid; grid-template-columns: 24px minmax(0, 1fr) 26px;
+  column-gap: 5px; align-items: start;
 }
-.task-main.starable { grid-template-columns: 27px minmax(0, 1fr) auto 23px 26px; gap: 4px; }
-.star-task { height: 30px; padding: 0; display: grid; place-items: center; color: var(--control-border); }
+.task-main.starable { grid-template-columns: 24px minmax(0, 1fr) 25px 26px; }
+.task-row:not(.focus-row) .date-control { grid-area: 2 / 2 / 3 / -1; justify-items: start; }
+.task-row:not(.focus-row) :deep(.date-button) {
+  min-height: 22px; padding: 0 2px 3px; font-size: 12px;
+}
+.task-main :focus-visible { outline-offset: 0; }
+.star-task { height: 25px; padding: 0; display: grid; place-items: center; color: var(--control-border); }
 .star-task[aria-pressed=true] { color: light-dark(#a15d00, #ffc653); }
 .star-task[aria-pressed=true] svg { fill: light-dark(#ffc547, #ffc653); }
 @media (hover: hover) {
   .star-task[aria-pressed=false]:hover { color: var(--brand); }
 }
-.task-main .task-check { justify-self: center; margin: 5px 0 0; }
-.title-cell { min-width: 0; font-size: 15px; font-weight: 450; line-height: 1.45; }
+.task-main .task-check { justify-self: center; margin: 4px 0 0; width: 18px; height: 18px; }
+.title-cell { min-width: 0; font-size: 14px; font-weight: 500; line-height: 19px; }
 .task-title {
-  width: 100%; min-height: 30px; padding: 4px 2px; text-align: left;
-  border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere;
+  width: 100%; min-height: 25px; padding: 3px 2px; text-align: left;
+  white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .task-title:hover:not(:disabled) { color: var(--accent); }
 .completed .task-title { color: var(--muted); text-decoration: line-through; }
 textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; background: var(--field); }
 .more-row {
-  display: grid; place-items: center; height: 30px; padding: 0; color: var(--muted);
-  border-radius: 10px;
+  display: grid; place-items: center; height: 25px; padding: 0; color: var(--muted);
 }
 .more-row[aria-expanded="true"] { background: var(--soft); color: var(--text); }
 .focus-row { padding-block: 6px; }
+.focus-row .task-main { grid-template-columns: 24px minmax(0, 1fr) auto 26px; align-items: center; }
+.focus-row .task-check { margin-top: 0; }
+.focus-row .more-row { height: 30px; }
 .schedule-summary .ui-icon { margin-inline-end: 4px; vertical-align: -2px; }
 .schedule-summary {
-  margin-left: 30px; max-width: calc(100% - 33px); padding: 2px 3px 3px; text-align: left;
+  margin-left: 28px; max-width: calc(100% - 33px); padding: 2px 3px 3px; text-align: left;
   font-size: 12px; line-height: 1.35; font-variant-numeric: tabular-nums; color: var(--focus);
   overflow-wrap: anywhere;
 }
@@ -432,20 +438,20 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
   display: block; padding-block: 0 2px; line-height: 15px; margin-top: -2px;
   white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
 }
-.focus-row .title-cell { align-self: center; font-size: 14px; padding-inline: 2px; }
+.focus-row .title-cell { padding-inline: 2px; }
 .priority-flag.high { color: light-dark(#c83c24, #ff9a8b); }
-.priority-flag.normal { color: light-dark(#2458bd, #83b4ff); }
+.priority-flag.normal { color: var(--brand-ink); }
 .priority-flag.low { color: var(--muted); }
 .task-title .priority-flag { margin-left: 4px; vertical-align: -2px; }
-.link-host { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.link-host { min-width: 0; overflow-wrap: anywhere; text-align: left; }
 .task-menu button {
   display: flex; align-items: center; gap: 11px; width: 100%; min-height: 33px;
-  padding: 6px 9px; font-size: 14px; text-align: left; border-radius: 9px;
+  padding: 6px 9px; font-size: 13px; text-align: left;
 }
 .priority-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 3px;
-  padding: 3px; margin-bottom: 5px; border-radius: 10px; background: var(--soft); }
+  padding: 3px; margin-bottom: 5px; border-radius: var(--radius-group); background: var(--soft); }
 .priority-options button { justify-content: center; padding: 4px 0; min-height: 30px; font-size: 13px; gap: 3px; }
-.task-menu button:not(.delete-option) > svg:not(.priority-flag) { color: var(--brand-ink); }
+.task-menu button:not(.delete-option) > svg:not(.priority-flag) { color: var(--muted); }
 .priority-options button[aria-pressed="true"] { background: var(--tint); font-weight: 550; }
 
 .delete-option { color: var(--danger); }
@@ -453,7 +459,7 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
 .delete-question { display: block; font-size: 16px; text-align: center; margin-bottom: 16px; }
 .delete-actions { display: flex; gap: 9px; }
 .delete-actions button {
-  flex: 1; padding: 8px; border-radius: 10px; background: var(--soft);
+  flex: 1; padding: 8px; background: var(--soft);
   border: 1px solid var(--line); font-weight: 540;
 }
 .delete-actions .danger-button {
@@ -461,9 +467,4 @@ textarea { resize: vertical; min-height: 42px; width: 100%; padding: 4px; backgr
   border-color: color-mix(in srgb, var(--danger) 16%, transparent);
 }
 .delete-actions button:not(:disabled):hover { border-color: currentColor; }
-@media (max-width: 339px) {
-  .task-main { gap: 5px; grid-template-columns: 24px minmax(0, 1fr) auto 24px; }
-  .task-main.starable { grid-template-columns: 24px minmax(0, 1fr) auto 22px 24px; gap: 3px; }
-  .task-row:not(:last-child)::after { left: 31px; }
-}
 </style>

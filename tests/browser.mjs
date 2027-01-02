@@ -111,6 +111,77 @@ function contrastCheck(page, behind) {
   }, behind);
 }
 
+async function testNarrowList() {
+  const page = await browser.newPage({viewport:{width:320,height:460},timezoneId:"Asia/Shanghai"});
+  const tasks = Array.from({length:124}, (_, i) => ({
+    id:String(i), title:i ? "准备周会材料" : "确认印刷样张", priority:i ? "normal" : "high",
+    dueDate:"2026-12-21", dueTime:"16:00", completed:false, createdOrder:i + 1,
+  }));
+  await page.addInitScript(installDesktopFixture, tasks);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  await page.goto(base);
+  await settled(page);
+  for (const width of [320, 360, 320]) {
+    await page.setViewportSize({width,height:460});
+    for (const name of ["全部 124", "今天 124", "跟进 0"]) {
+      const tab = page.getByRole("button",{ name, exact:true });
+      assert.ok(await tab.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const count = el.querySelector("span").getBoundingClientRect();
+        return el.scrollWidth <= el.clientWidth && count.left >= box.left && count.right <= box.right;
+      }), name);
+    }
+    assert.ok(await page.locator('[data-task-id="0"]').evaluate(row => {
+      const title = row.querySelector(".task-title").getBoundingClientRect();
+      const date = row.querySelector(".date-button").getBoundingClientRect();
+      const star = row.querySelector(".star-task").getBoundingClientRect();
+      return title.height < 32 && title.bottom <= date.top && title.right <= star.left &&
+        date.right <= row.getBoundingClientRect().right;
+    }));
+  }
+  await page.close();
+}
+
+async function testSelectPlacement() {
+  const page = await browser.newPage({viewport:{width:320,height:340}, colorScheme:"dark"});
+  await page.addInitScript(installDesktopFixture, []);
+  await page.goto(base);
+  await settled(page);
+  for (const name of ["更多设置", "应用设置", "AI 助手", "新增服务商"]) {
+    await page.getByRole("button", {name, exact:true}).click();
+  }
+  const preset = combo(page, "快速选用接口");
+  const original = await preset.getAttribute("value");
+  await preset.press("Enter");
+  const menu = page.getByRole("listbox");
+  await menu.waitFor();
+  for (const [width, height] of [[320,340], [360,460], [320,340]]) {
+    await page.setViewportSize({width,height});
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const box = await menu.boundingBox();
+    const anchor = await preset.boundingBox();
+    assert.ok(box.y >= 40 && box.y + box.height <= height - 8 && box.x >= 8 && box.x + box.width <= width - 8,
+      "下拉菜单应避开 macOS 标题栏和窗口边缘 " + JSON.stringify(box));
+    assert.ok(box.y >= anchor.y + anchor.height || box.y + box.height <= anchor.y);
+    await preset.press("End");
+    const last = menu.getByRole("option").last();
+    assert.equal(await preset.getAttribute("aria-activedescendant"), await last.getAttribute("id"));
+    const row = await last.boundingBox();
+    assert.ok(row.y >= box.y && row.y + row.height <= box.y + box.height + 1);
+  }
+  const hover = menu.getByRole("option", {name:"硅基流动",exact:true});
+  await hover.hover();
+  assert.equal(await preset.getAttribute("aria-activedescendant"), await hover.getAttribute("id"));
+  await preset.press("Home");
+  assert.equal(await preset.getAttribute("aria-activedescendant"), await menu.getByRole("option", {name:"DeepSeek",exact:true}).getAttribute("id"));
+  await preset.press("Escape");
+  await assertComboClosed(preset);
+  assert.ok(await preset.evaluate(node => node === document.activeElement));
+  assert.equal(await preset.getAttribute("value"), original);
+  assert.equal(await page.evaluate(() => window.todoFixture.aiCalls.length), 0);
+  await page.close();
+}
+
 async function testPolishedSurfaces() {
   for (const [width, colorScheme] of [[360,"light"],[320,"dark"],[320,"light"],[360,"dark"]]) {
     const page=await browser.newPage({viewport:{width,height:460},colorScheme,timezoneId:"Asia/Shanghai"});
@@ -131,7 +202,8 @@ async function testPolishedSurfaces() {
     const fills=await page.locator(".todo,.tabs .selected,.new-task").evaluateAll(nodes=>
       nodes.map(node=>getComputedStyle(node).backgroundColor.match(/[\d.]+/g).slice(0,3).map(Number)));
     assert.ok(fills.every(([r,g,b])=>r<=g && g<=b && b-r<=30),"cool neutral surfaces, legible controls");
-    assert.ok(await page.locator(".heading img").evaluate(img => img.complete && img.naturalWidth >= 128));
+    assert.equal(await page.locator(".heading img, .tabs svg").count(), 0);
+    assert.equal(await page.getByRole("heading", {level:1}).innerText(), "待办清单");
     const title=page.getByRole("button",{name:"修改：整理设计评审材料",exact:true});
     const before=await title.evaluate(node=>({background:getComputedStyle(node).backgroundColor,color:getComputedStyle(node).color,width:node.getBoundingClientRect().width}));
     await title.hover();
@@ -199,7 +271,10 @@ async function testPolishedSurfaces() {
     const list = await openCombo(provider);
     assert.equal(await list.evaluate(el => getComputedStyle(el).colorScheme), colorScheme);
     assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-    assert.ok((await list.getByRole("option", {selected:true}).innerText()).includes(profileName));
+    const option = list.getByRole("option", {selected:true});
+    assert.ok((await option.innerText()).includes(profileName));
+    assert.ok(await option.locator(".select-title").evaluate(el =>
+      el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), "菜单应完整显示服务商名称");
     await list.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
     const menu = await list.boundingBox();
     const anchor = await provider.boundingBox();
@@ -596,6 +671,7 @@ async function testRealWindowFeedback() {
   await trigger.click();
   let panel=page.getByRole("dialog",{name:"选择日期"});
   await panel.waitFor();
+  assert.equal(await panel.evaluate(node => getComputedStyle(node).opacity), "1", "日历打开时不透出任务文字");
   const columns = selector => panel.locator(selector).evaluateAll(buttons =>
     buttons.map(button => [button.offsetLeft, button.offsetWidth]));
   const shortcuts = await columns(".calendar-shortcuts button");
@@ -2817,7 +2893,7 @@ async function testReminders() {
   const background = () => popup.locator(".reminder-window").evaluate(node => getComputedStyle(node).backgroundColor);
   assert.match(await background(), /^rgba/);
   await popup.emulateMedia({ contrast:"more" });
-  assert.equal(await background(), "rgb(17, 24, 34)");
+  assert.equal(await background(), "rgb(30, 30, 32)");
   assert.equal(await popup.evaluate(()=>window.reminderFixture.plays.length),0);
   await popup.emulateMedia({reducedMotion:"no-preference"});
   const dismiss = popup.getByRole("button",{name:"知道了"});
@@ -3256,6 +3332,8 @@ async function run() {
   await testKeyBeforeModel();
   await testCombinedAiSettings();
   await testProviderDrafts();
+  await testNarrowList();
+  await testSelectPlacement();
   await testPolishedSurfaces();
   await testAppearanceLayout();
   await testQuickEntryRefresh();
@@ -3284,7 +3362,7 @@ async function run() {
   await page.getByRole("button", { name: "更多设置" }).click();
   await page.getByRole("button", { name: "不透明内容", exact: true }).click();
   await page.locator(".todo[data-material='opaque']").waitFor();
-  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(248, 250, 252)");
+  assert.equal(await page.locator(".todo").evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(250, 250, 251)");
   await page.reload();
   await settled(page);
   await page.locator(".todo[data-material='opaque']").waitFor();
@@ -3394,9 +3472,14 @@ async function run() {
     const title = row.querySelector(".task-title").getBoundingClientRect();
     const date = row.querySelector(".date-button").getBoundingClientRect();
     const check = row.querySelector(".task-check").getBoundingClientRect();
-    return { titleHeight: title.height, titleRight: title.right, dateLeft: date.left, dateRight: date.right, checkRight: check.right, titleLeft: title.left, rowRight: row.getBoundingClientRect().right };
+    const menu = row.querySelector(".more-row").getBoundingClientRect();
+    return { titleHeight: title.height, titleRight: title.right, titleBottom: title.bottom,
+      dateLeft: date.left, dateTop: date.top, dateRight: date.right, checkRight: check.right,
+      titleLeft: title.left, menuLeft: menu.left, rowRight: row.getBoundingClientRect().right };
   });
-  assert.ok(layout.titleHeight > 40 && layout.titleRight <= layout.dateLeft && layout.dateRight <= layout.rowRight && layout.checkRight <= layout.titleLeft, JSON.stringify(layout));
+  assert.ok(layout.titleHeight > 40 && layout.titleRight <= layout.menuLeft &&
+    layout.titleBottom <= layout.dateTop && Math.abs(layout.titleLeft - layout.dateLeft) < 1 &&
+    layout.dateRight <= layout.rowRight && layout.checkRight <= layout.titleLeft, JSON.stringify(layout));
   await page.clock.setFixedTime(new Date("2026-12-23T04:00:00Z"));
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.getByText("逾期 1 天", { exact: true }).waitFor();
@@ -3443,7 +3526,7 @@ async function run() {
   assert.ok(Object.values(lightContrast.text).every(value => value >= 4.5) && lightContrast.checkbox >= 3, JSON.stringify(lightContrast));
   if (process.env.TODO_SCREENSHOT) await countsPage.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-counts.png") });
   await countsPage.emulateMedia({ contrast: "more" });
-  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(248, 250, 252)");
+  assert.equal(await countsPage.locator(".todo").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(250, 250, 251)");
   await countsPage.close();
 
   const dark = await browser.newPage({ viewport: { width: 320, height: 460 }, timezoneId: "Asia/Shanghai", colorScheme: "dark" });
@@ -3460,11 +3543,11 @@ async function run() {
     const title = row.querySelector(".task-title").getBoundingClientRect();
     const date = row.querySelector(".date-button").getBoundingClientRect();
     const check = row.querySelector(".task-check").getBoundingClientRect();
-    return title.height > 40 && check.right <= title.left && title.right <= date.left;
+    return title.height > 40 && check.right <= title.left && title.bottom <= date.top && Math.abs(title.left - date.left) < 1;
   }));
   if (process.env.TODO_SCREENSHOT) await dark.screenshot({ path: process.env.TODO_SCREENSHOT.replace(".png", "-dark.png") });
   await dark.emulateMedia({ contrast: "more" });
-  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(17, 24, 34)");
+  assert.equal(await dark.locator(".todo").evaluate(node=>getComputedStyle(node).backgroundColor),"rgb(30, 30, 32)");
   await dark.emulateMedia({ forcedColors: "active" });
   assert.equal(await dark.locator(".task-check").first().evaluate(node => getComputedStyle(node).appearance), "auto");
   await dark.close();
@@ -3478,7 +3561,7 @@ async function run() {
     await fallback.locator(`.todo[data-material='${expected}']`).waitFor();
     if (expected === "opaque") {
       const actual=await fallback.locator(".todo").evaluate(node=>({background:getComputedStyle(node).backgroundColor,opacity:getComputedStyle(node).opacity}));
-      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(17, 24, 34)":"rgb(248, 250, 252)",opacity:"1"});
+      assert.deepEqual(actual,{background:colorScheme==="dark"?"rgb(30, 30, 32)":"rgb(250, 250, 251)",opacity:"1"});
     }
     if (material === "unknown") {
       await fallback.evaluate(() => {

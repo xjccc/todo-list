@@ -2,18 +2,20 @@
 import { computed } from "vue";
 import type { Repeat } from "./tasks";
 import UiIcon from "./UiIcon.vue";
+import UiSelect from "./UiSelect.vue";
 
 const props = defineProps<{ dueDate: string | null }>();
 const repeat = defineModel<Repeat>();
-const labels: Record<Repeat["kind"], string> = {
-  daily: "每天",
-  workdays: "工作日（周一至周五）",
-  weekly: "每周指定星期",
-  monthly: "每月指定日期",
-  monthEnd: "每月最后一天",
-  interval: "每隔几天",
-  afterCompletion: "完成后间隔几天",
-};
+const repeatOptions = computed(() => [
+  { value: "", label: props.dueDate ? "不重复" : "先设置截止日期" },
+  { value: "daily", label: "每天" },
+  { value: "workdays", label: "工作日（周一至周五）" },
+  { value: "weekly", label: "每周指定星期" },
+  { value: "monthly", label: "每月指定日期" },
+  { value: "monthEnd", label: "每月最后一天" },
+  { value: "interval", label: "每隔几天" },
+  { value: "afterCompletion", label: "完成后间隔几天" },
+] as const);
 const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 const kind = computed({
   get: () => repeat.value?.kind ?? "",
@@ -59,10 +61,7 @@ function setUntil(event: Event) {
 <template>
   <section class="repeat-editor">
     <label for="repeat-kind"><UiIcon name="repeat" :size="16" />重复</label>
-    <select id="repeat-kind" v-model="kind" :disabled="!dueDate">
-      <option value="">{{ dueDate ? '不重复' : '先设置截止日期' }}</option>
-      <option v-for="(label,value) in labels" :key="value" :value="value">{{ label }}</option>
-    </select>
+    <UiSelect id="repeat-kind" v-model="kind" label="重复" :options="repeatOptions" :disabled="!dueDate" />
     <template v-if="dueDate && repeat">
       <div v-if="kind==='weekly'" class="week" role="group" aria-label="每周重复日期">
         <button v-for="(label,index) in weekdays" :key="label" type="button" :aria-label="'周' + label"
@@ -94,7 +93,14 @@ function setUntil(event: Event) {
 </template>
 
 <style scoped>
-.repeat-editor select:disabled { opacity: 1; color: var(--muted); }
+.repeat-editor {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center;
+  gap: 5px 10px; font-size: 13px;
+}
+.repeat-editor label { display: flex; align-items: center; gap: 6px; }
+.repeat-editor label svg { color: var(--muted); }
+.repeat-editor input { background: var(--field); padding: 6px; border: 1px solid var(--outline); }
+.repeat-editor .select-trigger:disabled { opacity: 1; color: var(--muted); }
 /* Reserve the same icon, gap and four-character label as the date rows. */
 .repeat-editor label:first-child { min-width: calc(22px + 4em); }
 .repeat-editor label:not(:first-child) { padding-left: 22px; font-weight: 500; color: var(--muted); }
@@ -102,12 +108,15 @@ p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 p, .week, .repeat-end { grid-column: 1/-1; }
 .week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; padding-block: 2px; }
 button { min-height: 30px; font-size: 13px; }
-.week button:not(:hover) { background: var(--soft); }
+.week button:not(:hover) { background: var(--subtle); }
 .week button[aria-pressed="true"] {
-  color: var(--brand-ink); background: var(--brand-soft); font-weight: 650;
+  color: var(--selection-fg); background: var(--selection-bg); font-weight: 600;
   box-shadow: inset 0 0 0 1px var(--selection-border);
 }
 .week button[aria-disabled="true"] { cursor: default; }
 .repeat-end { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .repeat-end button { padding: 3px 7px; color: var(--danger); font-size: 12px; }
+@media (forced-colors: active) {
+  .week button[aria-pressed="true"]:not(:focus-visible) { outline: 1px solid Highlight; outline-offset: -1px; }
+}
 </style>

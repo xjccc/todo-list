@@ -42,12 +42,14 @@ function enter(event: KeyboardEvent, text: string) {
 <style scoped>
 .checklist-editor { display:grid; gap:4px; padding-block:6px; }
 .bar,li,button { display:flex;align-items:center;gap:6px;min-width:0; }
-.bar { font-weight:550; font-size:14px; }
-.bar button { margin-left:auto; color:var(--brand-ink); background:var(--brand-soft); font-size:12px; }
+.bar { font-weight: 600; font-size: 13px; }
+.bar > svg, li button { color: var(--muted); }
+.bar button { margin-left: auto; color: var(--brand-ink); font-size: 13px; font-weight: 500; }
 button { padding:5px 7px;min-height:28px; }
 ul { list-style:none; padding:0; margin:0; }
 li { padding:3px 0; }
-input[type=text] { flex:1; min-width:0; font-size:13px; padding:6px 7px; border:1px solid var(--line); border-radius:8px; background:var(--field); }
+input[type=text] { flex: 1; font-size: 13px; padding: 6px 7px; border: 1px solid var(--outline); background: var(--field); }
+small { font-size: 12px; font-variant-numeric: tabular-nums; }
 .done, small { color:var(--muted); }
 .done { text-decoration:line-through; }
 </style>

@@ -164,11 +164,11 @@ async function saveDisplay() {
       </button>
       <button type="button" aria-label="关闭" title="关闭设置 (Esc)" :disabled="navigationBlocked" @click="requestClose()"><UiIcon name="x" /></button>
     </div>
-    <nav class="panel-tabs" aria-label="设置类别">
-      <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'"><UiIcon name="monitor" :size="15" />外观与窗口</button>
-      <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="aiOpened=true; tab='ai'"><UiIcon name="sparkles" :size="15" />AI 助手</button>
-      <button :aria-pressed="tab==='reminder'" :disabled="navigationBlocked" @click="reminderOpened=true; tab='reminder'"><UiIcon name="bell" :size="15" />提醒</button>
-      <button :aria-pressed="tab==='about'" :disabled="navigationBlocked" @click="tab='about'"><UiIcon name="info" :size="15" />关于</button>
+    <nav class="segments panel-tabs" aria-label="设置类别">
+      <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'">外观与窗口</button>
+      <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="aiOpened=true; tab='ai'">AI 助手</button>
+      <button :aria-pressed="tab==='reminder'" :disabled="navigationBlocked" @click="reminderOpened=true; tab='reminder'">提醒</button>
+      <button :aria-pressed="tab==='about'" :disabled="navigationBlocked" @click="tab='about'">关于</button>
     </nav>
     <div ref="scroll" class="panel-scroll inset-scroll" tabindex="0" @scroll="updateFooter(); onScroll()" :class="{ 'display-scroll': tab==='display', scrolling }">
       <div v-show="tab==='display'" class="display-sections" :inert="busy">
@@ -284,21 +284,10 @@ async function saveDisplay() {
 .settings-heading h2 { font-size: 17px; font-weight: 650; margin-right: auto; }
 .settings-heading button {
   align-items: center; justify-content: center; display: flex; min-width: 29px; min-height: 29px;
-  padding: 0; border-radius: 9px; color: var(--muted);
+  padding: 0; color: var(--muted);
 }
 .settings-heading .jump-group { gap: 5px; padding: 0 7px; font-size: 12px; font-weight: 550; color: var(--brand-ink); }
-.panel-tabs {
-  display: grid; grid-template-columns: 1.72fr 1.3fr 1fr 1fr; gap: 2px;
-  border-bottom: 1px solid var(--hairline); padding-bottom: 5px;
-}
-.panel-tabs button {
-  display: flex; gap: 4px; justify-content: center; align-items: center; color: var(--muted);
-  border-radius: 9px; font-size: 13px; line-height: 1.2; font-weight: 500; min-height: 31px;
-  padding: 4px 0; white-space: nowrap;
-}
-.panel-tabs button[aria-pressed="true"] {
-  background-color: var(--brand-soft); color: var(--brand-ink); font-weight: 650;
-}
+.panel-tabs { display: grid; grid-template-columns: 1.6fr 1.2fr 1fr 1fr; }
 .themes button:first-child { flex-grow: 1.25; }
 .settings-panel .panel-scroll { flex: 1; }
 .ai-actions { display: grid; gap: 6px; flex: none; font-size: 13px; padding: 7px 4px 0; border-top: 1px solid var(--line); }
@@ -326,14 +315,14 @@ async function saveDisplay() {
   display: flex; align-items: center; gap: 8px; font-size: 14px; line-height: 1.4;
   font-weight: 620; margin: 0 0 8px;
 }
-.setting-card h3 svg { color: var(--brand-ink); }
+.setting-card h3 svg { color: var(--muted); }
 .mode-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .setting-card .mode-heading h3 { margin: 0; }
 .mode-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; }
 .mode-grid.windows { grid-template-columns: repeat(4,minmax(0,1fr)); }
 .setting-card .mode-grid button {
   position: relative; display: grid; justify-items: center; align-content: center; gap: 5px;
-  min-height: 63px; padding: 5px 1px; white-space: nowrap; border-radius: 11px;
+  min-height: 60px; padding: 5px 1px; white-space: nowrap; border-radius: var(--radius-group);
   border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 13px; font-weight: 500;
 }
 .setting-card .mode-grid button[aria-pressed="false"]:hover:enabled {
@@ -341,8 +330,8 @@ async function saveDisplay() {
 }
 .setting-card .mode-grid button[aria-pressed="true"],
 .setting-card .focus-modes button[aria-pressed="true"] {
-  color: var(--brand-ink); background: var(--brand-soft);
-  border-color: var(--selection-border); font-weight: 600; box-shadow: var(--control-shadow);
+  color: var(--selection-fg); background: var(--selection-bg);
+  border-color: var(--selection-border); font-weight: 600;
 }
 .mode-check { position: absolute; top: 3px; right: 3px; stroke-width: 2.5; }
 .focus-header { display: flex; align-items: center; justify-content: space-between; min-height: 34px; margin-bottom: 8px; }
@@ -353,8 +342,8 @@ async function saveDisplay() {
 }
 .setting-card .focus-modes button {
   display: flex; grid-column: span 2; align-items: center; justify-content: center; gap: 5px;
-  border-radius: 9px; padding: 4px 2px; min-height: 32px; font-size: 13px; font-weight: 500;
-  color: var(--muted); background: var(--field); border: 1px solid var(--hairline);
+  padding: 4px 2px; min-height: 32px; font-size: 13px; font-weight: 500;
+  color: var(--text); background: var(--field); border: 1px solid var(--outline);
 }
 .setting-card .focus-modes button:nth-child(-n+2) { grid-column: span 3; }
 .setting-card .focus-modes button[aria-pressed="false"]:enabled:hover { color: var(--text); background: var(--hover); }
@@ -366,27 +355,25 @@ async function saveDisplay() {
 .snap-row label { display: flex; align-items: center; gap: 10px; flex: 1; cursor: pointer; }
 .snap-row > button { width: 118px; min-width: 0; font-size: 13px; min-height: 26px; padding: 2px 6px; }
 .setting-row svg { color: var(--muted); }
-.setting-row small { display: block; color: var(--muted); font-weight: 400; }
-.setting-card .segments button { font-size: 13px; border-radius: 9px; }
-.appearance-card .segments button { min-height: 34px; }
+.setting-row small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
+.appearance-card .segments button { min-height: 29px; }
 .material-note { padding: 7px 2px 0; font-size: 12px; text-wrap: pretty; }
 .settings-footer {
   flex: none; padding: 8px 4px 0; border-top: 1px solid var(--hairline);
 }
 .window-actions { display: grid; gap: 6px; }
 .settings-footer p { margin: 0; max-height: 22vh; overflow: auto; font-size: 12px; line-height: 1.5; }
-.settings-footer button { min-height: 38px; border-radius: 10px; font-size: 14px; }
+.settings-footer button { min-height: 34px; font-size: 13px; }
 .shortcut-card { display: flex; flex-direction: column; }
 .settings-close {
-  width: min(276px,90%); padding: 21px 16px 16px; border: 1px solid var(--outline); border-radius: 18px;
+  width: min(276px,90%); padding: 18px 16px 16px; border: 1px solid var(--outline); border-radius: var(--radius-panel);
   color: var(--text); background: var(--surface); box-shadow: var(--shadow); text-align: center;
 }
-.settings-close::backdrop { background: rgb(10 22 35 / .28); }
 .settings-close svg { color: var(--warning); }
-.settings-close h3 { margin: 11px 0 7px; font-size: 17px; }
-.settings-close p { margin: 0 0 22px; font-size: 13px; color: var(--muted); }
+.settings-close h3 { margin: 10px 0 6px; font-size: 16px; }
+.settings-close p { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
 .settings-close div { display: flex; gap: 8px; }
-.settings-close button { flex: 1; min-height: 36px; font-size: 13px; }
+.settings-close button { flex: 1; min-height: 34px; font-size: 13px; }
 .settings-close button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 .settings-close button:not(.primary):enabled:hover { background: var(--hover); }
 @media (max-height: 500px) {
@@ -406,10 +393,9 @@ async function saveDisplay() {
 }
 @media (max-width: 340px) {
   .setting-card .mode-grid button { font-size: 12px; }
-  .settings-panel .segments button, .panel-tabs button { font-size: 12.5px; gap: 3px; }
+  .settings-panel .segments button { gap: 3px; }
 }
 @media (forced-colors: active) {
-  .setting-card :is(.mode-grid, .focus-modes) button[aria-pressed="true"],
-  .panel-tabs button[aria-pressed="true"] { outline: 1px solid Highlight; }
+  .setting-card :is(.mode-grid, .focus-modes) button[aria-pressed="true"] { outline: 1px solid Highlight; }
 }
 </style>

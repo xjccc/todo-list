@@ -446,26 +446,27 @@ async function send(event: MouseEvent) {
 .reminders, .editor, .content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .reminders { flex: none; min-width: 0; padding: 4px; gap: 8px; font-size: 13px; }
 .key-hint { font-size: 12px; }
-.key-hint kbd { font: inherit; font-weight: 600; color: var(--brand-ink); }
-.checklabel { font-size: 15px; margin-bottom: 5px; }
-.checklabel strong { flex: 1; font-weight: 620; }
-.checklabel svg, .playback button svg, .actions button svg { color: var(--brand-ink); }
+.key-hint kbd { font: inherit; font-weight: 600; color: var(--text); }
+.checklabel { font-size: 14px; margin-bottom: 4px; }
+.checklabel strong { flex: 1; font-weight: 600; }
+.checklabel svg, .playback button svg { color: var(--muted); }
 .playback, .playback button { display: flex; align-items: center; gap: 7px; }
 .playback { justify-content: space-between; }
 .playback .checklabel { font-size: 13px; margin: 0; gap: 10px; }
 .playback button { min-height: 30px; }
 .stage {
-  position: relative; height: clamp(88px, 21vh, 116px); overflow: hidden; border-radius: 14px;
-  background: radial-gradient(ellipse at 50% 30%, var(--brand-soft), var(--field));
-  border: 1px solid var(--hairline);
+  position: relative; height: clamp(88px, 21vh, 116px); overflow: hidden; border-radius: var(--radius-group);
+  background: var(--field); border: 1px solid var(--hairline);
 }
 .stage.luminous { background: radial-gradient(ellipse at center, #232c40, #11141f); }
 .stage.luminous span { color: #e5e9f5; text-shadow: 0 1px 3px #080a11; }
 .stage button {
   position: absolute; top: 6px; right: 6px; padding: 0; width: 27px; height: 27px;
-  border-radius: 9px; display: grid; place-items: center; color: var(--brand-ink);
+  display: grid; place-items: center; color: var(--text); background: var(--surface);
 }
-.stage span { position: absolute; bottom: 7px; left: 10px; font-size: 11px; }
+.stage button:enabled:hover { background: var(--selection-bg); color: var(--selection-fg); }
+.stage button:focus-visible { outline-offset: -2px; }
+.stage span { position: absolute; bottom: 7px; left: 10px; font-size: 12px; }
 .ai-result { color: var(--accent); font-size: 13px; }
 .selector { display: flex; gap: 8px; }
 .selector > button:last-child { flex: none; display: flex; gap: 5px; align-items: center; justify-content: center; padding-inline: 12px; }
@@ -476,14 +477,13 @@ async function send(event: MouseEvent) {
 .library-actions button.remove-record { flex: none; width: 34px; }
 .management input { width: 100%; min-height: 36px; }
 .management .content { overflow-wrap: anywhere; }
-.actions button { display: flex; gap: 5px; justify-content: center; align-items: center; flex: 1; min-height: 33px; border-radius: 10px; }
+.actions button { display: flex; gap: 5px; justify-content: center; align-items: center; flex: 1; min-height: 33px; }
 .actions button.primary { flex: 2; }
 .save { padding-top: 8px; border-top: 1px solid var(--hairline); }
-.save button { font-size: 14px; min-height: 36px; }
-dialog { width: min(340px, 92%); border: 1px solid var(--outline); background: var(--surface);
-  border-radius: 17px; box-shadow: var(--shadow); color: var(--text); padding: 0; }
-dialog::backdrop { background: rgb(0 0 0 / .28); }
-.editor { padding: 15px; max-height: calc(100vh - 48px); grid-template-rows: auto minmax(0, 1fr) auto; }
+.save button { min-height: 36px; }
+dialog { width: min(340px, 92%); max-height: none; border: 1px solid var(--outline); background: var(--surface);
+  border-radius: var(--radius-panel); box-shadow: var(--shadow); color: var(--text); padding: 0; }
+.editor { padding: 15px; max-height: calc(100vh - var(--title-inset, 0px) - 18px); grid-template-rows: auto minmax(0, 1fr) auto; }
 .editor h3 { font-size: 16px; }
 .content { overflow: auto; padding: 3px 10px 3px 3px; margin: -3px -10px -3px -3px; scrollbar-width: thin; }
 .content > * { min-width: 0; }

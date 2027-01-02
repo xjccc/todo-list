@@ -279,8 +279,9 @@ function sample(value: string) {
 .review { display: flex; flex-direction: column; min-height: 0; gap: 7px; }
 .panel-error { flex: none; padding-block: 5px; }
 .row { display: flex; align-items: center; gap: 7px; justify-content: space-between; }
-.row span, .tools button, .preview-step .result { color: var(--brand-ink); font-size: 12px; }
-.row span { flex: none; }
+.row span, .tools button, .preview-step .result { font-size: 12px; }
+.row span { flex: none; color: var(--muted); }
+.tools button, .preview-step .result { color: var(--brand-ink); }
 .tools button, .result { display: flex; align-items: center; gap: 4px; }
 .tools button { padding: 5px 6px; }
 .preview-step .target { font-weight: 600; color: var(--text); }
@@ -288,9 +289,9 @@ function sample(value: string) {
 .targets { display: flex; flex-wrap: wrap; gap: 4px; }
 .targets button { max-width: 100%; overflow-wrap: anywhere; font-size: 12px; color: var(--brand-ink); }
 .review .warning { color: var(--warning); }
-.review .preview { background: var(--brand-soft); }
-.review .preview, .review .preview-step { gap: 3px; padding: 7px 10px; }
+.review .preview { background: var(--subtle); border-radius: var(--radius-group); border: 0; padding: 8px; gap: 3px; }
+.review .preview-step { gap: 3px; padding: 7px 2px; }
 @media (max-height: 380px) {
-  .review .preview, .review .preview-step { gap: 2px; padding: 5px 8px; margin-top: 4px; }
+  .review .preview, .review .preview-step { gap: 2px; padding-block: 5px; margin-top: 4px; }
 }
 </style>

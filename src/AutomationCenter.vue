@@ -701,7 +701,7 @@ onBeforeUnmount(() => {
           <p v-if="state.linkIssue" role="alert" class="panel-error">云效联动信息不完整，请刷新执行中心。</p>
           <AutomationLinks v-if="state.links?.length" :links="state.links" :disabled="blocked"
             :collapsed="state.runs.some(run => run.status==='pending')" @unlink="link => write(() => unlinkBug(link), '已停止后续联动')"/>
-          <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty">
+          <div v-if="!state.runs.length && !state.links?.length && !state.linkIssue" class="empty-runs">
             <UiIcon name="clock" :size="26"/>
             <strong>还没有执行记录</strong>
             <p>在待办的「…」中添加自定义操作。需要确认的步骤和执行结果会显示在这里。</p>
@@ -858,20 +858,19 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .actions-center {
-  width: min(420px, calc(100% - 16px)); padding: 10px 12px 12px; border-radius: 18px;
+  width: min(420px, calc(100% - 16px)); padding: 10px 12px 12px; border-radius: var(--radius-panel);
   border: 1px solid var(--outline); background: var(--surface); color: var(--text);
   box-shadow: var(--shadow); font-size: 13px; overflow-wrap: anywhere;
 }
-.actions-center[open] { display: flex; flex-direction: column; gap: 7px; max-height: calc(100% - 26px); }
-.actions-center::backdrop { background: rgb(9 23 43 / .32); backdrop-filter: blur(3px); }
+.actions-center[open] { display: flex; flex-direction: column; gap: 7px; }
 .actions-center.confirming { max-width: calc(100% - 28px); width: 326px; padding: 16px; gap: 10px; }
 .confirming > header { color: var(--warning); }
 .confirming .message { gap: 16px; }
 .confirming .message p { font-size: 13px; }
 header, .line, .buttons { display: flex; align-items: center; gap: 6px; }
-header { color: var(--brand-ink); }
+header { color: var(--muted); }
 header button { width: 30px; height: 30px; }
-header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 12px; white-space: nowrap; }
+header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 12px; white-space: nowrap; color: var(--brand-ink); }
 @media (max-width: 355px) {
   header { gap: 4px; }
   header > svg.ui-icon { display: none; }
@@ -879,38 +878,44 @@ header button.draft { flex: none; width: auto; padding-inline: 4px; font-size: 1
 }
 h2 { flex: 1; font-size: 17px; font-weight: 620; color: var(--text); margin: 0; }
 .editor-frame { display: contents; }
-.builtins { gap: 0; }
-.builtin { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; text-align: left; padding: 8px 3px; color: var(--brand-ink); }
+.actions-center .builtins { gap: 0; }
+.builtin {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  text-align: left; padding: 8px 3px; color: var(--muted); border: 0; background: transparent;
+}
 .builtin + .builtin { border-top: 1px solid var(--line); }
 .builtin span { display: grid; min-width: 0; gap: 2px; color: var(--text); }
 .builtin small { font-size: 12px; line-height: 1.4; color: var(--muted); }
 .builtin .enable { color: var(--brand-ink); }
-.builtin .ai-badge { margin-left: 6px; padding: 1px 5px; border-radius: 5px; background: var(--brand-soft); color: var(--brand-ink); font-weight: 500; }
+.builtin .ai-badge { margin-left: 6px; font-weight: 400; white-space: nowrap; }
 .actions-center :deep(.ai-setup) { color: var(--warning); line-height: 1.5; }
 .body { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 nav button:first-child { flex: 1.55; }
 .actions-center :deep(.panel-scroll) { display: block; overflow-y: auto; padding: 3px; }
 .actions-center :deep(.panel-scroll > * + *) { margin-top: 9px; }
-.actions-center :deep(section), article, .actions-center :deep(.link) {
-  padding: 10px; border-radius: 13px; background: var(--field); border: 1px solid var(--line);
+.actions-center :deep(section), article {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; padding: 5px 2px;
 }
-.actions-center :deep(section), article { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; }
+.actions-center :deep(* + :is(section, article)), .actions-center :deep(.link) {
+  border-top: 1px solid var(--line); padding-top: 9px;
+}
 .actions-center :deep(label:not(.checklabel)) { display: grid; gap: 4px; min-width: 0; }
 .actions-center :deep(textarea) { resize: vertical; min-height: 52px; }
 .actions-center :deep(summary) { color: var(--brand-ink); cursor: pointer; }
-.actions-center :deep(p) { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
+:where(.actions-center) :deep(p) { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .actions-center :deep(.panel-error) { color: var(--danger); max-height: 16vh; overflow: auto; }
 .actions-center > .panel-error { flex-shrink: 0; max-height: 22vh; }
 .notice { color: var(--brand-ink); }
 article p.warning { color: var(--warning); }
 .line { justify-content: space-between; align-items: start; }
-.line span { flex: none; color: var(--brand-ink); font-size: 12px; }
-.pending { background: var(--brand-soft); border-color: var(--selection-border); }
+.line strong, .empty-runs strong { font-size: 14px; }
+.line span { flex: none; color: var(--muted); font-size: 12px; }
+article.pending { border: 1px solid var(--selection-border); border-radius: var(--radius-group); padding: 9px; }
+.pending .line span { color: var(--brand-ink); font-weight: 600; }
 .input-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .input-options .checklabel { gap: 3px; font-size: 12px; }
 .input-options input { margin: 0; }
-.flow-preview { display: grid; gap: 4px; padding: 8px; border-radius: 9px; background: var(--field); font-size: 12px; }
-.flow-preview strong { color: var(--brand-ink); }
+.flow-preview { display: grid; gap: 4px; padding: 8px; border-radius: var(--radius-group); background: var(--subtle); font-size: 12px; }
 .flow-preview ol { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; user-select: text; }
 .check-error { color: var(--danger); font-size: 12px; line-height: 1.48; }
 .output { white-space: pre-wrap; user-select: text; }
@@ -923,6 +928,6 @@ article p.warning { color: var(--warning); }
 .actions-center footer.flow button { flex: auto; padding: 6px 4px; font-size: 12px; }
 .actions-center footer.flow button.primary { flex-grow: 2; }
 .message { display: grid; }
-.empty { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
-.empty svg { color: var(--brand-ink); }
+.empty-runs { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 17px 7px; }
+.empty-runs svg { color: var(--muted); }
 </style>

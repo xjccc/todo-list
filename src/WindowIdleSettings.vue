@@ -42,12 +42,12 @@ function apply() {
   </dialog>
 </template>
 <style scoped>
-.idle-options { display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px 2px 7px; min-height: 25px; font-size: 12px; color: var(--focus); }
-dialog { width: min(328px, 92%); max-height: 94vh; padding: 16px; border-radius: 16px; color: var(--text); background: var(--surface); box-shadow: var(--shadow); border: 1px solid var(--outline); }
-dialog::backdrop { background: rgb(0 0 0 / .28); }
+.idle-options { display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px 2px 2px; min-height: 26px; font-size: 12px; color: var(--brand-ink); background: transparent; border: 0; }
+dialog { width: min(328px, 92%); padding: 16px; border-radius: var(--radius-panel); color: var(--text); background: var(--surface); box-shadow: var(--shadow); border: 1px solid var(--outline); }
 form { display: grid; gap: 8px; font-size: 13px; }
 h3, p { margin: 0; }
+h3 { font-size: 16px; }
 label, .select-row, .actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 32px; }
 .select-row > button { width: 92px; }
-.actions button { min-height: 35px; flex: 1; }
+.actions button { min-height: 34px; flex: 1; }
 </style>

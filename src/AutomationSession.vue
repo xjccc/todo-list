@@ -107,19 +107,5 @@ const sections = computed({
 p.warning { color: var(--warning); }
 .session-select, input, .session-materials :deep(input:not([type=checkbox])) { min-height: 36px; }
 input, .session-materials :deep(input:not([type=checkbox])) { padding-block: 4px; }
-input[type=date] {
-  width: 100%;
-  min-width: 0;
-  text-align: left;
-  font-variant-numeric: tabular-nums;
-}
-/* 保留原生日历，消除 WebKit 默认的日期文本缩进。 */
-input[type=date]::-webkit-date-and-time-value { text-align: left; margin: 0; }
-input[type=date]::-webkit-datetime-edit { padding: 0; }
-input[type=date]::-webkit-calendar-picker-indicator {
-  width: 15px;
-  height: 15px;
-  padding: 5px;
-  margin: -5px;
-}
+input[type=date] { width: 100%; }
 </style>

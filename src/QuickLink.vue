@@ -137,8 +137,10 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
     <header>
       <img v-if="page?.icon" :src="page.icon" alt="" width="16" height="16" />
       <UiIcon v-else name="link" :size="16"/>
-      <strong :title="url.hostname">{{ url.hostname }}</strong>
-      <small v-if="page" class="source">{{ page.viaProxy === undefined ? 'Chrome' : page.viaProxy ? '系统代理' : '公开直连' }}</small>
+      <div class="origin">
+        <strong dir="ltr">{{ url.hostname }}</strong>
+        <small v-if="page" class="source">{{ page.viaProxy === undefined ? 'Chrome' : page.viaProxy ? '系统代理' : '公开直连' }}</small>
+      </div>
       <button type="button" :disabled="disabled" @click="open">打开网页</button>
     </header>
     <template v-if="phase==='chrome'">
@@ -181,7 +183,7 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
         <input v-if="showDeadline" ref="dateInput" type="date" aria-label="网页待办截止日期" v-model="date" min="0001-01-01" max="9999-12-31"
           :disabled="unavailable" @input="error='';time=''"/>
         <input v-if="showDeadline" ref="timeInput" type="time" aria-label="网页待办截止时间" v-model="time" @input="error=''" :disabled="!date || unavailable"/>
-        <button type="button" :disabled="unavailable" @click="reviewAI">AI 提取</button>
+        <button type="button" :disabled="unavailable" @click="reviewAI"><UiIcon name="sparkles" :size="14"/>AI 提取</button>
       </div>
       <p v-if="length>2000 || (page && !validTitle)" role="alert" class="problem">{{ length>2000 ? '链接超过 2000 字，请精简后再添加。' : '请填写标题，标题和链接合计最多 2000 字。' }}</p>
       <div class="actions">
@@ -197,33 +199,39 @@ defineExpose({ add, escape, phase, hasPreview: computed(() => !!page.value), err
 </template>
 
 <style scoped>
-.link-card { outline:none; flex:none; display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:10px 12px; border-radius:15px;
-  background:var(--field); font-size:13px; overflow-wrap:anywhere; }
+.link-card { outline:none; flex:none; display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:10px 4px 4px;
+  border-top:1px solid var(--line); font-size:13px; overflow-wrap:anywhere; }
 header,.actions,.summary,.deadline { display:flex; gap:7px; align-items:center; }
-header,.details,.deadline button { color:var(--brand-ink); }
-strong,.summary>div { min-width:0; flex:1; }
-strong,.details { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+header button,.deadline button { color:var(--brand-ink); }
+.origin,.summary>div { min-width:0; flex:1; }
+.origin { display:grid; gap:2px; }
+.origin strong { font-size:13px; font-weight:550; line-height:1.35; word-break:break-all; text-wrap:balance; }
+.details { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:12px; }
 p { line-height:1.4; margin:0; color:var(--muted); }
 .problem { color:var(--danger); }
-.source { flex:none; font-size:12px; color:var(--muted); }
+.source { font-size:12px; color:var(--muted); }
 button { flex:none; padding:5px 8px; min-height:30px; font-size:inherit; }
-header button,.permission button { min-height:24px; padding-block:2px; }
+header button,.permission button { min-height:26px; padding-block:2px; }
 .permission button { color:var(--brand-ink); background:var(--soft); }
-.actions { justify-content:flex-end; flex-wrap:wrap; }
-.actions button:not(.primary),.deadline button { background:var(--soft); }
+.actions { justify-content:flex-end; flex-wrap:wrap; padding-top:8px; border-top:1px solid var(--line); }
+.actions button:not(.primary) { border:1px solid var(--line); }
+.actions button:not(.primary,:hover) { background:var(--subtle); }
 .actions button:first-child:not(.primary) { margin-right:auto; }
 .summary { align-items:start; }
-.summary img { object-fit:cover; border-radius:8px; }
-.summary input { width:100%; padding:3px 5px; font-size:15px; font-weight:600; }
+.summary img { object-fit:cover; border-radius:var(--radius-field); }
+.summary input { width:100%; padding:5px 7px; margin-bottom:4px; font-size:14px; font-weight:550;
+  border:1px solid var(--outline); background:var(--field); }
 .description { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-textarea,.deadline input { min-width:0; font:inherit; color:var(--text); border:1px solid var(--control-border); background:var(--soft); padding:4px; border-radius:8px; }
+textarea,.deadline input { min-width:0; font:inherit; color:var(--text); border:1px solid var(--outline); background:var(--field); padding:4px; }
 textarea { resize:none; }
-.optional-date { display:flex; align-items:center; gap:5px; margin-right:auto; }
+.deadline button { display:flex; align-items:center; gap:4px; }
+.optional-date { margin-right:auto; }
 .deadline input { flex:1; height:30px; }
 .deadline input[type="date"] { flex:1.4; }
 @media(max-width:480px) {
-  .link-card { padding:9px; font-size:12px; gap:6px; }
-  .actions,.deadline { gap:4px; }
+  .link-card { padding-top:8px; font-size:12px; gap:6px; }
+  .actions,.deadline { gap:6px; }
+  .deadline button:not(.optional-date) svg { display:none; }
   button { padding-inline:5px; }
   .summary img { width:42px; height:42px; }
 }

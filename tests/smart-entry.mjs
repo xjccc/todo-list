@@ -284,6 +284,15 @@ async function checkMainLinkHandoff(page,input,btn,shot){
   const task=bug.replace("/bug/","/task/");
   const read=btn("在快速录入中读取");
   const before=await page.evaluate(()=>[window.todoFixture.recognitions.length,window.todoFixture.calls.length]);
+  const host = "reports.engineering.example.org";
+  const deepLink = "https://" + host + "/projects/weekly/2027/01?view=review#status";
+  await input.fill(deepLink);
+  const domain = page.getByText(host,{exact:true});
+  await domain.waitFor();
+  assert.ok(await domain.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+  assert.equal(await input.inputValue(), deepLink);
+  await shot("link-host");
+  await input.fill("");
   await input.pressSequentially(url);
   await read.waitFor();
   await page.waitForTimeout(940);

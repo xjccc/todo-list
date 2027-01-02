@@ -125,31 +125,34 @@ button.trigger { flex: 1; min-width: 0; display: flex; align-items: center; gap:
 .trigger span, .caption b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .trigger span { flex: 1; font-weight: 500; }
 .trigger svg { color: var(--muted); flex: none; }
-dialog { padding: 0; width: min(364px, calc(100% - 24px)); border: 1px solid var(--outline); border-radius: 18px;
+dialog { padding: 0; width: min(364px, calc(100% - 24px)); max-height: none;
+  border: 1px solid var(--outline); border-radius: var(--radius-panel);
   background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
-dialog::backdrop { background: rgb(5 9 18 / .44); backdrop-filter: blur(4px); }
-.gallery { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); gap: 9px; padding: 12px; max-height: calc(100vh - 32px); }
+.gallery { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 9px; padding: 12px; max-height: calc(100vh - var(--title-inset, 0px) - 18px); }
 header, footer { display: flex; align-items: center; justify-content: space-between; }
 header strong { font-size: 16px; padding-left: 2px; }
-header button, footer button { padding: 0; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--soft); }
+header button, footer button { padding: 0; display: grid; place-items: center; width: 26px; height: 26px; border: 0; background: transparent; color: var(--muted); }
 .segments button { font-size: 13px; gap: 4px; }
 .segments button:nth-child(2) { flex-grow: 1.35; }
-.segments small { font-size: 11px; }
+.segments small { font-size: 12px; font-variant-numeric: tabular-nums; }
 .choices { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; overflow: auto; margin: -3px; padding: 3px; overscroll-behavior: contain; scrollbar-width: thin; }
 .choices.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .choices p { padding: 28px 12px; text-align: center; }
-button.pick { display: flex; position: relative; gap: 10px; align-items: center; text-align: left; padding: 5px; background: var(--field);
-  border-radius: 12px; border: 1px solid var(--line); box-shadow: none; }
-.pick[aria-pressed=true]:focus-visible { outline-offset: -2px; }
+button.pick { display: flex; position: relative; gap: 10px; align-items: center; text-align: left; padding: 5px; background: transparent;
+  border-radius: var(--radius-group); border: 1px solid transparent; }
+.pick:focus-visible { outline-offset: -2px; }
+.pick[aria-pressed=false]:hover { background: var(--hover); }
 .pick[aria-pressed=true] { border-color: var(--selection-border); background: var(--selection-bg); color: var(--selection-fg); }
-.art { display: block; flex: none; width: 66px; height: 44px; overflow: hidden; border-radius: 8px; background: radial-gradient(ellipse, #27314a, #0d111e); }
+.art { display: block; flex: none; width: 66px; height: 44px; overflow: hidden; border-radius: var(--radius-control); background: radial-gradient(ellipse, #27314a, #0d111e); }
 .caption { min-width: 0; display: grid; gap: 3px; flex: 1; }
 .caption b { font-weight: 550; font-size: 13px; }
 .pick[aria-pressed=true] .caption small { color: inherit; }
-.caption small, footer { font-size: 11px; color: var(--muted); }
-.tick { display: grid; place-items: center; width: 17px; height: 17px; color: white; background: #1766c8; border-radius: 50%; }
+.caption small, footer { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tick { display: grid; place-items: center; flex: none; width: 17px; height: 17px; color: var(--accent-text); background: var(--accent-fill); border-radius: 50%; }
 .grid .pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .grid .art { width: 100%; height: clamp(36px, calc(25vh - 75px), 68px); }
 .grid .caption { display: flex; padding: 0 3px 1px; justify-content: space-between; align-items: center; }
+.grid .caption small { flex: none; }
 .grid .tick { position: absolute; right: 9px; top: 9px; }
 </style>

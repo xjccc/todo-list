@@ -53,7 +53,22 @@ export async function checkWindowChoice(browser, base, fixture, width) {
     await page.clock.fastForward(900);
     assert.ok(await confirm.isDisabled(), "没有默认选择");
     assert.equal(await approve.count(), 0);
-    await select.selectOption({ index: 2 }); // The first option is a placeholder.
+    await select.click();
+    const list = page.getByRole("listbox");
+    if (confirm === useWindow) {
+      await checkLayout("window-menu");
+      assert.ok(await list.evaluate(el => el.closest(".quick") && el.scrollWidth <= el.clientWidth));
+      await select.press("ArrowDown");
+      await select.press("Escape");
+      assert.ok(await select.evaluate(el => document.activeElement === el));
+      assert.ok(await confirm.isDisabled(), "取消选择不应启用读取");
+      await select.press("Enter");
+      await select.press("End");
+      await select.press("Enter");
+    } else {
+      await list.getByRole("option", { name: /标签 7.*当前/ }).click();
+    }
+    await list.waitFor({ state: "detached" });
     assert.ok(await confirm.isEnabled());
   };
 
@@ -97,7 +112,7 @@ export async function checkWindowChoice(browser, base, fixture, width) {
   await input.fill(request.url);
   await selectSecond();
   await page.getByText("将在所选窗口后台打开缺陷详情。", { exact: true }).waitFor();
-  assert.match(await select.locator("option:checked").innerText(), /实例 2.*6 个标签.*同项目/);
+  assert.match(await select.innerText(), /实例 2.*6 个标签.*同项目/);
   await checkLayout("window-choice");
   await input.press("Enter");
   await useWindow.evaluate(el => el.click());
@@ -128,7 +143,7 @@ export async function checkWindowChoice(browser, base, fixture, width) {
   await selectSecond(useTab);
   await page.getByText("只预览所选标签，不会新开页面或更新云效。", { exact: true }).waitFor();
   assert.equal(await useWindow.count(), 0);
-  assert.match(await select.locator("option:checked").innerText(), /窗口 1.*标签 7.*当前/);
+  assert.match(await select.innerText(), /窗口 1.*标签 7.*当前/);
   await input.press("Enter");
   await useTab.evaluate(el => el.click());
   assert.equal((await requests()).length, 4, "仅真实点击指定按钮才读取所选标签");

@@ -84,13 +84,14 @@ onMounted(() => dialog.value?.showModal());
 </template>
 
 <style scoped>
-dialog { width: min(368px, calc(100% - 20px)); background: var(--surface); color: var(--text); border: 1px solid var(--outline); border-radius: 18px; padding: 0; box-shadow: var(--shadow); }
-dialog::backdrop { background: rgb(5 9 18 / .44); backdrop-filter: blur(4px); }
-form { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0,1fr) auto; gap: 8px; max-height: calc(100vh - 34px); padding: 13px; }
+dialog { width: min(368px, calc(100% - 20px)); max-height: none; background: var(--surface); color: var(--text);
+  border: 1px solid var(--outline); border-radius: var(--radius-panel); padding: 0; box-shadow: var(--shadow); }
+form { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0,1fr) auto;
+  gap: 8px; max-height: calc(100vh - var(--title-inset, 0px) - 18px); padding: 13px; }
 header, footer, .palette, .words { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 header strong { font-size: 16px; }
 header button, .words button { background: none; border: 0; padding: 3px; color: var(--focus); flex: none; }
-.preview { height: clamp(74px, 19vh, 135px); border-radius: 13px; position: relative; overflow: hidden; background: radial-gradient(ellipse, #334563, #172038); isolation: isolate; }
+.preview { height: clamp(74px, 19vh, 135px); border-radius: var(--radius-group); position: relative; overflow: hidden; background: radial-gradient(ellipse, #334563, #172038); isolation: isolate; }
 .preview::before { content: ''; position: absolute; inset: 0; background: rgb(0 0 0 / var(--darkness)); }
 .preview :deep(.reminder-effect) { position: relative; }
 .tuner-fields { overflow: auto; scrollbar-width: thin; margin: -3px; padding: 3px 7px; }
@@ -98,11 +99,11 @@ header button, .words button { background: none; border: 0; padding: 3px; color:
 .note { color: var(--muted); font-size: 12px; padding-top: 3px; }
 .palette { padding: 8px 3px; }
 .palette button, .palette input { width: 24px; height: 24px; border-radius: 50%; padding: 0; border: 1px solid var(--line); color: #14223a; display: grid; place-items: center; }
-.palette input { border-radius: 6px; cursor: pointer; }
+.palette input { border-radius: var(--radius-control); cursor: pointer; }
 .palette button:first-child { background: conic-gradient(#83e7ff,#af9aff,#ff98a6,#ffd073,#83e7ff); }
 .palette button[aria-pressed=true] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--focus); }
 .slider { display: grid; grid-template-columns: 56px minmax(0, 1fr) 45px; gap: 7px; align-items: center; min-height: 27px; }
-.slider input { accent-color: #3486ee; padding: 0; margin: 0; cursor: pointer; }
+.slider input { padding: 0; margin: 0; cursor: pointer; }
 .slider span { font-variant-numeric: tabular-nums; text-align: right; color: var(--muted); }
 footer { padding-top: 9px; border-top: 1px solid var(--line); }
 footer button { flex: 1; min-height: 35px; }

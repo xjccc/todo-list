@@ -160,10 +160,10 @@ async function generate(source: "local" | "ai") {
 
 <style scoped>
 .composer { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
-section label strong { font-size: 15px; }
-section label textarea { line-height: 1.6; padding: 10px; margin-top: 4px; }
+section label strong { font-size: 14px; }
+section label textarea { line-height: 1.5; padding: 8px; margin-top: 4px; }
 .examples { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--muted); }
-.examples button { color: var(--brand-ink); padding: 5px 8px; border-radius: 14px; }
+.examples button { padding: 5px 8px; }
 details p, details button { margin-top: 7px; }
 summary { padding: 3px; }
 @media (max-width: 355px) {

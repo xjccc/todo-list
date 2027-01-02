@@ -72,11 +72,11 @@ const reviewNotice = computed(() => {
 .line,button{display:flex;align-items:center;gap:5px;min-width:0;}
 .line{padding-inline:3px;}
 span {flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
-small{font-size:11px;white-space:nowrap;}
+small{font-size:12px;white-space:nowrap;}
 button{flex:none;padding:4px 7px;min-height:27px;font-size:12px;}
-.review{flex:1;color:var(--brand-ink);text-align:left;background:var(--brand-soft);}
-.review b{font-weight:550;white-space:nowrap;}
-.send{color:var(--brand-ink);background:var(--brand-soft);font-weight:550;}
+.review{flex:1;color:var(--muted);text-align:left;background:var(--soft);}
+.review b{color:var(--brand-ink);font-weight:550;white-space:nowrap;}
+.send{color:var(--brand-ink);background:var(--soft);font-weight:550;}
 .boundary-hint{white-space:normal;overflow-wrap:anywhere;}
 p{margin:0;padding:0 5px;overflow-wrap:anywhere;max-height:3.1em;overflow:auto;}
 </style>

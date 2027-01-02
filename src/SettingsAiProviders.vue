@@ -430,34 +430,34 @@ function deleteProfile(){return run(async()=>{
 </template>
 <style scoped>
 .ai-providers {
-  display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; padding: 3px 4px 6px;
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; padding: 3px 4px 6px;
   flex: none; min-width: 0; font-size: 13px;
 }
-.provider-section { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0,1fr); }
+.provider-section { display: grid; gap: 8px; min-width: 0; grid-template-columns: minmax(0,1fr); }
 .provider-section :is(input,textarea,[role=combobox]) { scroll-margin-block: 6px; }
-.provider-section + .provider-section { border-top: 1px solid var(--line); padding-top: 13px; }
+.provider-section + .provider-section { border-top: 1px solid var(--line); padding-top: 10px; }
 .section-heading, .profile-picker, .provider-section h3, .provider-row > span, .note, .key-status, .key-entry {
   display: flex; align-items: center; gap: 8px;
 }
-.provider-section h3 { font-size: 15px; font-weight: 600; }
+.provider-section h3 { font-size: 14px; font-weight: 600; }
 .section-heading { justify-content: space-between; }
-.provider-section button:not(.primary,[aria-pressed],[role=combobox]) {
+.provider-section button:where(:not(.primary,[aria-pressed],[role=combobox])) {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-  border: 1px solid var(--outline); background: var(--subtle); min-height: 30px; border-radius: 10px;
+  border: 1px solid var(--outline); background: var(--subtle); min-height: 30px;
   padding: 5px 9px; font-size: 13px;
 }
 .provider-section button:enabled:hover:not(.primary) { background-color: var(--hover); }
 .provider-section .delete-profile:not(:disabled):hover { background: var(--error-surface); color: var(--danger); }
 .provider-section input:not([type=checkbox],[type=radio]), .provider-section textarea {
-  min-width: 0; width: 100%; font-size: 13px; font-weight: 450; min-height: 33px; border: 1px solid var(--line);
-  background: transparent; border-radius: 9px; padding: 6px 9px;
+  min-width: 0; width: 100%; font-size: 13px; font-weight: 450; min-height: 32px; border: 1px solid var(--outline);
+  background: var(--field); padding: 5px 8px;
 }
 .provider-section textarea { padding: 10px; line-height: 1.55; resize: vertical; }
 .provider-section :is(textarea,input)::placeholder { color: var(--muted); opacity: 1; }
-.profile-picker > [role=combobox] { flex: 1; min-width: 0; height: 36px; font-weight: 500; font-size: 14px; }
-.profile-picker .delete-profile { flex: none; width: 36px; height: 36px; padding: 0; }
-.provider-row > [role=combobox] { min-width: 0; height: 33px; }
-.provider-section .note { align-items: flex-start; font-size: 13px; line-height: 1.55; }
+.profile-picker > [role=combobox] { flex: 1; min-width: 0; height: 32px; font-weight: 500; font-size: 13px; }
+.profile-picker .delete-profile { flex: none; width: 32px; height: 32px; padding: 0; }
+.provider-row > [role=combobox] { min-width: 0; height: 32px; }
+.provider-section .note { align-items: flex-start; font-size: 12px; line-height: 1.55; }
 .note span { overflow-wrap: anywhere; }
 .note svg { margin-top: 1px; }
 .provider-section .provider-row {
@@ -475,8 +475,8 @@ function deleteProfile(){return run(async()=>{
 .protocols { display: grid; gap: 7px; font-weight: 500; }
 .provider-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .provider-choices label {
-  position: relative; display: flex; justify-content: center; align-items: center; gap: 4px; min-height: 35px;
-  border: 1px solid var(--line); border-radius: 9px; color: var(--muted); cursor: pointer;
+  position: relative; display: flex; justify-content: center; align-items: center; gap: 4px; min-height: 32px;
+  border: 1px solid var(--outline); border-radius: var(--radius-control); color: var(--muted); cursor: pointer;
 }
 .provider-choices label:not(.chosen):hover { background: var(--option-hover); }
 .provider-choices label.chosen {
@@ -485,11 +485,11 @@ function deleteProfile(){return run(async()=>{
 .provider-choices label:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
 .provider-choices input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .provider-choices input:disabled { cursor: default; }
-.key-status { margin-left: auto; border-radius: 15px; padding: 3px 9px; font-size: 12px; gap: 3px; color: var(--accent); background: var(--tint); }
-.key-status.unavailable { color: var(--muted); background: var(--subtle); }
+.key-status { margin-left: auto; font-size: 12px; font-weight: 500; gap: 3px; color: var(--accent); }
+.key-status.unavailable { color: var(--muted); }
 .key-entry { gap: 6px; }
-.key-entry button:not(.primary,[aria-pressed],[role=combobox]) { flex: none; font-size: 12px; min-height: 33px; padding-inline: 6px; }
-.key-unknown { padding: 12px; background: var(--subtle); border: 1px solid var(--outline); border-radius: 13px; }
+.key-entry button:not(.primary,[aria-pressed],[role=combobox]) { flex: none; font-size: 12px; min-height: 32px; padding-inline: 6px; }
+.key-unknown { padding: 10px; background: var(--warning-surface); border-radius: var(--radius-group); }
 .key-unknown p, .delete-confirm p { margin: 9px 0 16px; }
 .key-unknown svg { color: var(--warning); }
 .key-unknown button { display: block; margin-left: auto; padding: 8px 14px; }
@@ -498,20 +498,19 @@ function deleteProfile(){return run(async()=>{
 .legacy-prompts strong { display: block; margin-top: 8px; }
 .provider-actions { display: grid; grid-template-columns: 1.15fr 1fr; gap: 9px; }
 .provider-actions.adding { grid-template-columns: 1fr; }
-.provider-actions button { min-height: 36px; border-radius: 10px; font-weight: 550; }
+.provider-actions button { min-height: 34px; font-weight: 550; }
 .feedback {
   display: flex; gap: 5px; align-items: center; justify-content: space-between;
-  border-radius: 10px; border: 1px solid var(--outline); padding: 5px 8px 5px 10px; box-shadow: var(--control-shadow);
+  border-radius: var(--radius-group); padding: 5px 8px 5px 10px;
 }
-.feedback:not(.panel-error) { background: var(--surface); color: var(--accent); }
+.feedback:not(.panel-error) { background: var(--subtle); color: var(--text); }
 .feedback p { margin: 0; max-height: 15vh; overflow: auto; padding-inline-end: 8px; overflow-wrap: anywhere; }
 .feedback button { flex: none; padding: 5px; background: transparent; border: 0; }
 .delete-confirm {
   width: min(310px,92%); color: var(--text); background: var(--surface);
-  border-radius: 17px; border: 1px solid var(--outline); padding: 17px; box-shadow: var(--shadow);
+  border-radius: var(--radius-panel); border: 1px solid var(--outline); padding: 16px; box-shadow: var(--shadow);
 }
-.delete-confirm::backdrop { background: rgb(10 22 35 / .28); }
-.delete-confirm h3 { font-size: 17px; }
+.delete-confirm h3 { font-size: 16px; }
 .delete-confirm h3 svg { color: var(--danger); }
 .delete-confirm .section-heading button { padding: 4px; background: transparent; border-color: transparent; }
 .delete-confirm .provider-actions { grid-template-columns: 1fr 1fr; }

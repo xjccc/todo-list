@@ -2434,6 +2434,9 @@ async function exercise(width, height, material, colorScheme) {
   const fits = async name => {
     assert.ok(await modal.evaluate(el=>[el,...el.querySelectorAll(".panel-scroll")].every(node =>
       node.scrollWidth<=node.clientWidth && node.getBoundingClientRect().bottom<=innerHeight)));
+    if (material === "liquidGlass") {
+      assert.ok(await modal.evaluate(el => el.getBoundingClientRect().top >= 32), name + " 应避开 macOS 标题栏");
+    }
     if (process.env.TODO_SHOTS) await page.screenshot({path:process.env.TODO_SHOTS+"/"+name+"-"+width+".png"});
   };
   try {

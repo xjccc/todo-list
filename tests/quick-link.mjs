@@ -49,7 +49,8 @@ export async function checkQuickLink(browser, base, fixture, width) {
     await dialog.getByRole("button", { name: "取消" }).click();
     assert.ok(await input.evaluate(el => el === document.activeElement));
   }
-  const url = "https://www.baidu.com";
+  const host = "report-planning.engineering.weekly-project.example.org";
+  const url = "https://" + host;
   const handoff = value => page.evaluate(raw => window.quickFixture.onLink.onmessage(raw), value);
   const bug = "https://devops.aliyun.com/projex/project/example/bug/BMS-1";
   await handoff({link:url});
@@ -60,12 +61,14 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await handoff(url);
   await page.getByText(/已保留当前输入/).waitFor();
   assert.equal(await input.inputValue(), bug);
-  await input.fill("https：／／slow.example.org");
+  await input.fill("https：／／slow." + host);
   await button("修正网址").waitFor();
+  assert.ok(await page.locator(".link-hint span").evaluate(el => el.scrollWidth <= el.clientWidth),
+    "修正网址时域名应可换行查看");
   await page.waitForTimeout(900);
   assert.deepEqual([(await state()).ai, (await state()).reads], [[], []]);
   await button("修正网址").click();
-  assert.equal(await input.inputValue(), "https://slow.example.org");
+  assert.equal(await input.inputValue(), "https://slow." + host);
   await page.waitForFunction(() => window.quickFixture.releaseLink !== undefined);
   await input.press("Enter");
   await input.fill("");
@@ -80,8 +83,26 @@ export async function checkQuickLink(browser, base, fixture, width) {
   assert.deepEqual((await state()).ai, []);
   assert.equal(await page.locator(".quick").evaluate(el => el.scrollWidth > el.clientWidth), false);
   assert.ok(await button("添加待办").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
-  await button("设置截止日期").click();
   const date = page.getByLabel("网页待办截止日期");
+  const time = page.getByLabel("网页待办截止时间");
+  await button("设置截止日期").click();
+  const height = await page.evaluate(() => window.quickFixture.expands.at(-1).contentHeight);
+  await page.setViewportSize({width,height});
+  const hostname = page.locator(".link-card header strong");
+  assert.equal(await hostname.innerText(), host);
+  assert.ok(await hostname.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight),
+    "网页来源应展示完整域名");
+  for (const item of [hostname, date, time, button("AI 提取"), button("添加待办")]) {
+    assert.ok(await item.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+        el.contains(document.elementFromPoint(rect.left + rect.width/2, rect.top + rect.height/2));
+    }), "实际展开高度下域名、日期和操作均可见");
+  }
+  if (process.env.TODO_QUICK_SCREENSHOT) await page.screenshot({
+    path:process.env.TODO_QUICK_SCREENSHOT.replace(".png", "-link-preview-" + width + ".png"),
+  });
+  await page.setViewportSize({width,height:366});
   await date.focus();
   await page.keyboard.press("ArrowUp");
   assert.equal(await date.evaluate(el => el.validity.badInput), true);
@@ -89,7 +110,6 @@ export async function checkQuickLink(browser, base, fixture, width) {
   await page.getByText("请补全或清空截止日期和时间").waitFor();
   assert.equal(await page.evaluate(() => window.quickFixture.calls.length),0);
   await date.fill("2027-01-06");
-  const time = page.getByLabel("网页待办截止时间");
   await time.focus();
   await page.keyboard.press("ArrowUp");
   assert.equal(await time.evaluate(el => el.validity.badInput), true);
@@ -215,6 +235,7 @@ export async function checkQuickLink(browser, base, fixture, width) {
   });
   await button("仅添加链接").click();
   assert.equal(await page.evaluate(() => window.quickFixture.calls.length),2,"回焦点击不写入待办");
+
   await page.close();
   console.log("PASS: isolated link preview, source retention, AI and Chrome approval", width);
 }

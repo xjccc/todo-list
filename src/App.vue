@@ -123,10 +123,8 @@ const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
 const draftType = computed(() => yunxiaoType(draft.value.trim()));
-const draftLink = computed(() => {
-  const raw = draft.value.trim();
-  return draftType.value || webLink(raw) ? raw : "";
-});
+const draftPage = computed(() => webLink(draft.value.trim()));
+const draftLink = computed(() => draftType.value || draftPage.value ? draft.value.trim() : "");
 const linkInput = computed(() => !!draftLink.value || looksLikeLink(draft.value));
 const correction = computed(() => draftLink.value ? undefined : suggestedLink(draft.value));
 const openingLink = ref(false);
@@ -1298,14 +1296,14 @@ async function confirmRestore() {
           <button ref="menuTrigger" aria-label="更多设置" title="更多设置" aria-haspopup="dialog"
             :aria-expanded="menu" :disabled="locked" @click="menu = !menu"><UiIcon name="ellipsis" :size="20" /></button>
         </div>
-        <div class="heading"><img src="/checklist.png" width="34" height="34" alt="" draggable="false">
+        <div class="heading">
           <h1>待办清单</h1><time :datetime="today">{{ dayHeading }}</time>
         </div>
         <div class="list-tools">
           <nav aria-label="清单视图" class="tabs segments">
-            <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'"><UiIcon name="list" :size="16"/>全部 <span>{{ allCount }}</span></button>
-            <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'"><UiIcon name="calendar-check" :size="16"/>今天 <span>{{ todayCount }}</span></button>
-            <button :class="{ selected: view === 'waiting' }" :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'"><UiIcon name="follow" :size="16"/>跟进 <span>{{ waitingTasks.length }}</span></button>
+            <button :class="{ selected: view === 'all' }" :aria-pressed="view === 'all'" :disabled="locked" @click="view = 'all'">全部 <span>{{ allCount }}</span></button>
+            <button :class="{ selected: view === 'today' }" :aria-pressed="view === 'today'" :disabled="locked" @click="view = 'today'">今天 <span>{{ todayCount }}</span></button>
+            <button :class="{ selected: view === 'waiting' }" :aria-pressed="view==='waiting'" :disabled="locked" @click="view='waiting'">跟进 <span>{{ waitingTasks.length }}</span></button>
           </nav>
           <button class="recognize" :disabled="locked" @click="openAssistant" title="识别待办和日期，或拆分已有任务">
             <UiIcon name="sparkles" :size="16" />AI 识别
@@ -1344,16 +1342,17 @@ async function confirmRestore() {
           :disabled="locked" label="新任务日期" draft @change="smart.suspend(); chosenLead=undefined; customDeadline = $event" />
         <QuickYunxiao v-if="pastedBug && !composing && !batchText && !savingBug" ref="bugPanel" :key="pastedBug" :url="pastedBug"
           inline can-use-chrome via="chrome" :day="today" :disabled="locked || openingLink" @start="linkPastedBug"/>
-        <div v-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed">
+        <div v-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed link-preview">
           <UiIcon name="link" :size="16" />
           <template v-if="draftLink">
-            <span>{{ draftType ? '云效' + draftType : '网页链接' }}</span>
+            <span v-if="draftType">云效{{ draftType }}</span>
+            <bdi v-else class="link-domain" dir="ltr" :title="draftPage?.hostname">{{ draftPage?.hostname }}</bdi>
             <button type="button" class="suggest" :disabled="locked || openingLink || linkGuarded"
               :aria-busy="openingLink" @click="showDraftLink">{{ pastedBug ? '前往快速录入' : '在快速录入中读取' }}</button>
             <p v-if="linkFailed" class="link-error" role="alert">未能打开快速录入，链接已保留，请重试。</p>
           </template>
           <template v-else-if="correction">
-            <span :title="correction">{{ correction }}</span>
+            <bdi class="link-domain" dir="ltr" :title="correction">{{ correction }}</bdi>
             <button type="button" class="suggest" :disabled="locked || linkGuarded" @click="correctLink">修正网址</button>
           </template>
           <template v-else>请核对链接，使用完整的 https:// 地址。</template>
@@ -1471,10 +1470,10 @@ async function confirmRestore() {
 <style src="./theme.css"></style>
 <style>
 .todo {
-  display: flex; flex-direction: column; gap: 11px; height: 100vh; min-height: 0; min-width: 0;
-  --inset: clamp(16px, 5.6vw, 26px);
+  display: flex; flex-direction: column; gap: 9px; height: 100vh; min-height: 0; min-width: 0;
+  --inset: clamp(16px, 4vw, 24px);
   --top-inset: 10px;
-  padding: var(--top-inset) var(--inset) 14px;
+  padding: var(--top-inset) var(--inset) 8px;
   background: var(--base); color: var(--text); overflow: auto;
 }
 .todo[data-material="liquidGlass"] { background: var(--glass); }
@@ -1507,7 +1506,7 @@ async function confirmRestore() {
 }
 .todo[data-platform="mac"]:not(.compact) { --title-inset: 32px; }
 .todo[data-platform="mac"]:not(.compact) .banner.update { order: 0; }
-.header { flex: none; display: grid; gap: 10px; }
+.header { flex: none; display: grid; gap: 9px; }
 .controls { display: flex; align-items: center; gap: 4px; justify-self: end; margin-right: calc(11px - var(--inset)); }
 /* Align the 30px controls with the native title bar, including short windows. */
 .todo[data-platform="mac"] .header .controls { position: relative; top: calc(1px - var(--top-inset)); }
@@ -1515,19 +1514,18 @@ async function confirmRestore() {
   display: grid; place-items: center; width: 30px; height: 30px; color: var(--muted); padding: 0;
 }
 .controls .active, .controls button[aria-expanded="true"] { color: var(--brand-ink); background: var(--brand-soft); }
-.heading { display: flex; align-items: center; gap: 7px; margin: -12px 0 0 -3px; }
-.heading img { pointer-events: none; }
-.heading h1 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
-.heading time { margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
+.header .heading { display: flex; align-items: center; gap: 7px; margin-top: -9px; }
+.header h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.015em; line-height: 1.28; }
+.header time { margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
 .settings-menu { display: flex; flex-direction: column; }
 .settings-menu button {
   display: flex; align-items: center; gap: 12px; padding: 7px 10px; text-align: left;
-  min-height: 35px; border-radius: 8px; position: relative; font-weight: 450;
+  min-height: 33px; position: relative; font-size: 13px; font-weight: 450;
 }
 @media (max-height: 390px) {
   .settings-menu button { min-height: 28px; padding-block: 4px; }
 }
-.settings-menu button svg { color: var(--brand-ink); }
+.settings-menu button svg { color: var(--muted); }
 .settings-menu kbd { margin-left: auto; font: 12px system-ui; color: var(--muted); }
 .settings-menu small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .settings-menu .menu-divider { margin-top: 9px; }
@@ -1535,17 +1533,13 @@ async function confirmRestore() {
   content: ""; position: absolute; top: -5px; left: 4px; right: 4px; height: 1px; background: var(--line);
 }
 .list-tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-.recognize { display: flex; align-items: center; gap: 4px; flex: none; padding: 6px 9px; min-height: 32px; border-radius: 10px; color: var(--brand-ink); background: var(--brand-soft); font-size: 13px; font-weight: 600; }
-.tabs { flex: 1; min-width: 0; border-radius: 12px; padding: 3px; }
-.tabs button { min-height: 29px; gap: 6px; font-size: 14px; padding-inline: 3px; }
-.tabs span { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.tabs .selected span { padding: 1px 5px; border-radius: 6px; background: var(--brand-soft); }
-.tabs button[aria-pressed=true] { color: var(--brand-ink); }
-@media (max-width: 390px) {
-  .tabs button { gap: 4px; font-size: 13px; }
-  .tabs button .ui-icon { display: none; }
-  .recognize { padding-inline: 6px; }
+.recognize {
+  display: flex; align-items: center; gap: 4px; flex: none; padding: 4px; min-height: 28px;
+  color: var(--brand-ink); font-size: 13px; font-weight: 600;
 }
+.tabs { flex: 1; min-width: 0; gap: 1px; }
+.tabs button { min-height: 25px; gap: 2px 4px; padding: 3px 1px; flex-wrap: wrap; }
+.tabs span { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .parsed { grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-left: 5px; color: var(--brand-ink); font-size: 12px; }
 .parsed span { flex: 1 1 6em; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .parsed time { flex: none; font-variant-numeric: tabular-nums; }
@@ -1553,30 +1547,37 @@ async function confirmRestore() {
 .parsed button, .backlog-toggle { flex: none; min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
 .parsed .suggest { display: inline-flex; align-items: center; gap: 3px; color: var(--brand-ink); background: var(--brand-soft); }
 .parsed .suggest[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--brand); }
-.parsed .link-error { flex-basis: 100%; margin: 0; color: var(--danger); }
+.link-preview {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 5px;
+  padding: 4px 2px 1px 5px; border-top: 1px solid var(--line); color: var(--muted);
+}
+.link-preview .link-domain {
+  overflow-wrap: anywhere; font-weight: 500; line-height: 1.4; color: var(--text);
+  max-height: 4.2em; overflow-y: auto; user-select: text;
+}
+.link-preview .suggest { background: var(--subtle); }
+.link-preview .suggest:enabled:hover { background: var(--selection-bg); }
+.link-preview .suggest:focus-visible { outline-offset: 0; }
+.link-preview .link-error { grid-column: 1/-1; margin: 0; color: var(--danger); }
 .backlog-toggle { font-size: 13px; display: flex; align-items: center; gap: 4px; }
 .new-task {
-  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 6px 8px;
-  max-height: 40vh; overflow-y:auto; min-height: 46px; padding: 7px 7px 7px 9px; align-items: center; flex: none;
-  border-radius: 14px; background: var(--field); border: 1px solid var(--outline);
-  box-shadow: var(--control-shadow);
+  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 4px;
+  max-height: 40vh; overflow-y: auto; min-height: 38px; padding: 3px 4px; align-items: center; flex: none;
+  border-radius: var(--radius-group); background: var(--field); border: 1px solid var(--outline);
 }
-.plus { color: var(--brand-ink); background: var(--brand-soft); display: grid; place-items: center; padding: 0; height: 28px; border-radius: 50%; }
+.plus { color: var(--brand-ink); display: grid; place-items: center; padding: 0; height: 28px; border-radius: 50%; }
 .plus.ready { background: var(--accent-fill); color: var(--accent-text); }
 .plus .ui-icon { stroke-width: 2.25; }
-.new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 15px; caret-color: var(--focus); }
+.new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 14px; caret-color: var(--focus); }
+.new-task > button:focus-visible { outline-offset: 0; }
 .new-task:has(.bug) { max-height: min(58vh, 278px); }
 @supports selector(:has(*)) {
-  .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 11%, transparent); }
+  .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 32%, transparent); }
   .new-task input:focus-visible { outline: none; }
 }
 .list-area, .compact-scroll {
   flex: 1; min-height: 54px;
-  padding: 2px 3px 3px; scroll-padding-block: 6px;
-}
-.list-area {
-  border-top: 1px solid var(--line);
-  border-image: linear-gradient(to right, var(--line) calc(100% - var(--scroll-gutter)), transparent 0) 1;
+  padding: 0 3px 4px; scroll-padding-block: 6px;
 }
 .today-focus-heading {
   margin: 7px 2px 4px; color: var(--brand-ink); font-size: 13px; font-weight: 600; line-height: 1.5;
@@ -1584,10 +1585,9 @@ async function confirmRestore() {
 .task-list { padding: 0; margin: 0; list-style: none; }
 .task-list > .after-today-focus { margin-block-start: 8px; border-top: 1px solid var(--line); }
 .clear-dialog {
-  width: min(300px, 92vw); padding: 16px; max-height: calc(100vh - 16px); border-radius: 16px;
+  width: min(300px, 92vw); padding: 16px; border-radius: var(--radius-panel);
   background: var(--surface); color: var(--text); border: 1px solid var(--outline); box-shadow: var(--shadow);
 }
-.clear-dialog::backdrop { background: rgb(8 14 22 / .35); }
 .clear-dialog h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .clear-dialog p { color: var(--muted); font-size: 13px; line-height: 1.45; margin: 7px 0 15px; }
 .clear-dialog strong { display: block; margin-top: 3px; color: var(--text); font-weight: 500; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22vh; overflow: auto; }
@@ -1611,7 +1611,7 @@ async function confirmRestore() {
 .footer { flex: none; font-size: 12px; text-align: center; color: var(--muted); }
 .banner {
   display: flex; align-items: center; gap: 8px; flex: none; min-height: 34px; max-height: 24vh;
-  padding: 6px 9px; border: 1px solid var(--outline); border-radius: 13px;
+  padding: 6px 9px; border: 1px solid var(--outline); border-radius: var(--radius-group);
   background: var(--surface); color: var(--text); font-size: 13px; overflow-wrap: anywhere;
   box-shadow: var(--control-shadow);
 }
@@ -1628,9 +1628,8 @@ async function confirmRestore() {
 .todo[data-platform="windows"] .heading time { display: none; }
 .todo[data-platform="windows"] .controls { grid-area: 1 / 2; }
 .todo[data-platform="windows"] .list-tools { grid-column: 1 / -1; }
-.todo[data-platform="windows"] .new-task { border-radius: 12px; }
 .todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
-.todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
+.todo.compact[data-platform="mac"] { border-radius: var(--radius-panel); box-shadow: inset 0 0 0 1px var(--outline); }
 .compact-header {
   display: flex; flex: none; align-items: center; justify-content: space-between; gap: 6px;
   border-bottom: 1px solid var(--line); padding-bottom: 4px;
@@ -1643,7 +1642,7 @@ async function confirmRestore() {
     padding-inline-end: calc(3px + var(--scroll-gutter));
     margin-inline-end: calc(-1 * var(--scroll-gutter));
   }
-  .list-area { border-top-color: var(--control-border); border-image: none; }
+  .list-area { border-top: 1px solid var(--control-border); }
 }
 .compact .empty { padding-block: 10px; gap: 5px; font-size: 13px; }
 .empty button, .edge-empty button { font-size: 13px; font-weight: 600; padding: 6px; color: var(--accent); }
@@ -1664,24 +1663,22 @@ async function confirmRestore() {
 .edge-row .task-check { width: 23px; height: 23px; }
 .edge .finished, .edge .banner { margin-inline: 15px; }
 .edge-empty { flex: 1; font-size: 13px; }
-.title-preview-backdrop { position: fixed; inset: 0; background: rgb(10 22 35 / .28); display: flex; padding: 7px; z-index: 10; }
+.title-preview-backdrop { position: fixed; inset: 0; background: var(--scrim); display: flex; padding: 7px; z-index: 10; }
 .title-preview-dialog {
   display: flex; flex-direction: column; gap: 10px; width: 100%; min-height: 0; background: var(--surface);
-  border: 1px solid var(--outline); border-radius: 16px; padding: 12px; box-shadow: var(--shadow);
+  border: 1px solid var(--outline); border-radius: var(--radius-panel); padding: 12px; box-shadow: var(--shadow);
 }
 .title-preview-dialog header, .title-preview-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .title-preview-dialog small { color: var(--muted); font-size: 11px; }
 .title-preview-body {
   flex: 1; min-height: 0; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px;
-  line-height: 1.55; padding: 6px 8px; background: var(--field); border: 1px solid var(--outline); border-radius: 9px;
+  line-height: 1.55; padding: 6px 8px; background: var(--field); border: 1px solid var(--outline); border-radius: var(--radius-group);
 }
 .title-preview-dialog button { padding: 7px 10px; flex: 1; font-size: 13px; }
 .title-preview-dialog button:not(.primary) { background: var(--subtle); flex: .65; }
 @media (max-height: 380px) {
-  .todo:not(.panel, .compact, .collapsed) { --top-inset: 6px; gap: 9px; padding-bottom: 6px; }
+  .todo:not(.panel, .compact, .collapsed) { --top-inset: 6px; padding-bottom: 6px; }
   .header { gap: 8px; }
-  .heading { margin-top: -10px; }
-  .heading h1 { font-size: 21px; }
 }
 @media (max-height: 189px) {
   .title-preview-dialog { gap: 6px; padding: 7px 10px; }

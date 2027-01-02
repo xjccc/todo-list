@@ -49,7 +49,7 @@ const picks=computed(()=>{
 .bar,button{display:flex;gap:6px;align-items:center;min-width:0;}
 .bar{justify-content:space-between;}
 button{font-size:13px;color:var(--brand-ink);padding:4px 6px;min-height:26px;}
-.pick{background:var(--brand-soft);text-align:left;}
+.pick{background:var(--subtle);color:var(--text);text-align:left;}
 span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 small,.dismiss{color:var(--muted);}
 </style>

@@ -174,13 +174,17 @@ function periodChange(name: keyof typeof periods, field: keyof QuietPeriod, even
 summary, .pause, .period { display: flex; align-items: center; gap: 5px; }
 summary { min-height: 36px; cursor: pointer; font-weight: 600; list-style: none; }
 summary::-webkit-details-marker { display: none; }
-summary svg { color: var(--brand-ink); }
+summary svg { color: var(--muted); }
 summary span { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 400; }
 .options { display: grid; gap: 9px; padding: 5px 1px 10px; }
 .period { display: grid; grid-template-columns: auto minmax(0,1fr) auto minmax(0,1fr); }
 .period label { gap: 5px; }
-.period input[type=time] { min-width: 0; width: 100%; font-size: 13px; padding: 5px 1px; border: 1px solid var(--outline); background: var(--field); }
+.period input[type=time] {
+  min-width: 0; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums;
+  padding: 5px 1px; border: 1px solid var(--outline); background: var(--field);
+}
 .period input::-webkit-calendar-picker-indicator { display: none; }
-.pause button { flex: 1; font-size: 12px; color: var(--brand-ink); background: var(--brand-soft); padding: 6px 2px; }
+.pause button { flex: 1; font-size: 13px; color: var(--brand-ink); padding: 5px 2px; }
+.pause button:not(:hover) { background: var(--subtle); }
 .muted, .panel-error { font-size: 12px; margin: 0; }
 </style>

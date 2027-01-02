@@ -179,12 +179,10 @@ onMounted(async () => {
 
 <style scoped>
 dialog {
-  inset-block-start: var(--title-inset, 0px);
   width: min(366px, calc(100vw - 16px)); max-width: none; max-height: none; padding: 0;
   background: var(--surface); color: var(--text); border: 1px solid var(--outline);
-  border-radius: 18px; box-shadow: var(--shadow);
+  border-radius: var(--radius-panel); box-shadow: var(--shadow);
 }
-dialog::backdrop { background: rgb(11 28 55 / .27); }
 form {
   display: flex; flex-direction: column; max-height: calc(100vh - var(--title-inset, 0px) - 18px);
   padding: 14px 16px;
@@ -197,24 +195,24 @@ h2 { margin: 0; font-size: 17px; }
   color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
 }
 p { grid-column: 1/-1; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
-#schedule-subject { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#schedule-subject {
+  font-size: 14px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow-wrap: anywhere; overflow: hidden;
+}
 .fields {
   min-height: 0; border-block: 1px solid var(--hairline); padding-inline: 3px;
   margin-inline-start: -3px; scroll-padding-block: 8px;
 }
 section { padding-block: 9px; }
-section + section, .enable { border-top: 1px solid var(--hairline); }
+.fields > section:not(:first-child), .enable { border-top: 1px solid var(--hairline); }
 .fields :deep(section label), .topic {
   display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600;
 }
-.fields :deep(label .ui-icon), .topic .ui-icon { color: var(--brand-ink); }
-.fields :deep(input:not([type=checkbox])), .fields :deep(select) {
+.fields :deep(label .ui-icon), .topic .ui-icon { color: var(--muted); }
+.fields :deep(input:not([type=checkbox])) {
   width: 100%; min-width: 0; min-height: 32px; padding: 4px 7px; color: var(--text);
-  border: 1px solid var(--outline); border-radius: 9px; font-size: 13px; font-variant-numeric: tabular-nums;
+  border: 1px solid var(--outline); background: var(--field); font-size: 13px; font-variant-numeric: tabular-nums;
 }
-.fields :deep(input:not([type=checkbox])) { background: var(--field); }
-.fields :deep(input::-webkit-date-and-time-value) { margin: 0; text-align: left; }
-.fields :deep(input::-webkit-datetime-edit) { padding: 0; }
 .fields :deep(:focus-visible) { outline-offset: 0; }
 #before { width: 80px; }
 .presets { grid-column: 1/-1; }
@@ -228,14 +226,18 @@ section + section, .enable { border-top: 1px solid var(--hairline); }
   display: flex; justify-content: center; align-items: center; gap: 2px; padding-inline: 1px; white-space: nowrap;
 }
 .lead .ui-icon { color: var(--brand-ink); }
-.presets [aria-pressed="false"]:not(:hover) { color: var(--muted); background: var(--soft); }
-.presets [aria-pressed="true"], .enable button:not(:hover) { background: var(--brand-soft); }
+.presets [aria-pressed="false"]:not(:hover) { color: var(--muted); background: var(--subtle); }
+.presets [aria-pressed="true"] {
+  color: var(--selection-fg); background: var(--selection-bg); font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--selection-border);
+}
+.enable button:not(:hover) { background: var(--subtle); }
 button.clear { color: var(--muted); }
 .warn, .enable { color: var(--warning); }
 .enable { padding-block: 7px; justify-content: space-between; font-size: 12px; }
 [role=alert] { color: var(--danger); padding-top: 6px; }
 footer { gap: 9px; padding-top: 10px; }
-footer button { min-height: 35px; flex: 1; font-size: 14px; }
+footer button { min-height: 35px; flex: 1; font-size: 13px; }
 footer button:first-child { flex: .62; }
 footer button:first-child:not(:hover) { background: var(--soft); }
 @media (max-height: 480px) {
@@ -247,8 +249,14 @@ footer button:first-child:not(:hover) { background: var(--soft); }
 @media (max-width: 340px) {
   form { padding-inline: 13px; }
 }
+@media (max-height: 280px) {
+  #schedule-subject { -webkit-line-clamp: 1; }
+}
 @media (max-height: 235px) {
   form { padding-block: 7px; }
   header { display: none; }
+}
+@media (forced-colors: active) {
+  .presets [aria-pressed="true"]:not(:focus-visible) { outline: 1px solid Highlight; outline-offset: -1px; }
 }
 </style>

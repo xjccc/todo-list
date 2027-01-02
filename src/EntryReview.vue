@@ -61,12 +61,12 @@ onMounted(()=>dialog.value?.showModal());
   </dialog>
 </template>
 <style scoped>
-dialog{inset-block-start:var(--title-inset,0px);border:1px solid var(--outline);background:var(--surface);color:var(--text);max-height:none;max-width:none;padding:0;width:min(385px,calc(100vw - 14px));border-radius:17px;box-shadow:var(--shadow);}
-dialog::backdrop{background:rgb(11 28 55 / .27)}
+dialog{border:1px solid var(--outline);background:var(--surface);color:var(--text);max-height:none;max-width:none;padding:0;width:min(385px,calc(100vw - 14px));border-radius:var(--radius-panel);box-shadow:var(--shadow);}
+strong{font-size:16px;}
 form{max-height:calc(100vh - var(--title-inset,0px) - 14px);padding:12px;display:flex;flex-direction:column;gap:8px;}
 .review-fields{display:grid;grid-template-columns:minmax(0,1fr);gap:7px;min-height:0;overflow:auto;padding:3px;}
 .review-fields>label{display:grid;grid-template-columns:4.1em minmax(0,1fr);align-items:center;font-size:13px;gap:6px;}
-.review-fields>label>input{padding:7px 5px;background:var(--field);border:1px solid var(--line);font-size:13px;width:100%;}
-footer{display:flex;gap:8px;}button{flex:1;min-height:32px;font-size:14px;}
+.review-fields>label>input{padding:7px 5px;background:var(--field);border:1px solid var(--outline);font-size:13px;width:100%;}
+footer{display:flex;gap:8px;}button{flex:1;min-height:32px;font-size:13px;}
 p{color:var(--danger);font-size:12px;margin:0;}
 </style>

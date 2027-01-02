@@ -43,7 +43,11 @@ try {
       await page.goto(base+path);
       const due = page.getByLabel("本次截止日期");
       const completed = page.getByLabel("假设完成日期");
-      const kind = page.getByLabel("重复",{exact:true});
+      const kind = page.getByRole("combobox", {name:"重复",exact:true});
+      const selectKind = async value => {
+        await kind.click();
+        await page.locator(`[role="option"][data-value="${value}"]`).click();
+      };
       const next = page.getByRole("region",{name:"预计日期"});
       const values = async expected => {
         assert.deepEqual(await next.locator("time").allTextContents(), expected);
@@ -72,18 +76,18 @@ try {
       await due.fill("2028-01-31");
       await completed.fill("2028-01-31");
       await values(["2028-02-29","2028-03-31","2028-04-30"]);
-      await kind.selectOption("monthEnd");
+      await selectKind("monthEnd");
       await values(["2028-02-29","2028-03-31","2028-04-30"]);
 
       await due.fill("2026-12-25");
       await completed.fill("2026-12-25");
-      await kind.selectOption("workdays");
+      await selectKind("workdays");
       await values(["2026-12-28","2026-12-29","2026-12-30"]);
-      await kind.selectOption("daily");
+      await selectKind("daily");
       await values(["2026-12-26","2026-12-27","2026-12-28"]);
       await due.fill("2026-12-24");
       await completed.fill("2026-12-26");
-      await kind.selectOption("weekly");
+      await selectKind("weekly");
       const sunday=page.getByRole("button",{name:"周日",exact:true});
       const tuesday=page.getByRole("button",{name:"周二",exact:true});
       await sunday.focus();
@@ -94,7 +98,7 @@ try {
 
       await due.fill("2026-12-29");
       await completed.fill("2026-12-31");
-      await kind.selectOption("interval");
+      await selectKind("interval");
       await page.getByLabel("间隔天数").fill("3");
       await values(["2027-01-01","2027-01-04","2027-01-07"]);
       await due.fill("2026-12-28");
@@ -103,7 +107,7 @@ try {
 
       await due.fill("2026-12-29");
       await completed.fill("2026-12-31");
-      await kind.selectOption("afterCompletion");
+      await selectKind("afterCompletion");
       await page.getByLabel("间隔天数").fill("3");
       await values(["2027-01-03","2027-01-06","2027-01-09"]);
       await due.fill("2027-01-10");
@@ -117,7 +121,7 @@ try {
 
       await due.fill("2026-12-29");
       await completed.fill("2026-12-31");
-      await kind.selectOption("interval");
+      await selectKind("interval");
       await page.getByLabel("间隔天数").fill("3");
       await page.getByLabel("结束日期").fill("2027-01-01");
       await values(["2027-01-01"]);

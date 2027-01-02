@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import YunxiaoBrowser from "./YunxiaoBrowser.vue";
+import UiSelect from "./UiSelect.vue";
 import { browserNames, refreshBrowser, useYunxiaoBrowser, selectedKey } from "./yunxiaoBrowser";
 import { localDay } from "./tasks";
 import { useChromeAccess } from "./useChromeAccess";
@@ -27,6 +28,10 @@ const choiceTitle = computed(() => {
   if (windows.value?.partial) return "请选择一个已匹配的标签";
   return choosingTab.value ? `多个标签打开了同一${itemType.value}，请选择一个` : "多个窗口已打开云效，请选择一个";
 });
+const windowOptions = computed(() => [
+  { value: -1, disabled: true, label: choosingTab.value ? "选择已有标签" : `选择 ${browserLabel.value} 窗口` },
+  ...(windows.value?.windows ?? []).map((win, index) => ({ value: index, label: choiceLabel(win) })),
+]);
 const panel = ref<HTMLElement>();
 const reading = ref(false);
 const error = ref("");
@@ -252,12 +257,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
       <div v-else-if="soleMatch">{{ choiceLabel(soleMatch) }}</div>
       <template v-else>
         <label for="yunxiao-window">{{ choiceTitle }}</label>
-        <select id="yunxiao-window" v-model="selected" :disabled="unavailable">
-          <option disabled :value="-1">{{ choosingTab ? "选择已有标签" : `选择 ${browserLabel} 窗口` }}</option>
-          <option v-for="(win, index) in windows.windows" :key="index" :value="index">
-            {{ choiceLabel(win) }}
-          </option>
-        </select>
+        <UiSelect id="yunxiao-window" v-model="selected" :label="choiceTitle" :options="windowOptions" :disabled="unavailable" />
       </template>
       <p v-if="windows.partial">只读已匹配的标签，不会新开页面或更新云效。</p>
       <p v-else-if="choosingTab">只预览所选标签，不会新开页面或更新云效。</p>
@@ -294,8 +294,8 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
 </template>
 
 <style scoped>
-.bug { display:grid; grid-template-columns:minmax(0,1fr); flex:none; gap:6px; padding:12px; font-size:13px; border-radius:14px; background:var(--field); overflow-wrap:anywhere; }
-.bug.inline { grid-column:1/-1; padding:2px 5px; background:transparent; }
+.bug { display:grid; grid-template-columns:minmax(0,1fr); flex:none; gap:6px; padding:10px 4px 4px; font-size:13px; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.bug.inline { grid-column:1/-1; padding:2px 5px; border:0; }
 .inline h3 { font-size:13px; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .bug header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .segments { width:122px; }
@@ -305,12 +305,11 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
 .settings { justify-self:start; background:var(--soft); }
 .targets { display:grid; gap:4px; max-height:92px; overflow:auto; }
 .targets button { padding:6px; min-height:32px; text-align:left; background:var(--soft); color:var(--brand-ink); font:inherit; }
-.bug select { box-sizing:border-box; width:100%; min-width:0; min-height:34px; border-radius:9px;
-  color:var(--text); background-color:var(--soft); font:inherit; padding:5px 8px; text-overflow:ellipsis; }
+.bug .select-trigger { width:100%; min-height:34px; font:inherit; }
 .bug h3, .bug p { margin:0; line-height:1.5; }
 .bug-heading { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:4px; }
 .bug-heading small { font-size:12px; color:var(--muted); }
-.bug h3 { font-size:15px; }
+.bug h3 { font-size:14px; }
 .bug h3 span { color:var(--brand-ink); }
 .bug p { color:var(--muted); }
 .dates p { color:var(--text); }
@@ -321,7 +320,7 @@ defineExpose({ read, readPaste, reading, access, discard, retainLink, choosingWi
 .choices button:not(.primary) { background:var(--soft); }
 @media(max-width:480px) {
   .bug header { gap:4px; }
-  .bug { font-size:12px; padding:10px; }
+  .bug { font-size:12px; padding-top:8px; }
   .choices button { flex:auto; padding-inline:4px; }
 }
 </style>

@@ -248,7 +248,7 @@ function confirm(revision: string | null, runNow = false) {
 .offset { justify-content: flex-end; }
 .offset input { width: 93px; }
 .jump { padding: 4px; color: var(--brand-ink); font-size: 12px; }
-.subject { color: var(--brand-ink); }
+.subject { color: var(--muted); }
 .steps { display: grid; gap: 9px; grid-template-columns: minmax(0, 1fr); }
 .add { flex: none; color: var(--brand-ink); }
 </style>

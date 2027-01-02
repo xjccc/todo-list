@@ -90,22 +90,21 @@ watch([() => props.preview, () => props.current, () => props.busy], () => {
 
 <style scoped>
 dialog {
-  overflow:hidden;
-  width: min(300px, 92vw); padding: 20px 16px 16px; max-height: calc(100vh - 20px);
+  overflow: hidden;
+  width: min(300px, 92vw); padding: 16px;
   background: var(--surface); color: var(--text); border: 1px solid var(--outline);
-  border-radius: 18px; box-shadow: var(--shadow); text-align: center; font-size: 13px;
+  border-radius: var(--radius-panel); box-shadow: var(--shadow); text-align: center; font-size: 13px;
 }
 dialog[open] { display:flex; flex-direction:column; }
 .dialog-content { min-height:0; overflow-y:auto; }
-dialog::backdrop { background: rgb(10 22 35 / .28); }
-h2 { font-size: 17px; margin: 0 0 12px; }
+h2 { font-size: 16px; margin: 0 0 12px; }
 p { margin: 0; line-height: 1.55; }
 .warning { color: var(--warning); margin: 0 0 12px; }
-.caution { text-align: left; padding: 10px 12px; margin-top: 14px; border-radius: 10px; color: var(--warning); background: var(--warning-surface); }
+.caution { text-align: left; padding: 10px 12px; margin-top: 14px; border-radius: var(--radius-group); color: var(--warning); background: var(--warning-surface); }
 .restore-actions { color: var(--warning); margin-top: 6px; }
 .preview-summary { text-align: left; margin-top: 12px; overflow-wrap: anywhere; }
 .counts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin:0 0 10px; }
-.counts > div { padding:8px; background:var(--soft); border-radius:8px; }
+.counts > div { padding:8px; background:var(--soft); border-radius:var(--radius-group); }
 .counts dt { color:var(--muted); font-size:12px; }
 .counts dd { margin:3px 0 0; font-weight:550; }
 .difference { display:grid; gap:8px; }
@@ -118,10 +117,10 @@ p { margin: 0; line-height: 1.55; }
 label { display: flex; align-items: center; gap: 10px; padding: 10px 6px; border-top: 1px solid var(--line); cursor: pointer; }
 label:hover { background: var(--hover); }
 input { margin: 0; width: 16px; height: 16px; }
-small { margin-left: auto; padding: 3px 8px; color: var(--muted); background: var(--soft); border-radius: 7px; font-size: 12px; }
-input:checked ~ small { color: var(--accent); background: var(--tint); }
-footer { display: flex; flex-shrink:0; gap: 10px; margin-top: 20px; }
-button { flex: 1; min-height: 36px; font-weight: 550; }
+small { margin-left: auto; color: var(--muted); font-size: 12px; }
+input:checked ~ small { color: var(--accent); font-weight: 600; }
+footer { display: flex; flex-shrink: 0; gap: 8px; margin-top: 16px; }
+button { flex: 1; min-height: 34px; font-weight: 550; }
 button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 @media (max-height:480px) {
   .warning { display:none; }

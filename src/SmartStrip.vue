@@ -18,12 +18,13 @@ const summary = computed(()=>{
   if(s?.hint) parts.push(s.hint);
   return parts.join(" · ");
 });
-const reviewable = computed(()=>props.preview && (summary.value || props.smart.generated || props.smart.edited));
+const reviewable = computed(()=>props.preview && (summary.value || props.smart.generated || props.smart.edited || props.smart.needsBoundaryReview));
 const reviewNotice = computed(() => {
   const review = props.smart.reviewing;
   if (!review) return "";
   if (review.day !== props.today) return "日期已变化，请确认草稿中的日期和时间。";
   if (review.fromAI && !props.smart.generated) return "识别设置已变化或暂不可用，请核对保留的草稿。";
+  if (props.smart.needsBoundaryReview) return "时间与标题连在一起，请核对这两项后再保存。";
   return "";
 });
 </script>
@@ -39,11 +40,17 @@ const reviewNotice = computed(() => {
       <span :title="smart.prefs?.providerLabel">{{ smart.prefs?.providerLabel }} · 可能收费</span>
     </div>
     <p v-if="smart.warning" role="alert">{{smart.warning}}</p>
+    <template v-if="smart.needsBoundaryReview && !smart.busy">
+      <div class="line boundary-review">
+        <span role="status" class="boundary-hint">时间与标题连续，请核对</span>
+        <button class="send" type="button" :disabled="disabled" @click="smart.confirmBoundary();emit('focus')">确认解析</button>
+      </div>
+    </template>
     <template v-if="reviewable && preview">
       <div class="line">
         <button type="button" class="review" :disabled="disabled" aria-label="核对识别结果" @click="smart.inspect(preview)">
-          <UiIcon name="orbit" :size="15" /><b>{{smart.edited?'已调整':smart.generated?'AI 建议':'已识别'}}</b>
-          <span :title="summary">{{summary || '查看详情'}}</span><UiIcon name="chevron-right" :size="13" />
+          <UiIcon name="orbit" :size="15" /><b>{{smart.needsBoundaryReview?'待核对':smart.edited?'已调整':smart.generated?'AI 建议':'已识别'}}</b>
+          <span :title="summary">{{summary || (smart.needsBoundaryReview ? '修改时间和标题' : '查看详情')}}</span><UiIcon name="chevron-right" :size="13" />
         </button>
         <button v-if="smart.generated || smart.edited" type="button" :disabled="disabled" @click="smart.skip();emit('focus')">撤回</button>
       </div>
@@ -70,5 +77,6 @@ button{flex:none;padding:4px 7px;min-height:27px;font-size:12px;}
 .review{flex:1;color:var(--brand-ink);text-align:left;background:var(--brand-soft);}
 .review b{font-weight:550;white-space:nowrap;}
 .send{color:var(--brand-ink);background:var(--brand-soft);font-weight:550;}
+.boundary-hint{white-space:normal;overflow-wrap:anywhere;}
 p{margin:0;padding:0 5px;overflow-wrap:anywhere;max-height:3.1em;overflow:auto;}
 </style>

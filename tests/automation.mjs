@@ -13,7 +13,9 @@ const tasks = [{id:"local",title:"BMS 联调",dueDate:"2026-12-29",dueTime:"00:1
 const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
 assert.equal(config.app.windows.find(win => win.label === "main").acceptFirstMouse, true);
 // A Vue hot reload remounts the dialog and discards the preview under test.
-const server = await createServer({ server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false}, logLevel:"error" });
+// This suite runs alongside the main and quick-entry windows. Keep Vite's
+// dependency prebundling independent from their dev servers.
+const server = await createServer({ cacheDir: "node_modules/.vite-automation", server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false}, logLevel:"error" });
 let browser;
 
 function installAutomation() {

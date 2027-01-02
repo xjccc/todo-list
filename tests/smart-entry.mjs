@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { checkChecklistIme } from "./checklist-ime.mjs";
 import { localEntry, quickTimes } from "../src/entryRules.ts";
 import { reminderHint, sceneIcon } from "../src/intent.ts";
 
@@ -382,6 +383,16 @@ try {
     assert.deepEqual(Object.keys((await calls())[0]).sort(),["approved","profileRevision","requestId","revision","text"]);
     await shot("result");
     await btn("核对识别结果").click();
+    const checklistDialog=page.getByRole("dialog",{name:"核对识别结果"});
+    const beforeChecklist=await page.evaluate(()=>window.todoFixture.calls.length);
+    await checkChecklistIme(page,checklistDialog,quick?"review-quick":"review-main");
+    await checklistDialog.getByRole("button",{name:"添加步骤",exact:true}).click();
+    await checklistDialog.getByLabel("准备事项 3",{exact:true}).fill("取消前未保存的准备事项");
+    await checklistDialog.getByRole("button",{name:"取消",exact:true}).click();
+    await checklistDialog.waitFor({state:"detached"});
+    assert.equal(await page.evaluate(()=>window.todoFixture.calls.length),beforeChecklist,"cancel recognition checklist must not write");
+    await btn("核对识别结果").click();
+    assert.equal(await checklistDialog.getByLabel("准备事项 3",{exact:true}).count(),0,"cancelled draft must not survive reopen");
     await page.getByLabel("准备事项 1",{exact:true}).fill("准备签字材料");
     await shot("review");
     await btn("应用到草稿").click();

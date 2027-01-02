@@ -14,6 +14,7 @@ import { getBatchPaste } from "./quickDeadline";
 import { alarmLabel, sceneIcon, taskIcon } from "./intent";
 import BatchPreview from "./BatchPreview.vue";
 import { isCompositionKey, localDay, localTime, operationId, shortDateLabel, validCalendarDate, validDeadline, type Deadline, type NewTask, type Task } from "./tasks";
+import { hasTimedDeadline } from "./reminderStatus";
 import QuickTimes from "./QuickTimes.vue";
 import QuickLink from "./QuickLink.vue";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
@@ -74,6 +75,7 @@ const smart = useEntry(draft,composing,keepOriginal,()=>clock.value,
   ()=>creating.value && !looksLikeLink(draft.value) && !manual.value && !chosenLead.value && !busy.value && !batchText.value);
 const detected = computed(()=>bugUrl.value || linkUrl.value || linkHint.value ? null : smart.entry);
 const newTitle = computed(() => detected.value?.title ?? draft.value.trim());
+const searchTitle = computed(() => smart.needsBoundaryReview ? draft.value.trim() : newTitle.value);
 const manual = ref<{dueDate:string;dueTime:string} | null>(null);
 const deadlineFields = computed(() => edit.value ?? manual.value);
 const newDeadline = computed(() => {
@@ -102,7 +104,7 @@ const previewEntry = computed<Entry|null>(()=>detected.value && ({
   ...detected.value,dueDate:newDeadline.value.dueDate || null, dueTime:newDeadline.value.dueTime || null,
   schedule:scheduleFor(detected.value,remindBefore.value),
 }));
-const duplicate = computed(()=> (detected.value || manual.value)
+const duplicate = computed(()=> !smart.needsBoundaryReview && (detected.value || manual.value)
   ? duplicateOf(matches.value, newTitle.value) : undefined);
 function editEntry(value: Entry) {
   manual.value = null;
@@ -143,6 +145,20 @@ watch(creating, (visible, _, onCleanup) => {
 const narrow = window.matchMedia("(max-width: 480px)");
 const stacked = ref(narrow.matches);
 const heldLink = "已保留当前输入。请先处理草稿，再从主窗口带入链接。";
+type QuickAppearance = {
+  material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
+  theme: "system" | "light" | "dark";
+  surface: "system" | "dense" | "opaque";
+  remindersEnabled?: boolean;
+};
+const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
+const appearance=ref<QuickAppearance>(fallbackAppearance);
+const reminderOff = computed(() => {
+  if (appearance.value.remindersEnabled !== false || pending.value || composing.value || batchText.value) return false;
+  if (edit.value) return !edit.value.completed && hasTimedDeadline(edit.value);
+  // An existing advance-reminder label already includes the disabled state.
+  return creating.value && !alarm.value && hasTimedDeadline(newDeadline.value);
+});
 const expandedHeight = computed(() => {
   if (batchText.value || smart.reviewing || notice.value === heldLink) return 366;
   if (pending.value?.kind === "bug" && issue.value) return 186;
@@ -165,18 +181,19 @@ const expandedHeight = computed(() => {
   }
   if (edit.value) {
     const editorHeight = stacked.value ? 224 : 238;
-    return issue.value ? editorHeight + 90 : editorHeight;
+    return issue.value ? editorHeight + 90 : editorHeight + (reminderOff.value ? 40 : 0);
   }
   if (!creating.value) return null;
   // Plain input stays in the native bar. Only previews, fields and results add height.
   const results = showingResults.value ? 51 * (matches.value.length + 1) : 0;
   const timing = manual.value ? 89 : detected.value ? 42 : 0;
   const reminder = (remindBefore.value || offeredLead.value) && (stacked.value || manual.value) ? 32 : 0;
-  const message = issue.value || searchIssue.value ? 72 : notice.value ? 40 : 0;
+  const message = issue.value || searchIssue.value ? 72 : (notice.value || reminderOff.value) ? 40 : 0;
   const recognition = smart.canRequest || smart.warning || duplicate.value || smart.edited || detected.value?.schedule?.checklist ||
     detected.value?.schedule?.repeat || detected.value?.schedule?.waitingUntil;
   const extra = (linkHint.value ? 62 : 0) + timing + results + reminder + message + (recognition ? (duplicate.value ? 86 : 46) : 0)
-    + (smart.warning || previewEntry.value?.note ? 43 : 0);
+    + (smart.warning || previewEntry.value?.note ? 43 : 0)
+    + (smart.needsBoundaryReview ? 95 : 0);
   return extra ? (stacked.value ? 76 : 88) + extra : null;
 });
 function updateWidth() { stacked.value = narrow.matches; }
@@ -248,7 +265,7 @@ function resetSearch(){
 }
 async function search(){
   resetSearch();
-  const query=newTitle.value, sequence=querySequence;
+  const query=searchTitle.value, sequence=querySequence;
   if(!query||bugUrl.value||linkUrl.value||batchText.value||busy.value||edit.value||pending.value||composing.value||Array.from(query).length>2000)return;
   searching.value=true;
   try{
@@ -279,14 +296,14 @@ watch(draft, (value, previous) => {
   }
   void search();
 }, {flush:"sync"});
-watch(newTitle, () => {
+watch(searchTitle, () => {
   cancelEarlyEnter();
   if (creating.value && !composing.value) void search();
 }, {flush:"sync"});
 function beginEdit(task:Task){
   if(busy.value||pending.value||composing.value)return;
   const query=matchedQuery;
-  if (!query || query !== newTitle.value || !matches.value.some(row=>row.id===task.id)) return;
+  if (!query || query !== searchTitle.value || !matches.value.some(row=>row.id===task.id)) return;
   smart.suspend();
   resetSearch();
   edit.value={expected:task,title:task.title,dueDate:task.dueDate??"",dueTime:task.dueTime??"",completed:task.completed,query};
@@ -307,14 +324,6 @@ function activate(){
   if(task)beginEdit(task);else void add();
 }
 
-type QuickAppearance = {
-  material: "opaque" | "liquidGlass" | "vibrancy" | "mica";
-  theme: "system" | "light" | "dark";
-  surface: "system" | "dense" | "opaque";
-  remindersEnabled?: boolean;
-};
-const fallbackAppearance: QuickAppearance = { material: "opaque", theme: "system", surface: "opaque" };
-const appearance=ref<QuickAppearance>(fallbackAppearance);
 let appearanceRequest=0;
 let closed=false;
 const unlisteners:UnlistenFn[]=[];
@@ -327,6 +336,7 @@ function focusInput() {
 }
 async function refreshAppearance(){
   const sequence=++appearanceRequest;
+  appearance.value={...appearance.value,remindersEnabled:undefined};
   try{
     const value=await invoke<QuickAppearance>("quick_entry_appearance");
     if(closed||sequence!==appearanceRequest)return;
@@ -423,13 +433,17 @@ function addBatch(items: NewTask[]) {
 }
 async function add(merge?: Task){
   if(busy.value||composing.value||pending.value||batchText.value||smart.busy||smart.reviewing)return;
-  smart.suspend();
   clock.value = new Date();
+  const { dueDate, dueTime } = newDeadline.value;
+  if (manual.value && !validateFields(dueDate, dueTime)) return;
+  if (smart.needsBoundaryReview && previewEntry.value) {
+    smart.inspect(previewEntry.value);
+    return;
+  }
+  smart.suspend();
   const title=newTitle.value;
   if(!title)return;
   if(Array.from(title).length>2000){issue.value="待办不能超过 2000 个字符";return;}
-  const { dueDate, dueTime } = newDeadline.value;
-  if (manual.value && !validateFields(dueDate, dueTime)) return;
   const schedule=scheduleFor(detected.value,remindBefore.value);
   const item:NewTask={id:operationId(),title,dueDate:dueDate||null,dueTime:dueTime||null,...(schedule?{schedule}:{})};
   if (merge) return submitNew({operationId:operationId(),day:today.value,merge:{expected:merge,item}});
@@ -751,6 +765,9 @@ onBeforeUnmount(()=>{
       <UiIcon name="circle-alert" :size="18" /><span>{{issue||searchIssue}}</span>
     </p>
     <p v-else-if="notice" id="quick-info" role="status">{{notice}}</p>
+    <p v-else-if="reminderOff" id="quick-info" class="reminder-off" role="status">
+      <UiIcon name="bell" :size="16" />到期提醒未开启
+    </p>
     <p v-else id="quick-info" class="sr-only" role="status">
       {{searching?"搜索中…":edit?"仅保存后生效":showingResults?"上下键选择，Enter 打开所选项":"新建默认今天"}}
     </p>
@@ -949,6 +966,7 @@ onBeforeUnmount(()=>{
 .quick p { margin:0; overflow-wrap:anywhere; font-size:13px; line-height:1.5; }
 .error { display:flex; gap:7px; min-height:32px; overflow:auto; border-radius:10px; padding:6px 8px; color:var(--danger); background:var(--error-surface); }
 .error.warning { color:var(--warning); background:var(--warning-surface); }
+.reminder-off { display:flex; align-items:center; gap:6px; color:var(--warning); }
 .error span { min-width:0; }
 
 @media(max-width:480px) {

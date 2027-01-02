@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { installDesktopFixture } from "./desktop-fixture.mjs";
+import { checkChecklistIme } from "./checklist-ime.mjs";
+import { verifyBatchList } from "./batch-list-ui.mjs";
 import { alarmLabel, reminderHint, sceneIcon, suggestedLead } from "../src/intent.ts";
 import { advanceTime, countdown, focusedTasks, unfinished } from "../src/tasks.ts";
 
@@ -300,6 +302,19 @@ async function exercise(material,colorScheme,width) {
   const dialog=page.getByRole("dialog",{name:"安排任务"});
   const step=page.getByLabel("准备事项 1",{exact:true});
   await click("查看安排：出发");
+  const beforeChecklist=await writes();
+  for (const checklistWidth of [320,540]) {
+    await page.setViewportSize({width:checklistWidth,height:460});
+    await checkChecklistIme(page,dialog,"schedule-"+colorScheme+"-"+checklistWidth);
+  }
+  await page.setViewportSize({width,height:460});
+  await click("添加步骤");
+  await step.fill("取消前未保存的准备事项");
+  await click("取消");
+  await dialog.waitFor({state:"detached"});
+  assert.equal(await writes(),beforeChecklist,"cancel checklist edits must not write");
+  assert.equal((await data()).find(t=>t.title==="出发").schedule.checklist,undefined);
+  await click("查看安排：出发");
   await click("添加步骤");
   await step.fill("带证件");
   await click("保存安排");
@@ -352,11 +367,157 @@ async function exercise(material,colorScheme,width) {
   console.log("PASS: daily planning, batch retry, focus, follow-up, countdown & recurrence",material,colorScheme,width);
 }
 
+// Pin the current day's visible highlights in the same keyed list. All other
+// tasks keep their original deadline order, including the floating window.
+async function exercisePinnedFocus(material,colorScheme,width) {
+  const local = "2026-12-26T15:59:00Z"; // 23:59 in Asia/Shanghai.
+  const seed = Array.from({length:20}, (_,i) => ({
+    id:"pin-"+(i+1), title:"合成待办 "+(i+1), dueDate:i<17?"2026-12-24":day,
+    dueTime:i<17?null:"18:00", completed:false, createdOrder:i+1, priority:"normal",
+    ...([8,14,19].includes(i)?{schedule:{focusDate:day}}:{}),
+  })).reverse();
+  const page=await browser.newPage({viewport:{width,height:460},timezoneId:"Asia/Shanghai",colorScheme});
+  const errors=[];
+  page.on("pageerror",error=>errors.push(error.message));
+  await page.clock.setFixedTime(new Date(local));
+  await page.addInitScript(installDesktopFixture,{tasks:seed,material});
+  await page.goto(server.resolvedUrls.local[0]);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const list=page.locator(".list-area > .task-list");
+  const row=id=>list.locator('[data-task-id="'+id+'"]');
+  const header=()=>page.locator(".today-focus-heading");
+  const tasks=()=>page.evaluate(()=>window.todoFixture.tasks);
+  const writes=()=>page.evaluate(()=>window.todoFixture.calls.length);
+  async function verify(dayValue,time,view="today") {
+    const sorted=unfinished(await tasks(),dayValue,view,time);
+    const expected=view==="today"?[
+      ...sorted.filter(task=>task.schedule?.focusDate===dayValue),
+      ...sorted.filter(task=>task.schedule?.focusDate!==dayValue),
+    ]:sorted;
+    const ids=expected.map(task=>task.id);
+    await page.waitForFunction(ids=>JSON.stringify([...document.querySelectorAll(".list-area > .task-list > .task-row")].map(row=>row.dataset.taskId))===JSON.stringify(ids),ids,{timeout:5000});
+    const count=view==="today"?sorted.filter(task=>task.schedule?.focusDate===dayValue).length:0;
+    if(count) await page.getByRole("heading",{name:"今日重点 "+count+"/3",exact:true}).waitFor();
+    else assert.equal(await header().count(),0);
+    const separator=list.locator(".after-today-focus");
+    assert.equal(await separator.count(),count > 0 && count < expected.length ? 1 : 0);
+    if(count > 0 && count < expected.length) assert.equal(await separator.getAttribute("data-task-id"),ids[count]);
+    assert.equal(new Set(ids).size,expected.length);
+    assert.deepEqual(await list.locator(".task-row").evaluateAll(rows=>rows.map(row=>row.dataset.taskId)),ids);
+  }
+  await button("今天 20").waitFor();
+  await verify(day,"23:59","all");
+  assert.equal(await writes(),0);
+  await button("今天 20").click();
+  await verify(day,"23:59");
+  assert.deepEqual(await list.locator(".task-row").evaluateAll(rows=>rows.slice(0,3).map(row=>row.dataset.taskId)),["pin-9","pin-15","pin-20"]);
+  assert.equal(await writes(),0);
+  assert.ok(await page.locator(".todo").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  // The existing narrow-layout tab contract must actually hide its icons:
+  // double-digit counts otherwise overlap neighbouring view labels.
+  assert.ok(await page.locator(".tabs button .ui-icon").evaluateAll(icons=>icons.every(icon=>getComputedStyle(icon).display==="none")));
+  assert.ok(await page.locator(".tabs button").evaluateAll(buttons=>buttons.every(button=>button.scrollWidth<=button.clientWidth+1)));
+
+  if(process.env.TODO_SHOTS) await page.screenshot({path:process.env.TODO_SHOTS+"/"+material+"-today-priority.png"});
+
+  // Focus remains on the same actionable star after its row moves.
+  const unstar=button("取消今日重点：合成待办 9");
+  await unstar.focus();
+  await unstar.press("Space");
+  await button("设为今日重点：合成待办 9").waitFor();
+  await verify(day,"23:59");
+  assert.ok(await button("设为今日重点：合成待办 9").evaluate(el=>el===document.activeElement),"Keyboard focus must survive unpinning");
+  const star=button("设为今日重点：合成待办 9");
+  await star.press("Space");
+  await button("取消今日重点：合成待办 9").waitFor();
+  await verify(day,"23:59");
+  assert.ok(await button("取消今日重点：合成待办 9").evaluate(el=>el===document.activeElement),"Keyboard focus must survive pinning");
+  assert.equal(await writes(),2);
+
+  // Completing and scheduling a highlighted task for later exclude it from
+  // Today's pinned group, without changing other tasks' relative order.
+  await row("pin-9").getByRole("checkbox").click();
+  await button("今天 19").waitFor();
+  await verify(day,"23:59");
+  await button("任务操作：合成待办 15").click();
+  await button("计划与提醒…").click();
+  await page.getByLabel("等待跟进",{exact:true}).fill(next+"T00:30");
+  await button("保存安排").click();
+  await button("今天 18").waitFor();
+  await verify(day,"23:59");
+
+  // Rollover updates eligibility and pin count. Editing remains a single
+  // component even though its visible position changes.
+  await button("修改：合成待办 20").click();
+  const editor=row("pin-20").getByRole("textbox",{name:"修改任务标题"});
+  await editor.fill("跨午夜未提交草稿");
+  await editor.evaluate(el=>el.setSelectionRange(1,4));
+  const before=await writes();
+  await page.clock.setFixedTime(new Date("2026-12-26T16:00:00Z"));
+  await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+  await verify(next,"00:00");
+  await editor.waitFor();
+  assert.equal(await editor.inputValue(),"跨午夜未提交草稿");
+  assert.deepEqual(await editor.evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd]),[true,1,4]);
+  assert.equal(await writes(),before,"Reordering must not silently commit the draft");
+  await editor.press("Enter");
+  await button("修改：跨午夜未提交草稿").waitFor();
+  assert.equal((await tasks()).find(task=>task.id==="pin-20").title,"跨午夜未提交草稿");
+
+  await button("跟进 1").click();
+  await verify(next,"00:00","waiting");
+  await button("全部 19").click();
+  await verify(next,"00:00","all");
+
+  // A task included only through its star must stop belonging to Today when
+  // the date rolls over. Keep its active editor temporarily, not its old star
+  // or count, and let an explicit save remove the now-ineligible row.
+  await row("pin-2").getByRole("button",{name:/^调整日期/}).click();
+  await button("清除日期").click();
+  await button("设为今日重点：合成待办 2").click();
+  await button("今天 18").click();
+  await verify(next,"00:00");
+  await button("修改：合成待办 2").click();
+  const undatedEditor=row("pin-2").getByRole("textbox",{name:"修改任务标题"});
+  await undatedEditor.fill("过期重点的未提交草稿");
+  await undatedEditor.evaluate(el=>el.setSelectionRange(2,5));
+  const beforeExpiry=await writes();
+  await page.clock.setFixedTime(new Date("2026-12-27T16:00:00Z"));
+  await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+  await button("今天 18").waitFor();
+  await header().waitFor({state:"detached"});
+  assert.equal(await undatedEditor.inputValue(),"过期重点的未提交草稿");
+  assert.deepEqual(await undatedEditor.evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd]),[true,2,5]);
+  assert.equal(await writes(),beforeExpiry);
+  await undatedEditor.press("Enter");
+  await row("pin-2").waitFor({state:"detached"});
+  assert.equal((await tasks()).find(task=>task.id==="pin-2").title,"过期重点的未提交草稿");
+  await verify("2026-12-28","00:00");
+  assert.equal(await writes(),beforeExpiry+1);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log("PASS: today pinned focus order, keyboard, rollover & draft",material,colorScheme,width);
+}
+
 try {
   await server.listen();
   browser = await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE || undefined});
   await exercise("liquidGlass","light",360);
   await exercise("mica","dark",320);
+  await exercisePinnedFocus("liquidGlass","light",360);
+  await exercisePinnedFocus("mica","dark",320);
+  for (const colorScheme of ["light","dark"]) for (const width of [320,540]) {
+    const page = await browser.newPage({viewport:{width,height:460},timezoneId:"Asia/Shanghai",colorScheme});
+    const errors=[];
+    page.on("pageerror",error=>errors.push(error.message));
+    await page.route("**/*",route=>route.request().url().startsWith("http://127.0.0.1:")?route.continue():route.abort());
+    await page.clock.setFixedTime(new Date("2026-12-31T15:58:00Z"));
+    await page.addInitScript(installDesktopFixture,{tasks:[],material:colorScheme==="light"?"liquidGlass":"mica"});
+    await page.goto(server.resolvedUrls.local[0]);
+    await verifyBatchList(page,"main");
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
 } finally {
   await browser?.close();
   await server.close();

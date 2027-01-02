@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { Deadline, Priority, Task } from "./tasks";
+import type { EditCheckboxActivation, PrepareTitleEdit, TitleEdit } from "./taskTitleEdit";
 import { advanceTime, countdown, isCompositionKey, priorityLabels, repeatLabel, shortDateLabel, waiting } from "./tasks";
 import { openLink, taskLink } from "./taskLink";
 import { taskIcon } from "./intent";
+import { hasReminderTime, hasTimedDeadline } from "./reminderStatus";
 import DateControl from "./DateControl.vue";
 import FocusTitle from "./FocusTitle.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
@@ -22,10 +24,10 @@ const props = defineProps<{
   remindersOn?: boolean | null;
 }>();
 const emit = defineEmits<{
-  editing: [active: boolean];
+  editing: [prepare: PrepareTitleEdit | null];
   rename: [expected: Task, title: string, finish: () => void];
   reschedule: [deadline: Deadline];
-  complete: [completed: boolean];
+  complete: [completed: boolean, activation?: EditCheckboxActivation];
   remove: [expected: Task];
   priority: [priority: Priority];
   highlight: [];
@@ -68,7 +70,7 @@ const summaryIcon = computed(() => {
   const { waitingUntil, remindBefore, repeat } = props.task.schedule ?? {};
   if (waitingUntil) return "follow";
   if (props.upcoming && countdown(props.task, props.today, props.now)) return "timer";
-  if (props.snooze || remindBefore) return "bell";
+  if (props.snooze || remindBefore || (props.remindersOn === false && hasTimedDeadline(props.task))) return "bell";
   if (repeat) return "repeat";
   return "calendar-check";
 });
@@ -95,7 +97,7 @@ const summary = computed(() => {
     if (at && at >= today + " " + now && (!waitingUntil || waitingUntil < at)) details.push(at.replace(today + " ", "") + " 提醒");
   }
   if (repeat && !compact) details.push(repeatLabel(repeat));
-  if (props.remindersOn === false && (waitingUntil || remindBefore || snooze)) details.push("提醒已关闭");
+  if (props.remindersOn === false && (hasReminderTime(task) || snooze)) details.push("提醒已关闭");
   return details.join(" · ");
 });
 
@@ -114,6 +116,13 @@ function rememberTrigger(saved: () => boolean) {
 function reschedule(deadline: Deadline) {
   rememberTrigger(() => props.task.dueDate === deadline.dueDate && (props.task.dueTime ?? null) === deadline.dueTime);
   emit("reschedule", deadline);
+}
+function toggleHighlight() {
+  const expected = highlighted.value ? undefined : props.today;
+  rememberTrigger(() => props.task.schedule?.focusDate === expected);
+  emit("highlight");
+  // A full highlight quota has no save or lock transition.
+  if (!props.locked) nextTick(() => { if (!props.locked && pendingFocus) clearPendingFocus(); });
 }
 function navigateMenu(event: KeyboardEvent) {
   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
@@ -154,10 +163,27 @@ watch(() => props.locked, locked => {
   }
 }, { flush: "post" });
 
+// A new calendar day can move an edited row within Today's keyed list.
+// DOM moves can fire blur even though the person has not ended the edit.
+let dayReordering = false;
+watch(() => props.today, () => {
+  const target = editor.value;
+  if (!target || document.activeElement !== target) return;
+  const { selectionStart, selectionEnd, selectionDirection } = target;
+  dayReordering = true;
+  nextTick(() => {
+    dayReordering = false;
+    if (target.isConnected && document.activeElement === document.body && !target.disabled) {
+      target.focus({ preventScroll: true });
+      target.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+    }
+  });
+});
+
 async function startEditing() {
   draft.value = props.task.title;
   editing.value = props.task;
-  emit("editing", true);
+  emit("editing", prepareTitleEdit);
   closeMenu();
   await nextTick();
   editor.value?.focus();
@@ -166,32 +192,121 @@ async function startEditing() {
 
 function finishEditing(focusTitle = false) {
   editing.value = null;
-  emit("editing", false);
+  emit("editing", null);
   saving.value = false;
   if (focusTitle) nextTick(() => titleButton.value?.focus());
 }
 
 onBeforeUnmount(() => {
   if (pendingFocus) clearPendingFocus();
-  if (editing.value) emit("editing", false);
+  clearEditPress();
+  if (editing.value) emit("editing", null);
 });
 
-function save(focusTitle = false) {
-  if (!editing.value || saving.value || composing.value || props.locked) return;
+function prepareTitleEdit(): TitleEdit | null {
+  if (!editing.value || saving.value || composing.value || props.locked) return null;
   const title = draft.value.trim();
-  if (!title || title === editing.value.title) {
-    finishEditing(focusTitle);
+  const expected = editing.value;
+  if (title && title !== expected.title) saving.value = true;
+  return { expected, title, finish: () => finishEditing() };
+}
+
+function save(focusTitle = false) {
+  const edit = prepareTitleEdit();
+  if (!edit) return;
+  if (!edit.title || edit.title === edit.expected.title) finishEditing(focusTitle);
+  else emit("rename", edit.expected, edit.title, () => finishEditing(focusTitle));
+}
+
+// Let a real checkbox activation happen before the title editor loses focus.
+// The press itself does not save anything, and a cancelled gesture keeps the draft.
+interface EditPress {
+  pointerId: number;
+  editor: HTMLTextAreaElement;
+  checkbox: HTMLInputElement;
+  listeners: AbortController;
+  released: boolean;
+  cancelled: boolean;
+}
+let editPress: EditPress | null = null;
+
+function clearEditPress() {
+  editPress?.listeners.abort();
+  editPress = null;
+}
+function cancelEditPress(press: EditPress) {
+  press.cancelled = true;
+  press.listeners.abort();
+}
+function keepEditorFocus(event: PointerEvent) {
+  if (!event.isPrimary) {
+    if (editPress) cancelEditPress(editPress);
     return;
   }
-  saving.value = true;
-  emit("rename", editing.value, title, () => finishEditing(focusTitle));
+  clearEditPress();
+  const active = document.activeElement;
+  const checkbox = event.currentTarget;
+  if (props.locked || props.compact || event.button !== 0 || !(checkbox instanceof HTMLInputElement) ||
+      !(active instanceof HTMLTextAreaElement) || !active.classList.contains("task-title-editor")) return;
+  event.preventDefault();
+
+  const press: EditPress = {
+    pointerId: event.pointerId, editor: active, checkbox,
+    listeners: new AbortController(), released: false, cancelled: false,
+  };
+  editPress = press;
+  const options = { signal: press.listeners.signal, capture: true };
+  const cancel = () => cancelEditPress(press);
+  // A touch can retain implicit capture after moving away. Check the physical
+  // hit rather than trusting its event target, including the release.
+  const stillOnCheckbox = (pointer: PointerEvent) =>
+    document.elementFromPoint(pointer.clientX, pointer.clientY) === press.checkbox;
+  document.addEventListener("pointermove", pointer => {
+    if (pointer.pointerId === press.pointerId && !stillOnCheckbox(pointer)) cancel();
+  }, options);
+  document.addEventListener("pointerup", pointer => {
+    if (pointer.pointerId !== press.pointerId) return;
+    press.released = stillOnCheckbox(pointer);
+    press.listeners.abort();
+  }, options);
+  document.addEventListener("pointercancel", pointer => {
+    if (pointer.pointerId === press.pointerId) cancel();
+  }, options);
+  document.addEventListener("pointerdown", pointer => {
+    if (pointer.pointerId !== press.pointerId) cancel();
+  }, options);
+  document.addEventListener("scroll", cancel, options);
+  document.addEventListener("keydown", key => { if (key.key === "Escape") cancel(); }, options);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) cancel(); }, options);
+  window.addEventListener("blur", cancel, { signal: press.listeners.signal });
+}
+function keepEditorMouseFocus(event: MouseEvent) {
+  if (event.button === 0 && editPress?.checkbox === event.currentTarget) event.preventDefault();
+}
+function leaveEditPress(event: PointerEvent) {
+  if (editPress?.pointerId === event.pointerId && !editPress.released) cancelEditPress(editPress);
+}
+let checkboxActivation: EditCheckboxActivation | undefined;
+function checkActivation(event: MouseEvent) {
+  checkboxActivation = undefined;
+  const press = editPress;
+  clearEditPress();
+  // Keyboard and assistive-technology activation do not require a pointer press.
+  if (event.detail && press && (!press.released || press.cancelled ||
+      press.checkbox !== event.currentTarget || !press.editor.isConnected)) {
+    event.preventDefault();
+  } else if (event.detail && press && !event.defaultPrevented) {
+    checkboxActivation = { checkbox: press.checkbox, bounds: press.checkbox.getBoundingClientRect(), at: performance.now() };
+  }
 }
 
 function complete(event: Event) {
   const target = event.target as HTMLInputElement;
   // Keep the native checkbox in its last committed state until SQLite confirms.
   target.checked = props.task.completed;
-  emit("complete", !props.task.completed);
+  const activation = checkboxActivation;
+  checkboxActivation = undefined;
+  emit("complete", !props.task.completed, activation);
 }
 
 function keydown(event: KeyboardEvent) {
@@ -211,13 +326,14 @@ function keydown(event: KeyboardEvent) {
     <div class="task-main" :class="{ starable: canHighlight && !compact }">
       <input :key="checkKey" type="checkbox" class="task-check" :checked="task.completed" :disabled="locked"
         :aria-label="(task.completed ? '恢复：' : '完成：') + task.title"
-        @change="complete" />
+        @pointerdown="keepEditorFocus" @mousedown="keepEditorMouseFocus" @pointerleave="leaveEditPress"
+        @click="checkActivation" @change="complete" />
       <div class="title-cell" :class="{ 'compact-title': compact }">
         <FocusTitle v-if="compact" :title="link?.title ?? task.title" :enabled="!!marqueeTitles" :locked="locked"
           :preview-open="!!previewOpen" @preview="emit('preview', $event)" />
-        <textarea v-else-if="editing" ref="editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
+        <textarea v-else-if="editing" ref="editor" class="task-title-editor" v-model="draft" rows="2" maxlength="2000" aria-label="修改任务标题"
           :disabled="saving || locked" @keydown="keydown" @compositionstart="composing = true"
-          @compositionend="composing = false" @blur="save()" />
+          @compositionend="composing = false" @blur="!dayReordering && save()" />
         <button v-else ref="titleButton" type="button" class="task-title" :disabled="locked"
           :aria-label="'修改：' + task.title" @click="startEditing"><UiIcon v-if="scene" class="task-scene" :name="scene" :size="15"/>{{ link?.title ?? task.title }}<UiIcon
             v-if="task.priority === 'high' || task.priority === 'low'" class="priority-flag"
@@ -227,7 +343,7 @@ function keydown(event: KeyboardEvent) {
         :label="'调整日期 ' + task.title" @change="reschedule" />
       <button v-if="canHighlight && !compact" class="star-task" type="button"
         :aria-label="(highlighted ? '取消今日重点：' : '设为今日重点：') + task.title" :aria-pressed="highlighted"
-        :title="highlighted ? '取消今日重点' : '设为今日重点（最多三项）'" :disabled="locked" @click="emit('highlight')">
+        :title="highlighted ? '取消今日重点' : '设为今日重点（最多三项）'" :disabled="locked" @click="toggleHighlight">
         <UiIcon name="star" :size="17" />
       </button>
       <button ref="menuTrigger" class="more-row" type="button" :aria-label="'任务操作：' + task.title" aria-haspopup="dialog" :aria-expanded="menu"
@@ -235,6 +351,7 @@ function keydown(event: KeyboardEvent) {
         :disabled="locked" @click="menu ? closeMenu() : menu = true"><UiIcon name="ellipsis" :size="20" /></button>
     </div>
     <button v-if="summary" class="schedule-summary" :title="summary" :disabled="locked" :aria-label="'查看安排：'+task.title"
+      :aria-description="summary"
       @click="emit('schedule')"><UiIcon :name="summaryIcon" :size="13"/>{{ summary }}</button>
     <AnchoredPopover v-if="menu && menuTrigger" :anchor="menuTrigger" label="任务选项" :width="deleting ? 246 : 222" @dismiss="closeMenu">
       <div v-if="!deleting" class="task-menu" @keydown="navigateMenu">

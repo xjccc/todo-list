@@ -430,6 +430,157 @@ async function assertCompletedToggleReachable(toggle) {
   }), "已完成入口在 320×148 贴条上无需滚动即可点击");
 }
 
+async function testEditCheckbox() {
+  const page = await browser.newPage({ viewport: { width: 390, height: 540 }, timezoneId: "Asia/Shanghai" });
+  page.setDefaultTimeout(7000);
+  await page.clock.setFixedTime(new Date("2026-12-22T04:00:00Z"));
+  const checklist = [{ text: "筛选照片", done: true }];
+  await page.addInitScript(installDesktopFixture, [
+    { id: "a", title: "整理照片", dueDate: null, completed: false, createdOrder: 1,
+      schedule: { icon: "bell", hint: "整理", checklist } },
+    { id: "b", title: "给相册选封面", dueDate: null, completed: false, createdOrder: 2 },
+    { id: "c", title: "检查相册", dueDate: null, completed: false, createdOrder: 3 },
+  ]);
+  const button = name => page.getByRole("button", { name, exact: true });
+  const editor = page.getByRole("textbox", { name: "修改任务标题" });
+  const calls = () => page.evaluate(() => window.todoFixture.calls.map(({operation}) => [operation.type, operation.id]));
+  const completed = () => page.evaluate(() => window.todoFixture.tasks.filter(t => t.completed).map(t => t.id));
+  async function edit(title = "整理旅行照片", delayed = false) {
+    await page.goto(base);
+    await settled(page);
+    await page.evaluate(hold => {
+      const ipc = window.__TAURI_INTERNALS__;
+      const invoke = ipc.invoke;
+      ipc.invoke = async (command, args) => {
+        if (command !== "mutate_tasks" || args.operation.type !== "rename") return invoke(command, args);
+        if (hold) await new Promise(resolve => { window.releaseRename = resolve; });
+        await invoke(command, args);
+        // Native Rename clears title-derived metadata, not the checklist.
+        const task = window.todoFixture.tasks.find(t => t.id === args.operation.id);
+        delete task.schedule.icon;
+        delete task.schedule.hint;
+        return structuredClone(window.todoFixture.tasks);
+      };
+    }, delayed);
+    await button("修改：整理照片").click();
+    await editor.waitFor();
+    if (title) await editor.fill(title);
+  }
+  async function press(id) {
+    const name = id === "a" ? "完成：整理照片" : "完成：给相册选封面";
+    await page.getByRole("checkbox", { name, exact: true }).hover();
+    // Keep the original coordinates even if blur reflows the list.
+    await page.mouse.down();
+    await sleep(40);
+  }
+  async function releaseRename() {
+    await page.waitForFunction(() => !!window.releaseRename);
+    assert.deepEqual(await calls(), [], "completion must wait for the rename");
+    await page.evaluate(() => window.releaseRename());
+    await settled(page);
+  }
+
+  for (const width of [390, 540]) {
+    await page.setViewportSize({ width, height: 540 });
+    for (const title of ["整理旅行照片", ""]) {
+      for (const id of ["b", "a"]) {
+        const delayed = !!title && width === 540;
+        await edit(title, delayed);
+        await press(id);
+        await page.mouse.up();
+        if (delayed) await releaseRename();
+        await settled(page);
+        const expected = title ? [["rename", "a"]] : [];
+        assert.deepEqual(await calls(), [...expected, ["complete", id]], JSON.stringify({width, title, id}));
+        assert.deepEqual(await completed(), [id]);
+        assert.equal(await page.evaluate(() => window.todoFixture.tasks[0].title), title || "整理照片");
+        if (title) assert.deepEqual(await page.evaluate(() => window.todoFixture.tasks[0].schedule), { checklist });
+        await button("已完成 1").waitFor();
+      }
+    }
+  }
+
+  // The old checkbox's location can belong to the next row immediately
+  // after completion. Consecutive real clicks must not complete that row.
+  for (const separateClicks of [false, true]) {
+    await edit();
+    const box = await page.getByRole("checkbox", { name: "完成：整理照片", exact: true }).boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    if (separateClicks) {
+      // Exercise a second independent native click even if its click count
+      // resets when the original checkbox is replaced.
+      await page.mouse.click(x, y);
+      await page.waitForFunction(() => window.todoFixture.tasks[0].completed);
+      await page.mouse.click(x, y);
+    } else {
+      await page.mouse.dblclick(x, y, { delay: 20 });
+    }
+    await settled(page);
+    assert.deepEqual(await calls(), [["rename", "a"], ["complete", "a"]]);
+    assert.deepEqual(await completed(), ["a"]);
+    // A genuinely different location remains immediately usable.
+    await page.getByRole("checkbox", { name: "完成：检查相册", exact: true }).click();
+    await settled(page);
+    assert.deepEqual(await calls(), [["rename", "a"], ["complete", "a"], ["complete", "c"]]);
+    assert.deepEqual(await completed(), ["a", "c"]);
+  }
+
+  await edit();
+  await press("b");
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  assert.deepEqual(await calls(), []);
+  await editor.dispatchEvent("compositionstart");
+  for (const key of ["Enter", "Escape"]) {
+    await editor.dispatchEvent("keydown", { key, bubbles: true, isComposing: true, keyCode: 229 });
+  }
+  assert.equal(await editor.inputValue(), "整理旅行照片");
+  await editor.dispatchEvent("compositionend");
+  await editor.press("Escape");
+  await button("修改：整理照片").waitFor();
+  assert.deepEqual(await calls(), []);
+
+  await edit("整理旅行照片", true);
+  await press("b");
+  await page.mouse.up();
+  await page.waitForFunction(() => !!window.releaseRename);
+  await page.keyboard.press("Escape");
+  await releaseRename();
+  assert.deepEqual(await calls(), [["rename", "a"]]);
+  assert.deepEqual(await completed(), []);
+
+  // Same ID and title, but the target has changed in the returned snapshot.
+  await edit("整理旅行照片", true);
+  await press("b");
+  await page.mouse.up();
+  await page.evaluate(() => { window.todoFixture.tasks[1].priority = "high"; });
+  await releaseRename();
+  assert.deepEqual(await calls(), [["rename", "a"]]);
+  assert.deepEqual(await completed(), []);
+
+  await edit();
+  await page.evaluate(() => { window.todoFixture.tasks[0].title = "其他窗口的修改"; });
+  await press("b");
+  await page.mouse.up();
+  await button("保留当前标题").click();
+  await settled(page);
+  assert.deepEqual(await calls(), [["rename", "a"]]);
+  assert.deepEqual(await completed(), []);
+
+  // A lost reply authorizes retry of the rename receipt only, not a later tick.
+  await edit();
+  await page.evaluate(() => { window.todoFixture.failAfterCommit = true; });
+  await press("b");
+  await page.mouse.up();
+  await button("重试保存").click();
+  await settled(page);
+  assert.deepEqual(await calls(), [["rename", "a"], ["rename", "a"]]);
+  assert.equal(await page.evaluate(() => new Set(window.todoFixture.calls.map(c => c.operationId)).size), 1);
+  assert.deepEqual(await completed(), []);
+  await page.close();
+  console.log("PASS: edit then check once, preserving cancellation, IME, conflicts and rename-only retry.");
+}
+
 async function testRealWindowFeedback() {
   const page=await browser.newPage({viewport:{width:360,height:460},colorScheme:"light",timezoneId:"Asia/Shanghai"});
   await page.addInitScript(installDesktopFixture,{material:"liquidGlass",tasks:[
@@ -1118,7 +1269,7 @@ async function testSmartRecognition() {
   assert.equal(await page.getByLabel("截止时间",{exact:true}).first().inputValue(),"10:00");
   await page.getByLabel("步骤 1").fill("核对版本");
   await button("确认写入 2 项").click();
-  await page.getByText("已确认写入 AI 建议").waitFor();
+  await page.getByText("已确认写入 AI 建议 · 到期提醒已关闭",{exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(()=>window.todoFixture.tasks.map(t=>t.title)),["上线","另一个项目","测试 BMS","核对版本"]);
   assert.equal(await draft.inputValue(),"");
   for(const label of ["更多设置","应用设置","AI 助手"])await button(label).click();
@@ -1333,7 +1484,7 @@ async function testSettingsAndAi() {
   await page.getByRole("button",{name:"确认写入 1 项"}).click();
   await page.getByRole("button",{name:"重试保存"}).waitFor();
   await page.getByRole("button",{name:"重试保存"}).click();
-  await page.getByText("已确认写入 AI 建议").waitFor();
+  await page.getByText("已确认写入 AI 建议 · 到期提醒已关闭",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").title),"用户编辑后的建议");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").dueTime),"15:45");
   assert.equal(await page.evaluate(()=>window.todoFixture.tasks.find(t=>t.id==="mock-ai-new").priority),"low");
@@ -3109,6 +3260,7 @@ async function run() {
   await testAppearanceLayout();
   await testQuickEntryRefresh();
   await testStaleRowActions();
+  await testEditCheckbox();
   await testRealWindowFeedback();
   await testDeadlines();
   await testShortcutRecorder();

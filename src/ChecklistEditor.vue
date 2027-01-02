@@ -1,15 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
 import UiIcon from "./UiIcon.vue";
-import type { ChecklistItem } from "./tasks";
+import { isCompositionKey, type ChecklistItem } from "./tasks";
 
 const rows = defineModel<ChecklistItem[]>({required:true});
 const completed = computed(() => rows.value.filter(item=>item.done).length);
 const list = ref<HTMLElement>();
+const composing = ref(false);
 function add() {
   if (rows.value.length >= 20) return;
   rows.value.push({text:"",done:false});
   void nextTick(() => list.value?.querySelector<HTMLInputElement>("li:last-child input[type=text]")?.focus());
+}
+function enter(event: KeyboardEvent, text: string) {
+  // Let the IME commit its candidate before treating Enter as a checklist action.
+  if (isCompositionKey(event, composing.value)) return;
+  event.preventDefault(); // Keep the parent form from submitting, even when no row can be added.
+  if (!event.repeat && text.trim()) add();
 }
 </script>
 
@@ -24,7 +31,8 @@ function add() {
       <li v-for="(row,i) in rows" :key="i">
         <input type="checkbox" class="task-check" v-model="row.done" :aria-label="'勾选步骤 '+(i+1)">
         <input type="text" maxlength="160" v-model="row.text" :class="{ done:row.done }"
-          :aria-label="'准备事项 '+(i+1)" placeholder="填写准备事项" @keydown.enter.prevent="!$event.isComposing && row.text.trim() && add()">
+          :aria-label="'准备事项 '+(i+1)" placeholder="填写准备事项" @keydown.enter="enter($event, row.text)"
+          @compositionstart="composing = true" @compositionend="composing = false" @blur="composing = false">
         <button type="button" :aria-label="'移除步骤 '+(i+1)" @click="rows.splice(i,1)"><UiIcon name="x" :size="14" /></button>
       </li>
     </ul>

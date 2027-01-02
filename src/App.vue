@@ -11,6 +11,7 @@ import type { UpdateStatus } from "./update";
 import type { AiAction } from "./assistant";
 import DateControl from "./DateControl.vue";
 import TaskRow from "./TaskRow.vue";
+import { taskAfterRename, type EditCheckboxActivation, type PrepareTitleEdit } from "./taskTitleEdit";
 import ScheduleDialog from "./ScheduleDialog.vue";
 import BatchPreview from "./BatchPreview.vue";
 import DailyPicks from "./DailyPicks.vue";
@@ -27,10 +28,12 @@ import CompletedSection from "./CompletedSection.vue";
 import FocusTitle from "./FocusTitle.vue";
 import FocusControls from "./FocusControls.vue";
 import BackupDialog from "./BackupDialog.vue";
+import { sameRestoreSnapshot } from "./backupPreview";
 import UiIcon from "./UiIcon.vue";
 import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
+import { hasReminderTime } from "./reminderStatus";
 import { shortcutApi, type ShortcutStatus } from "./shortcut";
 import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
 import { startBug, takeBugPaste, yunxiaoType, type BugStart } from "./yunxiao";
@@ -40,12 +43,19 @@ import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
 import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
 
+interface CompletionIntent {
+  expected: Task;
+  completed: boolean;
+  activation?: EditCheckboxActivation;
+}
+
 interface Pending {
   id: string;
   day: string;
   operation: Mutation;
   done: () => void;
   onConflict?: () => void;
+  completeAfterRename?: CompletionIntent;
 }
 
 const available = desktop.available();
@@ -97,7 +107,7 @@ const batchText = ref("");
 const expandedBacklog = ref(false);
 const snoozes = shallowRef(new Map<string, string>());
 const remindersOn = ref<boolean | null>(null);
-const offerReminders = ref(false);
+const savedReminderIds = shallowRef<string[]>([]);
 const showCompleted = ref(false);
 const showCompactCompleted = ref(false);
 const compactFinished = ref<HTMLUListElement>();
@@ -139,7 +149,7 @@ const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.valu
   () => !linkInput.value && !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
     !center.value && automationTask.value === null && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
 const parsed = computed(() => linkInput.value ? null : smart.entry);
-const duplicate = computed(() => duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
+const duplicate = computed(() => smart.needsBoundaryReview ? undefined : duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
 const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
   dueDate: parsed.value ? parsed.value.dueDate : today.value,
   dueTime: parsed.value?.dueTime ?? null,
@@ -176,6 +186,22 @@ const pending = shallowRef<Pending | { bug: BugStart; source: string } | null>(n
 const savingBug = computed(() => !!pending.value && "bug" in pending.value);
 const issue = ref("");
 const notice = ref("");
+// A successful write can return before the new reminder-setting read. Do not
+// turn a previous false value into a claim about the current saved task.
+const reminderOffNotice = computed(() => remindersOn.value === false &&
+  tasks.value.some(task => savedReminderIds.value.includes(task.id) && hasReminderTime(task)));
+const noticeText = computed(() => {
+  if (!reminderOffNotice.value) return notice.value;
+  return notice.value ? notice.value + " · 到期提醒已关闭" : "已保存，提醒未开启";
+});
+function checkSavedReminders(ids: string[]) {
+  savedReminderIds.value = tasks.value.filter(task => ids.includes(task.id) && hasReminderTime(task)).map(task => task.id);
+}
+// A later snapshot from another window can invalidate a just-saved task.
+// Once invalidated, a future edit to that task is not part of this save.
+watch(tasks, () => {
+  if (savedReminderIds.value.length) checkSavedReminders(savedReminderIds.value);
+}, { flush: "sync" });
 const aiSavedMessage = "已确认写入 AI 建议";
 watch(notice, (message, _, onCleanup) => {
   if (message !== aiSavedMessage) return;
@@ -196,8 +222,11 @@ function previewAppearance(theme: Theme, surface: Surface) {
 type SettingsTab = "display" | "ai" | "about" | "backup";
 const settingsTab = ref<SettingsTab>("display");
 const updateStatus=ref<UpdateStatus|null>(null);
-const rowEdits=ref(new Set<string>());
-function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
+const rowEdits = ref(new Map<string, PrepareTitleEdit>());
+function setRowEditing(id: string, prepare: PrepareTitleEdit | null) {
+  if (prepare) rowEdits.value.set(id, prepare);
+  else rowEdits.value.delete(id);
+}
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
 const hasDraft = computed(() => center.value || automationTask.value !== null || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
@@ -335,21 +364,22 @@ let mutationGeneration = 0;
 let scheduleRead = 0;
 async function refreshReminders() {
   const serial = ++scheduleRead;
+  remindersOn.value = null;
   const [delays, enabled] = await Promise.allSettled([desktop.snoozes(), readReminders()]);
   if (serial !== scheduleRead) return;
   snoozes.value = new Map(delays.status === "fulfilled" ? Object.entries(delays.value) : []);
   remindersOn.value = enabled.status === "fulfilled" ? enabled.value : null;
-  if (remindersOn.value && offerReminders.value) dismissNotice();
+  if (remindersOn.value !== false) savedReminderIds.value = [];
 }
 async function enableReminders() {
-  if (locked.value || !offerReminders.value) return;
+  if (locked.value || !reminderOffNotice.value) return;
   busy.value = true;
   try {
     await setReminders(true);
     ++scheduleRead;
     remindersOn.value = true;
-    dismissNotice();
-    notice.value = "已开启到期和跟进提醒";
+    savedReminderIds.value = [];
+    notice.value = undo.value && notice.value ? notice.value + " · 已开启到期和跟进提醒" : "已开启到期和跟进提醒";
     void refreshReminders();
   } catch {
     issue.value = "未能开启提醒，请重试";
@@ -413,6 +443,15 @@ function applyAi(expected: Task[], operations: AiAction[], instruction: string) 
       draft.value = "";
     }
     notice.value = aiSavedMessage;
+    checkSavedReminders(operations.flatMap(action => {
+      if (action.type === "create") return [action.id];
+      if (action.type === "split") return action.subtasks.map(task => task.id);
+      if (action.type === "reschedule") {
+        const before = expected.find(task => task.id === action.id);
+        if (before && (before.dueDate !== action.dueDate || (before.dueTime ?? null) !== action.dueTime)) return [action.id];
+      }
+      return [];
+    }));
   });
 }
 function pickAiDate(dueDate: string, dueTime: string | null) {
@@ -501,12 +540,30 @@ const dayHeading = computed(() => {
 const snapshots = shallowRef<Snapshot[]>([]);
 const showSnapshots = ref(false);
 const restorePreview = shallowRef<Backup | null>(null);
+const restoreCurrent = shallowRef<Task[] | null>(null);
 let backupTrigger: HTMLElement | undefined;
 
 const locked = computed(() => renameConflict.value !== null || clearPreview.value !== null || modeBusy.value || updateStatus.value?.phase==="installing" || !loaded.value || loading.value || busy.value || pending.value !== null || restorePreview.value !== null);
 const installationBlocked = computed(() => locked.value || showSnapshots.value || hasDraft.value || draftDeadline.value.dueTime !== null ||
   previewId.value !== null || updateStatus.value?.quickEntryBlocked !== false);
-const visible = computed(() => view.value === "waiting" ? waitingTasks.value : unfinished(tasks.value, today.value, view.value, now.value));
+const orderedTasks = computed(() => {
+  if (view.value === "waiting") return waitingTasks.value;
+  if (view.value === "today" && hasRowEdits.value) {
+    // Retain an editor that would otherwise leave Today at midnight until the
+    // person confirms or cancels their draft; it is not a current highlight.
+    return unfinished(tasks.value, today.value, "all", now.value)
+      .filter(task => forToday(task, today.value, now.value) || rowEdits.value.has(task.id));
+  }
+  return unfinished(tasks.value, today.value, view.value, now.value);
+});
+const todayFocusRows = computed(() => view.value === "today"
+  ? orderedTasks.value.filter(task => task.schedule?.focusDate === today.value && forToday(task, today.value, now.value))
+  : []);
+const visible = computed(() => {
+  if (!todayFocusRows.value.length) return orderedTasks.value;
+  const highlighted = new Set(todayFocusRows.value.map(task => task.id));
+  return [...todayFocusRows.value, ...orderedTasks.value.filter(task => !highlighted.has(task.id))];
+});
 const allCount = computed(() => tasks.value.filter((task) => !task.completed).length);
 const urgent = computed(() => tasks.value.some(task => !task.completed &&
   (task.priority === "high" || isOverdue(task.dueDate, today.value, task.dueTime, now.value))));
@@ -573,9 +630,22 @@ function visitReminder(event: KeyboardEvent) {
     || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !available) return;
   event.preventDefault();
   void focusReminder().then(focused => {
-    if (!focused && !notice.value) notice.value = "当前没有到期提醒";
+    if (!focused && !noticeText.value) notice.value = "当前没有到期提醒";
     else if (focused && notice.value === "当前没有到期提醒") notice.value = "";
   }).catch(error => { if (!issue.value) issue.value = String(error); });
+}
+
+let lastEditedCheckbox: EditCheckboxActivation | undefined;
+function cancelCompletion() {
+  lastEditedCheckbox = undefined;
+  if (pending.value && "operation" in pending.value) pending.value.completeAfterRename = undefined;
+}
+function cancelCompletionOnEscape(event: KeyboardEvent) {
+  if (event.key === "Escape" && !isCompositionKey(event, false)) cancelCompletion();
+}
+function onVisibilityChange() {
+  refreshDay();
+  if (document.hidden) cancelCompletion();
 }
 
 function onFocus() {
@@ -595,12 +665,16 @@ onMounted(() => {
   document.addEventListener("pointerdown", idle.cancel, true);
   document.addEventListener("pointerdown", dragDialog, true);
   document.addEventListener("keydown",previewEscape,true);
+  document.addEventListener("keydown", cancelCompletionOnEscape, true);
+  // A native capture listener does not stamp Vue events before their own handlers.
+  document.addEventListener("click", protectEditedCheckbox, true);
+  window.addEventListener("blur", cancelCompletion);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
   window.addEventListener("keydown", visitReminder);
   if (available) pendingTimer = window.setInterval(checkPendingActions, 10000);
   window.addEventListener("focus", onFocus);
-  document.addEventListener("visibilitychange", refreshDay);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   void load();
 });
 onBeforeUnmount(() => {
@@ -608,12 +682,16 @@ onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", idle.cancel, true);
   document.removeEventListener("pointerdown", dragDialog, true);
   document.removeEventListener("keydown",previewEscape,true);
+  document.removeEventListener("keydown", cancelCompletionOnEscape, true);
+  document.removeEventListener("click", protectEditedCheckbox, true);
+  window.removeEventListener("blur", cancelCompletion);
+  cancelCompletion();
   window.clearInterval(clock);
   window.clearInterval(pendingTimer);
   window.removeEventListener("keydown", toggleWindow);
   window.removeEventListener("keydown", visitReminder);
   window.removeEventListener("focus", onFocus);
-  document.removeEventListener("visibilitychange", refreshDay);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
 function linkPastedBug(url: string, token: string, day: string, source?: string) {
@@ -628,6 +706,7 @@ async function retry() {
   if (!request || busy.value) return;
   busy.value = true;
   issue.value = "";
+  let followUp: Mutation | undefined;
   try {
     if ("bug" in request) {
       await startBug(request.bug, true);
@@ -642,7 +721,11 @@ async function retry() {
     pending.value = null;
     refreshDay();
     request.done();
+    followUp = completionAfterRename(request);
   } catch(error) {
+    // A failed or uncertain rename can be retried with its original receipt,
+    // but it must never carry over the previous confirmation to complete a task.
+    cancelCompletion();
     const message = String(error);
     if ("bug" in request) {
       if (message.startsWith("YUNXIAO_REJECTED:")) {
@@ -670,16 +753,36 @@ async function retry() {
     busy.value = false;
     if ("bug" in request && !pending.value) void checkQuickEntry();
   }
+  if (followUp) mutate(followUp);
 }
 
-function mutate(operation: Mutation, done: (id: string) => void = () => {}, onConflict?: () => void) {
+function completionAfterRename(request: Pending): Mutation | undefined {
+  const intent = request.completeAfterRename;
+  if (!intent || request.operation.type !== "rename") return;
+  const { expected, completed } = intent;
+  const rename = request.operation;
+  const current = tasks.value.find(task => task.id === expected.id);
+  const sameRow = rename.id === expected.id;
+  const expectedNow = sameRow ? taskAfterRename(rename.expected, rename.title) : expected;
+  if (!current || request.day !== today.value ||
+      (sameRow && JSON.stringify(rename.expected) !== JSON.stringify(expected)) ||
+      JSON.stringify(current) !== JSON.stringify(expectedNow)) {
+    issue.value = "标题已保存；目标待办已变化，请核对后重新勾选。";
+    return;
+  }
+  lastEditedCheckbox = intent.activation;
+  return { type: "complete", id: current.id, expected: current, completed };
+}
+
+function mutate(operation: Mutation, done: (id: string) => void = () => {}, onConflict?: () => void,
+    completeAfterRename?: CompletionIntent) {
   if (locked.value) return;
   editWarning.value = "";
   mutationGeneration++;
   refreshDay();
   const id = operationId();
   pending.value = {
-    id, day: today.value, operation, onConflict, done: () => {
+    id, day: today.value, operation, onConflict, completeAfterRename, done: () => {
       dismissNotice();
       done(id);
     },
@@ -687,7 +790,7 @@ function mutate(operation: Mutation, done: (id: string) => void = () => {}, onCo
   void retry();
 }
 
-function renameTask(expected: Task, title: string, finish?: () => void) {
+function renameTask(expected: Task, title: string, finish?: () => void, completeAfterRename?: CompletionIntent) {
   mutate({type: "rename", id: expected.id, expected, title}, finish, () => {
     // A row can disappear or move between lists during the reload. Keep the
     // draft above the row and require a fresh decision before another write.
@@ -697,7 +800,7 @@ function renameTask(expected: Task, title: string, finish?: () => void) {
     if (current?.title === title) return;
     renameConflict.value = { draft: title, current };
     nextTick(() => renameDialog.value?.showModal());
-  });
+  }, completeAfterRename);
 }
 
 function resolveRename(useDraft: boolean) {
@@ -735,12 +838,54 @@ async function showDraftLink() {
   }
 }
 
+function protectEditedCheckbox(event: MouseEvent) {
+  const previous = lastEditedCheckbox;
+  if (!previous) return;
+  const target = event.target;
+  const { left, right, top, bottom } = previous.bounds;
+  // A rapid second press in the old checkbox's hit area can land on
+  // a different row after the just-completed row disappears. Do not
+  // interpret this repeated gesture as confirmation of the new row.
+  if (event.detail && target instanceof HTMLInputElement && target.classList.contains("task-check") &&
+      target !== previous.checkbox && (event.detail > 1 || performance.now() - previous.at <= 500) &&
+      event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom) {
+    event.preventDefault();
+    return;
+  }
+  lastEditedCheckbox = undefined;
+}
+
+function completeWithTitleEdit(expected: Task, completed: boolean, activation?: EditCheckboxActivation) {
+  if (locked.value) return;
+  if (!hasRowEdits.value) {
+    setCompleted(expected, completed);
+    return;
+  }
+  // Only a single, ready editor can participate in this explicit activation.
+  const edit = rowEdits.value.size === 1 ? rowEdits.value.values().next().value?.() : null;
+  if (!edit) {
+    editWarning.value = "请先完成或取消正在编辑的事项";
+    return;
+  }
+  if (!edit.title || edit.title === edit.expected.title) {
+    edit.finish();
+    lastEditedCheckbox = activation;
+    setCompleted(expected, completed);
+  } else {
+    renameTask(edit.expected, edit.title, edit.finish, { expected, completed, activation });
+  }
+}
+
 function create(event?: KeyboardEvent, merge?: Task) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
   if (!draft.value.trim() || locked.value || smart.busy || smart.reviewing) return;
   if (event?.repeat || bugPanel.value?.reading || bugPanel.value?.choosingWindow) return;
   refreshDay();
+  if (smart.needsBoundaryReview && previewEntry.value) {
+    smart.inspect(previewEntry.value);
+    return;
+  }
   smart.suspend();
   const lead = draftAdvance.value;
   const schedule = scheduleFor(parsed.value,lead);
@@ -760,10 +905,7 @@ function create(event?: KeyboardEvent, merge?: Task) {
     draft.value = "";
     customDeadline.value = null;
     if (!visible.value.some(item => item.id === task.id)) view.value = "all";
-    if ((lead || schedule?.waitingUntil) && remindersOn.value === false) {
-      offerReminders.value = true;
-      notice.value = "已保存，提醒未开启";
-    }
+    checkSavedReminders([merge?.id ?? task.id]);
     focusInput();
   });
 }
@@ -790,10 +932,7 @@ function addBatch(items: NewTask[]) {
     batchText.value = "";
     view.value = "all";
     notice.value = "已添加 " + items.length + " 项待办";
-    if (remindersOn.value === false && items.some(task => task.schedule?.remindBefore)) {
-      offerReminders.value = true;
-      notice.value += " · 到期提醒已关闭";
-    }
+    checkSavedReminders(items.map(task => task.id));
     focusInput();
   });
 }
@@ -885,6 +1024,7 @@ function postpone(task: Task, { dueDate, dueTime }: Deadline) {
     if (!compact.value && !task.completed) {
       notice.value = dueDate === nextDay(today.value) ? "已移至明天" : dueDate ? `已移至 ${dueDate}` : "已移至无日期";
       if (dueTime) notice.value += " " + dueTime;
+      if (dueTime) checkSavedReminders([task.id]);
       undo.value = { type: "reschedule", id: task.id, expected: next, ...previous,
         remindBefore: !next.dueTime && previous.dueTime ? task.schedule?.remindBefore : undefined };
     }
@@ -917,7 +1057,7 @@ function confirmClearCompleted() {
 }
 
 function dismissNotice() {
-  offerReminders.value = false;
+  savedReminderIds.value = [];
   notice.value = "";
   undo.value = null;
 }
@@ -958,7 +1098,10 @@ async function backupAction(action: "export" | "pick" | "snapshots" | number, tr
       showSnapshots.value = true;
     } else {
       restorePreview.value = action === "pick" ? await desktop.pickBackup() : await desktop.snapshot(action);
-      if (restorePreview.value) showSnapshots.value = false;
+      if (restorePreview.value) {
+        showSnapshots.value = false;
+        await readRestoreCurrent();
+      }
     }
   } catch (error) { issue.value = String(error); }
   finally {
@@ -975,15 +1118,60 @@ function focusBackupTrigger() {
 
 function closeBackup() {
   restorePreview.value = null;
+  restoreCurrent.value = null;
   showSnapshots.value = false;
   issue.value = "";
   focusBackupTrigger();
 }
 
-function confirmRestore() {
+// Reads only current tasks; the existing restore mutation/receipt is unchanged.
+// Invalidate any older quick-entry poll that started before the modal locked.
+async function latestRestoreTasks() {
+  ++mutationGeneration;
+  const latest = await desktop.tasks();
+  tasks.value = latest;
+  void refreshReminders();
+  return latest;
+}
+
+async function readRestoreCurrent() {
+  restoreCurrent.value = null;
+  issue.value = "";
+  try { restoreCurrent.value = await latestRestoreTasks(); }
+  catch { issue.value = "无法读取本机清单，请重新核对。未执行恢复。"; }
+}
+
+async function refreshRestore() {
   if (!restorePreview.value || busy.value || pending.value) return;
+  busy.value = true;
+  try { await readRestoreCurrent(); }
+  finally { busy.value = false; }
+}
+
+async function confirmRestore() {
   const backup = restorePreview.value;
+  const reviewed = restoreCurrent.value;
+  if (!backup || !reviewed || busy.value || pending.value) return;
+  busy.value = true;
+  issue.value = "";
+  try {
+    const latest = await latestRestoreTasks();
+    if (!sameRestoreSnapshot(reviewed, latest)) {
+      restoreCurrent.value = null;
+      issue.value = "本机清单已变化，请重新核对后再确认。未执行恢复。";
+      return;
+    }
+  } catch {
+    restoreCurrent.value = null;
+    issue.value = "无法核对本机清单，请重新核对。未执行恢复。";
+    return;
+  } finally {
+    busy.value = false;
+  }
+  // The reread detects changes already visible now; it is not atomic with the
+  // native transaction. Synchronously hand off to its existing mutation lock.
   restorePreview.value = null;
+  restoreCurrent.value = null;
   mutate({ type: "restore", backup }, () => {
     focusBackupTrigger();
     notice.value = "已恢复，原清单已存入本机快照";
@@ -1192,13 +1380,15 @@ function confirmRestore() {
           <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
         </div>
         <template v-else-if="loaded">
+          <h2 v-if="todayFocusRows.length" class="today-focus-heading">今日重点 {{ todayFocusRows.length }}/3</h2>
           <ul class="task-list">
-            <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+            <TaskRow v-for="(task, index) in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              :class="{ 'after-today-focus': todayFocusRows.length > 0 && index === todayFocusRows.length }"
               @automation="openAutomation(task.id)"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="renameTask"
-              @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
+              @reschedule="postpone(task, $event)" @complete="(completed, activation) => completeWithTitleEdit(task, completed, activation)"
               @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
           </ul>
           <div v-if="!visible.length && !draft.trim()" class="empty">
@@ -1209,7 +1399,7 @@ function confirmRestore() {
             <ul class="task-list" aria-label="已完成任务">
               <TaskRow v-for="task in completed" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
                 @editing="setRowEditing(task.id,$event)" @rename="renameTask"
-                @reschedule="postpone(task, $event)" @complete="setCompleted(task, $event)"
+                @reschedule="postpone(task, $event)" @complete="(completed, activation) => completeWithTitleEdit(task, completed, activation)"
                 @priority="mutate({type:'setPriority',id:task.id,priority:$event})" @remove="remove" />
             </ul>
           </CompletedSection>
@@ -1250,9 +1440,9 @@ function confirmRestore() {
         <button type="button" class="confirm-clear" @click="confirmClearCompleted">确认清空</button>
       </div>
     </dialog>
-    <BackupDialog v-if="restorePreview || showSnapshots" :preview="restorePreview" :snapshots="snapshots"
+    <BackupDialog v-if="restorePreview || showSnapshots" :preview="restorePreview" :current="restoreCurrent" :snapshots="snapshots"
       :busy="busy" :issue="issue"
-      @read="backupAction" @close="closeBackup" @restore="confirmRestore" />
+      @read="backupAction" @close="closeBackup" @refresh="refreshRestore" @restore="confirmRestore" />
     <template v-else-if="!collapsed && !aiPanel && !previewTask">
       <div v-if="!settingsPanel && updateStatus?.offer && ['available','downloading','ready'].includes(updateStatus.phase)" class="banner update" role="status">
         <span>{{ updateStatus.phase === 'ready' ? '更新已验证' : updateStatus.phase === 'downloading' ? '下载更新中' : '发现新版本' }} {{ updateStatus.offer.version }}</span>
@@ -1268,9 +1458,9 @@ function confirmRestore() {
         <UiIcon name="alert" /><span>{{ editWarning }}</span>
         <button aria-label="关闭提示" @click="editWarning = ''"><UiIcon name="x" :size="16" /></button>
       </div>
-      <div v-else-if="notice && !(offerReminders && (settingsPanel || scheduling))" class="banner notice" role="status">
-        <UiIcon name="check" /><span>{{ notice }}</span>
-        <button v-if="offerReminders && remindersOn===false" :disabled="locked" @click="enableReminders">开启全部提醒</button>
+      <div v-else-if="noticeText && !(reminderOffNotice && (settingsPanel || scheduling))" class="banner notice" role="status">
+        <UiIcon name="check" /><span>{{ noticeText }}</span>
+        <button v-if="reminderOffNotice" :disabled="locked" @click="enableReminders">开启全部提醒</button>
         <button v-if="undo" ref="undoButton" :disabled="locked" @click="undoLast">撤销</button>
         <button aria-label="关闭提示" @click="dismissNotice"><UiIcon name="x" :size="16" /></button>
       </div>
@@ -1353,7 +1543,7 @@ function confirmRestore() {
 .tabs button[aria-pressed=true] { color: var(--brand-ink); }
 @media (max-width: 390px) {
   .tabs button { gap: 4px; font-size: 13px; }
-  .tabs button svg { display: none; }
+  .tabs button .ui-icon { display: none; }
   .recognize { padding-inline: 6px; }
 }
 .parsed { grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-left: 5px; color: var(--brand-ink); font-size: 12px; }
@@ -1388,7 +1578,11 @@ function confirmRestore() {
   border-top: 1px solid var(--line);
   border-image: linear-gradient(to right, var(--line) calc(100% - var(--scroll-gutter)), transparent 0) 1;
 }
+.today-focus-heading {
+  margin: 7px 2px 4px; color: var(--brand-ink); font-size: 13px; font-weight: 600; line-height: 1.5;
+}
 .task-list { padding: 0; margin: 0; list-style: none; }
+.task-list > .after-today-focus { margin-block-start: 8px; border-top: 1px solid var(--line); }
 .clear-dialog {
   width: min(300px, 92vw); padding: 16px; max-height: calc(100vh - 16px); border-radius: 16px;
   background: var(--surface); color: var(--text); border: 1px solid var(--outline); box-shadow: var(--shadow);

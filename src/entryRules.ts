@@ -5,6 +5,7 @@ export interface Entry extends Deadline {
   title: string;
   schedule?: Schedule;
   note?: string;
+  needsBoundaryReview?: true;
 }
 
 // Only promote explicit recurrence anchored to one unambiguous calendar day.
@@ -40,13 +41,14 @@ function recurring(text: string, now: Date): Entry | null {
   }
   if (!validCalendarDate(localDay(date))) return null;
   return { title:parsed.title, dueDate:localDay(date), dueTime:parsed.dueTime,
+    ...(parsed.needsBoundaryReview ? { needsBoundaryReview: true as const } : {}),
     schedule:{repeat:rule, ...(parsed.remindBefore ? {remindBefore:parsed.remindBefore} : {})} };
 }
 
 function followUp(text: string, now: Date): Entry | null {
   const match = /^(等(?:待)?[^，,]+)[，,]\s*(.+?)\s*(?:还没回|没回复|还没回复|未回复|没回)(?:就|再)?(催一下|跟进|提醒我|联系一下)$/u.exec(text);
   if (!match) return null;
-  const parsed = parseEntry(match[2]+"跟进",now);
+  const parsed = parseEntry(match[2]+" 跟进",now);
   if (parsed?.title !== "跟进" || !parsed.dueTime) return null;
   const waitingUntil = parsed.dueDate+" "+parsed.dueTime;
   if (waitingUntil <= localDay(now)+" "+localTime(now)) return null;
@@ -61,7 +63,8 @@ function preparation(text: string, now: Date): Entry | null {
   if (!parsed?.dueTime) return null;
   const items = match[3].split(/、|和|以及/u).map(item=>item.trim());
   if (items.length > 20 || items.some(v => !v || v.length > 160 || /[，,。；]/u.test(v))) return null;
-  return { title:parsed.title, dueDate:parsed.dueDate, dueTime:parsed.dueTime, schedule:{
+  return { title:parsed.title, dueDate:parsed.dueDate, dueTime:parsed.dueTime,
+    ...(parsed.needsBoundaryReview ? { needsBoundaryReview: true as const } : {}), schedule:{
     checklist:items.map(item=>({text:item,done:false})),
     ...(parsed.remindBefore ? {remindBefore:parsed.remindBefore} : {}),
   }};
@@ -77,6 +80,7 @@ export function localEntry(input: string, now: Date): Entry | null {
   return {
     title:parsed.title.replace(/^提醒我\s*(?=.{2})/u,""),
     dueDate:parsed.dueDate, dueTime:parsed.dueTime,
+    ...(parsed.needsBoundaryReview ? { needsBoundaryReview: true as const } : {}),
     ...(parsed.remindBefore ? {schedule:{remindBefore:parsed.remindBefore}} : {}),
   };
 }

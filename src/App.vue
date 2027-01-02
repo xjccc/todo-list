@@ -88,8 +88,9 @@ const loginPrompt = ref<InstanceType<typeof YunxiaoLoginPrompt>>();
 const pendingActions = ref(0);
 let pendingCheck = 0;
 async function checkPendingActions() {
-  if (!available || !loaded.value || document.hidden || automationTask.value !== null || compact.value) return;
+  if (!available || !loaded.value || document.hidden || automationTask.value !== null) return;
   void refreshResults();
+  if (compact.value) return;
   const generation = ++pendingCheck;
   try {
     const count = await automation.pending();
@@ -102,7 +103,7 @@ watch(automationTask, id => {
   initialConnections.value = false;
   void checkPendingActions();
 });
-watch(initialConnections, expanded => {
+watch(() => automationTask.value !== null, expanded => {
   if (compact.value) void desktop.settingsWindow(expanded).catch(error => { issue.value = String(error); });
 });
 const scheduling = shallowRef<Task | null>(null);
@@ -1205,8 +1206,8 @@ async function confirmRestore() {
     </button>
     <button v-if="collapsed" class="idle-tab" :inert="restoreFailed" aria-label="展开待办清单" aria-describedby="idle-count" @click="idle.expand">
       <UiIcon name="list" :size="18" />{{ allCount > 99 ? '99+' : allCount }}
-      <i v-if="urgent" aria-hidden="true"></i>
-      <span class="sr-only" id="idle-count">{{ allCount }} 项未完成{{ urgent ? '，有逾期或高优先级待办' : '' }}</span>
+      <i v-if="urgent || actionResult?.warning" aria-hidden="true"></i>
+      <span class="sr-only" id="idle-count">{{ allCount }} 项未完成{{ urgent ? '，有逾期或高优先级待办' : '' }}{{ actionResult?.warning ? '，有操作需核对' : '' }}</span>
     </button>
     <SettingsPanel v-else-if="settingsPanel" ref="settingsView" :preferences="prefs" :native-material="nativeMaterial" :has-draft="hasDraft"
       :cycle-status="cycleStatus" @cycle-saved="cycleStatus=$event" @retry-cycle="connectCycle"
@@ -1220,6 +1221,7 @@ async function confirmRestore() {
       <h1 class="sr-only">{{ edge ? '单项贴条' : '专注待办' }}</h1>
       <header class="compact-header" :inert="previewId !== null" @pointerdown="dragHeader">
         <FocusControls :key="prefs.display.mode" :edge="edge" :focus="prefs.display.focus" :locked="locked"
+          :warning="actionResult?.warning" @review="openAutomation(); dismissResults()"
           :cycle-title="cycleTitle" :cycle-keys="windowAriaKeys" @cycle="cycleWindow(true)"
           @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
       </header>
@@ -1347,7 +1349,7 @@ async function confirmRestore() {
         ref="loginPrompt" :tasks="tasks" :signals="loginSignals" @resumed="resumedLogin" @refresh="checkPendingActions"/>
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
       <div v-else-if="pendingActions > 0" class="banner" role="status">
-        <span>{{ pendingActions }} 项操作待确认</span>
+        <span>{{ pendingActions }} 项操作待确认{{ actionResult?.warning ? " · " + actionResult.text : "" }}</span>
         <button :disabled="locked" aria-label="查看待确认操作" @click="openAutomation()">执行中心</button>
       </div>
       <div v-else-if="actionResult && !loginPrompt?.active" class="banner action-result" :class="{ warning: actionResult.warning }" role="status">

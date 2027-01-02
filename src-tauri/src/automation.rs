@@ -5,14 +5,16 @@ use crate::{
     automation_worker, desktop_actions,
     plugins::Plugins,
     storage::{
-        Result, Store, Task,
+        Result, Task,
         automation::Listing,
         automation_activity::ActionResult,
         automation_history::{Preview, Scope},
     },
 };
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State, UserAttentionType};
+use tauri::{AppHandle, Manager, State, tray::TrayIcon};
+
+mod attention;
 
 #[tauri::command]
 pub fn automation_list(database: State<Database>) -> Result<Listing> {
@@ -260,7 +262,7 @@ pub async fn desktop_targets(
         .map_err(|_| "读取应用控件失败")?
 }
 
-pub fn start(app: &AppHandle) {
+pub fn start(app: &AppHandle, tray: TrayIcon) {
     // Subscribe before the first show. Tauri includes focus on the WebView2
     // child in these events, even when the Windows root HWND lacks key focus.
     let (focus_tx, mut focus) = tokio::sync::watch::channel(false);
@@ -277,7 +279,7 @@ pub fn start(app: &AppHandle) {
         let requests = app.state::<Requests>();
         let mut initialized = false;
         let mut recover_bugs = false;
-        let mut alert_count = 0;
+        attention::start(&app, tray, focus.clone());
         loop {
             // The watch version also detects leaving and returning during a
             // read. Never hold a watch guard across database or desktop I/O.
@@ -323,27 +325,10 @@ pub fn start(app: &AppHandle) {
                         Ok(false) => {}
                         Err(_) => recover_bugs = true,
                     }
-                    if let Ok(count) = database.with(|s| attention_count(s)) {
-                        if count > alert_count
-                            && let Some(main) = app.get_webview_window("main")
-                        {
-                            let _ =
-                                main.request_user_attention(Some(UserAttentionType::Informational));
-                        }
-                        alert_count = count;
-                    }
                 }
                 Err(_) => {}
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
-}
-
-fn attention_count(store: &Store) -> Result<i64> {
-    let count = store.pending_actions()?;
-    if count > 0 && !crate::reminders::allow_attention(store)? {
-        return Ok(0);
-    }
-    Ok(count)
 }

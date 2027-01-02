@@ -28,6 +28,14 @@ export async function exerciseActionResults(page, modal, button) {
   await banner.getByText("更新项目 · 第 3 步 · 执行失败").waitFor();
   await load([unknown,failed,success]);
   await banner.getByText("1 项失败 · 1 项待核对").waitFor();
+  // A later success cannot dismiss either warning or take focus from a draft.
+  const mixed = [{...success,seq:4}, unknown, failed, success];
+  await input.focus();
+  await load(mixed);
+  await banner.getByText("1 项失败 · 1 项待核对 · 1 项成功").waitFor();
+  assert.ok(await banner.evaluate(el => el.classList.contains("warning")));
+  assert.ok(await input.evaluate(el => document.activeElement === el));
+  assert.equal(await modal.isVisible(),false);
   await page.evaluate(() => {
     window.automationFixture.runs=[{id:2,taskId:"local",ruleId:"update",name:"更新项目",
       stepIndex:2,status:"failed",scheduledAt:"2027-01-01 10:00",detail:"读取失败",reason:"读取失败",output:""}];
@@ -37,11 +45,14 @@ export async function exerciseActionResults(page, modal, button) {
   assert.deepEqual(await page.evaluate(()=>window.automationFixture.starts),[]);
   await button("关闭执行中心").click();
   await banner.waitFor({state:"hidden"});
-  await load([{...success,seq:4,status:"bad"}]);
+  await load(mixed);
+  await page.clock.fastForward(3100);
+  assert.equal(await banner.isVisible(),false);
+  await load([{...success,seq:5,status:"bad"}]);
   await page.clock.fastForward(3100);
   assert.equal(await banner.isVisible(),false);
   // Each viewport starts a new context; exercise a later completion after dismissal.
-  await load([{...success,seq:4}]);
+  await load([{...success,seq:5}]);
   await banner.getByText("整理表格 · 执行成功").waitFor();
   await button("收起操作结果").click();
 }

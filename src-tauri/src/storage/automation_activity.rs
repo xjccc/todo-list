@@ -41,6 +41,18 @@ pub struct ActionResult {
 }
 
 impl Store {
+    // The tray only needs a completion cursor, never a title, login state or
+    // the contents of a failed request. A later success must not mask a failure.
+    pub(crate) fn latest_action_warning(&self) -> Result<i64> {
+        db(self.connection.query_row(
+            // Bound each poll to the 100 retained pointers, even with years of failures.
+            "SELECT coalesce(max(r.seq),0) FROM automation_results r
+             WHERE (SELECT status FROM automation_runs WHERE id=r.run_id) IN ('failed','unknown')",
+            [],
+            |row| row.get(0),
+        ))
+    }
+
     pub fn action_results(&self, after: i64) -> Result<Vec<ActionResult>> {
         if after < 0 {
             return Err("无效的执行记录位置".into());

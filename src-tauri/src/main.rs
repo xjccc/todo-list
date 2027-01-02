@@ -262,7 +262,7 @@ fn main() {
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            tray.build(app)?;
+            let tray = tray.build(app)?;
             // Native APIs are called once on the setup/main thread, before
             // showing the window. Errors leave the Vue surface opaque.
             let material = app
@@ -284,7 +284,7 @@ fn main() {
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(appearance::ReminderMaterial(reminder_material));
             reminders::start(app.handle());
-            automation::start(app.handle());
+            automation::start(app.handle(), tray);
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()

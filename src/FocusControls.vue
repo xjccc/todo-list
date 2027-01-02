@@ -6,6 +6,7 @@ import { focusLabels, focusModes, type FocusMode } from "./preferences";
 
 const props = defineProps<{
   edge: boolean;
+  warning?: boolean;
   focus: FocusMode;
   locked: boolean;
   cycleTitle: string;
@@ -14,6 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   switch: [mode: "compact" | "edge" | "full", focus?: FocusMode];
   cycle: [];
+  review: [];
   snap: [];
   settings: [];
 }>();
@@ -41,6 +43,8 @@ function selectFocus(filter: FocusMode) {
     <strong>{{ focusLabels[focus] }}</strong><UiIcon name="chevron-down" :size="13"/>
   </button>
   <div class="controls">
+    <button v-if="warning" class="review" aria-label="查看需核对的操作" title="操作失败或结果待核对"
+      :disabled="locked" @click="close(false); emit('review')"><UiIcon name="alert" :size="17"/></button>
     <button :aria-label="edge ? '切换到完整清单' : '切换到单项贴条'" :title="cycleTitle"
       :aria-keyshortcuts="cycleKeys" :disabled="locked" @click="close(false); emit('cycle')">
       <UiIcon name="compact" :size="18" />
@@ -73,6 +77,7 @@ function selectFocus(filter: FocusMode) {
 </template>
 
 <style scoped>
+.controls button.review { color: var(--warning); }
 .filter {
   display: flex; align-items: center; justify-content: center; padding: 0 5px; height: 30px;
   gap: 5px; margin-left: -5px; font-size: 13px; font-weight: 500; color: var(--text);

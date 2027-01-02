@@ -9,6 +9,10 @@ use std::{
 
 #[path = "storage/alarms.rs"]
 mod alarms;
+#[path = "storage/automation.rs"]
+pub(crate) mod automation;
+#[path = "storage/bug_links.rs"]
+pub(crate) mod bug_links;
 #[cfg(test)]
 #[path = "storage/planning_tests.rs"]
 mod planning_tests;
@@ -16,6 +20,8 @@ mod planning_tests;
 mod repeat;
 #[path = "storage/schedule.rs"]
 mod schedule;
+#[path = "storage/session_sources.rs"]
+pub(crate) mod session_sources;
 #[cfg(test)]
 #[path = "storage/smart_tests.rs"]
 mod smart_tests;
@@ -387,14 +393,20 @@ impl Backup {
 
 pub struct Store {
     connection: Connection,
+    last_action_scan: Option<(String, u64)>,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = db(Connection::open(path))?;
         db(connection.busy_timeout(Duration::from_secs(3)))?;
-        let mut store = Self { connection };
+        let mut store = Self {
+            connection,
+            last_action_scan: None,
+        };
         store.initialize()?;
+        store.init_input_approvals()?;
+        store.init_bug_links()?;
         Ok(store)
     }
 
@@ -402,7 +414,7 @@ impl Store {
         let version: i64 = db(self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if version > 5 {
+        if version > 6 {
             return Err("此数据库由更新版本创建，请先升级应用".into());
         }
         let tx = db(self.connection.transaction())?;
@@ -445,6 +457,10 @@ impl Store {
         if version < 5 {
             db(tx.execute_batch(include_str!("storage/v5.sql")))?;
         }
+        if version < 6 {
+            db(tx.execute_batch(include_str!("storage/v6.sql")))?;
+        }
+        session_sources::init(&tx)?;
         db(tx.commit())
     }
 
@@ -522,6 +538,9 @@ impl Store {
                 "snapshots",
                 "settings",
                 "reminder_dismissals",
+                "automation_rules",
+                "automation_runs",
+                "task_activity",
             ] {
                 let query = format!("SELECT COUNT(*) FROM {table}");
                 let count = |c: &Connection| db(c.query_row(&query, [], |r| r.get::<_, i64>(0)));
@@ -809,7 +828,7 @@ fn insert_task(tx: &Transaction<'_>, task: &Task) -> Result<()> {
             schedule::encode_checklist(&task.schedule.checklist)?,
         ],
     ))?;
-    Ok(())
+    session_sources::recover_activity(tx, task)
 }
 
 fn insert_new_task(
@@ -1049,6 +1068,7 @@ fn apply_mutation(tx: &Transaction<'_>, day: &str, op: &Mutation) -> Result<bool
             backup.validate()?;
             save_snapshot(tx, day, "beforeRestore")?;
             db(tx.execute("DELETE FROM tasks", []))?;
+            db(tx.execute("DELETE FROM undo_activity", []))?;
             for task in &backup.tasks {
                 insert_task(tx, task)?;
             }

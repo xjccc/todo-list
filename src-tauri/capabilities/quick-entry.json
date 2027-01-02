@@ -6,8 +6,16 @@
     "quick-entry"
   ],
   "permissions": [
+    "allow-drag-window",
+    "allow-open-task-link",
     "allow-hide-quick-entry",
     "allow-quick-entry-submit",
+    "allow-quick-link-preview",
+    "allow-quick-check-chrome",
+    "allow-quick-listen-links",
+    "allow-quick-open-automation-settings",
+    "allow-quick-yunxiao-preview",
+    "allow-quick-yunxiao-start",
     "allow-quick-entry-search",
     "allow-quick-entry-edit",
     "allow-quick-entry-expand",

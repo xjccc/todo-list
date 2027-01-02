@@ -1,0 +1,296 @@
+use crate::{
+    Database,
+    assistant::Requests,
+    automation_plan::{Kind, Rule, Step},
+    automation_worker, desktop_actions,
+    plugins::Plugins,
+    storage::{Result, Store, Task, automation::Listing},
+};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State, UserAttentionType};
+
+#[tauri::command]
+pub fn automation_list(database: State<Database>) -> Result<Listing> {
+    database.with(|s| s.automations())
+}
+
+#[tauri::command]
+pub fn automation_pending(database: State<Database>) -> Result<i64> {
+    database.with(|s| s.pending_actions())
+}
+
+#[tauri::command]
+pub fn automation_plugins(database: State<Database>) -> Result<Plugins> {
+    database.with(|s| Plugins::read(s))
+}
+
+#[tauri::command]
+pub fn automation_set_plugins(
+    database: State<Database>,
+    expected: Plugins,
+    plugins: Plugins,
+) -> Result<Plugins> {
+    database.with(|s| s.update_plugins(expected, plugins))
+}
+
+#[tauri::command]
+pub async fn automation_save(
+    database: State<'_, Database>,
+    rule: Rule,
+    expected: Option<Rule>,
+    expected_revision: Option<String>,
+    expected_task: Option<Task>,
+    execution_id: Option<String>,
+) -> Result<()> {
+    let binding = automation_worker::validate_binding(&rule, expected_revision.as_deref())?;
+    database.with(|s| {
+        if rule.enabled {
+            s.verify_owner(&rule, expected_task.as_ref())?;
+        }
+        s.save_automation(
+            expected.as_ref(),
+            Some(&rule),
+            &binding,
+            execution_id.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+pub fn automation_delete(database: State<Database>, expected: Rule) -> Result<()> {
+    database.with(|s| s.change_rule(Some(&expected), None, ""))
+}
+
+#[tauri::command]
+pub fn automation_start(
+    database: State<Database>,
+    rule_id: String,
+    expected: Rule,
+    execution_id: Option<String>,
+) -> Result<()> {
+    database.with(|s| {
+        Plugins::read(s)?.check(&expected.steps)?;
+        if let Some(request) = execution_id {
+            if rule_id != expected.id {
+                return Err("操作标识已变化".into());
+            }
+            return s.run_edits(&expected, &request);
+        }
+        s.queue_checked(&rule_id, &expected)
+    })
+}
+
+#[tauri::command]
+pub async fn automation_recheck(
+    database: State<'_, Database>,
+    id: i64,
+    expected_detail: String,
+) -> Result<bool> {
+    automation_worker::recheck_pending(&database, id, &expected_detail).await
+}
+
+#[tauri::command]
+pub fn automation_decide(
+    database: State<Database>,
+    id: i64,
+    approve: bool,
+    foreground: Option<bool>,
+    expected_detail: String,
+    flow_token: Option<String>,
+    background_only: Option<bool>,
+) -> Result<()> {
+    if background_only == Some(true) || flow_token.is_some() {
+        if !approve || foreground == Some(true) {
+            return Err("流程授权、仅后台与前台输入选择不兼容".into());
+        }
+        if background_only == Some(true) {
+            return database
+                .with(|s| s.decide_background(id, &expected_detail, flow_token.as_deref()));
+        }
+        if let Some(token) = flow_token {
+            return database.with(|s| s.decide_flow(id, &expected_detail, &token));
+        }
+    }
+    if foreground == Some(true) {
+        if !approve {
+            return Err("仅确认执行时可选择前台输入".into());
+        }
+        return database.with(|s| s.decide_foreground(id, &expected_detail));
+    }
+    database.with(|s| s.decide_checked(id, approve, &expected_detail))
+}
+
+#[tauri::command]
+pub fn automation_unlink_bug(
+    database: State<Database>,
+    task_id: String,
+    url: String,
+) -> Result<()> {
+    database.with(|s| s.unlink_bug(&task_id, &url))
+}
+
+#[tauri::command]
+pub fn automation_parse(
+    database: State<Database>,
+    prompt: String,
+) -> Result<crate::automation_ai::Draft> {
+    let draft = crate::automation_language::parse(&prompt)?;
+    automation_plugins(database)?.check(&draft.steps)?;
+    Ok(draft)
+}
+
+#[tauri::command]
+pub fn session_candidates(
+    database: State<Database>,
+    task_id: String,
+    date: String,
+    keyword: String,
+) -> Result<crate::storage::session_sources::Candidates> {
+    database.with(|store| {
+        if !Plugins::read(store)?.session {
+            return Err("新建会话插件已停用".into());
+        }
+        store.session_candidates(&task_id, &date, &keyword)
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_permission(
+    database: State<'_, Database>,
+) -> Result<desktop_actions::DesktopPermission> {
+    automation_plugins(database)?.require_desktop()?;
+    tokio::task::spawn_blocking(desktop_actions::permission)
+        .await
+        .map_err(|_| "无法检测桌面操作权限".into())
+}
+
+#[tauri::command]
+pub async fn request_desktop_permission(database: State<'_, Database>) -> Result<()> {
+    automation_plugins(database)?.require_desktop()?;
+    tokio::task::spawn_blocking(desktop_actions::request_permission)
+        .await
+        .map_err(|_| "无法打开系统权限设置")?
+}
+
+#[tauri::command]
+pub async fn desktop_info(database: State<'_, Database>) -> Result<desktop_actions::DesktopInfo> {
+    automation_plugins(database)?.require_desktop()?;
+    tokio::task::spawn_blocking(desktop_actions::info)
+        .await
+        .map_err(|_| "读取桌面应用失败")?
+}
+
+#[tauri::command]
+pub async fn desktop_preflight(
+    database: State<'_, Database>,
+    steps: Vec<desktop_actions::Probe>,
+) -> Result<Vec<desktop_actions::Report>> {
+    automation_plugins(database)?.require_desktop()?;
+    tokio::task::spawn_blocking(move || desktop_actions::preflight(steps))
+        .await
+        .map_err(|_| "桌面预检中断，请重新检查")?
+}
+
+#[tauri::command]
+pub async fn desktop_targets(
+    database: State<'_, Database>,
+    app: String,
+    kind: Kind,
+) -> Result<Vec<String>> {
+    automation_plugins(database)?.require_desktop()?;
+    Step::validate_app(&app)?;
+    if !kind.is_desktop() {
+        return Err("请选择桌面操作".into());
+    }
+    tokio::task::spawn_blocking(move || desktop_actions::targets(&app, kind))
+        .await
+        .map_err(|_| "读取应用控件失败")?
+}
+
+pub fn start(app: &AppHandle) {
+    // Subscribe before the first show. Tauri includes focus on the WebView2
+    // child in these events, even when the Windows root HWND lacks key focus.
+    let (focus_tx, mut focus) = tokio::sync::watch::channel(false);
+    if let Some(main) = app.get_webview_window("main") {
+        main.on_window_event(move |event| {
+            if let tauri::WindowEvent::Focused(active) = event {
+                focus_tx.send_replace(*active);
+            }
+        });
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let database = app.state::<Database>();
+        let requests = app.state::<Requests>();
+        let mut initialized = false;
+        let mut recover_bugs = false;
+        let mut alert_count = 0;
+        loop {
+            // The watch version also detects leaving and returning during a
+            // read. Never hold a watch guard across database or desktop I/O.
+            let focused = *focus.borrow_and_update();
+            let still_focused = || focused && matches!(focus.has_changed(), Ok(false));
+            let work = database.with(|s| {
+                if recover_bugs {
+                    s.recover_bug_jobs()?;
+                    recover_bugs = false;
+                }
+                if !initialized {
+                    s.recover_actions()?;
+                    initialized = true;
+                }
+                s.queue_due(&s.local_minute()?)?;
+                s.next_work_with_focus(focused)
+            });
+            match work {
+                Ok(Some(job)) => {
+                    let can_complete = job.step().kind == crate::automation_plan::Kind::Finish;
+                    if automation_worker::process_with_focus(
+                        &database,
+                        &requests,
+                        job,
+                        still_focused,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        if can_complete {
+                            crate::shortcut::notify_task_change(&app);
+                        }
+                        continue;
+                    }
+                    // A failed receipt must never leave a job eligible for a second send.
+                    initialized = false;
+                }
+                Ok(None) => {
+                    // The same dispatcher owns all writes. Never hold a SQLite
+                    // transaction during a cloud request or delay a granted step.
+                    match crate::storage::bug_links::process(&database).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => recover_bugs = true,
+                    }
+                    if let Ok(count) = database.with(|s| attention_count(s)) {
+                        if count > alert_count
+                            && let Some(main) = app.get_webview_window("main")
+                        {
+                            let _ =
+                                main.request_user_attention(Some(UserAttentionType::Informational));
+                        }
+                        alert_count = count;
+                    }
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+fn attention_count(store: &Store) -> Result<i64> {
+    let count = store.pending_actions()?;
+    if count > 0 && !crate::reminders::allow_attention(store)? {
+        return Ok(0);
+    }
+    Ok(count)
+}

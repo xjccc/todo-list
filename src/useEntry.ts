@@ -3,6 +3,7 @@ import { localEntry, type Entry } from "./entryRules";
 import { cautiousTitle, sceneIcon, suggestedLead } from "./intent";
 import { preferredLead } from "./habits";
 import { readSmartPrefs, recognizeEntry, type SmartPrefs } from "./smartApi";
+import { isLinkPrefix } from "./taskLink";
 import { localDay, localTime, mergeableTitle, validDeadline, type Schedule, type Task } from "./tasks";
 
 export function duplicateOf(tasks: Task[], title: string) {
@@ -49,7 +50,8 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     if (!generated.value || !local.value || !/(分钟|小时|天)后/.test(draft.value)) return generated.value ?? local.value;
     return {...generated.value, dueDate:local.value.dueDate, dueTime:local.value.dueTime};
   });
-  const available = computed(() => !!prefs.value?.ready && prefs.value.mode !== "local" && !keep.value && !composing.value);
+  const available = computed(() => !!prefs.value?.ready && prefs.value.mode !== "local"
+    && !keep.value && !composing.value && !isLinkPrefix(draft.value));
   const canRequest = computed(() => available.value && canSend());
   let generation = 0, readVersion = 0, timer: number | undefined;
   let cache: {key:string;value:Entry} | undefined;
@@ -136,6 +138,9 @@ export function useEntry(draft: Ref<string>, composing: Ref<boolean>, keep: Ref<
     window.clearTimeout(timer);
     const text = draft.value.trim(), config = prefs.value;
     if (!text || !config?.autoSend || !available.value || !canSend()) return;
+    // A pasted work item can contain private project identifiers, even in
+    // a link we cannot import or when surrounded by ordinary task text.
+    if (/devops\.aliyun\.com/i.test(text)) return;
     // Simple local parses never consume a request in hybrid mode.
     if (config.mode === "hybrid" && (local.value || Array.from(text).length < 3)) return;
     timer = window.setTimeout(() => {

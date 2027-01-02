@@ -1,0 +1,1314 @@
+use super::*;
+use crate::{Database, assistant::Requests, automation_worker};
+const START: &str = "2026-12-27 17:30";
+const DUE: &str = "2026-12-27 18:00";
+
+fn fixture(store: &mut Store) -> Rule {
+    let create=serde_json::from_str(r#"{"type":"createBatch","items":[{"id":"local","title":"BMS {{云效.编号}}","dueDate":"2026-12-27","dueTime":"18:00","schedule":{"remindBefore":15,"repeat":{"kind":"daily"},"waitingUntil":"2026-12-27 09:00"}}]}"#).unwrap();
+    store.apply("add", &DUE[..10], &create).unwrap();
+    serde_json::from_str(r#"{"id":"rule","taskId":"local","name":"跟进","enabled":true,"trigger":"due","offsetMinutes":-30,"workitemId":"","requireStatus":"","steps":[{"kind":"draft","confirm":false,"text":"{{待办.标题}} · {{待办.截止时间}}"}]}"#).unwrap()
+}
+
+fn fresh() -> (Store, Rule) {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let rule = fixture(&mut store);
+    (store, rule)
+}
+
+fn work(store: &Store) -> Work {
+    store.next_work().unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn native_drafts_execute_in_order_without_contacting_any_service() {
+    let db = Database::new(":memory:".into());
+    let requests = Requests::default();
+    let first=db.with(|s|{
+        let mut rule=fixture(s);
+        rule.steps.push(serde_json::from_str(r#"{"kind":"fill","confirm":true,"url":"https://example.org/","field":"summary","text":"{{上一步.结果}}"}"#).unwrap());
+        s.change_rule(None,Some(&rule),"")?;
+        s.queue_manual("rule")?;
+        s.next_work()
+    }).unwrap().unwrap();
+    let first_id = first.run.id;
+    automation_worker::process(&db, &requests, first)
+        .await
+        .unwrap();
+    for index in 0..2 {
+        if index == 1 {
+            let next = db.with(|s| s.next_work()).unwrap().unwrap();
+            automation_worker::process(&db, &requests, next)
+                .await
+                .unwrap();
+        }
+        let ready = db
+            .with(|s| {
+                assert_eq!(s.pending_actions()?, 1);
+                let run = s.automations()?.runs.remove(0);
+                assert_eq!(index, run.step_index);
+                assert!(run.detail.contains("BMS {{云效.编号}} · 2026-12-27 18:00"));
+                s.decide(run.id, true)?;
+                assert!(s.decide(run.id, true).is_err());
+                s.next_work()
+            })
+            .unwrap()
+            .unwrap();
+        automation_worker::process(&db, &requests, ready)
+            .await
+            .unwrap();
+    }
+    db.with(|s| {
+        let runs = s.automations()?.runs;
+        assert_eq!(2, runs.len());
+        assert!(runs.iter().all(|r| r.status == "succeeded"));
+        let payload: serde_json::Value = serde_json::from_str(&runs[0].output).unwrap();
+        assert_eq!(payload["text"], runs[1].output);
+        assert_eq!(first_id, runs[1].id);
+        assert!(!s.tasks()?[0].completed);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn due_does_not_use_alert_time_and_never_replays_ambiguous_request() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_due("2026-12-27 17:29").unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(s.authorize(&first, "ok", START).unwrap());
+    assert!(!s.authorize(&first, "ok", START).unwrap());
+    s.recover_actions().unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    let runs = s.automations().unwrap().runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "unknown");
+}
+
+#[test]
+fn missed_due_and_edited_confirmation_require_new_consent() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_due(DUE).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "old", DUE).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    assert!(!s.authorize(&work(&s), "changed", DUE).unwrap());
+    assert_eq!(s.automations().unwrap().runs[0].status, "failed");
+}
+
+#[test]
+fn a_late_first_claim_forces_confirmation_for_followups() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.steps.push(rule.steps[0].clone());
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_due(START)?;
+    let first = work(&store);
+    assert!(!first.force_confirm);
+    assert!(!store.authorize(&first, "first", DUE)?);
+    store.decide_checked(first.run.id, true, "first")?;
+    let approved = work(&store);
+    assert!(approved.force_confirm);
+    assert!(store.authorize(&approved, "first", DUE)?);
+    store.succeed(&approved, "done")?;
+    let next = work(&store);
+    assert_eq!(next.run.step_index, 1);
+    assert!(next.force_confirm);
+    assert!(!store.authorize(&next, "second", DUE)?);
+    assert_eq!(store.pending_actions()?, 1);
+    Ok(())
+}
+
+#[test]
+fn manual_at_due_consumes_the_same_slot_and_offset_edit_rearms_unsent_step() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_manual_at("rule", START).unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "first", START).unwrap());
+    assert!(s.queue_manual_at("rule", START).is_err());
+    assert_eq!(s.automations().unwrap().runs.len(), 1);
+    let mut updated = rule.clone();
+    updated.offset_minutes = 0;
+    s.change_rule(Some(&rule), Some(&updated), "").unwrap();
+    assert!(s.change_rule(Some(&rule), None, "").is_err());
+    assert!(s.decide(first.run.id, true).is_err());
+    s.queue_due(START).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.queue_due(DUE).unwrap();
+    let new = work(&s);
+    assert_ne!(first.run.id, new.run.id);
+    assert!(s.authorize(&new, "new", DUE).unwrap());
+    s.succeed(&new, "done").unwrap();
+    s.change_rule(Some(&updated), Some(&rule), "").unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+}
+
+#[test]
+fn stale_read_cannot_launch_after_an_edit_or_restore() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    s.queue_due(START).unwrap();
+    let stale = work(&s);
+    let backup = s.backup().unwrap();
+    s.apply(
+        "delay",
+        &DUE[..10],
+        &Mutation::Reschedule {
+            id: "local".into(),
+            due_date: Some("2026-12-28".into()),
+            due_time: Some("18:00".into()),
+            expected: None,
+            remind_before: None,
+        },
+    )
+    .unwrap();
+    assert!(!s.authorize(&stale, "stale", START).unwrap());
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.apply("restore", &DUE[..10], &Mutation::Restore { backup })
+        .unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(!s.automations().unwrap().rules[0].enabled);
+    assert!(s.next_work().unwrap().is_none());
+}
+
+#[test]
+fn repeated_completion_inherits_rules_and_fires_once_without_copying_follow_up() {
+    let (mut s, rule) = fresh();
+    let mut follow = rule.clone();
+    follow.trigger = Trigger::FollowUp;
+    follow.id = "follow".into();
+    let mut done = rule.clone();
+    done.trigger = Trigger::Complete;
+    done.offset_minutes = 0;
+    done.id = "done".into();
+    for r in [&rule, &follow, &done] {
+        s.change_rule(None, Some(r), "").unwrap();
+    }
+    s.queue_due("2026-12-27 08:30").unwrap();
+    let old = work(&s);
+    assert_eq!(old.rule.id, "follow");
+    let completion = Mutation::Complete {
+        id: "local".into(),
+        completed: true,
+        expected: Some(s.tasks().unwrap().remove(0)),
+    };
+    for _ in 0..2 {
+        s.apply("finish", &DUE[..10], &completion).unwrap();
+    }
+    assert!(!s.authorize(&old, "late", START).unwrap());
+    let list = s.automations().unwrap();
+    assert_eq!(list.rules.len(), 5);
+    let new_id = s
+        .tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| !t.completed)
+        .unwrap()
+        .id;
+    assert_eq!(list.rules.iter().filter(|r| r.task_id == new_id).count(), 2);
+    assert_eq!(list.runs.len(), 2);
+    assert_eq!(work(&s).rule.id, "done");
+}
+
+#[test]
+fn pipeline_launch_is_not_success_and_stopping_preserves_the_run_number() {
+    let (mut s, mut rule) = fresh();
+    rule.steps.insert(0,serde_json::from_str(r#"{"kind":"pipeline","confirm":true,"pipelineId":"2","repo":"https://example.org/repo","tag":"v1.8.0"}"#).unwrap());
+    s.change_rule(None, Some(&rule), "profile").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", START).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    assert!(s.authorize(&work(&s), "preview", START).unwrap());
+    s.watch_pipeline(first.run.id, 42).unwrap();
+    s.recover_actions().unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    s.change_rule(Some(&rule), None, "").unwrap();
+    let runs = s.automations().unwrap().runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "unknown");
+    assert_eq!(runs[0].output, "42");
+}
+
+#[test]
+fn cloud_completion_is_terminal_and_requires_explicit_status() {
+    let (mut s, mut rule) = fresh();
+    rule.steps = vec![serde_json::from_str(r#"{"kind":"finish","confirm":false}"#).unwrap()];
+    assert!(rule.validate().is_err());
+    rule.workitem_id = "item".into();
+    rule.require_status = "已完成".into();
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(s.authorize(&first, "validated", START).unwrap());
+    s.complete_linked(&first).unwrap();
+    s.complete_linked(&first).unwrap();
+    assert_eq!(s.tasks().unwrap().len(), 2);
+    assert_eq!(s.automations().unwrap().runs[0].status, "succeeded");
+}
+
+#[test]
+fn automatic_finish_fails_without_completing_a_linked_bug_or_repeating_the_task() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.workitem_id = "item".into();
+    rule.require_status = "已完成".into();
+    rule.steps = vec![serde_json::from_str(r#"{"kind":"finish","confirm":false}"#).unwrap()];
+    store.change_rule(None, Some(&rule), "rev")?;
+    store.queue_due(START)?;
+    let finish = work(&store);
+    assert!(store.authorize(&finish, "validated", START)?);
+    // The link can become active after the worker reads the task.
+    db(store.connection.execute(
+        r#"INSERT INTO bug_links(task_id,operation_id,url,revision,preview,started,status)
+           VALUES('local','op','https://example.org/bug','v1','{"item":{"id":"bug","title":"测试"}}',1,'处理中')"#,
+        [],
+    ))?;
+    store.complete_linked(&finish)?;
+    store.complete_linked(&finish)?;
+    let listing = store.automations()?;
+    assert_eq!(listing.runs.len(), 1);
+    let run = &listing.runs[0];
+    assert_eq!(run.status, "failed");
+    assert_eq!(
+        run.detail,
+        "validated\n该待办关联云效缺陷，请手动勾选完成，或先解除关联"
+    );
+    assert!(run.output.is_empty());
+    assert_eq!(store.tasks()?, vec![finish.task]);
+    assert_eq!(listing.links[0].status, "处理中");
+    assert!(store.next_work()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn config_checks_destination_approval_and_overflow() {
+    let (mut s, mut rule) = fresh();
+    let mut broken = rule.clone();
+    broken.steps[0].kind = Kind::Ai;
+    assert!(broken.validate().is_err());
+    broken.steps[0].kind = Kind::Draft;
+    broken.steps[0].text = "{{上一步.结果}}".into();
+    assert!(broken.validate().is_err());
+    s.connection
+        .execute(
+            "UPDATE tasks SET due_date='9999-12-31',due_time='23:59'",
+            [],
+        )
+        .unwrap();
+    rule.offset_minutes = 10;
+    assert!(s.change_rule(None, Some(&rule), "").is_err());
+    assert!(s.automations().unwrap().rules.is_empty());
+}
+
+#[test]
+fn early_manual_approval_cannot_be_duplicated_by_the_due_clock() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    let early = "2026-12-27 17:29";
+    s.queue_manual_at("rule", early).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", early).unwrap());
+    s.queue_due(START).unwrap();
+    s.decide(first.run.id, true).unwrap();
+    let approved = work(&s);
+    assert!(s.authorize(&approved, "preview", START).unwrap());
+    s.succeed(&approved, "ok").unwrap();
+    s.queue_due(DUE).unwrap();
+    assert!(s.next_work().unwrap().is_none());
+    assert_eq!(s.automations().unwrap().runs.len(), 1);
+    s.queue_manual_at("rule", DUE).unwrap();
+    assert!(work(&s).force_confirm);
+}
+
+#[test]
+fn do_not_implicitly_send_a_followup_after_restart_during_pipeline() {
+    let (mut s, mut rule) = fresh();
+    rule.steps.insert(0,serde_json::from_str(r#"{"kind":"pipeline","confirm":true,"pipelineId":"2","repo":"https://example.org/repo","tag":"v1.8.0"}"#).unwrap());
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", START).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    assert!(s.authorize(&work(&s), "preview", START).unwrap());
+    s.watch_pipeline(first.run.id, 42).unwrap();
+    s.recover_actions().unwrap();
+    s.connection
+        .execute("UPDATE automation_runs SET next_poll=0", [])
+        .unwrap();
+    let watch = work(&s);
+    assert_eq!(watch.run.status, "watching");
+    s.succeed(&watch, "success").unwrap();
+    let second = work(&s);
+    assert_eq!(second.run.step_index, 1);
+    assert!(!s.authorize(&second, "notify", DUE).unwrap());
+    assert_eq!(s.pending_actions().unwrap(), 1);
+}
+
+#[test]
+fn creation_binds_id_for_subsequent_cloud_variables_only_on_success() {
+    let (mut s, mut rule) = fresh();
+    rule.steps[0].text = "{{云效.编号}}".into();
+    assert!(rule.validate().is_err());
+    rule.steps.insert(0,serde_json::from_str(r#"{"kind":"createWorkitem","confirm":true,"projectId":"P","typeId":"T","assignee":"user","text":"云效任务"}"#).unwrap());
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let first = work(&s);
+    assert!(!s.authorize(&first, "preview", START).unwrap());
+    s.decide(first.run.id, true).unwrap();
+    let approved = work(&s);
+    assert!(s.authorize(&approved, "preview", START).unwrap());
+    s.succeed(&approved, "new-item").unwrap();
+    let next = work(&s);
+    assert_eq!(next.rule.workitem_id, "new-item");
+    assert_eq!(next.previous, "new-item");
+    assert_eq!(next.run.step_index, 1);
+}
+
+#[test]
+fn preview_must_match_the_saved_task_and_a_stopped_finish_cannot_complete_it() {
+    let (mut s, mut rule) = fresh();
+    let mut task = s.tasks().unwrap().remove(0);
+    assert!(s.verify_owner(&rule, None).is_err());
+    s.verify_owner(&rule, Some(&task)).unwrap();
+    task.title = "old title".into();
+    assert!(s.verify_owner(&rule, Some(&task)).is_err());
+    rule.workitem_id = "item".into();
+    rule.require_status = "完成".into();
+    rule.steps = vec![serde_json::from_str(r#"{"kind":"finish","confirm":false}"#).unwrap()];
+    s.change_rule(None, Some(&rule), "rev").unwrap();
+    s.queue_due(START).unwrap();
+    let finish = work(&s);
+    assert!(s.authorize(&finish, "finish", START).unwrap());
+    s.change_rule(Some(&rule), None, "").unwrap();
+    s.complete_linked(&finish).unwrap();
+    assert_eq!(s.automations().unwrap().runs[0].status, "cancelled");
+    assert!(!s.tasks().unwrap()[0].completed);
+}
+
+#[test]
+fn reopen_a_real_v6_database_reconfirms_authorized_but_unsent_work() {
+    let path = crate::storage::tests::fresh_path();
+    let old_id = {
+        let mut store = Store::open(&path).unwrap();
+        let mut rule = fixture(&mut store);
+        rule.steps[0].confirm = true;
+        store.queue_due(START).unwrap();
+        store.change_rule(None, Some(&rule), "").unwrap();
+        // A same-minute save must invalidate the idle scan.
+        store.queue_due(START).unwrap();
+        let pending = work(&store);
+        assert!(!store.authorize(&pending, "preview", START).unwrap());
+        store.decide(pending.run.id, true).unwrap();
+        pending.run.id
+    };
+    {
+        let mut store = Store::open(&path).unwrap();
+        store.recover_actions().unwrap();
+        store.queue_due(DUE).unwrap();
+        let queued = work(&store);
+        assert_eq!(queued.run.status, "queued");
+        assert!(queued.force_confirm);
+        assert!(!store.authorize(&queued, "preview", DUE).unwrap());
+        assert_eq!(store.pending_actions().unwrap(), 1);
+        assert_eq!(store.automations().unwrap().runs.len(), 1);
+        assert!(store.decide_checked(old_id, true, "preview").is_err());
+        assert!(store.decide_checked(old_id, false, "preview").is_err());
+        store
+            .decide_checked(queued.run.id, true, "preview")
+            .unwrap();
+        assert!(store.authorize(&work(&store), "preview", DUE).unwrap());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn local_desktop_draft_reuses_the_schedule_and_binds_each_approval() {
+    let (mut store, mut rule) = fresh();
+    let parsed = crate::automation_language::parse(
+        "到期前30分钟，在「我的笔记」的「输入框」填入待办标题，然后点击「保存」",
+    )
+    .unwrap();
+    rule.steps = parsed.steps;
+    rule.trigger = parsed.trigger;
+    rule.offset_minutes = parsed.offset_minutes;
+    assert!(!rule.connected());
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_due(START).unwrap();
+    let first = work(&store);
+    assert_eq!(first.step().kind, Kind::AppFill);
+    let rendered = first.step().render(&first.task, None, "").unwrap();
+    assert_eq!(rendered, first.task.title);
+    let preview = first.step().describe(&rendered);
+    assert!(!store.authorize(&first, &preview, START).unwrap());
+    store.decide(first.run.id, true).unwrap();
+    let approved = work(&store);
+    assert!(store.authorize(&approved, &preview, START).unwrap());
+    store.succeed(&approved, "已核对输入内容").unwrap();
+    let second = work(&store);
+    assert_eq!(second.step().kind, Kind::AppClick);
+    assert!(!store.authorize(&second, "窗口 A", START).unwrap());
+    store.decide(second.run.id, true).unwrap();
+    assert!(!store.authorize(&work(&store), "窗口 B", START).unwrap());
+    assert!(store.next_work().unwrap().is_none());
+    assert_eq!(store.automations().unwrap().runs[0].status, "failed");
+    for step in &mut rule.steps {
+        step.confirm = false;
+        assert!(step.validate().is_err());
+        step.confirm = true;
+        step.target = "{{上一步.结果}}".into();
+        assert!(step.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn missing_desktop_runtime_stops_before_confirmation_or_a_followup() {
+    let db = Database::new(":memory:".into());
+    let job = db
+        .with(|s| {
+            let mut rule = fixture(s);
+            rule.steps = crate::automation_language::parse("在日历检查日程，点击添加")?.steps;
+            s.change_rule(None, Some(&rule), "")?;
+            s.queue_manual("rule")?;
+            s.next_work()
+        })
+        .unwrap()
+        .unwrap();
+    automation_worker::process(&db, &Requests::default(), job)
+        .await
+        .unwrap();
+    db.with(|s| {
+        let runs = s.automations()?.runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+        assert!(runs[0].detail.contains("agent-desktop"));
+        assert!(s.next_work()?.is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn permission_recovery_preserves_receipts_and_never_requeues_a_run() {
+    let legacy = "请在“系统设置 → 隐私与安全性 → 辅助功能”授权待办清单或 agent-desktop 后重试";
+    let (mut store, rule) = fresh();
+    store.change_rule(None, Some(&rule), "").unwrap();
+    for (status, prefix) in [("failed", ""), ("unknown", "已确认的内容\n")] {
+        store.queue_manual("rule").unwrap();
+        let job = work(&store);
+        let original = format!("{prefix}{legacy}");
+        store.end_action(job.run.id, status, &original, "").unwrap();
+        let row = store.automations().unwrap().runs.remove(0);
+        assert_eq!(row.status, status);
+        assert_eq!(row.detail, format!("{prefix}执行时未获桌面操作权限。"));
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["permissionDenied"],
+            true
+        );
+        let saved: String = store
+            .connection
+            .query_row(
+                "SELECT detail FROM automation_runs WHERE id=?1",
+                [row.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, original);
+        assert!(store.next_work().unwrap().is_none());
+    }
+    store.queue_manual("rule").unwrap();
+    let job = work(&store);
+    store
+        .end_action(job.run.id, "failed", "操作超时", "")
+        .unwrap();
+    assert!(!store.automations().unwrap().runs[0].permission_denied);
+}
+
+#[test]
+fn document_open_is_single_use_and_cannot_survive_recovery() -> Result<()> {
+    for status in ["queued", "pending", "approved"] {
+        let (mut store, mut rule) = fresh();
+        let plugins = Plugins::read(&store)?;
+        store.update_plugins(
+            plugins,
+            Plugins {
+                feishu: true,
+                ..plugins
+            },
+        )?;
+        rule.steps = crate::automation_language::parse(
+            "用 Chrome 追加飞书正文「https://team.feishu.cn/docx/sample」内容「联调」",
+        )?
+        .steps;
+        rule.trigger = Trigger::Manual;
+        rule.offset_minutes = 0;
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_checked(&rule.id, &rule)?;
+        let initial = work(&store);
+        if status != "queued" {
+            assert!(store.take_document_open(initial.run.id)?);
+            assert!(!store.take_document_open(initial.run.id)?);
+            assert!(!store.authorize(&initial, "文档预览", START)?);
+            if status == "approved" {
+                store.decide(initial.run.id, true)?;
+            }
+        }
+        store.recover_actions()?;
+        let restored = work(&store);
+        assert_eq!(restored.run.status, "queued");
+        assert!(!store.take_document_open(restored.run.id)?);
+        assert!(!store.take_document_open(initial.run.id)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_preflight_cannot_enqueue_a_changed_rule() {
+    let (mut s, rule) = fresh();
+    s.change_rule(None, Some(&rule), "").unwrap();
+    let mut changed = rule.clone();
+    changed.steps[0].text = "新内容".into();
+    s.change_rule(Some(&rule), Some(&changed), "").unwrap();
+    assert!(s.queue_checked(&rule.id, &rule).is_err());
+    assert!(s.queue_checked("other", &changed).is_err());
+    assert!(s.automations().unwrap().runs.is_empty());
+    s.queue_checked(&rule.id, &changed).unwrap();
+    assert_eq!(work(&s).step().text, "新内容");
+}
+
+const INPUT_DETAIL: &str = "窗口 A\n待填写的原文\n本次已确认前台输入";
+
+fn input_step() -> Step {
+    serde_json::from_str(
+        r##"{"kind":"appFill","confirm":true,"app":"编辑器","target":"#entry","text":"本次已确认前台输入"}"##,
+    ).unwrap()
+}
+
+fn queue_inputs(store: &mut Store, mut rule: Rule) -> Rule {
+    rule.steps = vec![input_step(), input_step()];
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    rule
+}
+
+fn offer_input(store: &mut Store, available: bool) -> i64 {
+    let queued = work(store);
+    assert!(!queued.foreground);
+    assert!(
+        !store
+            .authorize_with_input(&queued, INPUT_DETAIL, START, available)
+            .unwrap()
+    );
+    let run = store.automations().unwrap().runs.remove(0);
+    assert_eq!(run.status, "pending");
+    assert_eq!(run.id, queued.run.id);
+    assert_eq!(
+        serde_json::to_value(&run).unwrap()["foregroundAvailable"],
+        available
+    );
+    run.id
+}
+
+#[test]
+fn a_delayed_click_cannot_approve_or_skip_a_changed_card() -> Result<()> {
+    let (mut store, rule) = fresh();
+    queue_inputs(&mut store, rule);
+    let id = offer_input(&mut store, true);
+    let changed = format!("{INPUT_DETAIL} ");
+    store
+        .connection
+        .execute(
+            "UPDATE automation_runs SET detail=?1 WHERE id=?2",
+            params![changed, id],
+        )
+        .unwrap();
+    let writes = store.connection.total_changes();
+    assert!(store.pending_desktop(id, INPUT_DETAIL).is_err());
+    assert!(store.decide_checked(id, true, INPUT_DETAIL).is_err());
+    assert!(store.decide_checked(id, false, INPUT_DETAIL).is_err());
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    assert!(store.decide_foreground(id, &changed).is_err());
+    assert_eq!(store.connection.total_changes(), writes);
+    assert!(
+        !store
+            .pending_desktop(id, &changed)?
+            .run
+            .foreground_available
+    );
+    store.decide_checked(id, false, &changed)?;
+    assert!(store.pending_desktop(id, &changed).is_err());
+    assert!(store.decide_checked(id, true, &changed).is_err());
+    assert!(store.next_work()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn pending_inspection_never_consumes_an_offer_or_survives_an_edit() -> Result<()> {
+    let (mut store, mut saved) = fresh();
+    saved.steps = vec![input_step()];
+    store.change_rule(None, Some(&saved), "")?;
+    store.queue_due(START)?;
+    assert!(!work(&store).force_confirm);
+    let id = offer_input(&mut store, true);
+    let writes = store.connection.total_changes();
+    let pending = store.pending_desktop(id, INPUT_DETAIL)?;
+    assert_eq!(pending.run.status, "pending");
+    assert!(pending.previous.is_empty());
+    assert!(pending.force_confirm && pending.run.foreground_available && !pending.foreground);
+    assert_eq!(pending.rule, saved);
+    assert_eq!(pending.task.id, saved.task_id);
+    assert!(store.next_work()?.is_none());
+    assert_eq!(store.connection.total_changes(), writes);
+    let mut changed = saved.clone();
+    changed.steps[0].target = "#other".into();
+    store.change_rule(Some(&saved), Some(&changed), "")?;
+    assert!(store.pending_desktop(id, INPUT_DETAIL).is_err());
+    assert!(store.decide_checked(id, true, INPUT_DETAIL).is_err());
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    assert_eq!(store.automations()?.runs[0].status, "cancelled");
+    Ok(())
+}
+
+#[test]
+fn invalid_pending_rows_are_rejected_without_repairing_or_claiming_work() -> Result<()> {
+    for update in [
+        "UPDATE automation_runs SET stopped=1",
+        "UPDATE automation_runs SET step_index=1",
+        "UPDATE automation_rules SET task_id='other'",
+        "UPDATE automation_rules SET config='{}'",
+        "UPDATE automation_rules SET config=json_set(config,'$.enabled',json('false'))",
+        "UPDATE automation_rules SET config=json_set(config,'$.steps[0].confirm',json('false'))",
+    ] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let id = offer_input(&mut store, true);
+        db(store.connection.execute(update, []))?;
+        let writes = store.connection.total_changes();
+        assert!(store.pending_desktop(id, INPUT_DETAIL).is_err(), "{update}");
+        assert_eq!(store.connection.total_changes(), writes);
+        assert_eq!(store.pending_actions()?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_inspection_rejects_non_desktop_and_connected_rules_without_writes() -> Result<()> {
+    for connected in [false, true] {
+        let (mut store, mut rule) = fresh();
+        if connected {
+            rule.steps = vec![input_step()];
+            rule.workitem_id = "123".into();
+        }
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let id = offer_input(&mut store, false);
+        let writes = store.connection.total_changes();
+        assert!(store.pending_desktop(id, INPUT_DETAIL).is_err());
+        assert_eq!(store.connection.total_changes(), writes);
+        store.decide_checked(id, false, INPUT_DETAIL)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_inspection_of_step_two_never_replays_the_fill() -> Result<()> {
+    let (mut store, rule) = fresh();
+    finish_fill(&mut store, rule, false, click());
+    let queued = work(&store);
+    let id = queued.run.id;
+    assert!(store.pending_desktop(id, "").is_err());
+    assert!(!store.authorize(&queued, "点击确认", START)?);
+    let writes = store.connection.total_changes();
+    for _ in 0..2 {
+        let pending = store.pending_desktop(id, "点击确认")?;
+        assert_eq!(pending.run.step_index, 1);
+        assert_eq!(pending.step().kind, Kind::AppClick);
+        assert_eq!(pending.previous, "已核对输入内容");
+    }
+    assert!(store.next_work()?.is_none());
+    assert_eq!(store.connection.total_changes(), writes);
+    store.decide_checked(id, true, "点击确认")?;
+    assert!(store.pending_desktop(id, "点击确认").is_err());
+    assert!(store.decide_checked(id, true, "点击确认").is_err());
+    let approved = work(&store);
+    assert_eq!(approved.step().kind, Kind::AppClick);
+    assert!(store.authorize(&approved, "点击确认", START)?);
+    store.succeed(&approved, "已点击")?;
+    assert!(store.next_work()?.is_none());
+    let runs = store.automations()?.runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].output, "已核对输入内容");
+    Ok(())
+}
+
+#[test]
+fn foreground_input_is_bound_to_one_exact_preview_and_not_the_next_step() {
+    let (mut store, rule) = fresh();
+    let saved = queue_inputs(&mut store, rule);
+    let id = offer_input(&mut store, true);
+    assert!(store.decide_foreground(id, "窗口 B").is_err());
+    assert!(
+        store
+            .decide_foreground(id, &format!("{INPUT_DETAIL} "))
+            .is_err()
+    );
+    assert_eq!(store.pending_actions().unwrap(), 1);
+    store.decide_foreground(id, INPUT_DETAIL).unwrap();
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    assert!(store.decide(id, true).is_err());
+    let approved = work(&store);
+    assert!(approved.foreground);
+    assert!(!approved.run.foreground_available);
+    assert!(
+        store
+            .authorize_with_input(&approved, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .authorize_with_input(&approved, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    let run = store.automations().unwrap().runs.remove(0);
+    assert_eq!(run.status, "running");
+    assert_eq!(run.detail, format!("{INPUT_DETAIL}\n本次已确认前台输入"));
+    store.succeed(&approved, "已核对").unwrap();
+    let second = offer_input(&mut store, true);
+    assert_ne!(id, second);
+    assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+    store.decide(second, true).unwrap();
+    let normal = work(&store);
+    assert!(!normal.foreground);
+    assert!(store.authorize(&normal, INPUT_DETAIL, START).unwrap());
+    assert_eq!(store.automations().unwrap().rules, vec![saved]);
+}
+
+#[test]
+fn foreground_input_requires_an_eligible_live_offer() {
+    let (mut store, mut rule) = fresh();
+    rule.steps[0].confirm = true;
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let draft = work(&store);
+    assert!(
+        !store
+            .authorize_with_input(&draft, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    assert!(!store.automations().unwrap().runs[0].foreground_available);
+    assert!(store.decide_foreground(draft.run.id, INPUT_DETAIL).is_err());
+    store.decide(draft.run.id, false).unwrap();
+    let (mut store, rule) = fresh();
+    queue_inputs(&mut store, rule);
+    let first = offer_input(&mut store, false);
+    assert!(store.decide_foreground(first, INPUT_DETAIL).is_err());
+    store.decide(first, false).unwrap();
+    store.queue_manual("rule").unwrap();
+    let next = offer_input(&mut store, true);
+    assert_ne!(first, next);
+    assert!(store.decide_foreground(first, INPUT_DETAIL).is_err());
+    store.decide(next, false).unwrap();
+    assert!(store.decide_foreground(next, INPUT_DETAIL).is_err());
+    assert!(store.next_work().unwrap().is_none());
+}
+
+#[test]
+fn foreground_input_cannot_downgrade_after_change_or_loss_of_consent() {
+    for (detail, available, lost) in [
+        ("窗口 B", true, false),
+        (INPUT_DETAIL, false, false),
+        (INPUT_DETAIL, true, true),
+    ] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let id = offer_input(&mut store, true);
+        store.decide_foreground(id, INPUT_DETAIL).unwrap();
+        if lost {
+            store
+                .connection
+                .execute("DELETE FROM input_approvals", [])
+                .unwrap();
+        }
+        let approved = work(&store);
+        assert!(
+            !store
+                .authorize_with_input(&approved, detail, START, available)
+                .unwrap()
+        );
+        assert!(store.next_work().unwrap().is_none());
+        let run = store.automations().unwrap().runs.remove(0);
+        assert_eq!(run.status, "failed");
+        assert!(run.detail.contains("未执行"));
+    }
+}
+
+#[test]
+fn pending_fill_rechecks_foreground_availability_after_recovery() -> Result<()> {
+    for available in [true, false] {
+        let (mut store, rule) = fresh();
+        queue_inputs(&mut store, rule);
+        let old = offer_input(&mut store, true);
+        store.recover_actions()?;
+        assert_eq!(store.pending_actions()?, 0);
+        let id = offer_input(&mut store, available);
+        assert_ne!(id, old);
+        assert!(store.decide_foreground(old, INPUT_DETAIL).is_err());
+        assert!(store.decide_checked(old, true, INPUT_DETAIL).is_err());
+        if available {
+            store.decide_foreground(id, INPUT_DETAIL)?;
+            let approved = work(&store);
+            assert!(approved.foreground);
+            assert!(store.authorize_with_input(&approved, INPUT_DETAIL, START, true)?);
+        } else {
+            assert!(store.decide_foreground(id, INPUT_DETAIL).is_err());
+            assert_eq!(store.pending_actions()?, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn foreground_input_is_never_resumed_after_reopening_v6() {
+    let path = crate::storage::tests::fresh_path();
+    {
+        let mut store = Store::open(&path).unwrap();
+        let rule = fixture(&mut store);
+        queue_inputs(&mut store, rule);
+        let id = offer_input(&mut store, true);
+        store.decide_foreground(id, INPUT_DETAIL).unwrap();
+    }
+    {
+        let mut store = Store::open(&path).unwrap();
+        store.recover_actions().unwrap();
+        let id = offer_input(&mut store, true);
+        store.decide(id, true).unwrap();
+        let approved = work(&store);
+        assert!(!approved.foreground);
+        assert!(store.authorize(&approved, INPUT_DETAIL, START).unwrap());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+// Return an already verified first step. The next action has no approval yet.
+fn finish_fill(store: &mut Store, mut saved: Rule, foreground: bool, next: Step) -> Rule {
+    saved.steps = vec![input_step(), next];
+    store.change_rule(None, Some(&saved), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let id = offer_input(store, true);
+    if foreground {
+        store.decide_foreground(id, INPUT_DETAIL).unwrap();
+    } else {
+        store.decide(id, true).unwrap();
+    }
+    let approved = work(store);
+    assert!(
+        store
+            .authorize_with_input(&approved, INPUT_DETAIL, START, true)
+            .unwrap()
+    );
+    store.succeed(&approved, "已核对输入内容").unwrap();
+    saved
+}
+
+fn click() -> Step {
+    serde_json::from_value(serde_json::json!({
+        "kind":"appClick","app":"编辑器","target":"#check","confirm":true
+    }))
+    .unwrap()
+}
+
+#[test]
+fn returning_to_todo_only_makes_a_fresh_desktop_preview_possible() -> Result<()> {
+    let (mut store, rule) = fresh();
+    let saved = finish_fill(&mut store, rule, true, click());
+    let waiting = store.automations()?.runs.remove(0);
+    assert_eq!(waiting.status, "queued");
+    assert_eq!(
+        serde_json::to_value(&waiting).unwrap()["waitingForFocus"],
+        true
+    );
+    assert_eq!(store.pending_actions()?, 1);
+    assert!(store.next_work_with_focus(false)?.is_none());
+    assert!(store.decide(waiting.id, true).is_err());
+    assert!(store.decide_foreground(waiting.id, INPUT_DETAIL).is_err());
+    assert!(store.queue_manual("rule").is_err());
+
+    let mut other = saved.clone();
+    other.id = "other".into();
+    store.change_rule(None, Some(&other), "")?;
+    store.queue_manual("other")?;
+    let background = store.next_work_with_focus(false)?.unwrap();
+    assert_eq!(background.rule.id, "other");
+    assert!(!background.run.waiting_for_focus);
+    assert!(!store.authorize(&background, "其他任务", START)?);
+    store.decide(background.run.id, false)?;
+
+    let resumed = work(&store);
+    assert_eq!(resumed.run.id, waiting.id);
+    assert!(!resumed.foreground);
+    assert!(!store.authorize(&resumed, "窗口 A", START)?);
+    let pending = store.automations()?.runs.remove(0);
+    assert_eq!(pending.status, "pending");
+    assert!(!pending.waiting_for_focus);
+    assert_eq!(store.pending_actions()?, 1);
+    assert!(store.next_work()?.is_none());
+    store.decide(pending.id, true)?;
+    assert!(store.decide(pending.id, true).is_err());
+    let approved = store.next_work_with_focus(false)?.unwrap();
+    assert!(!store.authorize(&approved, "窗口 B", START)?);
+    assert!(store.next_work()?.is_none());
+    assert_eq!(store.pending_actions()?, 0);
+    Ok(())
+}
+
+#[test]
+fn raised_target_defers_the_click_without_granting_keyboard_access() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.steps = vec![input_step(), click()];
+    store.change_rule(None, Some(&rule), "")?;
+    store.queue_manual("rule")?;
+    let id = offer_input(&mut store, true);
+    store.decide_checked(id, true, INPUT_DETAIL)?;
+    let fill = work(&store);
+    assert!(!fill.foreground);
+    assert!(store.authorize_with_input(&fill, INPUT_DETAIL, START, true)?);
+    store.succeed_with_target_active(&fill, "已核对输入内容")?;
+    assert!(store.next_work_with_focus(false)?.is_none());
+    let next = store.next_work_with_focus(true)?.unwrap();
+    assert_eq!(next.run.step_index, 1);
+    assert!(!next.foreground && next.run.waiting_for_focus);
+    assert!(!store.authorize(&next, "点击原按钮", START)?);
+    let runs = store.automations()?.runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].status, "pending");
+    assert_eq!(runs[1].status, "succeeded");
+    Ok(())
+}
+
+#[test]
+fn default_fill_and_nondesktop_followups_never_wait_for_window_focus() {
+    let (mut store, rule) = fresh();
+    finish_fill(&mut store, rule, false, click());
+    assert_eq!(
+        store
+            .next_work_with_focus(false)
+            .unwrap()
+            .unwrap()
+            .step()
+            .kind,
+        Kind::AppClick
+    );
+    let (mut store, rule) = fresh();
+    let draft = rule.steps[0].clone();
+    finish_fill(&mut store, rule, true, draft);
+    assert_eq!(
+        store
+            .next_work_with_focus(false)
+            .unwrap()
+            .unwrap()
+            .step()
+            .kind,
+        Kind::Draft
+    );
+}
+
+#[test]
+fn focus_wait_survives_reopen_and_edits_cancel_the_unsampled_step() -> Result<()> {
+    let path = crate::storage::tests::fresh_path();
+    let saved = {
+        let mut store = Store::open(&path)?;
+        let rule = fixture(&mut store);
+        finish_fill(&mut store, rule, true, click())
+    };
+    {
+        let mut store = Store::open(&path)?;
+        store.recover_actions()?;
+        assert!(store.next_work_with_focus(false)?.is_none());
+        let stale = work(&store);
+        assert_eq!(stale.run.step_index, 1);
+        assert!(stale.run.waiting_for_focus);
+        store.change_rule(Some(&saved), None, "")?;
+        assert!(!store.authorize(&stale, "旧卡", START)?);
+        assert_eq!(store.pending_actions()?, 0);
+        let rows = store.automations()?.runs;
+        assert_eq!(rows[0].status, "cancelled");
+        assert!(!rows[0].waiting_for_focus);
+        assert_eq!(rows[1].status, "succeeded");
+    }
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_focus_during_inspection_does_not_publish_a_stale_result() {
+    let db = Database::new(":memory:".into());
+    let job = db
+        .with(|store| {
+            let rule = fixture(store);
+            finish_fill(store, rule, true, click());
+            store.next_work()
+        })
+        .unwrap()
+        .unwrap();
+    let reads = std::cell::Cell::new(0);
+    automation_worker::process_with_focus(&db, &Requests::default(), job, || {
+        reads.set(reads.get() + 1);
+        reads.get() == 1
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads.get(), 2);
+    db.with(|s| {
+        let job = work(s);
+        assert!(job.run.waiting_for_focus);
+        assert!(job.run.detail.is_empty());
+        assert!(s.next_work_with_focus(false)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn plugin_switches_revoke_outstanding_consent_without_replaying_on_reenable() {
+    let (mut store, mut rule) = fresh();
+    let initial = Plugins::read(&store).unwrap();
+    assert!(initial.desktop && !initial.session && !initial.feishu);
+    rule.steps = crate::automation_language::parse("新建 AI 会话「整理计划」")
+        .unwrap()
+        .steps;
+    assert!(store.change_rule(None, Some(&rule), "").is_err());
+    let enabled = Plugins {
+        session: true,
+        ..initial
+    };
+    store.update_plugins(initial, enabled).unwrap();
+    assert!(store.update_plugins(initial, enabled).is_err());
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let queued = work(&store);
+    assert!(!store.authorize(&queued, "预览", START).unwrap());
+    store.decide(queued.run.id, true).unwrap();
+    let approved = work(&store);
+    store.update_plugins(enabled, initial).unwrap();
+    store.update_plugins(initial, enabled).unwrap();
+    assert!(!store.authorize(&approved, "预览", START).unwrap());
+    assert!(store.next_work().unwrap().is_none());
+    assert_eq!(store.automations().unwrap().runs[0].status, "skipped");
+}
+
+#[test]
+fn completed_session_receipt_keeps_the_thread_id_out_of_downstream_data() {
+    let (mut store, mut rule) = fresh();
+    let initial = Plugins::read(&store).unwrap();
+    store
+        .update_plugins(
+            initial,
+            Plugins {
+                session: true,
+                feishu: true,
+                ..initial
+            },
+        )
+        .unwrap();
+    rule.steps=crate::automation_language::parse("新建 Codex 会话「整理」日期「2026-12-28」，填写飞书表格「https://example.feishu.cn/wiki/parent」页面「{{周日}}-周报」标题「成员」").unwrap().steps;
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.queue_manual("rule").unwrap();
+    let queued = work(&store);
+    assert!(!store.authorize(&queued, "独立新会话", START).unwrap());
+    store.decide(queued.run.id, true).unwrap();
+    let approved = work(&store);
+    assert!(store.authorize(&approved, "独立新会话", START).unwrap());
+    let reply = r#"[["本周工作","示例","测试中","复核",""]]"#;
+    store
+        .succeed_session(&approved, reply, "session-test-001")
+        .unwrap();
+    let next = work(&store);
+    assert_eq!(next.previous, reply);
+    assert_eq!(crate::session::title(&next).unwrap(), "20270103-周报");
+    assert!(!store.authorize(&next, "差异", START).unwrap());
+    store.decide(next.run.id, true).unwrap();
+    let approved = work(&store);
+    assert!(!store.authorize(&approved, "表格变化", START).unwrap());
+    let runs = store.automations().unwrap().runs;
+    assert!(runs.iter().any(|r| {
+        r.status == "succeeded"
+            && r.detail.contains("session-test-001")
+            && r.detail
+                .ends_with(&format!("\n表格列与分区\n{}", rule.steps[1].field))
+    }));
+    assert!(
+        runs.iter()
+            .any(|r| r.status == "failed" && r.step_index == 1)
+    );
+}
+
+#[test]
+fn enabling_does_not_replay_events_from_a_disabled_interval() {
+    let (mut store, mut rule) = fresh();
+    let initial = Plugins::default();
+    let enabled = Plugins {
+        session: true,
+        ..initial
+    };
+    store.update_plugins(initial, enabled).unwrap();
+    rule.trigger = Trigger::Complete;
+    rule.offset_minutes = 0;
+    rule.steps.push(
+        crate::automation_language::parse("新建 AI 会话「摘要」")
+            .unwrap()
+            .steps
+            .remove(0),
+    );
+    store.change_rule(None, Some(&rule), "").unwrap();
+    store.update_plugins(enabled, initial).unwrap();
+    let complete = Mutation::Complete {
+        id: "local".into(),
+        completed: true,
+        expected: Some(store.tasks().unwrap().remove(0)),
+    };
+    store.apply("done", &DUE[..10], &complete).unwrap();
+    assert_eq!(store.automations().unwrap().runs[0].status, "queued");
+    store.update_plugins(initial, enabled).unwrap();
+    assert!(store.next_work().unwrap().is_none());
+    assert_eq!(store.automations().unwrap().runs[0].status, "skipped");
+}
+
+#[test]
+fn pending_grid_reopens_at_the_table_step_and_requires_a_fresh_offer() -> Result<()> {
+    let path = crate::storage::tests::fresh_path();
+    let reply = r#"[["本周工作","示例","测试中","复核",""]]"#;
+    let old = {
+        let mut store = Store::open(&path)?;
+        let mut rule = fixture(&mut store);
+        let initial = Plugins::read(&store)?;
+        store.update_plugins(
+            initial,
+            Plugins {
+                session: true,
+                feishu: true,
+                ..initial
+            },
+        )?;
+        rule.steps = crate::automation_language::parse("新建 Codex 会话「整理」日期「2026-12-28」，用 Chrome 填写飞书表格「https://example.feishu.cn/wiki/parent」页面「{{周日}}-周报」标题「成员」")?.steps;
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let first = work(&store);
+        assert!(!store.authorize(&first, "session", START)?);
+        store.decide(first.run.id, true)?;
+        let approved = work(&store);
+        assert!(store.authorize(&approved, "session", START)?);
+        store.succeed_session(&approved, reply, "session-test-001")?;
+        let grid = work(&store);
+        assert!(!store.authorize_grid(&grid, "grid", START)?);
+        grid.run.id
+    };
+    {
+        let mut store = Store::open(&path)?;
+        store.recover_actions()?;
+        let grid = work(&store);
+        assert_eq!(grid.run.step_index, 1);
+        assert_eq!(grid.previous, reply);
+        assert!(grid.force_confirm);
+        assert!(!store.authorize_grid(&grid, "grid", DUE)?);
+        assert!(store.decide_checked(old, true, "grid").is_err());
+        assert!(store.check_grid(grid.run.id).is_err());
+        store.decide_checked(grid.run.id, true, "grid")?;
+        let approved = work(&store);
+        assert!(store.authorize_grid(&approved, "grid", DUE)?);
+        store.check_grid(grid.run.id)?;
+        store.succeed(&approved, "done")?;
+        assert!(store.check_grid(grid.run.id).is_err());
+        assert_eq!(store.automations()?.runs.len(), 2);
+    }
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+fn grid_permissions_do_not_survive_plugin_toggle_or_rule_stop() -> Result<()> {
+    for pending in [true, false] {
+        let (mut store, mut rule) = fresh();
+        rule.steps[0].confirm = true;
+        store.change_rule(None, Some(&rule), "")?;
+        store.queue_manual("rule")?;
+        let work1 = work(&store);
+        let id = work1.run.id;
+        assert!(!store.authorize_grid(&work1, "grid", DUE)?);
+        if !pending {
+            store.decide(id, true)?;
+            let approved = work(&store);
+            assert!(store.authorize_grid(&approved, "grid", DUE)?);
+            store.check_grid(id)?;
+        }
+        let enabled = Plugins::default();
+        let off = Plugins {
+            desktop: false,
+            ..enabled
+        };
+        store.update_plugins(enabled, off)?;
+        store.update_plugins(off, enabled)?;
+        assert!(store.check_grid(id).is_err());
+        if pending {
+            assert!(store.decide(id, true).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_review_authorizes_only_this_same_item_run_and_never_replays() -> Result<()> {
+    let (mut store, mut rule) = fresh();
+    rule.trigger = Trigger::Manual;
+    rule.offset_minutes = 0;
+    rule.steps=crate::automation_language::parse("https://devops.aliyun.com/projex/project/demo/task/single 在描述中添加「测试」，点击评论也添加「测试」")?.steps;
+    let request = "a".repeat(32);
+    let mut bad = rule.clone();
+    bad.steps[1].url.push('2');
+    assert!(
+        store
+            .save_automation(None, Some(&bad), "", Some(&request))
+            .is_err()
+    );
+    assert!(store.automations()?.rules.is_empty());
+    store.save_automation(None, Some(&rule), "", Some(&request))?;
+    for index in 0..2 {
+        let current = work(&store);
+        assert_eq!(current.run.step_index, index);
+        assert_eq!(store.take_document_open(current.run.id)?, index == 0);
+        store.bind_edit_page(&current, "1/2/3", "123")?;
+        assert!(store.bind_edit_page(&current, "1/2/4", "123").is_err());
+        assert!(store.bind_edit_page(&current, "1/2/3", "456").is_err());
+        assert!(store.authorize(&current, "同步", START)?);
+        assert!(!store.authorize(&current, "同步", START)?);
+        store.check_edit(current.run.id, true)?;
+        if index == 1 {
+            db(store
+                .connection
+                .execute("UPDATE edit_grants SET expires=unixepoch()", []))?;
+            assert!(store.check_edit(current.run.id, true).is_err());
+            db(store
+                .connection
+                .execute("UPDATE edit_grants SET expires=unixepoch()+10", []))?;
+        }
+        store.succeed(&current, "核对通过")?;
+        assert!(store.check_edit(current.run.id, true).is_err());
+    }
+    assert!(store.run_edits(&rule, &request).is_err());
+    assert!(store.next_work()?.is_none());
+    store.run_edits(&rule, &"b".repeat(32))?;
+    store.recover_actions()?;
+    let current = work(&store);
+    assert!(!store.authorize(&current, "需重新确认", START)?);
+    store.decide(current.run.id, true)?;
+    let approved = work(&store);
+    db(store.connection.execute("DELETE FROM input_approvals", []))?;
+    assert!(!store.authorize(&approved, "需重新确认", START)?);
+    assert!(store.next_work()?.is_none());
+    Ok(())
+}

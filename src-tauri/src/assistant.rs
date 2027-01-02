@@ -4,6 +4,8 @@ use crate::{
     assistant_contract::*,
     storage::{Result, Task},
 };
+#[path = "assistant_reply.rs"]
+mod reply;
 #[path = "smart.rs"]
 mod smart;
 #[path = "smart_usage.rs"]
@@ -357,32 +359,14 @@ async fn send_request(
         let reservation = smart_usage::reserve(store, &policy.limits, &payload)?;
         Ok((endpoint, key, reservation))
     })?;
-    let mut response = client
+    let response = client
         .post(endpoint)
         .bearer_auth(key)
         .json(&payload)
         .send()
         .await
         .map_err(|_| "连接 AI 服务失败或超时；可能已产生用量，不会自动重试")?;
-    match response.status().as_u16() {
-        200..=299 => {}
-        401 | 403 => return Err("AI 认证失败，请检查 API Key 和模型权限".into()),
-        402 | 429 => return Err("AI 额度不足或请求受限".into()),
-        _ => return Err("AI 服务暂不可用，未执行任何本地操作".into()),
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "读取 AI 回复失败，不会自动重试")?
-    {
-        if bytes.len().saturating_add(chunk.len()) > 256 * 1024 {
-            return Err("AI 回复超过安全大小限制".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let json: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "AI 服务回复格式错误")?;
+    let json = reply::read(response).await?;
     // Charge a reported total even for malformed model content or stale replies.
     // If transport failed, the reservation remains marked as an estimate.
     database.with(|store| {
@@ -395,16 +379,65 @@ async fn send_request(
         }
         Ok(())
     })?;
-    let text = json
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .ok_or("AI 未返回有效内容")?;
-    Ok(text.to_owned())
+    reply::content(&json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn official_effect_request_uses_current_limit_and_never_replays_http_errors() {
+        let config = Config {
+            enabled: true,
+            provider: "compatible".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.3-astra".into(),
+            ..Config::default()
+        };
+        let scene = EFFECT_SYSTEM.lines().nth(1).unwrap();
+        for (status, body, expected) in [
+            (
+                200,
+                json!({"choices":[{"message":{"content":scene},"finish_reason":"stop"}]})
+                    .to_string(),
+                None,
+            ),
+            (
+                400,
+                json!({"error":{"param":"model","message":"private"}}).to_string(),
+                Some("模型参数"),
+            ),
+            (
+                404,
+                json!({"error":{"code":"model_not_found"}}).to_string(),
+                Some("HTTP 404"),
+            ),
+            (503, "private".repeat(3000), Some("HTTP 503")),
+            (200, "private".repeat(40000), Some("安全大小")),
+        ] {
+            let mut calls = 0;
+            let result = generate_effect(&config, "星光绽放", true, |payload| {
+                calls += 1;
+                assert_eq!(payload["max_completion_tokens"], 2048);
+                assert!(payload.get("max_tokens").is_none());
+                let response = tauri::http::Response::builder()
+                    .status(status)
+                    .body(body.clone())
+                    .unwrap();
+                async move { reply::content(&reply::read(response.into()).await?) }
+            })
+            .await;
+            assert_eq!(calls, 1);
+            if let Some(hint) = expected {
+                let detail = result.err().unwrap();
+                assert!(detail.contains(hint) && !detail.contains("private"));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn effect_repair_is_opt_in_bounded_and_only_for_invalid_output() {
@@ -476,4 +509,63 @@ mod tests {
         assert!(requests.begin(&first, true).is_err());
         assert!(requests.begin(&second, true).is_ok());
     }
+}
+
+#[tauri::command]
+pub async fn automation_propose(
+    database: tauri::State<'_, Database>,
+    requests: tauri::State<'_, Requests>,
+    request_id: String,
+    config: Config,
+    prompt: String,
+    approved: bool,
+    template: Option<bool>,
+) -> Result<crate::automation_ai::Draft> {
+    if !config.enabled || prompt.trim().is_empty() || prompt.chars().count() > 2000 {
+        return Err("请先启用 AI，描述需为 1 至 2000 字".into());
+    }
+    let _guard = requests.begin(&request_id, approved)?;
+    let plugins = database.with(|s| crate::plugins::Plugins::read(s))?;
+    let template = template.unwrap_or(false);
+    let instructions = if template {
+        crate::automation_ai::template_prompt(plugins)
+    } else {
+        crate::automation_ai::prompt(plugins)
+    };
+    let payload = chat_payload(&config, &instructions, &prompt);
+    let raw = send_request(&database, &config, &[], payload, None).await?;
+    let draft = crate::automation_ai::parse(&raw)?;
+    if template {
+        draft.check_template(&prompt)?;
+    } else {
+        draft.check_request(&prompt)?;
+    }
+    plugins.check(&draft.steps)?;
+    database.with(|s| crate::plugins::Plugins::read(s)?.check(&draft.steps))?;
+    Ok(draft)
+}
+
+pub(crate) async fn automation_text(
+    database: &Database,
+    requests: &Requests,
+    config: &Config,
+    prompt: &str,
+) -> Result<String> {
+    if !config.enabled {
+        return Err("AI 已关闭".into());
+    }
+    if requests.busy.swap(true, Ordering::AcqRel) {
+        return Err("已有 AI 请求正在处理".into());
+    }
+    let _guard = BusyGuard(&requests.busy);
+    let payload = chat_payload(
+        config,
+        "只输出所需正文，最多 2000 个字符。不得请求凭据、执行外部操作或生成待执行脚本。",
+        prompt,
+    );
+    let result = send_request(database, config, &[], payload, None).await?;
+    if result.trim().is_empty() || result.chars().count() > 2000 || result.contains('\0') {
+        return Err("AI 生成内容无效或超过 2000 字".into());
+    }
+    Ok(result)
 }

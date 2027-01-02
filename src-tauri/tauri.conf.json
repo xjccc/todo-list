@@ -1,18 +1,19 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "待办清单",
-  "version": "0.6.1",
+  "version": "0.8.0",
   "identifier": "wang.xjccc.todolist",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "node scripts/prepare-agent-desktop.mjs && pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && node scripts/prepare-agent-desktop.mjs",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
         "label": "main",
+        "acceptFirstMouse": true,
         "title": "待办清单",
         "width": 360,
         "height": 460,
@@ -33,6 +34,7 @@
       },
       {
         "label": "quick-entry",
+        "acceptFirstMouse": true,
         "title": "快速添加待办",
         "width": 540,
         "height": 112,
@@ -102,8 +104,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost",
-      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'",
+      "csp": "default-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost",
+      "devCsp": "default-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'",
       "capabilities": [
         "default",
         "quick-entry",
@@ -115,6 +117,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "resources/agent-desktop": "agent-desktop"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -123,6 +128,10 @@
       "icons/icon.ico"
     ],
     "createUpdaterArtifacts": false,
+    "macOS": {
+      "infoPlist": "Info.plist",
+      "entitlements": "Entitlements.plist"
+    },
     "windows": {
       "wix": {
         "language": "zh-CN"

@@ -150,11 +150,11 @@ onMounted(async () => {
         </section>
         <section>
           <label for="follow"><UiIcon name="follow" :size="16" />等待跟进</label>
-          <div class="follow-actions">
-            <button type="button" @click="follow=tomorrow+'T09:00'">明早 9 点</button>
+          <input id="follow" v-model="follow" type="datetime-local" min="0001-01-01T00:00" max="9999-12-31T23:59">
+          <div class="presets" role="group" aria-label="快捷跟进">
+            <button type="button" :aria-pressed="follow===tomorrow+'T09:00'" @click="follow=tomorrow+'T09:00'">明早 9 点</button>
             <button v-if="follow" type="button" class="clear" @click="follow=''">结束等待</button>
           </div>
-          <input id="follow" v-model="follow" type="datetime-local" min="0001-01-01T00:00" max="9999-12-31T23:59">
           <p v-if="followMinute > nowMinute">等待期间从今天和悬浮窗隐藏{{ original?.focusDate===today ? '，并取消今日重点' : '' }}，到时自动返回。</p>
           <p v-if="follow && reminder && followMinute>=reminder" class="warn">跟进时间不早于原提醒，只提醒跟进。</p>
         </section>
@@ -192,7 +192,7 @@ form {
 header, section { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px 10px; }
 header { padding-bottom: 10px; }
 h2 { margin: 0; font-size: 17px; }
-.deadline, .minutes, .unavailable, .follow-actions {
+.deadline, .minutes, .unavailable {
   display: flex; align-items: center; justify-content: flex-end; gap: 5px;
   color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
 }
@@ -213,11 +213,13 @@ section + section, .enable { border-top: 1px solid var(--hairline); }
   border: 1px solid var(--outline); border-radius: 9px; font-size: 13px; font-variant-numeric: tabular-nums;
 }
 .fields :deep(input:not([type=checkbox])) { background: var(--field); }
+.fields :deep(input::-webkit-date-and-time-value) { margin: 0; text-align: left; }
+.fields :deep(input::-webkit-datetime-edit) { padding: 0; }
 .fields :deep(:focus-visible) { outline-offset: 0; }
 #before { width: 80px; }
-#follow, .presets { grid-column: 1/-1; }
+.presets { grid-column: 1/-1; }
 .presets, .enable, footer { display: flex; align-items: center; gap: 6px; }
-.presets button, .follow-actions button, .enable button {
+.presets button, .enable button {
   padding: 3px 7px; min-height: 27px; font-size: 12px; font-weight: 550; color: var(--brand-ink);
 }
 .presets button { flex: 1; }
@@ -244,8 +246,6 @@ footer button:first-child:not(:hover) { background: var(--soft); }
 }
 @media (max-width: 340px) {
   form { padding-inline: 13px; }
-  .follow-actions { gap: 2px; }
-  .follow-actions button { padding-inline: 4px; }
 }
 @media (max-height: 235px) {
   form { padding-block: 7px; }

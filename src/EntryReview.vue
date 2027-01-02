@@ -41,9 +41,9 @@ function apply(){
 onMounted(()=>dialog.value?.showModal());
 </script>
 <template>
-  <dialog ref="dialog" aria-label="核对识别结果" @keydown.stop @cancel.prevent="emit('close')">
+  <dialog ref="dialog" aria-labelledby="entry-review-title" @keydown.stop @cancel.prevent="emit('close')">
     <form @submit.prevent="apply">
-      <strong>核对识别结果</strong>
+      <strong id="entry-review-title">核对识别结果</strong>
       <div class="review-fields inset-scroll">
         <label>任务名称<input type="text" v-model="title" maxlength="2000" required></label>
         <label>截止日期<input type="date" v-model="day" min="0001-01-01" max="9999-12-31"

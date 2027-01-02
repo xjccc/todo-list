@@ -1,0 +1,7 @@
+agent-desktop v1.4.1 by Vercel Labs and contributors
+https://github.com/vercel-labs/agent-desktop/releases/tag/v1.4.1
+
+Distributed under the Apache License 2.0 (see LICENSE).
+Todo List uses the upstream CLI and, on macOS, the adjacent native helper.
+The macOS executables are code-signed for the enclosing app and may combine
+both upstream architectures in a universal binary.

@@ -1,12 +1,14 @@
 //! Register only a user-approved fixed modifier combination on macOS/Windows.
 use crate::{
     Database, appearance,
+    browser::chrome::BrowserTarget,
+    integrations::yunxiao_chrome as chrome,
     preferences::{self, DisplayPreferences, Surface, Theme},
     quick_entry_gate::QuickEntryGate,
     shortcut_policy::{Registration, ShortcutConfig, ShortcutKind, ShortcutPolicy},
     storage::{
         Mutation, NewTask, QUICK_EDIT_CONFLICT, QUICK_EDIT_INVALID_DATE, QUICK_EDIT_INVALID_TIME,
-        QUICK_EDIT_INVALID_TITLE, Result, Task,
+        QUICK_EDIT_INVALID_TITLE, Result, Store, Task,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,10 @@ pub struct ShortcutRuntime {
     quick: Binding,
     cycle: Binding,
     cycle_events: Mutex<Option<tauri::ipc::Channel<()>>>,
+    link_channel: Mutex<Option<tauri::ipc::Channel<String>>>,
+    quick_bug_windows: tokio::sync::Mutex<BugWindow>,
+    main_bug_windows: tokio::sync::Mutex<BugWindow>,
+    chrome_preview: Arc<tokio::sync::Mutex<()>>,
     available: tokio::sync::watch::Sender<Option<bool>>,
     window_warning: Mutex<Option<String>>,
     revision: AtomicU32,
@@ -295,37 +301,89 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             if !runtime.quick.first_press(shortcut.id(), down) {
                 return;
             }
-            let Some(quick) = app.get_webview_window(WINDOW) else {
-                return;
-            };
-            // The installer and quick-entry lifecycle reserve the same gate.
-            // Even an empty visible editor can receive new input immediately.
-            let Some(showing) = runtime.gate.begin_show() else {
-                return;
-            };
-            let shown = quick.show();
-            let visible = shown.is_ok() || !matches!(quick.is_visible(), Ok(false));
-            let result = shown.and_then(|_| quick.set_focus());
-            if visible {
-                showing.shown();
+            if let Err(reason) = present_quick_entry(app) {
+                eprintln!("快速录入显示失败：{reason}");
             }
-            // A definite failed show restores the original reservation (which
-            // may represent a hidden uncertain receipt), not an unconditional idle.
-            if let Ok(mut warning) = runtime.window_warning.lock() {
-                *warning = result
-                    .as_ref()
-                    .err()
-                    .map(|_| "系统未能显示或聚焦快速输入窗，请检查系统窗口权限。".into());
-            }
-            if let Err(error) = result {
-                eprintln!("快速输入窗口显示失败：{error}");
-                return;
-            }
-            // Window focus listener also covers first paint; this event refocuses
-            // the input if the quick-entry window was already visible.
-            let _ = quick.emit_to(WINDOW, "quick-entry-focus", ());
         })
         .build()
+}
+
+// Register the destination before accepting any link. A focus event alone
+// cannot tell the sender whether the other WebView is ready.
+#[tauri::command]
+pub fn quick_listen_links(
+    app: AppHandle,
+    window: WebviewWindow,
+    on_link: tauri::ipc::JavaScriptChannelId,
+) -> Result<()> {
+    only(&window, WINDOW)?;
+    let channel = on_link.channel_on(window.as_ref().clone());
+    *app.state::<ShortcutRuntime>()
+        .link_channel
+        .lock()
+        .map_err(|_| "未能建立快速录入连接")? = Some(channel);
+    Ok(())
+}
+
+// Opening is independent of the user's hotkey settings. Both entry points
+// refocus the existing WebView, including any pending input or write receipt.
+#[tauri::command]
+pub fn show_quick_entry(app: AppHandle, window: WebviewWindow, link: Option<String>) -> Result<()> {
+    only(&window, MAIN)?;
+    let Some(raw) = link else {
+        return present_quick_entry(&app);
+    };
+    validate_quick_link(&raw)?;
+    let channel = app
+        .state::<ShortcutRuntime>()
+        .link_channel
+        .lock()
+        .ok()
+        .and_then(|channel| channel.clone())
+        .ok_or("快速录入尚未就绪，请稍后重试")?;
+    present_quick_entry(&app)?;
+    channel
+        .send(raw)
+        .map_err(|_| "未能将链接带入快速录入，请保留原文".into())
+}
+
+fn validate_quick_link(raw: &str) -> Result<()> {
+    if raw.chars().count() > 2000 {
+        return Err("链接过长，请核对地址".into());
+    }
+    if crate::integrations::parse_bug_url(raw).is_ok() {
+        return Ok(());
+    }
+    crate::link_preview::parse(raw).map(|_| ())
+}
+
+fn present_quick_entry(app: &AppHandle) -> Result<()> {
+    let runtime = app.state::<ShortcutRuntime>();
+    let quick = app
+        .get_webview_window(WINDOW)
+        .ok_or("快速录入窗口不可用，请稍后重试。")?;
+    // Share one reservation with submit, hide and installation.
+    let showing = runtime
+        .gate
+        .begin_show()
+        .ok_or("快速录入或安装正在进行，请稍后重试。")?;
+    let shown = quick.show();
+    let visible = shown.is_ok() || !matches!(quick.is_visible(), Ok(false));
+    let result = shown
+        .and_then(|_| quick.set_focus())
+        .map_err(|_| String::from("系统未能显示或聚焦快速录入，请检查系统窗口权限。"));
+    // A failed show restores the prior reservation, which can include a
+    // hidden uncertain receipt. If visibility is unknown, block installation.
+    if visible {
+        showing.shown();
+    }
+    if let Ok(mut warning) = runtime.window_warning.lock() {
+        *warning = result.as_ref().err().cloned();
+    }
+    result?;
+    // Native focus covers first paint. Refocus the existing editor as well.
+    let _ = quick.emit_to(WINDOW, "quick-entry-focus", ());
+    Ok(())
 }
 
 pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
@@ -395,6 +453,7 @@ pub fn hide_quick_entry(
     app: AppHandle,
     window: WebviewWindow,
     pending_receipt: bool,
+    open_connections: Option<bool>,
 ) -> Result<()> {
     only(&window, WINDOW)?;
     let runtime = app.state::<ShortcutRuntime>();
@@ -402,13 +461,22 @@ pub fn hide_quick_entry(
         .gate
         .begin_hide()
         .ok_or("快速输入窗正在处理，请稍后重试")?;
+    let connect = open_connections == Some(true);
+    if connect {
+        crate::window::show(&app).map_err(|_| "无法打开主窗口，请从执行中心的「连接」配置云效")?;
+    }
     window.hide().map_err(|_| "无法关闭快速输入窗")?;
     // Wry can enqueue the window operation off the UI thread. The visibility
     // read confirms it reached the native window before admitting installation.
     if !matches!(window.is_visible(), Ok(false)) {
         return Err("无法确认快速输入窗已关闭，请重试".into());
     }
-    hiding.hidden(pending_receipt);
+    // A detour to the main window retains the draft in this WebView.
+    hiding.hidden(pending_receipt || connect);
+    if connect {
+        app.state::<preferences::MenuIntent>()
+            .request(preferences::TrayAction::Connections);
+    }
     Ok(())
 }
 fn quick_create(
@@ -462,6 +530,510 @@ pub(crate) fn notify_task_change(app: &AppHandle) {
     app.state::<ShortcutRuntime>()
         .revision
         .fetch_add(1, Ordering::AcqRel);
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BugChannel {
+    Chrome,
+    Api,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickBug {
+    via: BugChannel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opened: Option<bool>,
+    blocked: Option<String>,
+    effort_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paste_worklog: Option<bool>,
+    token: String,
+    title: String,
+    number: String,
+    status: String,
+    start_status: String,
+    done_status: String,
+    planned_start: Option<String>,
+    planned_finish: Option<String>,
+}
+
+// Option<T> in Tauri also accepts null. Only an absent key means Chrome.
+fn requested_browser(body: &tauri::ipc::InvokeBody, via: BugChannel) -> Result<BrowserTarget> {
+    let tauri::ipc::InvokeBody::Json(serde_json::Value::Object(args)) = body else {
+        return Err("浏览器请求无效".into());
+    };
+    match args.get("browser") {
+        None => Ok(BrowserTarget::Chrome),
+        Some(_) if matches!(via, BugChannel::Api) => Err("API 通道不能指定浏览器".into()),
+        Some(value) => BrowserTarget::deserialize(value).map_err(|_| "不支持的浏览器".into()),
+    }
+}
+
+// Only a fixed browser target can be selected, never a script or Apple event.
+#[tauri::command]
+pub async fn quick_check_chrome(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<()> {
+    only(&window, WINDOW)?;
+    let browser = requested_browser(request.body(), BugChannel::Chrome)?;
+    app.state::<ShortcutRuntime>()
+        .quick_bug_windows
+        .try_lock()
+        .map_err(|_| "正在读取云效工作项，请等待本次预览完成")?
+        .select_browser(browser)?;
+    tokio::task::spawn_blocking(move || crate::browser::chrome::check_access(browser))
+        .await
+        .map_err(|_| browser.message("Chrome 权限检测中断"))?
+}
+
+// The caller cannot supply an application, a settings URL or any arguments.
+#[tauri::command]
+pub async fn quick_open_automation_settings(window: WebviewWindow) -> Result<()> {
+    only(&window, WINDOW)?;
+    #[cfg(target_os = "macos")]
+    {
+        const PANE: &str =
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
+        let opened = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("/usr/bin/open")
+                .args(["-b", "com.apple.systempreferences", PANE])
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .await;
+        if matches!(opened, Ok(true)) {
+            return Ok(());
+        }
+        Err("请手动打开系统设置 → 隐私与安全性 → 自动化".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("此设置仅适用于 macOS".into())
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum QuickPreview {
+    Ready(Box<QuickBug>),
+    Choose(chrome::windows::Prompt),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MainBugRequest {
+    url: String,
+    #[serde(default)]
+    browser: BrowserTarget,
+    window_choice: Option<chrome::windows::Choice>,
+}
+
+impl MainBugRequest {
+    fn parse(body: &tauri::ipc::InvokeBody) -> Result<Self> {
+        const INVALID: &str = "云效预览请求无效";
+        let tauri::ipc::InvokeBody::Json(value) = body else {
+            return Err(INVALID.into());
+        };
+        if !value.is_object() || value.get("windowChoice").is_some_and(|v| !v.is_object()) {
+            return Err(INVALID.into());
+        }
+        let request = Self::deserialize(value).map_err(|_| INVALID)?;
+        crate::integrations::parse_bug_url(&request.url)?;
+        Ok(request)
+    }
+}
+
+const WORKLOG_SETTING: &str = "yunxiaoPasteWorklog";
+const WORKLOG_CHANGED: &str = "粘贴工时设置已变化，请重新读取云效工作项";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PasteWorklog {
+    enabled: bool,
+    revision: u32,
+}
+
+impl PasteWorklog {
+    fn update(store: &Store, enabled: bool, expected_revision: u32) -> Result<Self> {
+        let current: Self = store.setting(WORKLOG_SETTING)?;
+        if current.revision != expected_revision {
+            return Err("工时设置已变化，请重新打开连接页面".into());
+        }
+        let next = Self {
+            enabled,
+            revision: current.revision.checked_add(1).ok_or("无法更新工时设置")?,
+        };
+        store.save_setting(WORKLOG_SETTING, &next)?;
+        Ok(next)
+    }
+}
+
+#[tauri::command]
+pub fn read_paste_worklog(
+    window: WebviewWindow,
+    db: tauri::State<'_, Database>,
+) -> Result<PasteWorklog> {
+    only(&window, MAIN)?;
+    db.with(|store| store.setting(WORKLOG_SETTING))
+}
+
+#[tauri::command]
+pub fn set_paste_worklog(
+    window: WebviewWindow,
+    db: tauri::State<'_, Database>,
+    enabled: bool,
+    expected_revision: u32,
+) -> Result<PasteWorklog> {
+    only(&window, MAIN)?;
+    db.with(|store| PasteWorklog::update(store, enabled, expected_revision))
+}
+
+// A choice and its eventual native approval belong to the same window
+// and the same scope. SQLite still enforces expiry and single consumption.
+#[derive(Default)]
+struct BugWindow {
+    picker: chrome::windows::Picker,
+    browser: BrowserTarget,
+    paste: bool,
+    worklog: PasteWorklog,
+    token: Option<String>,
+}
+
+impl BugWindow {
+    fn check_worklog(&self, store: &Store) -> Result<()> {
+        if self.paste && self.worklog != store.setting::<PasteWorklog>(WORKLOG_SETTING)? {
+            return Err(WORKLOG_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn issue(&self, store: &mut Store, url: &str, preview: &mut chrome::Preview) -> Result<String> {
+        self.check_worklog(store)?;
+        if self.paste && self.worklog.enabled && preview.plan.effort_minutes.is_some() {
+            preview.plan.enable_paste_worklog()?;
+        }
+        store.issue_browser_bug(url, preview)
+    }
+
+    fn select_browser(&mut self, browser: BrowserTarget) -> Result<()> {
+        if self.browser != browser {
+            // A permission check can switch targets without starting a preview.
+            // Advance the picker revision so old request IDs cannot be reused.
+            self.picker.begin("", None)?;
+            self.browser = browser;
+            self.token = None;
+        }
+        Ok(())
+    }
+
+    fn begin(
+        &mut self,
+        url: &str,
+        choice: Option<chrome::windows::Choice>,
+        paste: bool,
+        browser: BrowserTarget,
+    ) -> Result<(u32, Option<chrome::windows::Anchor>)> {
+        if choice.is_some() && self.browser != browser {
+            self.select_browser(browser)?;
+            return Err("浏览器已变化，请重新读取云效工作项".into());
+        }
+        if choice.is_some() && self.paste != paste {
+            return Err("云效预览范围已变化，请重新读取".into());
+        }
+        let selection = self.picker.begin(url, choice)?;
+        self.browser = browser;
+        self.paste = paste;
+        self.token = None;
+        Ok(selection)
+    }
+}
+
+fn paste_scope(via: BugChannel, paste: Option<bool>) -> Result<bool> {
+    match (via, paste) {
+        (_, None) => Ok(false),
+        (BugChannel::Chrome, Some(true)) => Ok(true),
+        _ => Err("仅支持通过浏览器粘贴云效工作项".into()),
+    }
+}
+
+impl ShortcutRuntime {
+    fn reserve_preview(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.chrome_preview
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "正在读取云效工作项，请等待本次预览完成".into())
+    }
+
+    async fn read_chrome_bug(
+        &self,
+        db: &Database,
+        windows: &tokio::sync::Mutex<BugWindow>,
+        url: &str,
+        choice: Option<chrome::windows::Choice>,
+        paste: bool,
+        browser: BrowserTarget,
+    ) -> Result<QuickPreview> {
+        // Discovery may open a tab. Do not queue concurrent reads from either
+        // window, or release the reservation if an IPC future is cancelled.
+        let reservation = self.reserve_preview()?;
+        let mut window = windows.try_lock().map_err(|_| "无法核对浏览器窗口")?;
+        let choosing = choice.is_some();
+        let (revision, anchor) = window.begin(url, choice, paste, browser)?;
+        let now = db.with(|store| {
+            if paste && !choosing {
+                window.worklog = store.setting(WORKLOG_SETTING)?;
+            } else if choosing {
+                window.check_worklog(store)?;
+            }
+            store.local_minute()
+        })?;
+        let target = url.to_owned();
+        let (outcome, _reservation) = tokio::task::spawn_blocking(move || {
+            (
+                chrome::preview(&target, &now[..10], anchor.as_ref(), paste, browser),
+                reservation,
+            )
+        })
+        .await
+        .map_err(|_| browser.message("无法读取 Chrome 中的云效工作项"))?;
+        match outcome? {
+            chrome::PreviewResult::Choose(options) => window
+                .picker
+                .present(revision, url, options)
+                .map(QuickPreview::Choose),
+            chrome::PreviewResult::Ready {
+                mut preview,
+                opened,
+            } => {
+                let token = if preview.blocked.is_none() {
+                    let token = db.with(|s| window.issue(s, url, &mut preview))?;
+                    window.token = Some(token.clone());
+                    token
+                } else {
+                    String::new()
+                };
+                let plan = preview.plan;
+                Ok(QuickPreview::Ready(Box::new(QuickBug {
+                    token,
+                    via: BugChannel::Chrome,
+                    opened: Some(opened),
+                    blocked: preview.blocked,
+                    effort_minutes: plan.effort_minutes,
+                    paste_worklog: paste.then_some(plan.paste_worklog()),
+                    start_status: plan.start_status().into(),
+                    title: plan.item.title,
+                    number: if plan.item.number.is_empty() {
+                        plan.item.id
+                    } else {
+                        plan.item.number
+                    },
+                    status: plan.item.status,
+                    done_status: chrome::DONE.into(),
+                    planned_start: plan.planned_start,
+                    planned_finish: plan.planned_finish,
+                })))
+            }
+        }
+    }
+
+    fn check_bug_token(
+        &self,
+        label: &str,
+        token: &str,
+        browser: Option<BrowserTarget>,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, BugWindow>>> {
+        const INVALID: &str = "此窗口的云效预览已失效，请重新读取";
+        let windows = match (label, browser) {
+            (WINDOW, None) => return Ok(None),
+            (MAIN, Some(_)) => &self.main_bug_windows,
+            (WINDOW, Some(_)) => &self.quick_bug_windows,
+            _ => return Err(INVALID.into()),
+        };
+        let window = windows.try_lock().map_err(|_| INVALID)?;
+        if Some(window.browser) != browser
+            || window.token.as_deref() != Some(token)
+            || (label == MAIN && !window.paste)
+        {
+            return Err(INVALID.into());
+        }
+        Ok(Some(window))
+    }
+}
+
+// The main window only supports browser paste. Reject unexpected fields,
+// including alternate channels, scripts or scope overrides.
+#[tauri::command]
+pub async fn main_yunxiao_preview(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<QuickPreview> {
+    only(&window, MAIN)?;
+    let args = MainBugRequest::parse(request.body())?;
+    let runtime = app.state::<ShortcutRuntime>();
+    runtime
+        .read_chrome_bug(
+            &app.state::<Database>(),
+            &runtime.main_bug_windows,
+            &args.url,
+            args.window_choice,
+            true,
+            args.browser,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn quick_yunxiao_preview(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+    via: BugChannel,
+    request: tauri::ipc::Request<'_>,
+    window_choice: Option<chrome::windows::Choice>,
+    paste: Option<bool>,
+) -> Result<QuickPreview> {
+    only(&window, WINDOW)?;
+    crate::integrations::parse_bug_url(&url)?;
+    let browser = requested_browser(request.body(), via)?;
+    let paste = paste_scope(via, paste)?;
+    if window_choice.is_some() && !matches!(via, BugChannel::Chrome) {
+        return Err("只有浏览器预览可以选择窗口".into());
+    }
+    let runtime = app.state::<ShortcutRuntime>();
+    let db = app.state::<Database>();
+    if matches!(via, BugChannel::Chrome) {
+        return runtime
+            .read_chrome_bug(
+                &db,
+                &runtime.quick_bug_windows,
+                &url,
+                window_choice,
+                paste,
+                browser,
+            )
+            .await;
+    }
+    // Switching to the API invalidates only quick entry's pending choice.
+    runtime
+        .quick_bug_windows
+        .try_lock()
+        .map_err(|_| "无法核对浏览器窗口")?
+        .begin(&url, None, false, browser)?;
+    let now = db.with(|s| s.local_minute())?;
+    let client = crate::integrations::load()?;
+    client
+        .ready("workitem")
+        .map_err(|_| "YUNXIAO_NOT_CONFIGURED")?;
+    let preview = client
+        .preview_bug(
+            &url,
+            crate::integrations::BugAction::Start,
+            &now[..10],
+            None,
+        )
+        .await?;
+    if crate::integrations::load()?.revision() != client.revision() {
+        return Err("云效连接已更改，请重新读取".into());
+    }
+    let token = db.with(|s| s.issue_bug(&url, client.revision(), &preview))?;
+    Ok(QuickPreview::Ready(Box::new(QuickBug {
+        via,
+        opened: None,
+        blocked: None,
+        effort_minutes: None,
+        paste_worklog: None,
+        token,
+        title: preview.item.title,
+        number: preview.item.number,
+        status: preview.item.status,
+        start_status: preview.start_status,
+        done_status: preview.done_status,
+        planned_start: preview.planned_start,
+        planned_finish: preview.planned_finish,
+    })))
+}
+
+#[tauri::command]
+pub fn quick_yunxiao_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    operation_id: String,
+    id: String,
+    day: String,
+    token: String,
+) -> Result<()> {
+    only(&window, WINDOW)?;
+    let runtime = app.state::<ShortcutRuntime>();
+    let _submitting = runtime
+        .gate
+        .begin_submit()
+        .ok_or("快速输入窗正在处理，请重试原请求")?;
+    start_bug(&app, WINDOW, &operation_id, &id, &day, &token)
+}
+
+#[tauri::command]
+pub fn main_yunxiao_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    operation_id: String,
+    id: String,
+    day: String,
+    token: String,
+) -> Result<()> {
+    only(&window, MAIN)?;
+    start_bug(&app, MAIN, &operation_id, &id, &day, &token)
+}
+
+fn start_bug(
+    app: &AppHandle,
+    label: &str,
+    operation_id: &str,
+    id: &str,
+    day: &str,
+    token: &str,
+) -> Result<()> {
+    let db = app.state::<Database>();
+    // Check the receipt and approval together so a concurrent commit cannot
+    // consume the token between these checks. start_bug rechecks in its transaction.
+    let runtime = app.state::<ShortcutRuntime>();
+    let Some(browser_started) = db.with(|store| {
+        if store.bug_started(operation_id, token, id, day)? {
+            return Ok(None);
+        }
+        let browser = store
+            .browser_bug_token(token)
+            .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+        // Keep the window binding until SQLite consumes the approval. The
+        // nonblocking lock cannot deadlock a preview awaiting this database.
+        let binding = runtime
+            .check_bug_token(label, token, browser)
+            .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+        if let Some(window) = &binding {
+            window
+                .check_worklog(store)
+                .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+            store
+                .start_bug(token, operation_id, id, day, chrome::REVISION)
+                .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+        }
+        Ok(Some(binding.is_some()))
+    })?
+    else {
+        return Ok(());
+    };
+    if !browser_started {
+        let revision = crate::integrations::load()
+            .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?
+            .revision()
+            .to_owned();
+        db.with(|store| store.start_bug(token, operation_id, id, day, &revision))
+            .map_err(|reason| format!("YUNXIAO_REJECTED:{reason}"))?;
+    }
+    notify_task_change(app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -617,8 +1189,300 @@ pub fn quick_entry_expand(
 
 #[cfg(test)]
 mod tests {
-    use super::{create_request, quick_create, quick_entry_height};
+    use super::{BrowserTarget, create_request, quick_create, quick_entry_height};
     use crate::storage::Store;
+
+    #[test]
+    fn main_preview_rejects_extra_channels_scripts_and_untrusted_choices() {
+        use serde_json::json;
+        use tauri::ipc::InvokeBody;
+        let url = "https://devops.aliyun.com/projex/project/demo/bug/BMS-123";
+        let parse = |body| super::MainBugRequest::parse(&InvokeBody::Json(body));
+        assert!(parse(json!({ "url": url })).is_ok());
+        assert!(
+            parse(json!({ "url": url, "windowChoice": { "requestId": 1, "index": 0 } })).is_ok()
+        );
+        for invalid in [
+            json!([url, null]),
+            json!({ "url": format!("{url}?foo=1") }),
+            json!({ "url": url, "via": "api" }),
+            json!({ "url": url, "paste": false }),
+            json!({ "url": url, "pasteWorklog": true }),
+            json!({ "url": url, "code": "unexpected" }),
+            json!({ "url": url, "windowChoice": [1, 0] }),
+            json!({ "url": url, "windowChoice": { "requestId": 1, "index": 0, "tab": "1/2/3" } }),
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn preview_and_check_accept_only_explicit_browser_names_or_omission() {
+        use super::{BugChannel, MainBugRequest, requested_browser};
+        use serde_json::json;
+        use tauri::ipc::InvokeBody;
+        let url = "https://devops.aliyun.com/projex/project/demo/bug/BMS-123";
+        let default = InvokeBody::Json(json!({"url":url}));
+        assert_eq!(
+            MainBugRequest::parse(&default).unwrap().browser,
+            BrowserTarget::Chrome
+        );
+        assert!(requested_browser(&default, BugChannel::Api).is_ok());
+        assert_eq!(
+            requested_browser(&InvokeBody::Json(json!({})), BugChannel::Chrome).unwrap(),
+            BrowserTarget::Chrome
+        );
+        for name in ["chrome", "edge", "edgeDev", "brave", "chromium"] {
+            let body = InvokeBody::Json(json!({"url":url,"browser":name}));
+            let target = requested_browser(&body, BugChannel::Chrome).unwrap();
+            assert_eq!(json!(target), name);
+            assert_eq!(MainBugRequest::parse(&body).unwrap().browser, target);
+            assert!(requested_browser(&body, BugChannel::Api).is_err());
+        }
+        for bad in [
+            json!(null),
+            json!(""),
+            json!("Edge"),
+            json!("safari"),
+            json!({"edge":null}),
+            json!(["brave"]),
+            json!(0),
+        ] {
+            let body = InvokeBody::Json(json!({"url":url,"browser":bad}));
+            assert!(MainBugRequest::parse(&body).is_err());
+            assert!(requested_browser(&body, BugChannel::Chrome).is_err());
+            assert!(requested_browser(&body, BugChannel::Api).is_err());
+        }
+    }
+
+    #[test]
+    fn paste_worklog_is_native_opt_in_and_bound_until_consumed() -> super::Result<()> {
+        use super::{BugWindow, PasteWorklog, Store, WORKLOG_SETTING, chrome};
+        let mut store = Store::open(std::path::Path::new(":memory:"))?;
+        let url = "https://devops.aliyun.com/projex/project/demo/task/item";
+        let day = &store.local_minute()?[..10];
+        let preview = |total: Option<u32>| chrome::Preview {
+            plan: serde_json::from_value(serde_json::json!({
+                "workflow":"task", "datesOnly":true, "effortMinutes":total,
+                "item":{"id":"item","number":"T1","title":"测试","status":"待办"},
+                "projectId":"demo","date":day,"tab":"1/2/3","stamp":"123"
+            }))
+            .unwrap(),
+            blocked: None,
+        };
+        let mut window = BugWindow {
+            paste: true,
+            ..Default::default()
+        };
+        let mut first = preview(Some(0));
+        window.issue(&mut store, url, &mut first)?;
+        assert!(!first.plan.paste_worklog());
+        let enabled = PasteWorklog::update(&store, true, 0)?;
+        assert!(PasteWorklog::update(&store, false, 0).is_err());
+        assert!(window.issue(&mut store, url, &mut first).is_err());
+        window.worklog = enabled;
+        let mut missing = preview(None);
+        window.issue(&mut store, url, &mut missing)?;
+        assert!(!missing.plan.paste_worklog());
+        window.issue(&mut store, url, &mut first)?;
+        assert!(first.plan.paste_worklog());
+        let disabled = PasteWorklog::update(&store, false, enabled.revision)?;
+        assert!(window.check_worklog(&store).is_err());
+        PasteWorklog::update(&store, true, disabled.revision)?;
+        assert!(window.check_worklog(&store).is_err());
+        window.worklog = store.setting(WORKLOG_SETTING)?;
+        window.check_worklog(&store)?;
+        store.save_setting(WORKLOG_SETTING, &true)?;
+        assert!(window.check_worklog(&store).is_err());
+        window.paste = false;
+        window.check_worklog(&store)
+    }
+
+    #[test]
+    fn only_chrome_accepts_pasted_defects() {
+        use super::{
+            BugChannel::{Api, Chrome},
+            paste_scope,
+        };
+        assert_eq!(paste_scope(Chrome, None), Ok(false));
+        assert_eq!(paste_scope(Api, None), Ok(false));
+        assert_eq!(paste_scope(Chrome, Some(true)), Ok(true));
+        assert!(paste_scope(Api, Some(true)).is_err());
+        assert!(paste_scope(Chrome, Some(false)).is_err());
+    }
+
+    #[test]
+    fn start_requires_own_chrome_preview_and_main_rejects_api_or_manual_scope() {
+        use super::{MAIN, WINDOW};
+        let runtime = super::ShortcutRuntime::default();
+        {
+            let mut main = runtime.main_bug_windows.try_lock().unwrap();
+            main.token = Some("main".into());
+            main.paste = true;
+        }
+        runtime.quick_bug_windows.try_lock().unwrap().token = Some("quick".into());
+        assert!(
+            runtime
+                .check_bug_token(MAIN, "main", Some(BrowserTarget::Chrome))
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .check_bug_token(WINDOW, "quick", Some(BrowserTarget::Chrome))
+                .is_ok()
+        );
+        assert!(runtime.check_bug_token(WINDOW, "api", None).is_ok());
+        assert!(runtime.check_bug_token(MAIN, "api", None).is_err());
+        assert!(
+            runtime
+                .check_bug_token(MAIN, "quick", Some(BrowserTarget::Chrome))
+                .is_err()
+        );
+        assert!(
+            runtime
+                .check_bug_token(WINDOW, "main", Some(BrowserTarget::Chrome))
+                .is_err()
+        );
+        runtime.main_bug_windows.try_lock().unwrap().paste = false;
+        assert!(
+            runtime
+                .check_bug_token(MAIN, "main", Some(BrowserTarget::Chrome))
+                .is_err()
+        );
+        runtime
+            .quick_bug_windows
+            .try_lock()
+            .unwrap()
+            .begin("url", None, true, BrowserTarget::Chrome)
+            .unwrap();
+        assert!(
+            runtime
+                .check_bug_token(WINDOW, "quick", Some(BrowserTarget::Chrome))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn switching_browser_invalidates_choices_even_after_switching_back() {
+        use super::chrome::windows::Candidates;
+        use serde_json::json;
+        let mut window = super::BugWindow::default();
+        let (id, _) = window
+            .begin("url", None, true, BrowserTarget::Edge)
+            .unwrap();
+        let candidates = Candidates::parse(
+            &json!({
+                "partial":true,"windows":[{
+                    "anchor":"1/2/3","position":1,"tabs":1,"tabIndex":1,"active":true,"project":true
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        window.picker.present(id, "url", candidates).unwrap();
+        let select = || serde_json::from_value(json!({"requestId":id,"index":0})).unwrap();
+        assert!(
+            window
+                .begin("url", Some(select()), true, BrowserTarget::EdgeDev)
+                .is_err()
+        );
+        window.select_browser(BrowserTarget::Edge).unwrap();
+        assert!(
+            window
+                .begin("url", Some(select()), true, BrowserTarget::Edge)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_approval_cannot_be_redirected_or_switched_during_consumption() {
+        let runtime = super::ShortcutRuntime::default();
+        let label = super::WINDOW;
+        let windows = &runtime.quick_bug_windows;
+        {
+            let mut window = windows.try_lock().unwrap();
+            window
+                .begin("url", None, false, BrowserTarget::Brave)
+                .unwrap();
+            window.token = Some("approval".into());
+            window.select_browser(BrowserTarget::Brave).unwrap();
+        }
+        let check = |browser| runtime.check_bug_token(label, "approval", Some(browser));
+        assert!(check(BrowserTarget::Chrome).is_err());
+        let guard = check(BrowserTarget::Brave).unwrap().unwrap();
+        assert!(windows.try_lock().is_err());
+        drop(guard);
+        windows
+            .try_lock()
+            .unwrap()
+            .select_browser(BrowserTarget::Chrome)
+            .unwrap();
+        windows
+            .try_lock()
+            .unwrap()
+            .select_browser(BrowserTarget::Brave)
+            .unwrap();
+        assert!(check(BrowserTarget::Brave).is_err());
+    }
+
+    #[test]
+    fn previews_share_one_reservation_but_not_their_window_choices() {
+        use super::chrome::windows::Candidates;
+        use serde_json::json;
+        let runtime = super::ShortcutRuntime::default();
+        let active = runtime.reserve_preview().unwrap();
+        assert!(runtime.reserve_preview().is_err());
+        drop(active);
+        assert!(runtime.reserve_preview().is_ok());
+
+        let mut main = runtime.main_bug_windows.try_lock().unwrap();
+        let (id, _) = main
+            .begin("url", None, true, BrowserTarget::Chrome)
+            .unwrap();
+        let candidates = Candidates::parse(&json!({
+            "partial": true, "windows": [{
+                "anchor":"42/10/1", "position":1, "tabs":1, "tabIndex":1, "active":true, "project":true
+            }]
+        }).to_string()).unwrap();
+        let prompt = json!(super::QuickPreview::Choose(
+            main.picker.present(id, "url", candidates).unwrap()
+        ));
+        assert_eq!(prompt["partial"], true);
+        assert!(prompt["windows"][0].get("anchor").is_none());
+        let select = || serde_json::from_value(json!({"requestId":id, "index":0})).unwrap();
+        let mut quick = runtime.quick_bug_windows.try_lock().unwrap();
+        assert!(
+            quick
+                .begin("url", Some(select()), false, BrowserTarget::Chrome)
+                .is_err()
+        );
+        assert!(
+            main.begin("url", Some(select()), false, BrowserTarget::Chrome)
+                .is_err()
+        );
+        assert!(
+            main.begin("url", Some(select()), true, BrowserTarget::Chrome)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn handoff_accepts_only_valid_public_or_exact_defect_links() {
+        let defect = "https://devops.aliyun.com/projex/project/demo/bug/BMS-123";
+        assert!(super::validate_quick_link(defect).is_ok());
+        assert!(super::validate_quick_link("https://www.baidu.com").is_ok());
+        for bad in [
+            "https://user@www.example.org",
+            "http://www.baidu.com",
+            "x-apple.systempreferences:other",
+            "https://127.0.0.1",
+            "https://work.internal",
+            &format!("{defect}?other=1"),
+            &format!("https://example.org/{}", "a".repeat(2000)),
+        ] {
+            assert!(super::validate_quick_link(bad).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn early_status_waits_for_plugin_success_or_failure() {

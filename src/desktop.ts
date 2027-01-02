@@ -8,7 +8,7 @@ import type { UpdateStatus } from "./update";
 
 export type WindowMaterial = "opaque" | "liquidGlass" | "vibrancy" | "mica";
 
-type TrayAction = { type: "show" | "settings" } | { type: "mode"; mode: ViewMode };
+type TrayAction = { type: "show" | "settings" | "connections" } | { type: "mode"; mode: ViewMode };
 
 export const desktop = {
   available: isTauri,
@@ -25,7 +25,7 @@ export const desktop = {
   snapWindow:()=>invoke<void>("snap_window"),
   collapseWindow:(collapsed:boolean)=>invoke<boolean>("set_window_collapsed",{collapsed}),
   dragWindow:()=>invoke<void>("drag_window"),
-  menuIntent: () => invoke<TrayAction | null>("menu_intent"),
+  menuIntent: (connectionsOnly: boolean) => invoke<TrayAction | null>("menu_intent", { connectionsOnly }),
   aiSettings: () => invoke<AiSettings>("read_ai_settings"),
   saveAiSettings: (config: AiConfig) => invoke<AiSettings>("save_ai_settings", { config }),
   addAiProfile: (config:AiConfig, revision:number) => invoke<AiSettings>("add_ai_profile",{config,revision}),

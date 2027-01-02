@@ -73,6 +73,8 @@ const confirmClose = ref<HTMLDialogElement>();
 const busy = ref(false);
 const installPending = ref(false);
 const issue = ref("");
+// Mounting the provider editor checks the keychain. Keep it mounted after first use to preserve drafts.
+const aiOpened = ref(tab.value === "ai");
 const aiState = ref({ dirty: false, busy: false });
 const reminderOpened = ref(false);
 const reminderState = ref({ dirty: false, busy: false });
@@ -164,7 +166,7 @@ async function saveDisplay() {
     </div>
     <nav class="panel-tabs" aria-label="设置类别">
       <button :aria-pressed="tab==='display'" :disabled="navigationBlocked" @click="tab='display'"><UiIcon name="monitor" :size="15" />外观与窗口</button>
-      <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="tab='ai'"><UiIcon name="sparkles" :size="15" />AI 助手</button>
+      <button :aria-pressed="tab==='ai'" :disabled="navigationBlocked" @click="aiOpened=true; tab='ai'"><UiIcon name="sparkles" :size="15" />AI 助手</button>
       <button :aria-pressed="tab==='reminder'" :disabled="navigationBlocked" @click="reminderOpened=true; tab='reminder'"><UiIcon name="bell" :size="15" />提醒</button>
       <button :aria-pressed="tab==='about'" :disabled="navigationBlocked" @click="tab='about'"><UiIcon name="info" :size="15" />关于</button>
     </nav>
@@ -244,7 +246,7 @@ async function saveDisplay() {
           <SettingsShortcut @state="shortcutState=$event" />
         </section>
       </div>
-      <SettingsAiProviders v-show="tab==='ai'" @state="aiState=$event" />
+      <SettingsAiProviders v-if="aiOpened" v-show="tab==='ai'" @state="aiState=$event" />
       <ReminderSettings v-if="reminderOpened" v-show="tab==='reminder'" @state="reminderState=$event" />
       <UpdatePanel v-if="tab==='about'" ref="about" :status="updateStatus" :backup-busy="backupBusy"
         :installation-blocked="installationBlocked||dirtySettings||navigationBlocked"

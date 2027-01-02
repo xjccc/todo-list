@@ -59,6 +59,7 @@ export function installDesktopFixture(data = []) {
     invoke: async (command, args) => {
       switch (command) {
         case "preview_effect": state.previewEffect=JSON.parse(args.spec);return;
+        case "automation_pending": return 0;
         case "focus_reminder": state.visits=(state.visits??0)+1;return true;
         case "read_reminders": return state.reminders;
         case "set_reminders": state.reminders=args.enabled; return;

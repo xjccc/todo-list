@@ -4192,9 +4192,12 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "todo-list"
-version = "0.6.1"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
+ "core-foundation 0.10.1",
+ "dom_query",
+ "hyper-util",
  "keyring",
  "minisign-verify",
  "objc2",

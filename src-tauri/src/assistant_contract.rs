@@ -438,6 +438,16 @@ pub(crate) fn effect_repair_payload(
 }
 
 pub(crate) fn chat_payload(config: &Config, system: &str, user: &str) -> serde_json::Value {
+    // Match the validated service URL, never a profile label or a model prefix.
+    // Other compatible providers may still require the legacy parameter.
+    let limit = if config
+        .endpoint()
+        .is_ok_and(|url| url.as_str() == "https://api.openai.com/v1/chat/completions")
+    {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
     serde_json::json!({
         "model": config.model,
         "messages": [
@@ -445,7 +455,7 @@ pub(crate) fn chat_payload(config: &Config, system: &str, user: &str) -> serde_j
             {"role": "user", "content": user}
         ],
         "stream": false,
-        "max_tokens": 2048
+        (limit): 2048
     })
 }
 
@@ -602,14 +612,14 @@ impl EffectSpec {
 }
 
 pub(crate) fn parse_generated_effect(text: &str) -> Result<EffectSpec> {
-    let spec = parse_effect(generated_effect_body(text)?)?;
+    let spec = parse_effect(generated_json_body(text)?)?;
     if spec.tuning().is_some() {
         return Err("模型返回的动效不能包含本地微调参数 tuning".into());
     }
     Ok(spec)
 }
 
-fn generated_effect_body(text: &str) -> Result<&str> {
+pub(crate) fn generated_json_body(text: &str) -> Result<&str> {
     // Unwrap only one complete JSON fence. Never extract snippets from prose.
     let text = text.trim().trim_start_matches('\u{feff}').trim();
     let Some(fenced) = text.strip_prefix("```") else {
@@ -617,13 +627,13 @@ fn generated_effect_body(text: &str) -> Result<&str> {
     };
     let (language, body) = fenced
         .split_once('\n')
-        .ok_or("模型返回的动效代码块不完整")?;
+        .ok_or("模型返回的 JSON 代码块不完整")?;
     if !language.trim().is_empty() && !language.trim().eq_ignore_ascii_case("json") {
-        return Err("模型返回了其他类型的代码，仅支持动效数据".into());
+        return Err("模型返回了其他类型的代码，仅支持 JSON 数据".into());
     }
     let body = body
         .strip_suffix("```")
-        .ok_or("模型返回的动效代码块不完整或夹杂了说明文字")?;
+        .ok_or("模型返回的 JSON 代码块不完整或夹杂了说明文字")?;
     Ok(body.trim())
 }
 
@@ -905,6 +915,35 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn official_chat_limits_apply_to_all_prompts_without_changing_custom_services() {
+        let mut config = request(Scenario::Plan).config;
+        config.provider = "compatible".into();
+        config.profile_name = "OpenAI".into();
+        config.model = "gpt-6.3-astra".into();
+        for (url, official) in [
+            ("https://api.openai.com/v1", true),
+            ("https://API.OPENAI.COM:443/v1/", true),
+            ("https://api.openai.com.example.org/v1", false),
+            ("https://example.org/v1", false),
+        ] {
+            config.base_url = url.into();
+            for body in [
+                effect_payload(&config, "星光").unwrap(),
+                effect_repair_payload(&config, "星光", "缺少图层"),
+                chat_payload(&config, "规则", "输入"),
+            ] {
+                assert_eq!(
+                    body["max_completion_tokens"].as_u64(),
+                    official.then_some(2048)
+                );
+                assert_eq!(body["max_tokens"].as_u64(), (!official).then_some(2048));
+                assert_eq!(body["model"], config.model);
+                assert_eq!(body["stream"], false);
+            }
+        }
+    }
+
     #[test]
     fn effect_request_sends_only_previewed_prompts_and_model() {
         let mut config = request(Scenario::Plan).config;

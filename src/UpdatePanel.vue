@@ -4,6 +4,7 @@ import { desktop } from "./desktop";
 import { updateBusy, type UpdateStatus } from "./update";
 import UiIcon from "./UiIcon.vue";
 
+const testBuild: string = import.meta.env.VITE_TEST_BUILD;
 const props = defineProps<{
   status: UpdateStatus | null;
   installationBlocked: boolean;
@@ -142,7 +143,7 @@ function install() {
     <header v-else class="about-heading app-identity">
       <img src="/checklist.png" width="52" height="52" alt="">
       <h3>待办清单</h3>
-      <p class="muted">当前版本 {{ status?.currentVersion ?? '未读取' }}</p>
+      <p class="muted">当前版本 {{ status?.currentVersion ?? '未读取' }}<span v-if="testBuild" class="build-id">{{ testBuild }}</span></p>
     </header>
 
     <p v-if="issue" class="panel-error update-hint" role="alert">
@@ -191,6 +192,7 @@ function install() {
   text-align: left; column-gap: 12px; row-gap: 0; padding-inline: 5px;
 }
 .app-identity img { grid-row: span 2; }
+.build-id { display:block; }
 .about-heading h3 { font-size: 19px; font-weight: 650; }
 .about-heading p { font-size: 13px; font-variant-numeric: tabular-nums; }
 .about-details, .backup-section { border-top: 1px solid var(--hairline); }

@@ -6,7 +6,7 @@ use crate::{
 use std::{
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,15 +15,18 @@ struct Slot {
     store: Option<Store>,
     installing: bool,
 }
+// The worker can recheck cancellation between blocking calls. Every clone
+// shares the same connection, installation lock and temporary approvals.
+#[derive(Clone)]
 pub struct Database {
     path: PathBuf,
-    slot: Mutex<Slot>,
+    slot: Arc<Mutex<Slot>>,
 }
 impl Database {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            slot: Mutex::new(Slot::default()),
+            slot: Arc::default(),
         }
     }
     fn open<'a>(&self, slot: &'a mut Slot) -> Result<&'a mut Store> {

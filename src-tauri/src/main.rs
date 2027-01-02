@@ -3,12 +3,25 @@
 mod appearance;
 mod assistant;
 mod assistant_contract;
+mod automation;
+mod automation_ai;
+mod automation_language;
+mod automation_plan;
+mod automation_worker;
+mod browser;
 mod database;
+mod desktop_actions;
 mod effect;
+mod feishu;
 mod geometry;
+mod integrations;
+mod link_preview;
+mod local_tool;
+mod plugins;
 mod preferences;
 mod quick_entry_gate;
 mod reminders;
+mod session;
 mod shortcut;
 mod shortcut_policy;
 mod storage;
@@ -179,6 +192,9 @@ fn main() {
         .manage(assistant::Requests::default())
         .manage(effect::Playback::default())
         .setup(|app| {
+            if let Ok(resources) = app.path().resource_dir() {
+                desktop_actions::init(resources.join("agent-desktop"));
+            }
             shortcut::initialize(app.handle());
             let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "显示待办清单", true, None::<&str>)?;
@@ -267,6 +283,7 @@ fn main() {
                 .unwrap_or(appearance::WindowMaterial::Opaque);
             app.manage(appearance::ReminderMaterial(reminder_material));
             reminders::start(app.handle());
+            automation::start(app.handle());
             if let Some(main) = app.get_webview_window("main") {
                 if let Ok(settings) = app
                     .state::<Database>()
@@ -357,6 +374,27 @@ fn main() {
             assistant::delete_ai_profile,
             assistant::save_ai_key,
             assistant::clear_ai_key,
+            automation::automation_list,
+            automation::automation_pending,
+            automation::automation_save,
+            automation::automation_delete,
+            automation::automation_start,
+            automation::automation_recheck,
+            automation::automation_decide,
+            automation::automation_unlink_bug,
+            assistant::automation_propose,
+            automation::automation_plugins,
+            automation::automation_set_plugins,
+            automation::automation_parse,
+            automation::session_candidates,
+            automation::desktop_permission,
+            automation::request_desktop_permission,
+            automation::desktop_info,
+            automation::desktop_targets,
+            automation::desktop_preflight,
+            integrations::integration_profile,
+            integrations::integration_save,
+            integrations::integration_search,
             assistant::generate_ai,
             assistant::generate_reminder_effect,
             effect::preview_effect,
@@ -381,8 +419,20 @@ fn main() {
             updater::install_update,
             shortcut::shortcut_status,
             shortcut::save_shortcut,
+            shortcut::show_quick_entry,
             shortcut::hide_quick_entry,
+            link_preview::quick_link_preview,
+            shortcut::quick_check_chrome,
+            shortcut::quick_listen_links,
+            shortcut::quick_open_automation_settings,
+            link_preview::open_task_link,
             shortcut::quick_entry_submit,
+            shortcut::read_paste_worklog,
+            shortcut::set_paste_worklog,
+            shortcut::main_yunxiao_preview,
+            shortcut::main_yunxiao_start,
+            shortcut::quick_yunxiao_preview,
+            shortcut::quick_yunxiao_start,
             shortcut::quick_entry_search,
             shortcut::quick_entry_edit,
             shortcut::quick_entry_expand,
@@ -398,6 +448,9 @@ fn main() {
     app.manage(Database::new(data_directory.join("tasks.sqlite3")));
     app.manage(updater::Updates::new(app.handle()));
     app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            desktop_actions::clear_window_state();
+        }
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..
         } = &event

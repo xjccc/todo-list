@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, onUpdated, ref } from "vue";
 
-const props = defineProps<{ anchor: HTMLElement; label: string; width?: number; centered?: boolean }>();
+const props = defineProps<{ anchor: HTMLElement; label: string; width?: number; centered?: boolean; alignEnd?: boolean }>();
 const emit = defineEmits<{ dismiss: [restoreFocus: boolean] }>();
 const panel = ref<HTMLElement>();
 let resizeObserver: ResizeObserver | undefined;
@@ -28,7 +28,8 @@ function position() {
   const placeBelow = below >= height || below >= above;
   const preferredTop = placeBelow ? anchor.bottom + gap : anchor.top - gap - height;
   const top = Math.max(topMargin, Math.min(preferredTop, window.innerHeight - margin - height));
-  const left = Math.max(margin, Math.min(anchor.right + 10 - width, window.innerWidth - width - margin));
+  const right = anchor.right + (props.alignEnd ? 0 : 10);
+  const left = Math.max(margin, Math.min(right - width, window.innerWidth - width - margin));
   const arrowX = Math.max(22, Math.min(anchor.left + anchor.width / 2 - left, width - 22));
   el.style.left = left + "px";
   el.style.top = top + "px";

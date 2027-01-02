@@ -129,7 +129,12 @@ async function exercise(material,colorScheme,width) {
   const offNotice = page.getByText("已保存，提醒未开启");
   await offNotice.waitFor();
   await click("查看安排：开会");
+  const dragCount = () => page.evaluate(() => window.todoFixture.dragCount ?? 0);
+  const beforeDrag = await dragCount();
+  await page.getByRole("heading",{name:"安排任务"}).click();
+  assert.equal(await dragCount(),beforeDrag+1);
   await click("开启全部提醒");
+  assert.equal(await dragCount(),beforeDrag+1);
   await page.getByText("应用提醒已关闭").waitFor({state:"detached"});
   await click("取消");
   await page.getByRole("dialog",{name:"安排任务"}).waitFor({state:"detached"});
@@ -178,6 +183,9 @@ async function exercise(material,colorScheme,width) {
   await click("任务操作：发送邮件");
   await click("计划与提醒…");
   const date=page.getByLabel("等待跟进",{exact:true});
+  await click("明早 9 点");
+  assert.equal(await date.inputValue(),next+"T09:00");
+  assert.equal(await button("明早 9 点").getAttribute("aria-pressed"),"true");
   await date.fill(day+"T14:20");
   assert.equal(await button("保存安排").isDisabled(),true);
   await date.fill(day+"T14:50");
@@ -210,16 +218,15 @@ async function exercise(material,colorScheme,width) {
   await click("切换悬浮排序：接下来");
   await click("今日重点");
   assert.equal(await page.locator(".focus-row").count(),2);
-  await click("悬浮窗选项");
-  await click("缩为单项贴条");
+  await click("切换到单项贴条");
   await page.setViewportSize({width:320,height:148});
-  await click("贴条选项");
+  await click("切换悬浮排序：今日重点");
   await click("接下来");
   await page.getByText("20 分钟后",{exact:false}).waitFor();
   assert.equal(await page.locator(".edge-row input[type=checkbox]").count(),1);
   assert.equal(await button("完成当前待办").count(),0);
   await shot("edge");
-  await click("贴条选项");
+  await click("悬浮窗选项");
   await click("恢复完整清单");
   await page.setViewportSize({width,height:460});
   await page.clock.setFixedTime(new Date("2026-12-26T06:50:00Z"));
@@ -240,10 +247,23 @@ async function exercise(material,colorScheme,width) {
   assert.ok(await button("保存安排").isDisabled());
   await lead.fill("15");
   const repeat=page.locator("#repeat-kind");
+  const repeatStart = (await repeat.boundingBox()).x;
   await repeat.selectOption("weekly");
   await click("周一");
   assert.equal(await button("周六").getAttribute("aria-pressed"),"true");
   await page.locator("#repeat-until").fill("2027-01-02");
+  const controls=await page.locator("#plan-date, #follow, #repeat-kind, #repeat-until").evaluateAll(nodes=>nodes.map(node=>{
+    const {left,right,top,height}=node.getBoundingClientRect();
+    const label=node.labels[0].getBoundingClientRect();
+    return {left,right,height,offset:top+height/2-label.top-label.height/2};
+  }));
+  assert.equal(controls.length,4);
+  assert.ok(Math.abs(controls[0].left-repeatStart)<=1,"开启重复不应移动输入列");
+  for (const field of controls) {
+    assert.ok(Math.abs(field.offset)<=1,"日期应与对应标签垂直居中");
+    for (const side of ["left","right","height"])
+      assert.ok(Math.abs(field[side]-controls[0][side])<=1,"计划、跟进和重复控件应对齐 "+side);
+  }
   await fit(page.getByRole("dialog"));
   await shot("repeat");
   await click("保存安排");

@@ -104,6 +104,12 @@ impl QuietHours {
     }
 }
 
+pub(crate) fn allow_attention(store: &Store) -> Result<bool> {
+    Ok(!store
+        .setting::<QuietHours>(QUIET_HOURS)?
+        .muted(&store.local_minute()?))
+}
+
 fn card_scope(store: &Store, now: &str) -> Result<Option<ReminderScope>> {
     Ok(store.setting::<QuietHours>(QUIET_HOURS)?.scope(now))
 }

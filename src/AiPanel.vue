@@ -9,7 +9,8 @@ import UiSelect from "./UiSelect.vue";
 
 const { scrolling, onScroll } = useScrollActivity();
 const props = defineProps<{ tasks: Task[]; today: string; now?: string; locked: boolean; initialText: string }>();
-const emit = defineEmits<{ drag: [event: PointerEvent]; close: []; settings: []; apply: [expected: Task[], actions: AiAction[], instruction: string]; date: [date: string, time: string | null] }>();
+const emit = defineEmits<{ drag: [event: PointerEvent]; close: []; settings: []; automate: [prompt: string];
+  apply: [expected: Task[], actions: AiAction[], instruction: string]; date: [date: string, time: string | null] }>();
 const actionLabels = { create: "新增待办", reschedule: "调整截止时间", setPriority: "调整优先级", split: "拆分任务（保留原任务）" };
 const priorityOptions = (["high", "normal", "low"] as const).map(value => ({
   value, label: priorityLabels[value], icon: value,
@@ -140,6 +141,8 @@ function useDate() {
       <p v-else-if="settings?.credentialSupported && settings.credentialSaved===null" class="muted">请解锁系统凭据库或检查权限后重新读取。</p>
       <p v-else class="muted">仍可在本机离线管理待办。</p>
       <button class="wide primary" @click="emit('settings')">打开设置</button>
+      <button class="wide" :disabled="locked" @click="emit('automate', instruction)">起草网页操作</button>
+      <p class="muted">可在执行中心使用本机解析或手动编排。</p>
     </div>
 
     <div v-else-if="busy" role="status" class="assistant-empty">
@@ -244,9 +247,13 @@ function useDate() {
 
     <template v-else>
       <div class="panel-scroll inset-scroll compose" :class="{ scrolling }" @scroll="onScroll">
-        <textarea ref="input" aria-label="待办内容和要求" rows="6" maxlength="2000" v-model="instruction"
+        <textarea ref="input" aria-label="待办内容和要求" rows="4" maxlength="2000" v-model="instruction"
           placeholder="粘贴待办清单，或直接描述要做的事。&#10;&#10;例如，明天上午 10 点测试 BMS，周五上线。帮我把上线任务拆成几步。"
           @input="issue=''" />
+        <button type="button" class="wide web-draft" :disabled="locked" @click="emit('automate', instruction)">
+          <UiIcon name="route" :size="16"/> 起草网页操作
+        </button>
+        <p class="muted">仅将输入带到执行中心，再选择绑定待办。不会新增待办或自动发送。</p>
         <details v-if="candidates.length" class="task-picker" :open="selected.length > 0">
           <summary>关联已有待办<span class="muted">{{ selected.length ? '已选 '+selected.length+' / 20' : '可选' }}</span></summary>
           <label v-for="task in candidates" :key="task.id" class="checklabel">
@@ -259,7 +266,7 @@ function useDate() {
       <footer>
         <p v-if="issue" class="panel-error" role="alert">{{ issue }}</p>
         <button class="wide primary" @click="preview">预览发送内容</button>
-        <p class="hint muted"><UiIcon name="info" :size="16" />可识别日期、拆分任务、安排今日计划和优先级。已有待办仅发送勾选项。</p>
+        <p class="hint muted"><UiIcon name="info" :size="16" />AI 识别可新增待办、识别日期、拆分任务和调整优先级。已有待办仅发送勾选项。</p>
       </footer>
     </template>
   </section>
@@ -302,6 +309,7 @@ function useDate() {
 .assistant-actions button:not(.primary) { background: var(--subtle); border: 1px solid var(--outline); }
 .assistant-actions button:not(.primary):hover { background: var(--hover); }
 .assistant-panel .wide { font-size: 14px; min-height: 35px; }
+.web-draft { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--brand-ink); background: var(--brand-soft); }
 .assistant-panel .compose textarea {
   font-size: 14px; line-height: 1.55; border: 1px solid var(--line); border-radius: 10px; resize: vertical;
   min-height: 110px; flex: 1 0 auto;

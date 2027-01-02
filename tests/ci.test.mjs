@@ -84,8 +84,9 @@ test("draft events allocate no jobs and full CI fans out after version, policy a
   assert.match(required, /name: Desktop verification complete/);
 });
 
-test("only a main dispatch from the release workflow can select internal test platforms", t => {
-  assert.match(preflight, /workflow_dispatch:\n  workflow_call:/);
+test("manual feature branch builds can select a platform without narrowing required checks", t => {
+  assert.match(preflight, /workflow_dispatch:\n    inputs:\n      branch_platform:[\s\S]+default: all\n        options: \[all, macos, windows\]\n  workflow_call:/);
+  assert.ok(preflight.includes("BRANCH_PLATFORM: ${{ inputs.branch_platform }}"));
   for (const input of ["platform", "version"]) {
     assert.ok(preflight.includes(`      ${input}:\n        required: true\n        type: string`));
   }
@@ -118,7 +119,19 @@ test("only a main dispatch from the release workflow can select internal test pl
   for (const event of ["pull_request", "push"]) {
     assert.deepEqual(matrix({ GITHUB_EVENT_NAME: event, PLATFORM: "macos" }), [mac, windows]);
   }
-  assert.deepEqual(matrix({ PLATFORM: "", REQUESTED_VERSION: "", GITHUB_REF: "refs/heads/topic" }), [mac, windows]);
+  const direct = { PLATFORM: "", REQUESTED_VERSION: "", GITHUB_REF: "refs/heads/topic" };
+  assert.deepEqual(matrix(direct), [mac, windows]);
+  assert.deepEqual(matrix({ ...direct, BRANCH_PLATFORM: "macos" }), [mac]);
+  assert.deepEqual(matrix({ ...direct, BRANCH_PLATFORM: "windows" }), [windows]);
+  assert.deepEqual(matrix({ ...direct, GITHUB_REF: "refs/heads/main", BRANCH_PLATFORM: "all" }), [mac, windows]);
+  for (const event of ["pull_request", "push"]) {
+    assert.deepEqual(matrix({ ...direct, GITHUB_EVENT_NAME: event, BRANCH_PLATFORM: "macos" }), [mac, windows]);
+  }
+  for (const ref of ["refs/heads/main", "refs/tags/v0.6.0"]) {
+    assert.notEqual(run({ ...direct, GITHUB_REF: ref, BRANCH_PLATFORM: "macos" }).status, 0);
+  }
+  assert.notEqual(run({ ...direct, BRANCH_PLATFORM: "bad" }).status, 0);
+  assert.notEqual(run({ BRANCH_PLATFORM: "macos" }).status, 0);
   for (const changes of [
     { GITHUB_REF: "refs/heads/topic" }, { GITHUB_REF: "refs/tags/main" },
     { PLATFORM: "" }, { PLATFORM: "linux" }, { PLATFORM: "macos\nwindows" },

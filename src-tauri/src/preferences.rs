@@ -1,6 +1,9 @@
 use crate::{Database, storage::Result};
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
@@ -118,23 +121,44 @@ pub struct PreferencesState {
 pub enum TrayAction {
     Show,
     Settings,
+    Connections,
     Mode { mode: ViewMode },
 }
 
 #[derive(Default)]
-pub struct MenuIntent(Mutex<Option<TrayAction>>);
+pub struct MenuIntent {
+    tray: Mutex<Option<TrayAction>>,
+    connections: AtomicBool,
+}
 
 impl MenuIntent {
     pub fn request(&self, action: TrayAction) {
-        if let Ok(mut pending) = self.0.lock() {
+        if matches!(action, TrayAction::Connections) {
+            self.connections.store(true, Ordering::Release);
+        } else if let Ok(mut pending) = self.tray.lock() {
             *pending = Some(action);
         }
+    }
+
+    // An open execution center can handle a connection request without
+    // consuming a tray action that must wait for the dialog to close.
+    fn take(&self, connections_only: bool) -> Option<TrayAction> {
+        if self.connections.swap(false, Ordering::AcqRel) {
+            return Some(TrayAction::Connections);
+        }
+        if connections_only {
+            return None;
+        }
+        self.tray.lock().ok()?.take()
     }
 }
 
 #[tauri::command]
-pub fn menu_intent(intent: State<MenuIntent>) -> Option<TrayAction> {
-    intent.0.lock().ok()?.take()
+pub fn menu_intent(
+    intent: State<MenuIntent>,
+    connections_only: Option<bool>,
+) -> Option<TrayAction> {
+    intent.take(connections_only.unwrap_or_default())
 }
 #[derive(Default)]
 pub struct StartupWarning(pub Mutex<Option<String>>);
@@ -327,8 +351,7 @@ fn apply_mode_at(
         .map_err(|_| "无法恢复置顶设置")?;
     #[cfg(target_os = "macos")]
     set_window_chrome(window, floating)?;
-    window
-        .set_resizable(mode != ViewMode::Edge)
+    crate::window::set_main_resizable(window, mode != ViewMode::Edge)
         .map_err(|_| "无法恢复窗口调整")?;
     let min_height = crate::window::min_height(display);
     window
@@ -364,7 +387,7 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
         crate::window::set_settings_expanded(&window, true);
         #[cfg(target_os = "macos")]
         set_window_chrome(&window, false)?;
-        window.set_resizable(true).map_err(|_| "无法显示完整设置")?;
+        crate::window::set_main_resizable(&window, true).map_err(|_| "无法显示完整设置")?;
         window
             .set_min_size(Some(LogicalSize::new(320.0, 340.0)))
             .map_err(|_| "无法显示完整设置")?;
@@ -381,6 +404,18 @@ pub fn settings_window(window: WebviewWindow, expanded: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_connection_request_does_not_replace_or_consume_tray_navigation() {
+        let intent = MenuIntent::default();
+        intent.request(TrayAction::Settings);
+        intent.request(TrayAction::Connections);
+        intent.request(TrayAction::Connections);
+        assert!(matches!(intent.take(true), Some(TrayAction::Connections)));
+        assert!(intent.take(true).is_none());
+        assert!(matches!(intent.take(false), Some(TrayAction::Settings)));
+        assert!(intent.take(false).is_none());
+    }
 
     #[test]
     fn dock_defaults_to_hidden_on_macos_and_respects_saved_choices() {

@@ -9,8 +9,8 @@ const registered = declaration.split(',').map(s => s.trim().split('::').at(-1)).
 const manifest = read('build.rs').match(/AppManifest::new\(\)\.commands\(&\[([\s\S]*?)\]\)/)[1]
 const declared = [...manifest.matchAll(/"([a-z_]+)"/g)].map(m => m[1])
 const allow = (command) => 'allow-' + command.replaceAll('_', '-')
-const sharedEntry = ['read_smart_prefs', 'recognize_entry']
-const quick = ['hide_quick_entry', 'quick_entry_submit', 'quick_entry_appearance', 'quick_entry_search', 'quick_entry_edit', 'quick_entry_expand']
+const sharedEntry = ['read_smart_prefs', 'recognize_entry', 'drag_window', 'open_task_link']
+const quick = ['hide_quick_entry', 'quick_link_preview', 'quick_check_chrome', 'quick_listen_links', 'quick_open_automation_settings', 'quick_entry_submit', 'quick_yunxiao_preview', 'quick_yunxiao_start', 'quick_entry_appearance', 'quick_entry_search', 'quick_entry_edit', 'quick_entry_expand']
 const reminder = ['reminder_check', 'reminder_current', 'reminder_dismiss', 'play_due_effect']
 const effect = ['effect_current', 'effect_finished', 'effect_cue']
 const effectCapability = json('capabilities/effect.json')
@@ -50,5 +50,14 @@ test('each secondary window has only its own commands and event subscriptions', 
     assert.equal(effectCapability.permissions.includes(allow(command)), effect.includes(command), command)
     assert.equal(reminderCapability.permissions.includes(allow(command)), reminder.includes(command), command)
     assert.equal(quickCapability.permissions.includes(allow(command)), quick.includes(command) || sharedEntry.includes(command), command)
+  }
+})
+
+test('only the main window can show quick entry, use the main Yunxiao commands, configure plugins or preview local session candidates', () => {
+  for (const command of ['show_quick_entry', 'read_paste_worklog', 'set_paste_worklog', 'main_yunxiao_preview', 'main_yunxiao_start', 'automation_plugins', 'automation_set_plugins', 'session_candidates']) {
+    assert.ok(registered.includes(command))
+    assert.ok(mainCapability.permissions.includes(allow(command)))
+    for (const secondary of [quickCapability, reminderCapability, effectCapability])
+      assert.ok(!secondary.permissions.includes(allow(command)))
   }
 })

@@ -26,7 +26,7 @@ class MigrationTests(unittest.TestCase):
         self.write((SQL / f"v{schema}.sql").read_text(encoding="utf-8"))
 
     def test_preexisting_windows_profiles(self):
-        for version in ("0.5.0", "0.6.0"):
+        for version in ("0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.8.0"):
             with self.subTest(version=version):
                 path = self.path.parent / version / "tasks.sqlite3"
                 data.create_profile(path, version)
@@ -35,6 +35,47 @@ class MigrationTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     data.create_profile(path, version)
                 data.verify(path, baseline, version)
+
+    def test_automation_migration_starts_empty_and_preserves_v5_backup(self):
+        self.migrate(4)
+        self.migrate(5)
+        data.verify_empty(self.path, "0.6.1")
+        baseline = data.seed(self.path, "large")
+        backup = shutil.copyfile(self.path, self.path.with_name("v5.sqlite3"))
+        with self.assertRaisesRegex(ValueError, "found v5"):
+            data.verify(self.path, baseline, "0.7.0")
+        self.migrate(6)
+        data.verify(self.path, baseline, "0.7.0")
+        data.exercise(self.path)
+        data.verify(self.path, baseline, "0.7.0")
+        data.verify_backup(backup, baseline)
+        self.write("""INSERT INTO automation_rules(id,task_id,config,binding)
+                      VALUES('unexpected','','{}','')""")
+        with self.assertRaisesRegex(ValueError, "automation_rules"):
+            data.verify(self.path, baseline, "0.7.0")
+
+    def test_v6_checks_both_automation_tables_and_their_contents(self):
+        self.migrate(4)
+        self.migrate(5)
+        self.migrate(6)
+        data.verify_empty(self.path, "0.7.0")
+        data.verify_empty(self.path, "0.8.0")
+        baseline = data.seed(self.path, "standard")
+        data.verify(self.path, baseline, "0.8.0")
+        original = shutil.copyfile(self.path, self.path.with_name("v6.sqlite3"))
+        data.verify_backup(original, baseline)
+        for table, change in (
+            ("automation_rules", "UPDATE automation_rules SET config='{}'"),
+            ("automation_runs", "UPDATE automation_runs SET output='已丢失'"),
+        ):
+            with self.subTest(table=table):
+                shutil.copyfile(original, self.path)
+                self.write(change)
+                with self.assertRaisesRegex(ValueError, table):
+                    data.verify(self.path, baseline, "0.7.0")
+                self.write(f"DROP TABLE {table}")
+                with self.assertRaisesRegex(sqlite3.OperationalError, table):
+                    data.verify(self.path, baseline, "0.7.0")
 
     def test_upgrade_and_recovery(self):
         data.verify_empty(self.path, "0.5.0")

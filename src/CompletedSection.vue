@@ -39,6 +39,7 @@ const emit = defineEmits<{ clear: [] }>();
 .edge .completed-heading { padding-inline: 15px 6px; }
 .edge .completed-toggle { min-height: 52px; font-size: 14px; }
 @media (max-height: 189px) {
-  .edge .show-completed .completed-toggle, .edge:has(.banner) .completed-toggle { min-height: 35px; }
+  .edge .completed-heading .completed-toggle { min-height: 38px; }
+  .edge:has(.banner) .completed-heading .completed-toggle { min-height: 28px; }
 }
 </style>

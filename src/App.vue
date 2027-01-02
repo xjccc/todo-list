@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useScrollActivity } from "./useScrollActivity";
+import { isDialogDragTarget } from "./dialogDrag";
 import { useWindowIdle } from "./useWindowIdle";
 import SettingsPanel from "./SettingsPanel.vue";
 import AiPanel from "./AiPanel.vue";
@@ -15,6 +16,8 @@ import BatchPreview from "./BatchPreview.vue";
 import DailyPicks from "./DailyPicks.vue";
 import SmartStrip from "./SmartStrip.vue";
 import ReminderCenter from "./ReminderCenter.vue";
+import AutomationCenter from "./AutomationCenter.vue";
+import { automation } from "./automation";
 import { useEntry, duplicateOf, scheduleFor } from "./useEntry";
 import { recordLead } from "./habits";
 import type { Entry } from "./entryRules";
@@ -29,6 +32,10 @@ import AnchoredPopover from "./AnchoredPopover.vue";
 import { desktop } from "./desktop";
 import { focusReminder, readReminders, setReminders } from "./reminders";
 import { shortcutApi, type ShortcutStatus } from "./shortcut";
+import { looksLikeLink, suggestedLink, webLink } from "./taskLink";
+import { startBug, takeBugPaste, yunxiaoType, type BugStart } from "./yunxiao";
+import QuickYunxiao from "./QuickYunxiao.vue";
+import { useActivationGuard } from "./useActivationGuard";
 import type { WindowMaterial } from "./desktop";
 import { isCompositionKey, isOverdue, localDay, localTime, nextDay, operationId, unfinished, focusedTasks, shortDateLabel, priorityLabels, validDeadline } from "./tasks";
 import { backlog, countdown, forToday, type Backup, type Deadline, type ListView, type Mutation, type NewTask, type Schedule, type Snapshot, type Task } from "./tasks";
@@ -49,6 +56,40 @@ const today = ref(localDay());
 const now = ref(localTime());
 const view = ref<ListView>("all");
 const center = ref(false);
+const automationTask = ref<string | null>(null);
+const automationPrompt = ref<string>();
+function draftWebOperation(prompt: string) {
+  if (locked.value || automationTask.value !== null) return;
+  automationPrompt.value = prompt;
+  openAutomation();
+}
+const automationCenter = ref<InstanceType<typeof AutomationCenter>>();
+const initialConnections = ref(false);
+function openAutomation(taskId = "") {
+  if (menu.value) dismissMenu(true);
+  // A native close can leave a draft or an in-flight save in the existing dialog.
+  if (automationCenter.value?.resume(taskId)) return;
+  automationTask.value = taskId;
+}
+const pendingActions = ref(0);
+let pendingCheck = 0;
+async function checkPendingActions() {
+  if (!available || !loaded.value || document.hidden || automationTask.value !== null || compact.value) return;
+  const generation = ++pendingCheck;
+  try {
+    const count = await automation.pending();
+    if (generation === pendingCheck) pendingActions.value = count;
+  } catch { /* The execution center surfaces read errors when opened. */ }
+}
+watch(automationTask, id => {
+  if (id !== null) return;
+  automationPrompt.value = undefined;
+  initialConnections.value = false;
+  void checkPendingActions();
+});
+watch(initialConnections, expanded => {
+  if (compact.value) void desktop.settingsWindow(expanded).catch(error => { issue.value = String(error); });
+});
 const scheduling = shallowRef<Task | null>(null);
 const scheduleConflict = ref("");
 const scheduleVersion = ref(0);
@@ -71,19 +112,33 @@ const undoButton = ref<HTMLButtonElement>();
 const { scrolling, onScroll } = useScrollActivity();
 const input = ref<HTMLInputElement>();
 const draft = ref("");
+const draftType = computed(() => yunxiaoType(draft.value.trim()));
+const draftLink = computed(() => {
+  const raw = draft.value.trim();
+  return draftType.value || webLink(raw) ? raw : "";
+});
+const linkInput = computed(() => !!draftLink.value || looksLikeLink(draft.value));
+const correction = computed(() => draftLink.value ? undefined : suggestedLink(draft.value));
+const openingLink = ref(false);
+const pastedBug = ref("");
+const bugPanel = ref<InstanceType<typeof QuickYunxiao>>();
+const linkFailed = ref(false);
+const { locked: linkGuarded, guard: guardLink } = useActivationGuard();
 const customDeadline = ref<Deadline | null>(null);
 const keepOriginal = ref(false);
 const chosenLead = ref<number>();
 watch(draft, value => {
+  if (value.trim() !== pastedBug.value) pastedBug.value = "";
+  linkFailed.value = false;
   keepOriginal.value = false;
   chosenLead.value = undefined;
   if (!value.trim()) customDeadline.value = null;
 }, { flush: "sync" });
 const composing = ref(false);
 const smart = useEntry(draft, composing, keepOriginal, () => new Date(today.value + "T" + now.value),
-  () => !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
-    !center.value && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
-const parsed = computed(() => smart.entry);
+  () => !linkInput.value && !locked.value && !aiPanel.value && !settingsPanel.value && !batchText.value &&
+    !center.value && automationTask.value === null && !scheduling.value && !compact.value && !customDeadline.value && !chosenLead.value);
+const parsed = computed(() => linkInput.value ? null : smart.entry);
 const duplicate = computed(() => duplicateOf(tasks.value,parsed.value?.title ?? draft.value.trim()));
 const draftDeadline = computed<Deadline>(() => customDeadline.value ?? {
   dueDate: parsed.value ? parsed.value.dueDate : today.value,
@@ -117,7 +172,8 @@ const draftAlarm = computed(() => {
 const loaded = ref(false);
 const loading = ref(false);
 const busy = ref(false);
-const pending = shallowRef<Pending | null>(null);
+const pending = shallowRef<Pending | { bug: BugStart; source: string } | null>(null);
+const savingBug = computed(() => !!pending.value && "bug" in pending.value);
 const issue = ref("");
 const notice = ref("");
 const aiSavedMessage = "已确认写入 AI 建议";
@@ -143,7 +199,7 @@ const updateStatus=ref<UpdateStatus|null>(null);
 const rowEdits=ref(new Set<string>());
 function setRowEditing(id:string,active:boolean){if(active)rowEdits.value.add(id);else rowEdits.value.delete(id);}
 const hasRowEdits=computed(()=>rowEdits.value.size>0);
-const hasDraft = computed(() => center.value || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
+const hasDraft = computed(() => center.value || automationTask.value !== null || hasRowEdits.value || !!draft.value.trim() || composing.value || !!scheduling.value || !!batchText.value);
 watch([hasRowEdits, hasDraft], () => { editWarning.value = ""; });
 let updatePolling=false;
 let initialUpdateCheck=false;
@@ -224,6 +280,9 @@ async function switchDisplay(mode:ViewMode,focus:FocusMode=prefs.value.display.f
   catch(error){issue.value=String(error);}
   finally{modeBusy.value=false;}
 }
+function dragDialog(event: PointerEvent) {
+  if (event.target instanceof Element && isDialogDragTarget(event.target, event.clientY)) dragHeader(event);
+}
 function dragHeader(event: PointerEvent) {
   if (event.button !== 0 || !(event.target instanceof Element)) return;
   if (event.target.closest("button, input, select, textarea")) return;
@@ -246,13 +305,21 @@ const waitingTasks = computed(() => unfinished(tasks.value, today.value, "waitin
 let menuPoll = false;
 async function checkMenu() {
   if (!available || menuPoll || locked.value || showSnapshots.value || hasRowEdits.value || aiPanel.value || previewId.value
-    || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]")) return;
+    || scheduling.value || batchText.value || settingsView.value?.navigationBlocked || document.querySelector("dialog[open]:not(.actions-center)")) return;
   menuPoll = true;
   try {
-    const action = await desktop.menuIntent();
+    const action = await desktop.menuIntent(!!document.querySelector("dialog.actions-center[open]"));
     if (!action || !await idle.expand()) return;
     menu.value = false;
-    if (action.type === "settings") {
+    if (action.type === "connections") {
+      if (automationCenter.value) {
+        automationCenter.value.resume(automationTask.value ?? "");
+        automationCenter.value.showConnections();
+      } else {
+        initialConnections.value = true;
+        openAutomation();
+      }
+    } else if (action.type === "settings") {
       if (!settingsPanel.value) openSettings();
     } else if (settingsPanel.value) {
       settingsView.value?.requestClose(action.type === "mode" ? action.mode : undefined);
@@ -292,7 +359,7 @@ async function enableReminders() {
 }
 function canRefreshQuickEntry() {
   return available && loaded.value && !locked.value && !showSnapshots.value && !hasRowEdits.value &&
-    !settingsPanel.value && !aiPanel.value && !previewId.value;
+    !settingsPanel.value && (!aiPanel.value || automationPrompt.value !== undefined) && !previewId.value;
 }
 async function checkQuickEntry() {
   if (quickEntryPolling || !canRefreshQuickEntry()) return;
@@ -369,17 +436,23 @@ const cycleStatus = shallowRef<ShortcutStatus | null>(null);
 const cycleKey = computed(() => cycleStatus.value?.config.key ?? "S");
 const windowKeys = computed(() => cycleKey.value ? (windows.value ? "Ctrl+Alt+" : "⌘⌥") + cycleKey.value : "");
 const windowAriaKeys = computed(() => cycleKey.value ? (windows.value ? "Control+Alt+" : "Meta+Alt+") + cycleKey.value : undefined);
-const shrinkTitle = computed(() => {
+const cycleTitle = computed(() => {
   const { snapEdge, snapCorner } = prefs.value.display;
-  const target = snapEdge ? " · " + snapCorners[snapCorner] : "";
-  return "缩为悬浮窗" + target + (windowKeys.value ? " (" + windowKeys.value + ")" : "");
+  const label = edge.value ? "恢复完整清单" : compact.value ? "缩为单项贴条" : "缩为悬浮窗";
+  const target = !edge.value && snapEdge ? " · " + snapCorners[snapCorner] : "";
+  return label + target + (windowKeys.value ? " (" + windowKeys.value + ")" : "");
 });
-function cycleBlocked() {
+function cycleBlocked(fromButton: boolean) {
   return settingsPanel.value || aiPanel.value || previewId.value || showSnapshots.value || locked.value
-    || hasDraft.value || !!document.querySelector("dialog[open], .anchored-popover");
+    || (!fromButton && hasDraft.value) || !!document.querySelector("dialog[open], .anchored-popover");
 }
-async function cycleWindow() {
-  if (cycleBlocked() || !await idle.expand() || cycleBlocked()) return;
+async function cycleWindow(fromButton = false) {
+  // Let switchDisplay explain a blocked click. Shortcuts stay silent while typing.
+  if (fromButton) {
+    dismissMenu();
+    await nextTick();
+  }
+  if (cycleBlocked(fromButton) || !await idle.expand() || cycleBlocked(fromButton)) return;
   await switchDisplay(edge.value ? "full" : compact.value ? "edge" : "compact");
 }
 async function connectCycle() {
@@ -448,6 +521,7 @@ watch(() => completed.value.length, count => {
   if (!count) showCompleted.value = showCompactCompleted.value = false;
 });
 let clock: number | undefined;
+let pendingTimer: number | undefined;
 
 function refreshDay() {
   const current = new Date();
@@ -465,6 +539,7 @@ async function load() {
     tasks.value = await desktop.tasks();
     void refreshReminders();
     loaded.value = true;
+    void checkPendingActions();
     try { pinned.value = await desktop.pin(); }
     catch (error) { issue.value = String(error); }
     await readMaterial();
@@ -506,6 +581,7 @@ function visitReminder(event: KeyboardEvent) {
 function onFocus() {
   idle.cancel();
   refreshDay();
+  void checkPendingActions();
   // A WebView may start before native setup completes; re-read on show/focus.
   void readMaterial();
   void checkMenu();
@@ -517,10 +593,12 @@ onMounted(() => {
   if (available && window.innerWidth < 100) void desktop.collapseWindow(false).catch(() => { collapsed.value = true; });
   document.addEventListener("keydown", idle.cancel, true);
   document.addEventListener("pointerdown", idle.cancel, true);
+  document.addEventListener("pointerdown", dragDialog, true);
   document.addEventListener("keydown",previewEscape,true);
   clock = window.setInterval(()=>{refreshDay();void checkMenu();void checkQuickEntry();void pollUpdate(!initialUpdateCheck&&loaded.value);}, 1000);
   window.addEventListener("keydown", toggleWindow);
   window.addEventListener("keydown", visitReminder);
+  if (available) pendingTimer = window.setInterval(checkPendingActions, 10000);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", refreshDay);
   void load();
@@ -528,13 +606,22 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", idle.cancel, true);
   document.removeEventListener("pointerdown", idle.cancel, true);
+  document.removeEventListener("pointerdown", dragDialog, true);
   document.removeEventListener("keydown",previewEscape,true);
   window.clearInterval(clock);
+  window.clearInterval(pendingTimer);
   window.removeEventListener("keydown", toggleWindow);
   window.removeEventListener("keydown", visitReminder);
   window.removeEventListener("focus", onFocus);
   document.removeEventListener("visibilitychange", refreshDay);
 });
+
+function linkPastedBug(url: string, token: string, day: string, source?: string) {
+  if (locked.value || !source || url !== pastedBug.value || day !== localDay() || composing.value || batchText.value) return;
+  mutationGeneration++;
+  pending.value = { bug: { token, id: operationId(), operationId: operationId(), day }, source };
+  void retry();
+}
 
 async function retry() {
   const request = pending.value;
@@ -542,6 +629,14 @@ async function retry() {
   busy.value = true;
   issue.value = "";
   try {
+    if ("bug" in request) {
+      await startBug(request.bug, true);
+      pending.value = null;
+      draft.value = "";
+      dismissNotice();
+      notice.value = request.source;
+      return;
+    }
     tasks.value = await desktop.mutate(request.id, request.day, request.operation);
     void refreshReminders();
     pending.value = null;
@@ -549,6 +644,15 @@ async function retry() {
     request.done();
   } catch(error) {
     const message = String(error);
+    if ("bug" in request) {
+      if (message.startsWith("YUNXIAO_REJECTED:")) {
+        pending.value = null;
+        issue.value = message.slice("YUNXIAO_REJECTED:".length).trim() || `未建待办，请重新核对云效${draftType.value}。`;
+      } else {
+        issue.value = "联动回执未确认，请重试原请求，不会重复创建。";
+      }
+      return;
+    }
     const stalePlan = request.operation.type === "applyAi" && message.startsWith("AI_PLAN_REJECTED:");
     const staleTask = message.startsWith("TASK_CONFLICT:");
     const batchRejected = request.operation.type === "createBatch" && message.startsWith("BATCH_REJECTED:");
@@ -564,6 +668,7 @@ async function retry() {
     } else { issue.value = message; }
   } finally {
     busy.value = false;
+    if ("bug" in request && !pending.value) void checkQuickEntry();
   }
 }
 
@@ -608,10 +713,33 @@ function setCompleted(expected: Task, completed: boolean) {
   mutate({ type: "complete", id: expected.id, expected, completed });
 }
 
+function correctLink() {
+  if (!correction.value || composing.value || locked.value || linkGuarded.value) return;
+  guardLink();
+  draft.value = correction.value;
+  focusInput();
+}
+
+async function showDraftLink() {
+  const link = draftLink.value;
+  if (!link || composing.value || locked.value || openingLink.value || linkGuarded.value) return;
+  openingLink.value = true;
+  linkFailed.value = false;
+  guardLink();
+  try {
+    await shortcutApi.showLink(link);
+  } catch {
+    if (draftLink.value === link) linkFailed.value = true;
+  } finally {
+    openingLink.value = false;
+  }
+}
+
 function create(event?: KeyboardEvent, merge?: Task) {
   if (composing.value || (event && isCompositionKey(event, composing.value))) return;
   event?.preventDefault();
   if (!draft.value.trim() || locked.value || smart.busy || smart.reviewing) return;
+  if (event?.repeat || bugPanel.value?.reading || bugPanel.value?.choosingWindow) return;
   refreshDay();
   smart.suspend();
   const lead = draftAdvance.value;
@@ -646,7 +774,15 @@ function pasteTasks(event: ClipboardEvent) {
   if (text) {
     issue.value = "";
     batchText.value = text;
+    return;
   }
+  if (!available || openingLink.value || batchText.value) return;
+  const pasted = takeBugPaste(event);
+  if (!pasted) return;
+  const { url, browser } = pasted;
+  draft.value = url;
+  pastedBug.value = url;
+  void nextTick(() => bugPanel.value?.readPaste(url, browser));
 }
 
 function addBatch(items: NewTask[]) {
@@ -876,15 +1012,17 @@ function confirmRestore() {
       :backup-busy="locked || showSnapshots" @backup="backupAction" @update="updateStatus = $event"
       @saved="savedPreferences" @preview="previewAppearance" @drag="dragHeader" @close="closeSettings" />
     <AiPanel v-else-if="aiPanel" :tasks="tasks" :today="today" :now="now" :locked="locked" :initial-text="draft"
-      @drag="dragHeader" @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" />
+      @drag="dragHeader" @close="aiPanel = false" @settings="openSettings('ai')" @apply="applyAi" @date="pickAiDate" @automate="draftWebOperation" />
 
     <template v-else-if="compact">
       <h1 class="sr-only">{{ edge ? '单项贴条' : '专注待办' }}</h1>
-      <header v-if="!edge" class="compact-header" :inert="previewId !== null" @pointerdown="dragHeader">
-        <FocusControls :edge="false" :focus="prefs.display.focus" :locked="locked"
+      <header class="compact-header" :inert="previewId !== null" @pointerdown="dragHeader">
+        <FocusControls :key="prefs.display.mode" :edge="edge" :focus="prefs.display.focus" :locked="locked"
+          :cycle-title="cycleTitle" :cycle-keys="windowAriaKeys" @cycle="cycleWindow(true)"
           @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
       </header>
-      <section class="compact-scroll inset-scroll" :class="{ scrolling, 'show-completed': showCompactCompleted && completed.length }"
+      <section :key="prefs.display.mode" class="compact-scroll inset-scroll"
+        :class="{ scrolling, 'show-completed': showCompactCompleted && completed.length }"
         @scroll="onScroll"
         :inert="previewId !== null" aria-label="悬浮待办">
         <div v-if="edge" class="edge-row" @pointerdown="dragHeader">
@@ -900,8 +1038,6 @@ function confirmRestore() {
             </div>
           </template>
           <span v-if="!visibleFocusItems.length" class="edge-empty">暂无符合条件的待办。<button @click="switchDisplay('full')">展开清单</button></span>
-          <FocusControls edge :focus="prefs.display.focus" :locked="locked"
-            @switch="switchDisplay" @snap="snapWindow" @settings="openSettings()" />
         </div>
         <ul v-else-if="visibleFocusItems.length" class="task-list">
           <TaskRow v-for="task in visibleFocusItems" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
@@ -962,9 +1098,9 @@ function confirmRestore() {
           <button aria-label="提醒中心" title="提醒中心与免打扰" :disabled="locked" @click="center=true">
             <UiIcon name="bell" :size="18"/>
           </button>
-          <button aria-label="切换到悬浮窗" :title="shrinkTitle" :disabled="locked"
+          <button aria-label="切换到悬浮窗" :title="cycleTitle" :disabled="locked"
             :aria-description="focusLabels[prefs.display.focus] + ' · 最多 ' + prefs.display.count + ' 项'"
-            :aria-keyshortcuts="windowAriaKeys" @click="switchDisplay('compact')">
+            :aria-keyshortcuts="windowAriaKeys" @click="cycleWindow(true)">
             <UiIcon name="compact" :size="18" />
           </button>
           <button class="pin" :class="{ active: pinned }" :aria-pressed="pinned" :disabled="locked"
@@ -998,6 +1134,7 @@ function confirmRestore() {
           </button>
           <button :disabled="locked" @click="dismissMenu(); switchDisplay('edge')"><UiIcon name="snap" />缩为边角贴条</button>
           <button :disabled="locked" @click="openAssistant"><UiIcon name="sparkles" />AI 助手</button>
+          <button :disabled="locked" @click="openAutomation()"><UiIcon name="route" />执行中心</button>
           <button class="menu-divider" :disabled="locked" @click="openSettings('backup')"><UiIcon name="layers" />备份与恢复</button>
           <button v-if="nativeMaterial !== 'opaque'" :aria-pressed="opaqueContent" :disabled="locked" @click="toggleOpaqueContent">
             <UiIcon name="window" />{{ opaqueContent ? '使用系统材质' : '不透明内容' }}
@@ -1005,15 +1142,35 @@ function confirmRestore() {
         </div>
       </AnchoredPopover>
       <div v-if="!available" class="banner" role="status">浏览器只读预览。请在桌面应用中使用本机 SQLite 清单。</div>
+      <div v-else-if="pendingActions > 0" class="banner" role="status">
+        <span>{{ pendingActions }} 项操作待确认</span>
+        <button :disabled="locked" aria-label="查看待确认操作" @click="openAutomation()">执行中心</button>
+      </div>
       <section class="new-task" aria-label="添加待办">
-        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy" @click="draft.trim() ? create() : focusInput()">
+        <button class="plus" :class="{ ready: draft.trim() }" aria-label="添加新任务" title="添加待办 (Enter)" :disabled="locked || smart.busy || bugPanel?.reading || bugPanel?.choosingWindow" @click="draft.trim() ? create() : focusInput()">
           <UiIcon :name="draft.trim() ? 'arrow-return' : 'plus'" :size="18" />
         </button>
-        <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked"
+        <input ref="input" v-model="draft" aria-label="添加待办" placeholder="添加待办…" maxlength="2000" :disabled="locked && !savingBug" :readonly="savingBug"
           @keydown.enter="create" @paste="pasteTasks" @compositionstart="composing = true" @compositionend="composing = false" />
         <DateControl :value="draftDeadline.dueDate" :time="draftDeadline.dueTime" :today="today" :now="now"
           :disabled="locked" label="新任务日期" draft @change="smart.suspend(); chosenLead=undefined; customDeadline = $event" />
-        <div v-if="parsed" class="parsed" role="status">
+        <QuickYunxiao v-if="pastedBug && !composing && !batchText && !savingBug" ref="bugPanel" :key="pastedBug" :url="pastedBug"
+          inline can-use-chrome via="chrome" :day="today" :disabled="locked || openingLink" @start="linkPastedBug"/>
+        <div v-if="linkInput && !composing && !savingBug && !bugPanel?.reading && !bugPanel?.choosingWindow" class="parsed">
+          <UiIcon name="link" :size="16" />
+          <template v-if="draftLink">
+            <span>{{ draftType ? '云效' + draftType : '网页链接' }}</span>
+            <button type="button" class="suggest" :disabled="locked || openingLink || linkGuarded"
+              :aria-busy="openingLink" @click="showDraftLink">{{ pastedBug ? '前往快速录入' : '在快速录入中读取' }}</button>
+            <p v-if="linkFailed" class="link-error" role="alert">未能打开快速录入，链接已保留，请重试。</p>
+          </template>
+          <template v-else-if="correction">
+            <span :title="correction">{{ correction }}</span>
+            <button type="button" class="suggest" :disabled="locked || linkGuarded" @click="correctLink">修正网址</button>
+          </template>
+          <template v-else>请核对链接，使用完整的 https:// 地址。</template>
+        </div>
+        <div v-else-if="parsed" class="parsed" role="status">
           <UiIcon :name="entryIcon(parsed) ?? 'sparkles'" :size="15" />
           <span :title="parsed.title">{{ parsed.title }}</span>
           <time v-if="draftAlarm && !chosenLead">{{ draftAlarm }}{{ remindersOn===false ? '（已关闭）' : '' }}</time>
@@ -1024,7 +1181,7 @@ function confirmRestore() {
           </button>
           <button :disabled="locked" @click="keepOriginal=true; chosenLead=undefined; customDeadline=null; focusInput()">保留原文</button>
         </div>
-        <SmartStrip v-if="draft.trim() && !composing" :smart="smart" :duplicate="duplicate" :today="today"
+        <SmartStrip v-if="draft.trim() && !composing && !linkInput" :smart="smart" :duplicate="duplicate" :today="today"
           :disabled="locked" :preview="previewEntry" @apply="editEntry" @merge="create(undefined,$event)" @focus="focusInput"/>
       </section>
       <DailyPicks v-if="smart.prefs?.dailyPlan && !draft.trim() && view!=='waiting'" :tasks="tasks"
@@ -1037,6 +1194,7 @@ function confirmRestore() {
         <template v-else-if="loaded">
           <ul class="task-list">
             <TaskRow v-for="task in visible" :key="task.id" :task="task" :today="today" :now="now" :locked="locked"
+              @automation="openAutomation(task.id)"
               :snooze="snoozes.get(task.id)" :reminders-on="remindersOn"
               @schedule="scheduling=task" @skip="skipOccurrence(task)" @highlight="toggleHighlight(task)"
               @editing="setRowEditing(task.id,$event)" @rename="renameTask"
@@ -1062,6 +1220,8 @@ function confirmRestore() {
       </footer>
     </template>
 
+    <AutomationCenter v-if="automationTask !== null" ref="automationCenter" :key="automationTask"
+      :task-id="automationTask" :tasks="tasks" :initial-prompt="automationPrompt" :initial-connections="initialConnections" @close="automationTask=null"/>
     <ReminderCenter v-if="center" :tasks="tasks" :today="today" :now="now" :snoozes="snoozes"
       @close="closeCenter()" @open-task="closeCenter"/>
     <ScheduleDialog v-if="scheduling" :key="scheduleVersion" :task="scheduling" :today="today" :now="now"
@@ -1147,6 +1307,10 @@ function confirmRestore() {
 .header, .compact-header, .panel-heading, .edge-row {
   -webkit-user-select: none; user-select: none; cursor: default;
 }
+.todo dialog > header, .todo dialog > form > header, .todo dialog > div > header,
+.todo dialog :is(h2, h3, strong)[id] {
+  -webkit-user-select: none; user-select: none; cursor: grab;
+}
 /* Include the blank area above the controls in the draggable header. */
 .todo[data-platform="mac"] .header {
   margin-top: calc(-1 * var(--top-inset)); padding-top: var(--top-inset);
@@ -1199,6 +1363,7 @@ function confirmRestore() {
 .parsed button, .backlog-toggle { flex: none; min-height: 26px; padding: 3px 6px; color: var(--muted); font-weight: 500; }
 .parsed .suggest { display: inline-flex; align-items: center; gap: 3px; color: var(--brand-ink); background: var(--brand-soft); }
 .parsed .suggest[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--brand); }
+.parsed .link-error { flex-basis: 100%; margin: 0; color: var(--danger); }
 .backlog-toggle { font-size: 13px; display: flex; align-items: center; gap: 4px; }
 .new-task {
   display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 6px 8px;
@@ -1210,6 +1375,7 @@ function confirmRestore() {
 .plus.ready { background: var(--accent-fill); color: var(--accent-text); }
 .plus .ui-icon { stroke-width: 2.25; }
 .new-task > input { height: 30px; width: 100%; padding: 4px 1px; font-size: 15px; caret-color: var(--focus); }
+.new-task:has(.bug) { max-height: min(58vh, 278px); }
 @supports selector(:has(*)) {
   .new-task:has(input:focus-visible) { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 11%, transparent); }
   .new-task input:focus-visible { outline: none; }
@@ -1271,8 +1437,10 @@ function confirmRestore() {
 .todo[data-platform="windows"] .new-task { border-radius: 12px; }
 .todo.compact { position: relative; padding: 1px 17px 7px; gap: 4px; }
 .todo.compact[data-platform="mac"] { border-radius: 16px; box-shadow: inset 0 0 0 1px var(--outline); }
-.compact:not(.edge) .compact-header { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
-.compact-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.compact-header {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: 6px;
+  border-bottom: 1px solid var(--line); padding-bottom: 4px;
+}
 .compact-header .controls { margin-right: -6px; }
 .controls button:focus-visible, .compact-header button:focus-visible { outline-offset: -2px; }
 .compact-scroll { padding-block: 0; border-top: 0; }
@@ -1287,13 +1455,14 @@ function confirmRestore() {
 .empty button, .edge-empty button { font-size: 13px; font-weight: 600; padding: 6px; color: var(--accent); }
 .finished label { display: flex; align-items: center; gap: 11px; padding: 10px 3px; border-top: 1px solid var(--line); cursor: pointer; }
 .finished span { flex: 1; min-width: 0; color: var(--muted); font-size: 13px; text-decoration: line-through; overflow-wrap: anywhere; }
-.todo.edge { gap: 4px; padding: 6px 0; }
+.todo.edge { padding-inline: 0; }
+.edge .compact-header { margin-inline: 17px; }
 .todo.edge .compact-scroll { margin-inline-end: 0; padding: 0; }
 @media (forced-colors: none) and (prefers-contrast: no-preference) {
   .todo.edge .edge-row { padding-inline-end: 0; }
   .todo.edge .finished { margin-inline-end: 3px; }
 }
-.edge-row { display: flex; gap: 10px; align-items: center; padding: 10px 12px 10px 19px; min-height: 74px; border-bottom: 1px solid var(--line); }
+.edge-row { display: flex; gap: 10px; align-items: center; padding: 7px 12px 7px 19px; min-height: 62px; border-bottom: 1px solid var(--line); }
 .edge-row .compact-title { min-width: 0; flex: 1; line-height: 1.45; font-size: 15px; font-weight: 550; }
 .edge-row small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-weight: 450; }
 .edge-row .overdue { color: var(--danger); }
@@ -1323,7 +1492,14 @@ function confirmRestore() {
 @media (max-height: 189px) {
   .title-preview-dialog { gap: 6px; padding: 7px 10px; }
   .title-preview-dialog button { padding-block: 5px; }
-  .edge .show-completed .edge-row, .edge:has(.banner) .edge-row { min-height: 54px; padding-block: 5px; }
+  .edge .show-completed .edge-row { min-height: 54px; padding-block: 5px; }
+  /* Keep the toolbar, current task, completed toggle and undo visible at 320 × 148. */
+  .todo.edge:has(.banner) { gap: 2px; padding-bottom: 3px; }
+  .edge:has(.banner) .compact-header { padding-bottom: 1px; }
+  .edge:has(.banner) .edge-row { min-height: 47px; padding-block: 2px; }
+  .edge .banner { min-height: 32px; padding-block: 2px; }
+  .edge .banner.update { order: 0; }
+  .edge .banner.update:has(~ .banner) { display: none; }
 }
 @media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
   .todo[data-material], .todo[data-material][data-surface="dense"] { background: var(--base); }

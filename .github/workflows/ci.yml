@@ -7,6 +7,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      branch_platform:
+        description: '分支内测平台（main 请保留 all）'
+        type: choice
+        default: all
+        options: [all, macos, windows]
   workflow_call:
     inputs:
       platform:
@@ -65,14 +71,23 @@ jobs:
         id: targets
         shell: bash
         env:
+          BRANCH_PLATFORM: ${{ inputs.branch_platform }}
           PLATFORM: ${{ inputs.platform }}
           REQUESTED_VERSION: ${{ inputs.version }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # Only the reusable entry passes inputs on a manual run.
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || ( -z "$PLATFORM" && -z "$REQUESTED_VERSION" ) ]]; then
+          # PR and push checks always cover both platforms. The release
+          # caller still has to prove its main ref and frozen version.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
             PLATFORM=all
+          elif [[ -z "$PLATFORM" && -z "$REQUESTED_VERSION" ]]; then
+            PLATFORM="${BRANCH_PLATFORM:-all}"
+            if [[ "$PLATFORM" != all && ( "$GITHUB_REF" != refs/heads/* || "$GITHUB_REF" == refs/heads/main ) ]]; then
+              echo "::error::Single-platform CI requires a non-main branch"
+              exit 1
+            fi
           else
+            test -z "$BRANCH_PLATFORM"
             test "$GITHUB_REF" = refs/heads/main
             test "${REQUESTED_VERSION#v}" = "$VERSION"
           fi
